@@ -1,0 +1,794 @@
+syntax = "proto3";
+package omt.v3;
+
+import "google/protobuf/wrappers.proto";
+
+// ── Frame header (plaintext, parsed by server) ──────────
+
+message Header {
+  string sid       = 1;   // Session ID (routing key)
+  MsgType type     = 2;   // Message type
+  uint32 kv        = 3;   // Key version (valid range: 0-65535, per-session)
+  uint64 seq       = 4;   // Monotonic sequence number (per sender per session)
+  uint32 sender_id = 5;   // 4-byte sender identifier (unique per session, assigned by omtc)
+  // field 6 reserved (was CompAlgo, moved to encrypted body)
+
+  // Server-readable metadata (present only on relevant types):
+  string status    = 10;  // Opaque status; TYPE_STATUS lifecycle/activity_acknowledged; empty TYPE_OUTPUT activity_active/activity_idle; TYPE_OUTPUT data-plane markers "snapshot" (replay) and "echo" (viewer-caused redraw, excluded from activity promotion)
+  int32 exit_code  = 11;  // TYPE_STATUS: process exit code
+  string name      = 12;  // TYPE_CREATE: session display name
+  string device_id = 13;  // TYPE_CREATE: target device
+  string req_id   = 14;  // Request correlation ID (file ops)
+  uint32 node_id   = 15;  // TYPE_MOVED / TYPE_RECONNECT_HINT: owning node (multi-node §4, Class B routing coordinate)
+  // TYPE_P2P_GRANT and omts→omtc TYPE_P2P_STATE(status="lease_ok") only
+  // (relay policy relay/state-machine coordination, p2p relay allowlist §5):
+  // bit0 = RELAY_ALLOWED, bit1 = POLICY_PRESENT. 0 reads as "policy not
+  // expressed" — pre-allowlist servers keep the fallback.
+  uint32 policy_flags = 16;
+  // TYPE_P2P_ACK only (issue #15): seqs the receiver ABANDONED — the
+  // frame never arrived, or its dispatch was refused — and the sender
+  // must therefore drop from its unacked tail (the content is lost by
+  // explicit agreement, not silently behind the watermark). Absent on
+  // every other type; old peers ignore the unknown field.
+  // These two fields are END-TO-END session state (viewer ↔ omtc), NOT
+  // relay coordination: omts never reads them — it validates and
+  // forwards the ack opaque (same treatment as ack_seq, its neighbor).
+  // They live in the Header rather than a body message so the
+  // abandonment rides the SAME ack frame as the watermark it must not
+  // be swept by (a separate message could reorder past it).
+  repeated uint64 ack_abandoned = 17;
+  // TYPE_P2P_ACK only (issue #15): the watermark JUMPED past a
+  // pathological seq span (an untrackable gap range): everything at or
+  // below the new watermark that was not individually NACKed is
+  // abandoned BY RANGE — the sender drops it all. Old peers just see a
+  // watermark advance. Absent on every other type.
+  // Delivery semantics (verify15): the flag is a BEST-EFFORT
+  // explanatory annotation — the DELETION semantics live entirely in
+  // the watermark sweep (every ack's watermark deletes the sender's
+  // copies at or below it, flag or no flag). The receiver re-rides the
+  // flag for several acks after its own write succeeds, because the
+  // relay forward below can still drop one; an actual delivery
+  // guarantee would need an end-to-end ack-of-ack, which the protocol
+  // does not have today.
+  bool ack_reset = 18;
+}
+
+enum MsgType {
+  TYPE_OUTPUT       = 0;   // omtc → browser: terminal output (hot path)
+  TYPE_INPUT        = 1;   // browser → omtc: terminal input (hot path)
+  TYPE_STATUS       = 2;   // omtc → server → browser: session lifecycle
+  TYPE_CREATE       = 3;   // browser → omtc: create new PTY session
+  TYPE_RESIZE       = 4;   // browser → omtc: terminal resize
+  TYPE_REFRESH      = 5;   // browser → omtc: request output snapshot
+  TYPE_FILE_OP      = 6;   // bidirectional: file operations
+  TYPE_AUTH         = 7;   // auth handshake messages
+  TYPE_KEY_REQ      = 8;   // browser → omtc: request session key for kv
+  TYPE_SESSION_KEY  = 9;   // omtc → browser: distribute session key
+  TYPE_REKEY        = 10;  // key rotation handshake
+  TYPE_SNAPSHOT     = 11;  // omtc → browser: snapshot data
+  TYPE_CLAIM              = 12;  // client → server: claim session ownership
+  TYPE_RECONCILE          = 13;  // client → server: report live session IDs
+  TYPE_HANDOFF            = 14;  // server → client: hand off to new connection
+  TYPE_TAKEOVER_COMPLETE  = 15;  // server → client: takeover done
+  TYPE_CLIENT_DISCONNECTED = 16; // server → browser: device went offline
+  TYPE_DEVICE_RECONNECTED = 17;  // server → browser: device back online
+  TYPE_SNAPSHOT_BEGIN     = 18;  // server → browser: snapshot incoming
+  TYPE_FILES_CWD          = 19;  // browser → browser (via server): file tab CWD sync
+  TYPE_KILL               = 20;  // browser → client: kill session
+  TYPE_ERROR              = 21;  // error notification
+  TYPE_CLAIM_PROMPT       = 22;  // omtc → holder's browser (Class A): "another viewer requests control"
+  TYPE_CLAIM_ACK          = 23;  // holder's browser → omtc (Class A): user-signed approval for handoff
+  TYPE_HEARTBEAT               = 24;  // omtc ↔ browser (Class A): session liveness beacon (§6.5)
+  TYPE_SIGNED_META_PUT         = 25;  // signed-meta upsert (omtc → omts)
+  TYPE_SIGNED_META_PUT_ACK     = 26;  // server ack (omts → omtc/browser)
+  TYPE_SIGNED_META_QUERY       = 27;  // query scope entries (any → omts)
+  TYPE_SIGNED_META_QUERY_REPLY = 28;  // reply with entries (omts → caller)
+  TYPE_SIGNED_META_DIGEST      = 29;  // omtc-signed scope digest
+  TYPE_TOFU_CHALLENGE          = 30;  // browser → omtc (Class A, kv>0): §6.8 rev-2 challenge-response
+  TYPE_TOFU_CODE               = 31;  // omtc → browser (Class A, kv>0): §6.8 rev-2 8-digit code reply
+  reserved 32, 33;                    // retired insecure bootstrap attestation wire exchange
+  TYPE_DEVICE_RENAME_REQUEST   = 34;  // omts → omtc: apply a new display name (Data class)
+  TYPE_DEVICE_RENAME_ACK       = 35;  // omtc → omts: ack with freshly-signed SignedMetaEntry (prior_rev+1)
+  TYPE_SESSION_RENAME_REQUEST  = 36;  // omts → omtc: sign a new terminal-session name (Data class)
+  TYPE_SESSION_RENAME_ACK      = 37;  // omtc → omts: ack with freshly-signed SignedMetaEntry (scope=session)
+  TYPE_FILE_UPLOAD_CHUNK       = 38;  // browser → omtc: chunk of an upload
+  TYPE_FILE_UPLOAD_CHUNK_RESP  = 39;  // omtc → browser: ack one upload chunk
+  TYPE_FILE_DOWNLOAD_START     = 40;  // browser → omtc: open a download
+  TYPE_FILE_DOWNLOAD_START_RESP = 41;  // omtc → browser: download accepted/rejected
+  TYPE_FILE_DOWNLOAD_CHUNK     = 42;  // omtc → browser: chunk of a download
+  TYPE_FILE_TRANSFER_CANCEL    = 43;  // browser → omtc OR omtc → browser: abort an in-flight transfer (peer ack-and-drop)
+  TYPE_AUTHORIZE_PUBKEY_REQUEST = 44;  // omts → omtc: ask omtc to authorize a browser pubkey
+  TYPE_AUTHORIZE_PUBKEY_ACK     = 45;  // omtc → omts: authorize-pubkey result
+  TYPE_OBSERVER_HELLO           = 46;  // browser ↔ omts: bind or resume an observer channel
+  TYPE_OBSERVER_HELLO_ACK       = 47;  // omts ↔ browser: observer channel bind/resume result
+  TYPE_OBSERVER_ACK             = 48;  // browser ↔ omts: highest processed session-stream seq
+  TYPE_OBSERVER_REPLAY_DONE     = 49;  // browser ↔ omts: replay batch fully applied
+  TYPE_MOVED                    = 50;  // omts → browser: session lives on another node; reconnect via /n<node_id>/ (multi-node §3, close 4001)
+  TYPE_RECONNECT_HINT           = 51;  // omts → omtc: reconnect to /n<node_id>/ (drain / handoff, multi-node §5)
+  TYPE_P2P_SIGNAL               = 52;  // browser ↔ omtc (Data class, kv>0): P2P negotiation blob (ICE creds / DTLS fingerprint / candidates); omts relays point-to-point per attempt, never broadcasts (p2p-data-plane §4)
+  TYPE_P2P_ACK                  = 53;  // bidirectional, Class B header-only: header.seq = acked watermark of the counterparty's stream (P2P flow control; always rides the WS)
+  TYPE_P2P_STATE                = 54;  // omtc → omts, Class B header-only: per-viewer data-path state (header.sender_id = viewer, header.status = active|fallback); omtc is the reporting authority
+  TYPE_P2P_GRANT                = 55;  // omts → browser, Class B header-only: grant decision (header.status = grant|deny|defer; header.name = advertised STUN host:port on grant); browser → omts direction re-queries the grant (empty status)
+  TYPE_CREATE_ACK               = 56;  // omtc → browser (Class A, kv>0): per-request create receipt (#211) — echoes the PTY instance's registered creation nonce so the agent write-allowance binds only to a verified fresh creation
+  // Snapshot V2 (gitea#8, wire-spec docs/plans/touch-scroll-snapshot-v2/wire-spec.md):
+  // omtc → browser, Data class, kv>0, Header.status="snapshot" on every frame.
+  // All four phases (BEGIN_META/CHUNK/END/ABORT) ride THIS type with the phase
+  // distinguished inside the encrypted body (SnapshotFrameV2.phase) — the wire
+  // subtype never occupies Header.status. Only ever appended: receivers that
+  // predate this value keep the frame out of terminal rendering (unknown type
+  // → decode default stores raw data, dispatch has no branch → zero writes),
+  // and an old omts forwards the original frame untouched.
+  TYPE_SNAPSHOT_V2              = 57;
+  TYPE_RELAY_PROBE              = 58; // omta ↔ omts, header-only, req_id echoed on the same terminal WebSocket
+  TYPE_LIST_SESSIONS            = 59; // viewer → omtc, encrypted device catalog request
+  TYPE_LIST_SESSIONS_REPLY      = 60; // omtc → viewer, encrypted catalog snapshot or error
+  TYPE_VIEWER_STATUS            = 61; // omtc → viewer, end-to-end authenticated session status
+  TYPE_VIEWER_SNAPSHOT_BEGIN    = 62; // omtc → viewer, encrypted snapshot cursor
+  TYPE_VIEWER_P2P_ACK           = 63; // end-to-end authenticated P2P watermark on a viewer link
+}
+
+enum ObserverResumeResult {
+  OBSERVER_RESUME_RESULT_UNSPECIFIED = 0;
+  OBSERVER_RESUME_RESULT_FRESH = 1;
+  OBSERVER_RESUME_RESULT_REPLAY = 2;
+  OBSERVER_RESUME_RESULT_SNAPSHOT_REQUIRED = 3;
+  OBSERVER_RESUME_RESULT_REJECTED = 4;
+}
+
+enum CompAlgo {
+  COMP_NONE   = 0;
+  COMP_LZ4    = 1;
+  COMP_SNAPPY = 2;   // Reserved
+  COMP_ZSTD   = 3;   // Reserved
+}
+
+// ── Encrypted body messages ─────────────────────────────
+// TYPE_OUTPUT / TYPE_INPUT: body is raw bytes (no proto wrapper).
+// TYPE_STATUS: body is StatusBody.
+// Other structured types use the messages below.
+
+message ViewerP2pAckBody {
+  uint64 watermark = 1;
+  repeated uint64 abandoned = 2;
+  bool reset = 3;
+}
+
+message StatusBody {
+  string status    = 1;
+  int32 exit_code  = 2;
+}
+
+message CreateBody {
+  string cmd   = 1;
+  string args  = 2;
+  string cwd   = 3;
+  uint32 cols  = 4;
+  uint32 rows  = 5;
+  string env   = 6;
+  // Agent session_create (#211): 32 random bytes generated browser-side and
+  // bound to THIS create attempt. omtc registers it as the PTY instance's
+  // creation nonce and echoes it back on TYPE_CREATE_ACK, so the browser's
+  // write-allowance binds only to a verified fresh creation — a relay that
+  // substitutes an existing session's id can never produce the nonce. Empty
+  // for human-created sessions (legacy path, unchanged).
+  bytes create_nonce = 7;
+}
+
+// TYPE_CREATE_ACK body (#211): per-request create receipt, Class A (AEAD with
+// the session key — only the genuine device can author it).
+message CreateAckBody {
+  // The PTY instance's registered creation nonce — the nonce THIS instance
+  // was created with, NOT necessarily the nonce of the request being acked.
+  // Empty when the instance predates #211 or the holder lost it (restart):
+  // browsers must treat empty as "no proof" (fail closed to ask).
+  bytes create_nonce = 1;
+  // true = a new PTY was spawned for this request; false = an instance was
+  // already live and was left untouched (no replace, no double spawn).
+  bool spawned = 2;
+}
+
+message ResizeBody {
+  uint32 cols = 1;
+  uint32 rows = 2;
+  // Trailing-confirmation metadata for a snapshot replay (issue #8 fix,
+  // 2026-10): present only on the senderId=0 resize that follows a legacy
+  // snapshot's output chunks. The receiver verifies its local terminal
+  // state against these modes and force-restore any divergence (the mode
+  // prefix bytes normally carry this, but one lost/truncated link in that
+  // byte chain silently left fullscreen TUIs in the normal buffer — touch
+  // drag became page scroll while PgUp/PgDn kept working). Absent on every
+  // ordinary resize; old receivers ignore the unknown field.
+  SnapshotModesV2 snapshot_modes = 3;
+}
+
+message RefreshBody {
+  int32 max_bytes = 1;
+  // Snapshot V2 first-request negotiation (wire-spec §2): presence declares
+  // the VIEWER can decode TYPE_SNAPSHOT_V2 and binds the request identity.
+  // Legacy holders ignore the unknown field and answer legacy; a V2-capable
+  // holder answers with a TYPE_SNAPSHOT_V2 transaction whose first valid
+  // BEGIN_META confirms BOTH sides' capability — a failed ABORT never
+  // establishes a capability cache. Capability cache key:
+  // {sid, source_id, holder_gen, viewer_id, viewer_conn_gen} — any change
+  // re-negotiates. Until that first valid BEGIN, the viewer keeps consuming
+  // legacy snapshots (contract X3 consumption isolation).
+  SnapshotRequestV2 snapshot_v2 = 2;
+}
+
+// ── Snapshot V2 (gitea#8) ─────────────────────────────────
+// Authoritative shape: release/docs/plans/touch-scroll-snapshot-v2/wire-spec.md §3.
+// payload = prefix || body || continuation; total_len = prefix_len + body_len +
+// continuation_len. CHUNKs are slices of that one byte string and may cross the
+// three partitions; receivers split by the explicit lengths, never by guessing
+// escape runs. END.sha256 = SHA-256(payload) as the 32-byte raw digest (not hex)
+// and covers all three partitions, not the protobuf or Header. Empty payload:
+// total_len=0, chunk_count=0, no CHUNK, END carries SHA-256(empty).
+// Caps (main-session ratified 2026-09-16): one CHUNK.data ≤ 64KiB, payload
+// ≤ 16MiB, 1 ≤ chunk_count ≤ 256 with non-empty CHUNKs; lengths are validated
+// as overflow-free uint64 BEFORE any platform index conversion. chunk_index
+// continuity does NOT require adjacent Header.seq — heartbeats interleave with
+// their own transport seqs and must not be misread as chunk gaps.
+// Reject (never rely on protobuf last-value-wins): duplicated oneof payload,
+// phase/payload contradiction, duplicated identity or key metadata. Ordinary
+// unknown additional fields may be skipped; new semantics never reuse old
+// field numbers.
+
+enum SnapshotPhaseV2 {
+  PHASE_UNSPECIFIED = 0;
+  BEGIN_META = 1;
+  CHUNK = 2;
+  END = 3;
+  ABORT = 4;
+}
+
+enum SnapshotKindV2 {
+  KIND_UNSPECIFIED = 0;
+  NORMALIZED = 1;
+  RAW = 2;   // best-effort display this batch: never full, no trusted baseline
+             // → partial(raw-no-baseline) and compaction disabled; if no
+             // independently-replayable payload boundary exists (e.g. cut
+             // inside an OSC), the snapshot fails outright instead of resetting
+}
+
+message SnapshotRequestV2 {
+  uint32 version = 1;         // must be 2
+  bytes viewer_id = 2;        // 32-byte SHA-256 of the authenticated viewer Ed25519 pubkey; omtc verifies against the authenticated session, never trusts the requester's self-declaration
+  bytes viewer_conn_gen = 3;  // 16 bytes, regenerated per viewer connection and bound to the auth request
+  bytes req_id = 4;           // 16 bytes, generated before the request, carried through omtc → holder
+}
+
+// Carried in FULL by every frame of a transaction — receivers must not infer
+// identity from context. sid must equal the outer Header.sid; Header.sender_id
+// stays the frame SENDER's id (the requester lives in viewer_id).
+message SnapshotIdentityV2 {
+  string sid = 1;
+  bytes viewer_id = 2;
+  bytes viewer_conn_gen = 3;
+  bytes source_id = 4;        // 32-byte fingerprint of the authenticated omtc/device pubkey; viewers cross-check against the current E2E trusted source
+  bytes holder_gen = 5;       // 16-byte holder instance generation — a restart must not clear a live PTY's poisoning via a fresh gen
+  bytes req_id = 6;           // idempotent within a valid identity generation: a repeated req_id maps to the same snapshot_id
+  bytes snapshot_id = 7;      // 16-byte holder-assigned transaction id, identical across BEGIN/chunks/END/ABORT; all-zero placeholders forbidden (a pre-BEGIN ABORT still allocates one)
+}
+
+message SnapshotModesV2 {
+  uint32 active_buffer = 1;   // 1=normal, 2=alternate; 0 invalid
+  uint32 mouse_protocol = 2;  // 0=NONE, 1=X10, 2=VT200, 3=DRAG, 4=ANY
+  uint32 mouse_encoding = 3;  // 0=DEFAULT, 1=SGR, 2=SGR_PIXELS
+  bool focus = 4;
+  bool app_cursor = 5;
+  bool app_keypad = 6;
+  bool bracketed_paste = 7;
+}
+
+message SnapshotBeginV2 {
+  SnapshotKindV2 kind = 1;
+  uint64 coverage_seq = 2;      // holder logical commit ordinal at S — NOT a byte offset and NOT Header.seq
+  uint64 sample_offset = 3;     // S: byte half-open boundary; the snapshot corresponds to [0, S)
+  uint64 baseline_gen = 4;
+  uint64 baseline_offset = 5;
+  uint64 geometry_seq = 6;
+  uint32 cols = 7;              // geometry sampled at the same point as S; unknown geometry fails the request — never guess 0x0
+  uint32 rows = 8;
+  // BoolValue wrapper keeps false presence. On a V2 BEGIN the wrapper is
+  // MANDATORY: ABSENT is an incomplete V2 metadata frame and the transaction
+  // is REJECTED — never mid-transaction downgraded to legacy (a legacy
+  // normalized snapshot simply has no V2 BEGIN at all). PRESENT-false =
+  // "cannot confirm all-defaults" (still allows full when modes are trusted
+  // and known non-default); PRESENT-true = all-defaults confirmed (still
+  // subject to the other eligibility axes); true conflicting with explicit
+  // mode fields rejects the metadata.
+  google.protobuf.BoolValue defaults_known = 9;
+  bool tracker_trusted = 10;
+  bool screen_poisoned = 11;
+  bool full_eligible = 12;      // eligibility CEILING, not delivery state — fullEligible=true alone applies nothing
+  repeated string partial_reason = 13;
+  uint64 total_len = 14;
+  uint64 prefix_len = 15;
+  uint64 body_len = 16;
+  uint64 continuation_len = 17;
+  uint32 chunk_count = 18;
+  SnapshotModesV2 modes = 19;
+  bool body_truncated = 20;
+  bool trusted_baseline = 21;
+  bool continuation_complete = 22;
+  bool decoder_equivalence_verified = 23;  // N12 gate: false until the xterm UTF-8 chunked-decode fix is certified — full is never granted while false
+  bool attrs_supported = 24;
+  bool wrap_restorable = 25;
+  bool safe_boundary = 26;
+  bool modes_restorable = 27;
+}
+
+message SnapshotChunkV2 {
+  uint32 chunk_index = 1;     // exactly 0..chunk_count-1
+  uint64 total_len = 2;       // identical to BEGIN
+  bytes data = 3;
+}
+
+message SnapshotEndV2 {
+  uint64 total_len = 1;       // identical to BEGIN
+  uint32 chunk_count = 2;     // identical to BEGIN
+  bytes sha256 = 3;           // 32-byte raw digest of the reassembled payload
+}
+
+message SnapshotAbortV2 {
+  string reason = 1;          // non-empty stable reason code: timeout | cancelled | encode-failed | limit-exceeded | ...
+                              // ABORT may precede BEGIN (failure before any snapshot_id) but must match the
+                              // registered req_id and full source/connection identity — a foreign ABORT never
+                              // establishes V2 capability. Not guaranteed delivered: disconnect or deadline must
+                              // make the receiver fail the transaction on its own.
+}
+
+message SnapshotFrameV2 {
+  uint32 version = 1;         // must be 2
+  SnapshotPhaseV2 phase = 2;  // must be known and correspond to the oneof payload
+  SnapshotIdentityV2 identity = 3;
+  oneof payload {
+    SnapshotBeginV2 begin = 4;
+    SnapshotChunkV2 chunk = 5;
+    SnapshotEndV2 end = 6;
+    SnapshotAbortV2 abort = 7;
+  }
+}
+
+message FileOpBody {
+  string op    = 1;
+  string path  = 2;
+  bytes data   = 3;
+  string error = 4;
+  // Original text encoding after device-side conversion to UTF-8.
+  string encoding = 5;
+}
+
+message FileUploadChunkBody {
+  string transfer_id = 1;
+  uint32 chunk_idx   = 2;
+  bool   is_final    = 3;
+  uint64 total_size  = 4;   // chunk 0 only
+  string name        = 5;   // chunk 0 only — the filename to write under `path`
+  // chunk 0 only — destination DIRECTORY on the omtc side (NOT the full file
+  // path); the file is written at join(path, name). Matches legacy
+  // file_upload semantics in crates/omtc-lib/src/file_ops.rs (msg.cwd
+  // is the directory, msg.name is the filename).
+  string path        = 6;
+  bytes  data        = 7;
+  // chunk 0 only: text editor save. After complete transfer, overwrite via
+  // the existing path, retaining its permissions and following symlinks
+  // like legacy file_write. Default false keeps atomic upload replacement.
+  bool write_in_place = 8;
+}
+
+message FileUploadChunkRespBody {
+  string transfer_id = 1;
+  uint32 chunk_idx   = 2;
+  string error       = 3;   // empty = success
+  // true once the file is fully committed and visible at its final path
+  // (i.e. the omtc-side temp file has been renamed/fsynced into place).
+  bool   done        = 4;
+}
+
+message FileDownloadStartBody {
+  string transfer_id = 1;
+  // Source FILE path on the omtc side (not a directory). May be relative —
+  // omtc resolves it against the active terminal session's CWD, mirroring
+  // legacy file_download semantics in crates/omtc-lib/src/file_ops.rs
+  // where msg.cwd carries the full file path.
+  string path        = 2;
+}
+
+message FileDownloadStartRespBody {
+  // total_size, total_chunks, name: meaningful only when error is empty
+  string transfer_id  = 1;
+  uint64 total_size   = 2;
+  uint32 total_chunks = 3;
+  string name         = 4;
+  string error        = 5;   // empty = success
+}
+
+message FileDownloadChunkBody {
+  string transfer_id = 1;
+  uint32 chunk_idx   = 2;
+  bool   is_final    = 3;
+  bytes  data        = 4;
+}
+
+message FileTransferCancelBody {
+  string transfer_id = 1;
+  string reason      = 2;   // human-readable reason for logs; not for programmatic dispatch
+}
+
+message AuthBody {
+  string pubkey          = 1;
+  bytes ecdh_pub         = 2;
+  bytes challenge        = 3;
+  bytes signature        = 4;  // Ed25519 sig of challenge (browser → omtc)
+  bytes reconnect_token  = 5;
+  uint32 sender_id       = 6;
+  bytes ecdh_signature   = 7;  // Ed25519 sig of challenge||ecdh_pub_omtc||sid (anti-MITM binding)
+  bytes key_confirm      = 8;  // HMAC(S_transport, "omt-v3-key-confirm") from omtc
+  // Echo of the initiator's ecdh_pub (field 2 of the request). Lets the
+  // browser filter out broadcast replies that belong to another observer
+  // BEFORE attempting ECDH — without this, the unrelated observer's ECDH
+  // yields the wrong transport key and key_confirm fails with a false-
+  // positive "possible MITM" banner (see 2026-04-22 lesson).
+  bytes ecdh_pub_echo    = 9;
+  // Raw 32-byte Ed25519 identity public key (omtc → browser reply only).
+  // omta derives the 128-bit first-install trust code locally from this value
+  // and also uses it to verify identity-bound signatures. Not sent on the
+  // browser→omtc AUTH request (the omtc side derives browser pubkey from the
+  // authorized_keys match).
+  bytes pubkey_raw       = 10;
+  // browser → omtc: 32-byte Ed25519 verifying key for the browser's
+  // per-session user-intent signing keypair (#66). omtc inserts this into
+  // its TrustedUserPubkeys registry on AuthHandler::process_auth, which
+  // is the integrity anchor `verify_intent` validates against when a
+  // RenameIntentBody arrives. Empty bytes ⇒ pre-#66 browser; omtc keeps
+  // the registry empty for this session and the rename-intent path falls
+  // through to legacy unsigned (with `deprecated_unsigned: true` in ack).
+  // Trust chain: browser AuthBody is delivered over the X25519-anchored
+  // transport key (omts cannot tamper after the AUTH handshake completes),
+  // so the user_pubkey arrives uncompromised; the JWT-anchored Feishu
+  // identity at WS upgrade is the authorization gate that decides "this
+  // browser is allowed to onboard a user_pubkey at all."
+  bytes user_pubkey_raw  = 11;
+  // omtc → omta: SHA-256("omt-bootstrap-fingerprint-v1" || pubkey_raw ||
+  // bootstrap_commit_bytes). Empty when ~/.omt/bootstrap-commit is absent.
+  bytes bootstrap_fingerprint = 12;
+  reserved 13;
+  // reserved 13 — retired 3.31.0 (gitea#25): the old password_proof
+  // (HMAC-SHA256(K, transcript), K = Argon2id(password, "omt-passwd-k1"))
+  // was decodable by a compromised relay acting as the transport endpoint,
+  // enabling offline dictionary attacks (audit F2). Replaced by the OPAQUE
+  // fields 16-18 below. Wire parsers MUST refuse the password path when a
+  // reserved-13 field is present (protobuf treats it as an unknown field —
+  // dispatch on the auth_method explicitly, never "fall through" to
+  // ed25519).
+  // bytes password_proof = 13;
+  // browser → omtc: after a successful password-proof verification, append
+  // the request's Ed25519 pubkey to the device's authorized_keys ("register
+  // this browser" half of the password connect dialog). Covered by the
+  // request signature (register_key_byte appended to the signed bytes on
+  // the password path), so a relay cannot flip it. Requires the proof to
+  // verify; ignored on the ed25519 path.
+  bool register_key = 14;
+  // browser → omtc (password path only): unix seconds at which the browser
+  // built this request. Covered by the signature and the HMAC transcript;
+  // omtc rejects requests outside a freshness window so a relay cannot
+  // replay a recorded registration later (codex round-2 P1-2).
+  uint64 auth_issued_at = 15;
+  // ── OPAQUE PAKE (gitea#25, PROTOCOL 3.31.0) ────────────────────────────
+  // browser → omtc: OPAQUE (RFC 9807) credential request (KE1). Sent when
+  // challenge = "password" and the device store is omt-pake-v1. register_key
+  // (f14) and auth_issued_at (f15) ride the SAME frame and are FROZEN into
+  // the pending login; the KE3 frame must repeat them verbatim (they are
+  // also covered by the PAKE context binding). Frame caps apply server-side
+  // (pake::MAX_PAKE_FIELD_LEN).
+  bytes pake_request = 16;
+  // omtc → browser: credential response (KE2). Issuing this frame burns a
+  // rate-limiter attempt whether or not KE3 ever arrives (RFC 9807 §9.2 —
+  // an attacker can judge a guess from KE2 alone, so undelivered KE3s are
+  // failed attempts, not refunds).
+  bytes pake_response = 17;
+  // browser → omtc: credential finalization (KE3) plus the Ed25519 signature
+  // (f4) over pake_finish || register_key_byte || auth_issued_at. On verify,
+  // the frozen KE1 intent and the PAKE context must both match; only then
+  // does the register_key side effect run.
+  bytes pake_finish = 18;
+  // Present on each flight of the versioned connection-key handshake.
+  // Legacy AUTH never sets this field. It remains opaque to omts.
+  TerminalIdentityHandshake identity_handshake = 19;
+}
+
+message TerminalIdentityHandshake {
+  uint32 version = 1;              // 2
+  uint32 flight = 2;               // 1 offer, 2 response, 3 confirmation, 4 PAKE KE1, 5 PAKE KE2
+  uint32 browser_signature = 3;    // 1 Ed25519, 2 ECDSA P-384 with SHA-384
+  uint32 device_signature = 4;     // 0 either (offer only), 1 Ed25519, 2 P-384
+  uint32 key_exchange = 5;         // 1 X25519
+  uint32 aead = 6;                 // 1 AES-256-GCM
+  string device_id = 7;            // application device ID, checked by omtc
+  uint32 authorization = 8;        // 0 authorized_keys, 1 OPAQUE password
+}
+
+message RekeyBody {
+  bytes reconnect_token      = 1;
+  bytes ecdh_pub             = 2;
+  bytes new_reconnect_token  = 3;
+  uint32 sender_id           = 4;
+  bytes signature            = 5;  // Ed25519 sig of reconnect_token||new_ecdh_pub||sid (browser → omtc)
+  bytes key_confirm          = 6;  // HMAC(S_transport, "omt-v3-key-confirm") from omtc
+  // Echo of the initiator's ecdh_pub (field 2 of the request). Same
+  // disambiguation role as AuthBody.ecdh_pub_echo.
+  bytes ecdh_pub_echo        = 7;
+}
+
+message SessionKeyBody {
+  uint32 kv                = 1;
+  bytes key                = 2;
+  bytes pubkey_fingerprint = 3;
+}
+
+message ClaimBody {
+  repeated string session_ids = 1;
+}
+
+// ── Signed metadata (§6.2) ──────────────────────────────
+
+message SignedMetaEntry {
+  string scope      = 1;
+  string scope_id   = 2;
+  string field      = 3;
+  bytes  value      = 4;
+  uint64 rev        = 5;
+  sint64 issued_at  = 6;
+  string signer_fp  = 7;
+  bytes  sig        = 8;
+}
+
+message SignedMetaPutBody {
+  repeated SignedMetaEntry entries = 1;
+}
+
+message SignedMetaRejection {
+  string scope     = 1;
+  string scope_id  = 2;
+  string field     = 3;
+  string reason    = 4;  // "stale_rev" | "bad_sig" | "bad_ident" | ...
+  uint64 stored_rev = 5; // echoed when reason == "stale_rev"
+}
+
+message SignedMetaPutAckBody {
+  repeated SignedMetaEntry     stored   = 1;  // server-assigned view (TOCTOU fix)
+  repeated SignedMetaRejection rejected = 2;
+}
+
+message SignedMetaQueryBody {
+  string scope     = 1;
+  string scope_id  = 2;  // empty string = "all in scope"
+}
+
+message SignedMetaQueryReplyBody {
+  repeated SignedMetaEntry entries = 1;
+}
+
+message SignedMetaDigestBody {
+  string scope         = 1;
+  bytes  digest        = 2;  // SHA-256(sorted sigs)
+  uint64 rev_watermark = 3;  // highest rev seen by signer for this scope
+  string signer_fp     = 4;
+  bytes  sig           = 5;  // Ed25519 over canonical_payload("__digest__", scope, "digest", digest, rev_watermark, 0)
+}
+
+// RenameIntentBody — browser-signed envelope wrapping a user's rename
+// authorization. Closes the residual gap from #65 / codex review (#66):
+// without this, a compromised omts could craft arbitrary rename requests
+// and omtc would dutifully sign a SignedMetaEntry attesting "user X named
+// device Y as Z" when the user never typed Z.
+//
+// The browser signs `canonical_intent_message(scope, scope_id, field,
+// canonicalize_new_value(new_value), prior_rev, nonce, issued_at)` — see
+// `omt-common::rename_intent`. omtc verifies before producing the
+// SignedMetaEntry.
+//
+// `new_value` here is the user-typed value as the browser saw it. omtc
+// runs `canonicalize_new_value` (NFC-normalize + trim) before re-computing
+// the canonical bytes, so the browser may send unsanitized input and the
+// signature still validates — but the signed bytes (and hence what omtc
+// attests in the SignedMetaEntry) are always the canonicalized form.
+//
+// Fields use byte/string types matching the canonical layout. Lengths and
+// constraints enforced at the verification layer (`verify_intent`).
+message RenameIntentBody {
+  string scope         = 1;  // "device" | "session" (extensible)
+  string scope_id      = 2;  // device_id or session_id
+  string field         = 3;  // "name" (extensible to future user-authored fields)
+  string new_value     = 4;  // user-typed; omtc canonicalizes (NFC + trim) before sign
+  uint64 prior_rev     = 5;  // monotonicity anchor
+  bytes  nonce         = 6;  // 16 bytes OsRng — anti-replay
+  int64  issued_at     = 7;  // unix seconds — anti-replay (5min skew, see ISSUED_AT_SKEW_SECS)
+  bytes  user_pubkey   = 8;  // 32 bytes Ed25519 — caller pubkey (per-session, A1 model)
+  bytes  signature     = 9;  // 64 bytes Ed25519 over canonical_intent_message
+}
+
+// TYPE_DEVICE_RENAME_REQUEST body — omts-originated prompt for omtc to sign a
+// new display name at the next rev. Request/ack are Data-class: opaque to the
+// relay, no E2E required because the integrity of the resulting rename comes
+// from the omtc Ed25519 signature over the returned SignedMetaEntry.
+//
+// During the issue-#66 grace window, `intent` is optional — omts may forward
+// legacy unsigned requests from old browsers. After the grace window
+// (controlled by omts feature flag `enforce_rename_intent`), omtc rejects
+// requests without an intent. See #66 for the transition contract.
+message DeviceRenameRequestBody {
+  uint64 request_id = 1;            // correlates ack; opaque to omtc
+  string new_name   = 2;            // legacy field (kept for backward compat); ignored when intent is present
+  uint64 prior_rev  = 3;            // legacy field; ignored when intent is present (intent.prior_rev wins)
+  RenameIntentBody intent = 4;      // present in 3.24+ flows; optional during grace window
+}
+
+// TYPE_DEVICE_RENAME_ACK body — omtc reply with the signed entry (or error).
+// `entry` is present iff `status == 0`; it is the (device, <id>, name) entry
+// at rev = prior_rev + 1, signed by the device's Ed25519 identity key.
+//
+// `deprecated_unsigned` is set true by omtc when it accepted a legacy
+// unsigned request during the grace window. omts surfaces this in the admin
+// dashboard so operators can audit which devices/browsers are still on the
+// pre-#66 unsigned path.
+message DeviceRenameAckBody {
+  uint64 request_id    = 1;   // echoes the request's request_id
+  uint32 status        = 2;   // 0 = ok; non-zero = error
+  string error         = 3;   // human-readable when status != 0
+  SignedMetaEntry entry = 4;  // present iff status == 0; signed (device, <id>, name) entry
+  bool deprecated_unsigned = 5;  // true when omtc accepted a pre-#66 unsigned request
+}
+
+// TYPE_SESSION_RENAME_REQUEST body — omts-originated prompt for omtc to sign a
+// new terminal-session display name at the next rev. Data class: integrity comes
+// from the Ed25519-signed SignedMetaEntry in the ack, not an AEAD envelope.
+// `session_id` identifies which terminal session to rename — omtc owns multiple
+// sessions per connection, so this must be explicit (unlike device rename where
+// the device identity is implicit).
+//
+// `intent`/`deprecated_unsigned` follow the same #66 grace-window contract as
+// the device variant — see DeviceRenameRequestBody above.
+message SessionRenameRequestBody {
+  uint64 request_id = 1;            // correlates ack; opaque to omtc
+  string session_id = 2;            // terminal-session id to rename
+  string new_name   = 3;            // legacy field; ignored when intent is present
+  uint64 prior_rev  = 4;            // legacy field; ignored when intent is present (intent.prior_rev wins)
+  RenameIntentBody intent = 5;      // present in 3.24+ flows; optional during grace window
+}
+
+// TYPE_SESSION_RENAME_ACK body — omtc reply with the signed entry (or error).
+// `entry` is present iff `status == 0`; it is the (session, <id>, name) entry
+// at rev = prior_rev + 1, signed by the omtc device's Ed25519 identity key.
+message SessionRenameAckBody {
+  uint64 request_id    = 1;
+  uint32 status        = 2;
+  string error         = 3;
+  SignedMetaEntry entry = 4;
+  bool deprecated_unsigned = 5;  // true when omtc accepted a pre-#66 unsigned request
+}
+
+// TYPE_HEARTBEAT body — emitted by omtc every ~10s per live session, E2E encrypted.
+// Used by the browser stall detector. The body MUST be encrypted (kv > 0); a
+// plaintext heartbeat is a bug and rejected at decode (Class A).
+//
+// Batch 3b (#210) additionally uses HEARTBEAT as the carrier for immediate
+// downlink bookkeeping records (DownlinkAuxRecord): a heartbeat carrying
+// `downlink_aux` is sent right when the recorded event happens, not on the
+// 10s cadence. Heartbeat frames are session-wide, so the carrier's own
+// downlink seq reaches every viewer and never creates a hole. 3b peers act
+// on the record; older peers absorb the heartbeat unchanged (protobuf
+// unknown-field skip — compatibility pinned by tests).
+message HeartbeatBody {
+  uint64 seq         = 1;  // monotonic within a session, starts at 1
+  int64  sent_at_ms  = 2;  // omtc wall clock at send time (Unix ms)
+  optional DownlinkAuxRecord downlink_aux = 3;  // batch 3b: immediate downlink bookkeeping
+}
+
+// Batch 3b downlink bookkeeping (§5.1). Class A: rides inside the encrypted
+// HeartbeatBody, so omts never sees these values.
+message DownlinkAuxRecord {
+  // The viewer the record applies to (header.sender_id semantics), or 0
+  // for a broadcast record: every 3b viewer of the session applies it.
+  // viewer=0 is only sound for facts true of ALL receivers (the snapshot
+  // boundary; a SIGNAL reply's hole — that reply reaches only its
+  // origin, a relay-mode viewer whose tracker is inactive). A fact that
+  // holds for one viewer but not others MUST NOT use viewer=0.
+  uint32 viewer = 1;
+  // Downlink seqs the target viewer(s) will never receive: addressed
+  // SIGNAL replies ride omtc's shared send_seq but are delivered only to
+  // the originating conn. omtc attests these holes so a 3b receiver can
+  // advance its contiguous watermark past them (commit/dispatch/ACK stay
+  // in-order).
+  repeated uint64 skipped_seqs = 2;
+  // Encrypted snapshot boundary: in 3b mode omtc emits this record between
+  // the kv=0 SNAPSHOT_BEGIN and the first snapshot chunk. The heartbeat
+  // frame carrying this flag IS the boundary; snapshot chunks start at the
+  // next downlink seq. 3b receivers ignore the kv=0 BEGIN (it has no seq
+  // and cannot enter the unacked log); relay-mode receivers keep consuming
+  // the kv=0 BEGIN and ignore this record.
+  bool snapshot_begin = 3;
+}
+
+// TYPE_TOFU_CHALLENGE body — browser-emitted over the OLD session's E2E.
+// Used by §6.8 rev-2 challenge-response when a device pubkey rotation is
+// presented and the user must confirm. Class A (kv>0 required).
+message TofuChallengeBody {
+  bytes  challenge        = 1;  // exactly 16 random bytes, browser-generated
+  string candidate_new_fp = 2;  // fingerprint omtc is about to present
+  int64  generated_at     = 3;  // unix seconds, browser wall clock
+}
+
+// TYPE_TOFU_CODE body — omtc reply over the SAME OLD-session E2E.
+// `code` is the 9-char string "XXXX-XXXX" (8 digits + dash). Class A (kv>0).
+message TofuCodeBody {
+  string code    = 1;  // "XXXX-XXXX" — always 9 chars
+  uint32 ttl_sec = 2;  // 300
+}
+
+message AuthorizePubkeyIntentBody {
+  string device_id      = 1;
+  string target_pubkey  = 2;
+  bytes  nonce          = 3;
+  int64  issued_at      = 4;
+  bytes  user_pubkey    = 5;
+  bytes  signature      = 6;
+}
+
+message AuthorizePubkeyRequestBody {
+  uint64 request_id = 1;
+  AuthorizePubkeyIntentBody intent = 2;
+}
+
+message AuthorizePubkeyAckBody {
+  uint64 request_id      = 1;
+  uint32 status          = 2;
+  string error           = 3;
+  bool   already_present = 4;
+  string fingerprint     = 5;
+  string warning         = 6;
+}
+
+message ObserverHelloBody {
+  string channel_id        = 1;
+  bytes  resume_token      = 2;
+  uint64 last_acked_seq    = 3;
+  uint64 session_epoch_hint = 4;
+  bool keep_active_p2p      = 5; // relay may preserve this observer's active viewer during a transient WS loss
+  bool resume_active_p2p    = 6; // this viewer still carries terminal data on its previous direct channel
+}
+
+message ObserverHelloAckBody {
+  string channel_id         = 1;
+  bytes  resume_token       = 2;
+  uint64 connection_epoch   = 3;
+  ObserverResumeResult result = 4;
+  uint64 replay_from_seq    = 5;
+  uint64 replay_to_seq      = 6;
+  string p2p_decision       = 7;  // P2P grant decision at hello: "grant" | "deny" | "defer" ("" on servers without the p2p-data-plane feature)
+  string p2p_stun_addr      = 8;  // this node's advertised STUN endpoint (host:port) when p2p_decision = grant
+  // Same flag encoding as Header.policy_flags; 0 = policy not expressed (the
+  // relay fallback stays allowed for pre-allowlist servers).
+  uint32 p2p_policy_flags   = 9;
+  bool relay_probe          = 10; // this terminal WebSocket supports TYPE_RELAY_PROBE
+  bool active_p2p_preserved = 11; // omts moved the same active viewer binding to this connection
+  uint32 relay_node_id      = 12; // actual omts node that accepted this WS, including offline attaches
+}
+
+message ObserverAckBody {
+  string channel_id       = 1;
+  uint64 connection_epoch = 2;
+  uint64 acked_seq        = 3;
+}
+
+message ObserverReplayDoneBody {
+  string channel_id       = 1;
+  uint64 connection_epoch = 2;
+  uint64 acked_seq        = 3;
+}
+
+message P2pSignalBody {
+  uint32 attempt = 1;   // negotiation attempt id — omts' routing key for point-to-point SIGNAL delivery back to the originating observer
+  bytes  blob    = 2;   // opaque negotiation payload (SDP / ICE creds / candidates). E2E-encrypted (kv>0); omts never reads it.
+}

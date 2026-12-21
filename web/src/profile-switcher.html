@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Accounts — Oh My Term</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html { min-height: 100%; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    padding: 14px;
+    background: var(--omt-bg);
+    color: var(--omt-text);
+    font: 13px/1.5 var(--omt-ui-font);
+    overflow-x: hidden;
+    position: relative;
+    isolation: isolate;
+  }
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -2;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 10% 10%, var(--omt-accent-glow), transparent 32%),
+      radial-gradient(circle at 88% 84%, var(--omt-bg-cool-glow), transparent 36%),
+      linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%);
+  }
+  body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    opacity: .38;
+    background-image: linear-gradient(#ffffff04 1px, transparent 1px), linear-gradient(90deg, #ffffff04 1px, transparent 1px);
+    background-size: 32px 32px;
+    mask-image: linear-gradient(135deg, #000, transparent 74%);
+  }
+  body.theme-light { color-scheme: light; }
+  body.theme-light::before {
+    background:
+      radial-gradient(circle at 10% 10%, var(--omt-accent-sheen), transparent 32%),
+      radial-gradient(circle at 88% 84%, var(--omt-bg-cool-glow), transparent 36%),
+      linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%);
+  }
+  body.theme-light::after {
+    opacity: .26;
+    background-image: linear-gradient(#1933260b 1px, transparent 1px), linear-gradient(90deg, #1933260b 1px, transparent 1px);
+  }
+  [hidden] { display: none !important; }
+  .shell {
+    max-width: 540px;
+    margin: 0 auto;
+    display: grid;
+    gap: 12px;
+  }
+  .card {
+    position: relative;
+    overflow: hidden;
+    padding: 16px 18px;
+    border: 1px solid var(--omt-border);
+    border-radius: 12px;
+    background: var(--omt-surface);
+    box-shadow: var(--omt-shadow);
+  }
+  h1 {
+    margin: 0 0 3px;
+    font-size: 16.5px;
+    font-weight: 650;
+    letter-spacing: -.01em;
+    color: var(--omt-text);
+  }
+  .sub {
+    margin: 0 0 12px;
+    color: var(--omt-muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  .list { display: grid; gap: 8px; }
+  .profile {
+    border: 1px solid var(--omt-border-soft);
+    border-radius: 9px;
+    background: var(--omt-surface-raised);
+    padding: 10px 12px;
+    display: grid;
+    gap: 4px;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .profile:hover {
+    border-color: var(--omt-border-strong);
+  }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .name { font-weight: 600; color: var(--omt-text); font-size: 13.5px; }
+  .host { color: var(--omt-muted); font-size: 12px; }
+  .url {
+    color: var(--omt-subtle);
+    font-size: 11.5px;
+    font-family: var(--omt-mono-font);
+    word-break: break-all;
+  }
+  .actions { display: flex; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+  .rename-row { display: flex; gap: 8px; margin-top: 4px; }
+  .rename-row input { flex: 1; min-width: 0; }
+  .seg-tabs {
+    display: flex;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--omt-border);
+    border-radius: 8px;
+    background: var(--omt-surface-raised);
+    margin-bottom: 4px;
+    width: 100%;
+  }
+  .seg-tabs button {
+    flex: 1 1 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--omt-muted);
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    text-align: center;
+  }
+  .seg-tabs button:hover {
+    color: var(--omt-text);
+  }
+  .seg-tabs button[aria-pressed="true"] {
+    background: var(--omt-surface);
+    color: var(--omt-accent);
+    font-weight: 600;
+    box-shadow: 0 1px 2px color-mix(in srgb, var(--omt-overlay) 18%, transparent);
+  }
+  button {
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 550;
+    padding: 7px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-surface-raised);
+    color: var(--omt-text);
+    cursor: pointer;
+    transition: border-color .15s ease, background .15s ease, color .15s ease, transform .15s ease;
+  }
+  button:hover:not(:disabled) {
+    border-color: var(--omt-border-strong);
+    background: var(--omt-surface-hover);
+  }
+  button.primary {
+    background: var(--omt-accent);
+    color: var(--omt-accent-ink);
+    border-color: transparent;
+    font-weight: 650;
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--omt-accent-hover);
+    border-color: transparent;
+  }
+  button.danger {
+    color: var(--omt-danger);
+    border-color: var(--omt-danger-border);
+    background: var(--omt-danger-bg);
+  }
+  button.danger:hover:not(:disabled) {
+    background: var(--omt-danger-soft);
+    border-color: var(--omt-danger);
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .add {
+    margin-top: 14px;
+    border-top: 1px solid var(--omt-border-soft);
+    padding-top: 12px;
+    display: grid;
+    gap: 7px;
+  }
+  .add-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .add-heading {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--omt-text);
+  }
+  .add-local-btn {
+    padding: 5px 10px;
+    font-size: 11.5px;
+  }
+  .add-submit-row {
+    margin-top: 4px;
+  }
+  .add-submit-row button.primary {
+    width: 100%;
+    padding: 8px 14px;
+  }
+  label {
+    font-size: 11.5px;
+    color: var(--omt-muted);
+    margin-top: 2px;
+  }
+  input {
+    width: 100%;
+    font: inherit;
+    font-size: 12.5px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-input-bg);
+    color: var(--omt-text);
+    outline: none;
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  input::placeholder { color: var(--omt-subtle); }
+  input:focus {
+    border-color: var(--omt-accent);
+    box-shadow: var(--omt-focus);
+  }
+  .err {
+    position: sticky;
+    top: 8px;
+    z-index: 10;
+    margin: 0 0 12px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--omt-danger-border);
+    background: var(--omt-danger-bg);
+    color: var(--omt-danger);
+    font-size: 12.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--omt-overlay) 22%, transparent);
+  }
+  .err:empty { display: none; }
+  .empty {
+    color: var(--omt-subtle);
+    font-size: 12.5px;
+    padding: 12px 2px;
+  }
+  .badge {
+    font-size: 10.5px;
+    color: var(--omt-muted);
+    border: 1px solid var(--omt-border);
+    border-radius: 999px;
+    padding: 1px 7px;
+  }
+</style>
+</head>
+<body>
+<script data-theme-init>
+(function () {
+  try {
+    var theme = localStorage.getItem('theme');
+    var followSystem = !theme || theme === 'system';
+    var light = theme === 'light'
+      || (followSystem && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+    if (light) document.body.classList.add('theme-light');
+  } catch (_) {}
+}());
+</script>
+<main class="shell">
+  <section class="card">
+    <h1 id="title">Accounts</h1>
+    <p class="sub" id="subtitle">Each account keeps its own login, keys, devices and settings.</p>
+    <div class="err" id="err" role="alert"></div>
+    <div class="list" id="list"></div>
+
+    <div class="add" id="add-form">
+      <div class="add-head">
+        <div class="add-heading" id="add-heading">Add server</div>
+      </div>
+      <label for="new-name" id="name-label">Name</label>
+      <input id="new-name" autocomplete="off" spellcheck="false" placeholder="Leave empty to auto-name">
+      <label for="new-url" id="url-label">omts address</label>
+      <input id="new-url" type="url" autocomplete="off" spellcheck="false" placeholder="https://omts.example.com/omt">
+      <div class="add-submit-row">
+        <button type="button" class="primary" id="add-btn">Add server (sign in)</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var LANG = (function () {
+    try {
+      var stored = localStorage.getItem('omt_lang');
+      if (stored === 'en' || stored === 'zh') return stored;
+    } catch (_) {}
+    var lang = (navigator.language || '').toLowerCase();
+    return lang.indexOf('zh') === 0 ? 'zh' : 'en';
+  })();
+
+  var I18N = {
+    title: { en: 'Accounts', zh: '账号管理' },
+    adminTitle: { en: 'Select an account to manage', zh: '选择要管理的账号' },
+    adminEmpty: { en: 'No accounts configured.', zh: '还没有配置账号。' },
+    openAdmin: { en: 'Open Admin', zh: '打开管理后台' },
+    addHeading: { en: 'Add server', zh: '添加服务器' },
+    signIn: { en: 'Sign In', zh: '登录' },
+    subtitle: {
+      en: 'Manage registered omts servers. Add direct or Tailscale devices from the Devices tab.',
+      zh: '管理已登记的 omts 服务器；直连与 Tailscale 设备请在主界面的「设备」页添加与管理。',
+    },
+    open: { en: 'Open window', zh: '在新窗口打开' },
+    workspace: { en: 'Open workspace', zh: '打开工作台' },
+    rename: { en: 'Rename', zh: '重命名' },
+    renameSave: { en: 'Save', zh: '保存' },
+    renameCancel: { en: 'Cancel', zh: '取消' },
+    setDefault: { en: 'Set as default', zh: '设为默认' },
+    remove: { en: 'Unregister', zh: '取消登记' },
+    defaultBadge: { en: 'default', zh: '默认' },
+    empty: { en: 'No servers yet. Add one below.', zh: '还没有已登记的服务器，请在下方添加。' },
+    nameLabel: { en: 'Name', zh: '名称' },
+    urlLabel: { en: 'omts address', zh: 'omts 地址' },
+    add: { en: 'Add server (sign in)', zh: '添加服务器（登录账号）' },
+    adding: { en: 'Checking…', zh: '正在检查…' },
+    namePlaceholder: { en: 'Leave empty to auto-name', zh: '留空则自动命名' },
+    nameRequired: { en: 'Enter a name first.', zh: '请先输入名称。' },
+    urlRequired: { en: 'Enter the omts address.', zh: '请填写 omts 地址。' },
+    urlHttps: { en: 'The address must start with https://', zh: '地址必须以 https:// 开头' },
+    unreachable: { en: 'Could not reach /api/v1/version: ', zh: '无法访问 /api/v1/version：' },
+    addAnyway: { en: 'Add anyway', zh: '仍然添加' },
+    addAnywayHint: { en: 'You can add it anyway; sign-in is checked when you open the account.', zh: '仍可添加，打开该账号时会再验证登录。' },
+    failed: { en: 'Failed: ', zh: '操作失败：' },
+    errPortBusy: {
+      en: 'Local omtc ports (4222–4242) are busy. Free a port or add your device manually via Direct with its address.',
+      zh: '本机 4222–4242 端口都被占用。请释放端口，或切到「直连」手动填写设备地址和端口。',
+    },
+    errOmtcUpgrade: {
+      en: 'The installed omtc is too old for direct mode. Run `omtc upgrade` in a terminal and retry.',
+      zh: '本机安装的 omtc 版本过旧，不支持直连模式。请在终端运行 omtc upgrade 升级后重试。',
+    },
+    errSignInPending: {
+      en: 'Another account sign-in window is still open. Finish or close it first, then retry.',
+      zh: '还有另一个账号登录窗口未完成。请先完成登录或关掉那个窗口再试。',
+    },
+    errIdentityChanged: {
+      en: 'Local omtc identity changed. Unregister the old local device entry above, then click Add This Computer again.',
+      zh: '本机 omtc 密钥已变化。请先取消登记上方旧的本机记录，再重新点击「添加本机」。',
+    },
+    errInvalidAddr: {
+      en: 'Invalid device address. Use IP:port (for example 192.168.1.10:4222 or [240e::1]:4222).',
+      zh: '设备地址格式不对。请填写 IP:端口（如 192.168.1.10:4222 或 [240e::1]:4222）。',
+    },
+    errInvalidFp: {
+      en: 'Invalid device fingerprint. Paste SHA256:… from `omtc status`, or leave it blank to verify on first connect.',
+      zh: '设备指纹格式不对。请从 `omtc status` 复制 SHA256:…，或留空在首次连接时确认。',
+    },
+    deleteHint: { en: 'This removes its login, keys and settings on this device.', zh: '这会删除本机上的登录态、密钥和设置。' },
+  };
+
+  function t(key) {
+    var entry = I18N[key] || {};
+    return entry[LANG] || entry.en || key;
+  }
+
+  var invoke = (typeof window.__OMT_SHELL_INVOKE__ === 'function')
+    ? window.__OMT_SHELL_INVOKE__
+    : ((window.__TAURI__ && window.__TAURI__.core)
+      ? window.__TAURI__.core.invoke
+      : function () { return Promise.reject('native bridge unavailable'); });
+
+  var listEl = document.getElementById('list');
+  var errEl = document.getElementById('err');
+  var addBtn = document.getElementById('add-btn');
+  var admin = window.__omtPickAdminProfile === true;
+  var pendingAdd = null;
+  // Tracks a name that came from the URL host so typing the address keeps
+  // updating it without ever overwriting a name the user typed themselves.
+  var nameAutoFilled = false;
+
+  function applyI18n() {
+    document.documentElement.setAttribute('lang', LANG === 'zh' ? 'zh-CN' : 'en');
+    var title = t(admin ? 'adminTitle' : 'title');
+    document.title = title + ' — Oh My Term';
+    document.getElementById('title').textContent = title;
+    document.getElementById('subtitle').hidden = admin;
+    if (admin) {
+      document.getElementById('add-form').remove();
+      return;
+    }
+    document.getElementById('subtitle').textContent = t('subtitle');
+    document.getElementById('add-heading').textContent = t('addHeading');
+    document.getElementById('name-label').textContent = t('nameLabel');
+    document.getElementById('url-label').textContent = t('urlLabel');
+    document.getElementById('new-name').placeholder = t('namePlaceholder');
+    addBtn.textContent = t('add');
+  }
+
+  function formatError(raw) {
+    var text = String((raw && raw.message) || raw || '').trim();
+    if (!text) return '';
+    if (/declined|cancelled by user|canceled by user/i.test(text)) return '';
+    if (/port is already in use|no free local port/i.test(text)) return t('errPortBusy');
+    if (/version needs an upgrade/i.test(text)) return t('errOmtcUpgrade');
+    if (/finish or close the current profile sign-in/i.test(text)) return t('errSignInPending');
+    if (/identity changed/i.test(text)) return t('errIdentityChanged');
+    if (/enter a device IP address/i.test(text)) return t('errInvalidAddr');
+    if (/invalid .*fingerprint/i.test(text)) return t('errInvalidFp');
+    return t('failed') + text;
+  }
+
+  function setError(message) {
+    errEl.textContent = message || '';
+    if (message && errEl.scrollIntoView) {
+      try { errEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {}
+    }
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function render(profiles) {
+    listEl.textContent = '';
+    // Direct devices live exclusively in the main Devices tab, never in Accounts.
+    profiles = (profiles || []).filter(function (profile) { return !profile.direct_device; });
+    if (admin) profiles = profiles.filter(function (profile) { return !profile.needs_sign_in; });
+    if (!profiles.length) {
+      listEl.appendChild(el('div', 'empty', t(admin ? 'adminEmpty' : 'empty')));
+      return;
+    }
+    profiles.forEach(function (profile) {
+      var card = el('div', 'profile');
+      var row = el('div', 'row');
+      var dot = el('span', 'dot');
+      dot.style.background = 'var(--omt-accent)';
+      row.appendChild(dot);
+      row.appendChild(el('span', 'name', profile.name));
+      card.appendChild(row);
+      card.appendChild(el('div', 'host', profile.host));
+      if (profile.web_base_url) card.appendChild(el('div', 'url', profile.web_base_url));
+
+      var actions = el('div', 'actions');
+      if (admin || profile.needs_sign_in) {
+        var open = el('button', 'primary', t(admin ? 'openAdmin' : 'signIn'));
+        open.type = 'button';
+        open.addEventListener('click', function () {
+          setError('');
+          open.disabled = true;
+          invoke(admin ? 'profile_open_admin' : 'profile_open_window', { profileId: profile.id })
+            .catch(function (e) { setError(formatError(e)); })
+            .then(function () { open.disabled = false; });
+        });
+        actions.appendChild(open);
+      }
+      card.appendChild(actions);
+      listEl.appendChild(card);
+      if (admin) return;
+
+      // wry does not implement WKWebView's JavaScript prompt panel, so
+      // `window.prompt()` returns null and rename silently did nothing.
+      // Edit inline instead.
+      var rename = el('button', '', t('rename'));
+      rename.type = 'button';
+      rename.addEventListener('click', function () {
+        if (card.querySelector('.rename-row')) return;
+        var editor = el('div', 'rename-row');
+        var input = el('input', '');
+        input.type = 'text';
+        input.value = profile.name;
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        var save = el('button', 'primary', t('renameSave'));
+        save.type = 'button';
+        var cancel = el('button', '', t('renameCancel'));
+        cancel.type = 'button';
+        function submit() {
+          var next = input.value.trim();
+          if (!next) { setError(t('nameRequired')); input.focus(); return; }
+          setError('');
+          save.disabled = true;
+          var nameNode = card.querySelector('.name');
+          var prevName = nameNode ? nameNode.textContent : profile.name;
+          if (nameNode) nameNode.textContent = next;
+          invoke('profile_update', { profileId: profile.id, name: next })
+            .then(refresh)
+            .catch(function (e) {
+              if (nameNode) nameNode.textContent = prevName;
+              save.disabled = false;
+              setError(formatError(e));
+              input.focus();
+            });
+        }
+        save.addEventListener('click', submit);
+        cancel.addEventListener('click', function () { refresh(); });
+        input.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter') { event.preventDefault(); submit(); }
+          if (event.key === 'Escape') refresh();
+        });
+        editor.appendChild(input);
+        editor.appendChild(save);
+        editor.appendChild(cancel);
+        card.insertBefore(editor, actions);
+        rename.disabled = true;
+        input.focus();
+        input.select();
+      });
+      actions.appendChild(rename);
+
+      var remove = el('button', 'danger', t('remove'));
+      remove.type = 'button';
+      remove.title = t('deleteHint');
+      remove.addEventListener('click', function () {
+        setError('');
+        invoke('profile_delete', { profileId: profile.id })
+          .then(refresh)
+          .catch(function (e) {
+            if (/cancelled by user|declined/i.test(String(e))) return;
+            setError(formatError(e));
+          });
+      });
+      actions.appendChild(remove);
+    });
+  }
+
+  function refresh() {
+    return invoke('profile_list')
+      .then(function (profiles) { render(profiles || []); })
+      .catch(function (e) { setError(formatError(e)); });
+  }
+
+  function normalizeUrl(raw) {
+    var url = new URL(raw);
+    url.search = '';
+    url.hash = '';
+    if (!url.pathname.endsWith('/')) url.pathname += '/';
+    return url.toString();
+  }
+
+  function hostnameOf(url) {
+    try {
+      var parsed = new URL(url);
+      return parsed.hostname || parsed.host;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function createProfile(url) {
+    var name = document.getElementById('new-name').value.trim();
+    var params = { name: name || new URL(url).hostname, url: url };
+    addBtn.disabled = true;
+    addBtn.textContent = t('adding');
+    setError('');
+    // An account always has a name; an empty field means "use the hostname".
+    invoke('profile_create', params)
+      .then(function () {
+        document.getElementById('new-name').value = '';
+        document.getElementById('new-url').value = '';
+        pendingAdd = null;
+        nameAutoFilled = false;
+        return refresh();
+      })
+      .catch(function (e) { setError(formatError(e)); })
+      .then(function () {
+        addBtn.disabled = false;
+        addBtn.textContent = t('add');
+      });
+  }
+
+  function applyAddMode(mode) {
+    if (admin) return;
+    if (mode === 'account') {
+      var form = document.getElementById('add-form');
+      if (form && form.scrollIntoView) form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      document.getElementById('new-url')?.focus();
+    }
+  }
+
+  window.addEventListener('omt-device-add-mode', function (event) {
+    applyAddMode(event.detail?.mode);
+  });
+  if (window.__omtDeviceAddMode) {
+    requestAnimationFrame(function () { applyAddMode(window.__omtDeviceAddMode); });
+  }
+
+  function checkAndCreate() {
+    var raw = document.getElementById('new-url').value.trim();
+    if (!raw) { setError(t('urlRequired')); return; }
+    if (!/^https:\/\//i.test(raw)) { setError(t('urlHttps')); return; }
+    var url;
+    try { url = normalizeUrl(raw); } catch (e) { setError(String(e)); return; }
+    pendingAdd = url;
+    addBtn.disabled = true;
+    addBtn.textContent = t('adding');
+    setError('');
+    // The reachability probe runs natively. A page fetch is gated by CORS and
+    // macOS custom-scheme pages send `Origin: null`, which omts does not
+    // allow — every add on macOS failed with "Failed to fetch" even though
+    // the server was reachable. The native probe also applies the app's
+    // configured egress (the same decision the updater uses).
+    invoke('profile_probe_server', { url: url })
+      .then(function (version) {
+        if (!version || typeof version.project_version !== 'string'
+            || typeof version.protocol_version !== 'string') {
+          throw new Error('invalid version response');
+        }
+        return createProfile(url);
+      })
+      .catch(function (e) {
+        addBtn.disabled = false;
+        addBtn.textContent = t('addAnyway');
+        setError(t('unreachable') + String(e) + '\n' + t('addAnywayHint'));
+      });
+  }
+
+  addBtn.addEventListener('click', function () {
+    // "Add anyway" applies only to the URL that failed the probe. Editing the
+    // field clears it so a different address is never submitted silently.
+    if (pendingAdd) {
+      var raw = document.getElementById('new-url').value.trim();
+      var stillSame = false;
+      try { stillSame = normalizeUrl(raw) === pendingAdd; } catch (e) {}
+      if (stillSame) { createProfile(pendingAdd); return; }
+      pendingAdd = null;
+    }
+    checkAndCreate();
+  });
+  document.getElementById('new-url').addEventListener('input', function () {
+    pendingAdd = null;
+    var nameEl = document.getElementById('new-name');
+    if (nameEl.value.trim() && !nameAutoFilled) return;
+    var value = document.getElementById('new-url').value.trim();
+    var host = hostnameOf(value);
+    nameEl.value = host;
+    nameAutoFilled = host !== '';
+  });
+  document.getElementById('new-name').addEventListener('input', function () {
+    nameAutoFilled = false;
+  });
+  ['new-name', 'new-url'].forEach(function (id) {
+    var field = document.getElementById(id);
+    if (!field) return;
+    field.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        addBtn.click();
+      }
+    });
+  });
+
+  window.addEventListener('workspace-profiles-changed', function () {
+    refresh();
+  });
+
+  applyI18n();
+  refresh();
+}());
+</script>
+</body>
+</html>

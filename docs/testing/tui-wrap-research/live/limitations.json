@@ -1,0 +1,7 @@
+[
+  {"app":"claude","cols":80,"id":"CASE_A03","reason":"A full URL row is followed by the plain-letter tail 'tall'; no OSC 8 distinguishes it from a new word.","urls":[]},
+  {"app":"claude","cols":40,"id":"CASE_A08","reason":"The URI ends in 'download.ap' on screen, followed by 'k then ...'; a plain-letter head cannot establish the boundary.","urls":[]},
+  {"app":"claude","cols":80,"id":"CASE_A08","reason":"A full URL row followed by 'then continue ...' is indistinguishable from a URL suffix 'then' followed by prose.","urls":[]},
+  {"app":"claude","cols":40,"id":"CASE_B01","reason":"The final URL row fills the list body width and the next row starts with ordinary prose 'for Android.'; no target metadata survives.","urls":[]},
+  {"app":"claude","cols":80,"id":"CASE_C04","reason":"The path ends in 'settings.j' followed by the plain-letter tail 'son'. Preserve the selection without guessing a path.","pathText":null}
+]

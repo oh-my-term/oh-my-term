@@ -1,0 +1,11 @@
+{
+  "id": "rate_limit",
+  "allow_hyperlinks": false,
+  "params": [
+    {"name": "device_name", "kind": "free_text"},
+    {"name": "source_ip", "kind": "domain_like"},
+    {"name": "action", "kind": "free_text"},
+    {"name": "current_rate", "kind": "free_text"}
+  ],
+  "body": "[Oh My Term] Rate limit hit\nDevice: {device_name}\nIP: {source_ip}\nAction: {action}\nRate: {current_rate} req/min"
+}

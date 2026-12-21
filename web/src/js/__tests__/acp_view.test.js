@@ -1,0 +1,1546 @@
+// @vitest-environment jsdom
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { resolveFilesPath } from '../terminal_path_links.js';
+import { fragmentClass, readSource } from './helpers/source.js';
+import {
+    AcpSessionView,
+    computeUnifiedDiff,
+    extractAcpSelectionContext,
+    formatAcpClockTime,
+    formatAcpDuration,
+    isSafeExternalUrl,
+    parseSafeFileUrl,
+    renderSafeMarkdown,
+} from '../acp_view.js';
+
+describe('ACP safe markdown & diff utilities', () => {
+    it('opens Markdown files using the originating live ACP cwd and keeps line ranges', () => {
+        const app = new (fragmentClass(readSource('js/terminal.js')))();
+        app.sessions = [{id: 's', cwd: '/stale'}];
+        app.terminals = {s: {acpView: {cwd: '/project'}}};
+        const saved = window.__omtTerminalPathLinks;
+        const navigateTerminalPath = vi.fn();
+        window.__omtTerminalPathLinks = {resolveFilesPath, navigateTerminalPath};
+        try {
+            const frag = renderSafeMarkdown('[方案](./worktrees/app/12@展示%20诊断/feature.md#L5-L9) [文件](docs/test.rs:42) [远程](//host/file.md) [隐藏](javascript%3Aalert.md)', {
+                openFilePath: (...args) => app._openAcpFileLink('s', ...args),
+            });
+            const links = frag.querySelectorAll('.acp-file-link');
+            expect(links.length).toBe(2);
+            expect(links[0].textContent).toBe('方案');
+            links[0].click();
+            expect(navigateTerminalPath).toHaveBeenCalledWith(app, '/project/worktrees/app/12@展示 诊断/feature.md', 's', {line: 5, endLine: 9});
+            expect(links[1].dataset.fileLine).toBe('42');
+        } finally { window.__omtTerminalPathLinks = saved; }
+    });
+
+    it('blocks unsafe URL schemes and strips XSS payloads to literal text', () => {
+        expect(isSafeExternalUrl('https://example.com/docs')).toBe(true);
+        expect(isSafeExternalUrl('http://localhost:8080')).toBe(true);
+        expect(isSafeExternalUrl('javascript:alert(1)')).toBe(false);
+        expect(isSafeExternalUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+
+        const host = document.createElement('div');
+        const md = [
+            '# Title <script>alert(1)</script>',
+            '',
+            'Try [bad](javascript:alert(1)) and [good](https://example.com) with **bold** and `code`.',
+            '',
+            '```rs',
+            'fn main() { println!("hi"); }',
+            '```',
+        ].join('\n');
+        host.appendChild(renderSafeMarkdown(md));
+        expect(host.querySelector('script')).toBeNull();
+        expect(host.querySelectorAll('a')).toHaveLength(1);
+        expect(host.querySelector('a').getAttribute('href')).toBe('https://example.com');
+        expect(host.querySelector('.acp-code-lang').textContent).toBe('rs');
+        expect(host.querySelector('.acp-code-block code').textContent).toContain('println!');
+        expect(host.textContent).toContain('<script>alert(1)</script>');
+    });
+
+    it('computes unified diff for new files and modified files with collapsed context', () => {
+        const created = computeUnifiedDiff(null, 'line1\nline2\n');
+        expect(created.isNewFile).toBe(true);
+        expect(created.added).toBe(2);
+        expect(created.removed).toBe(0);
+
+        const oldLines = Array.from({ length: 20 }, (_, i) => `row-${i + 1}`);
+        const newLines = [...oldLines];
+        newLines[10] = 'row-11-updated';
+        const edited = computeUnifiedDiff(oldLines.join('\n'), newLines.join('\n'), 2);
+        expect(edited.isNewFile).toBe(false);
+        expect(edited.added).toBe(1);
+        expect(edited.removed).toBe(1);
+        expect(edited.lines.some(l => l.type === 'skip')).toBe(true);
+        expect(edited.lines.some(l => l.type === 'del' && l.text === 'row-11')).toBe(true);
+        expect(edited.lines.some(l => l.type === 'add' && l.text === 'row-11-updated')).toBe(true);
+    });
+});
+
+describe('AcpSessionView interactive lifecycle', () => {
+    let host;
+    let sent;
+    let view;
+
+    beforeEach(() => {
+        host = document.createElement('div');
+        document.body.appendChild(host);
+        sent = [];
+        view = new AcpSessionView(host, {
+            sessionId: 'dev1~acp-1',
+            session: { agent_id: 'antigravity', agent_name: 'Antigravity', cwd: '/repo' },
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+        });
+    });
+
+    const emit = (seq, event) => {
+        view.handleWireEvent({ v: 1, seq, ts: 1700000000000 + seq, event });
+        view.render();
+    };
+
+    it.each([['', 'proxy'], ['proxy', '']])('offers a fresh Codex session for %s -> %s without stopping the original', async (from, to) => {
+        const app = new (fragmentClass(readSource('js/dialog.js')))();
+        app.t = k => k;
+        app.showConfirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true).mockResolvedValueOnce('alternative');
+        app.openNewSessionDialog = vi.fn();
+        view.agentId = 'codex';
+        view.session.device_id = 'dev1';
+        view.providerId = from;
+        view.openCodexHandoff = app._openCodexHandoff.bind(app);
+        view.items.push({ kind: 'user', text: 'earlier' }, { kind: 'user', text: 'question' },
+            { kind: 'tool', text: 'private' }, { kind: 'assistant', text: 'reply' });
+        view.setAvailableProviders([{ id: 'proxy', name: 'Proxy' }, { id: 'other', name: 'Other' }]);
+        view.render();
+        const select = async () => {
+            view.modelCtxBtn.click();
+            view.providerOptions.querySelector('[data-provider-id="' + to + '"]').click();
+            await Promise.resolve();
+        };
+        await select();
+        expect(app.openNewSessionDialog).not.toHaveBeenCalled();
+        await select();
+        expect(app.openNewSessionDialog).toHaveBeenCalledWith('dev1', {
+            agentId: 'codex', handoff: { providerId: to, cwd: '/repo', prompt: '' },
+        });
+        await select();
+        expect(app.openNewSessionDialog.mock.calls[1][1].handoff.prompt).toBe('codex_handoff_user：question\n\nCodex：reply');
+        expect(sent.some(cmd => cmd.op === 'set_provider')).toBe(false);
+        if (from) {
+            view.modelCtxBtn.click();
+            view.providerOptions.querySelector('[data-provider-id="other"]').click();
+            expect(sent).toContainEqual({ op: 'set_provider', provider_id: 'other' });
+        }
+    });
+
+    it.each(['turn_done', 'turn_error'])('shows one failed agy turn on %s', type => {
+        const message = '⚠ agent executor error: generating and executing: Error 400, Message: upstream_error, Status: INVALID_ARGUMENT, Details: []';
+        emit(1, { type: 'user_message', text: 'Continue', turn_id: 't' });
+        emit(2, { type: 'tool_call', tool_call_id: 'tool', status: 'completed', turn_id: 't' });
+        emit(3, { type: 'agent_message_chunk', text: '\n' + message + '\n', turn_id: 't' });
+        emit(4, { type, turn_id: 't', stop_reason: 'end_turn', message, duration_ms: 95000 });
+        expect(host.querySelector('.acp-fold-status.failed')).toBeTruthy();
+        expect(host.querySelector('.acp-system-banner.level-error')?.textContent).toContain('upstream_error');
+        expect(host.textContent.split('upstream_error')).toHaveLength(2);
+    });
+
+    it('explains remote MCP waits only when OpenCode opens a conversation', () => {
+        view.agentId = 'opencode';
+        view.agentState = 'starting';
+        view.startupPhase = 'initializing';
+        view._renderEmptyState();
+        expect(host.textContent).not.toContain('npx');
+        view.startupPhase = 'opening_session';
+        view._renderEmptyState();
+        expect(host.querySelector('.acp-startup-tip').textContent).toContain('opencode mcp list');
+        expect(host.textContent).not.toContain('npx');
+    });
+
+    it.each([[320, true], [1200, false]])('offers one explicit repair for a failed npx startup at %ipx', async (width, light) => {
+        host.style.width = width + 'px';
+        host.classList.toggle('theme-light', light);
+        view.session.agent_id = 'claude';
+        let finish;
+        view.repairAdapter = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+        emit(1, { type: 'turn_error', dependency_issue: 'npx_incomplete', message: 'ACP initialization failed' });
+        emit(2, { type: 'agent_status', state: 'exited', exit_code: -1 });
+        expect(view.repairAdapter).not.toHaveBeenCalled();
+        expect(host.textContent).toContain('npx cache is missing');
+        const button = host.querySelector('.acp-dependency button');
+        button.click();
+        button.click();
+        view.render();
+        expect(view.repairAdapter).toHaveBeenCalledTimes(1);
+        expect(host.querySelector('.acp-dependency button')).toBeNull();
+        finish('repaired');
+        await vi.waitFor(() => expect(host.textContent).toContain('Adapter repaired'));
+        expect(sent).toEqual([]);
+    });
+
+    it('handles the old initialize error, retries failure and leaves other errors alone', async () => {
+        view.session.agent_id = 'claude';
+        view.repairAdapter = vi.fn().mockRejectedValueOnce(new Error('private diagnostic'));
+        emit(1, { type: 'turn_error', message: 'other error' });
+        emit(2, { type: 'turn_error', dependency_issue: 'other', message: 'native failure' });
+        expect(host.querySelector('.acp-dependency button')).toBeNull();
+        emit(3, { type: 'turn_error', message: "ACP 'initialize' error: ACP agent stdout closed (category: missing_optional_dependency)" });
+        host.querySelector('.acp-dependency button').click();
+        await vi.waitFor(() => expect(host.textContent).toContain('Could not confirm'));
+        expect(host.textContent).not.toContain('private diagnostic');
+        expect(host.querySelectorAll('.acp-dependency button')).toHaveLength(1);
+    });
+
+    it('explains an unavailable adapter version without blaming authentication', () => {
+        view.session.agent_id = 'codex';
+        view.installAdapter = vi.fn();
+        emit(1, { type: 'turn_error', dependency_issue: 'npx_version_unavailable', message: 'ACP agent stdout closed' });
+        expect(host.textContent).toContain('npm could not find the required adapter version');
+        expect(host.querySelectorAll('.acp-dependency button')).toHaveLength(2);
+    });
+
+    it('offers global install and mirror install on npx initialize timeout for npx adapters only', () => {
+        view.session.agent_id = 'codex';
+        view.installAdapter = vi.fn();
+        emit(1, { type: 'turn_error', dependency_issue: 'npx_timeout', message: "ACP request 'initialize' timed out" });
+        expect(host.textContent).toContain('timed out while downloading or upgrading npm dependencies');
+        const buttons = host.querySelectorAll('.acp-dependency button');
+        expect(buttons).toHaveLength(2);
+        buttons[0].click();
+        buttons[1].click();
+        expect(view.installAdapter).toHaveBeenNthCalledWith(1, { useMirror: false });
+        expect(view.installAdapter).toHaveBeenNthCalledWith(2, { useMirror: true });
+
+        // Legacy timeout on non-npx native agents should NOT render npx guidance.
+        view.session.agent_id = 'qoder';
+        emit(2, { type: 'turn_error', message: "ACP request 'initialize' timed out" });
+        expect(host.querySelectorAll('.acp-dependency')).toHaveLength(1);
+    });
+
+    it.each(['codex', 'claude', 'antigravity', 'qoder'])('signs in to %s inside ACP without replaying private output', agent => {
+        view.session.agent_id = view.agentId = agent;
+        view.acpSessionId = '';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, { type: 'turn_error', auth_issue: agent === 'qoder' ? 'qoder_login_with_provider' : 'agent_login', inline_login: true });
+        if (agent === 'qoder') expect(host.textContent).toContain('even when using a custom provider');
+        const btn = host.querySelector('.acp-auth-guidance button');
+        btn.click();
+        btn.click();
+        expect(view.sendCommand).toHaveBeenCalledTimes(1);
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'start' });
+        const output = { type: 'agent_login', state: 'output', text: 'https://example.org/verify abc123' };
+        view._applyWireEvent({ seq: 0, event: output }, true);
+        expect(host.textContent).not.toContain('abc123');
+        emit(0, output);
+        expect(view.loginPanel.querySelector('a').href).toBe('https://example.org/verify');
+        expect(Boolean(view.loginPanel.querySelector('input'))).toBe(agent !== 'codex');
+        emit(0, { type: 'agent_login', state: 'restarting' });
+        emit(2, { type: 'session_ready', acp_session_id: 'ok' });
+        expect(view.loginPanel.hidden).toBe(true);
+        expect(host.textContent).not.toContain('abc123');
+    });
+
+    it('keeps the Codex device code above folded CLI output across chunks', () => {
+        view.session.agent_id = view.agentId = 'codex';
+        view.sendCommand = vi.fn(() => true);
+        view.copyText = vi.fn(() => true);
+        view.openExternalUrl = vi.fn();
+        view._beginLogin();
+        const chunk = text => emit(0, { type: 'agent_login', state: 'output', text });
+        const panel = view.loginPanel;
+        chunk('Welcome\n'.repeat(20) + 'https://auth.openai.com/codex/device\n2. Enter code\n   \x1b[1mABCD-');
+        expect(panel.querySelector('details')).toBeNull();
+        chunk('EF123\x1b[0m\n');
+        const row = panel.firstElementChild;
+        expect(row.querySelector('code').textContent).toBe('ABCD-EF123');
+        expect(panel.querySelector('details').open).toBe(false);
+        expect(panel.querySelector('details pre').textContent).toContain('Welcome');
+        chunk('Never share this code.');
+        expect(panel.firstElementChild).toBe(row);
+        expect(view.copyText).not.toHaveBeenCalled();
+        row.querySelector('button').click();
+        expect(view.copyText).toHaveBeenCalledWith('ABCD-EF123');
+        row.querySelector('a').click();
+        expect(view.openExternalUrl).toHaveBeenCalledWith('https://auth.openai.com/codex/device');
+        emit(0, { type: 'agent_login', state: 'cancelled' });
+        expect(panel.textContent).not.toContain('ABCD-EF123');
+        expect(view._loginOutput).toBe('');
+    });
+
+    it('searches Pi login choices from the device and submits the current Google AI Ultra option', () => {
+        view.session.agent_id = view.agentId = 'pi';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, { type: 'turn_error', auth_issue: 'agent_login', inline_login: true });
+        host.querySelector('.acp-auth-guidance button').click();
+        const output = text => emit(0, { type: 'agent_login', state: 'output', text });
+        output('Login methods:\n  1) Other (API key)\n  2) Sign in with Google');
+        output(' (AI Ultra)\n\nLogin method [1-2]: ');
+        const search = view.loginPanel.querySelector('input[type=search]');
+        search.value = 'google-ai-ultra';
+        search.dispatchEvent(new Event('input'));
+        const matches = view.loginPanel.querySelectorAll('.acp-login-choices button');
+        expect(matches).toHaveLength(1);
+        expect(matches[0].textContent).toContain('AI Ultra');
+        matches[0].click();
+        expect(view.sendCommand).toHaveBeenLastCalledWith({ op: 'agent_login', action: 'reply', reply: '2' });
+        output('Open this URL to sign in:\n  https://example.org/google\n');
+        expect(view.loginPanel.querySelector('a').href).toBe('https://example.org/google');
+        expect(view.loginPanel.querySelector('input').hidden).toBe(true);
+        output('Paste authorization code: ');
+        expect(view.loginPanel.querySelector('input').hidden).toBe(false);
+        emit(0, { type: 'agent_login', state: 'cancelled' });
+        expect(view.loginPanel.hidden).toBe(true);
+    });
+
+    it('offers OpenCode sign-in in the model menu and shows its actual login methods', () => {
+        view.session.agent_id = view.agentId = 'opencode';
+        view.acpSessionId = 'existing';
+        view.providerId = '';
+        view.sendCommand = vi.fn(() => true);
+        view._openModelPicker();
+        view._renderModelMenu({ options: [] }, false);
+        expect(view._providerLogin.hidden).toBe(false);
+        view._providerLogin.click();
+        const btn = [...view.loginPanel.querySelectorAll('.acp-login-choices button')].find(b => b.textContent === 'OpenAI');
+        btn.click();
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'start', reply: 'openai' });
+        emit(0, { type: 'agent_login', state: 'output', text: '◆  Login method\n│  ● Browser\n│  ○ Headless\n└' });
+        view.loginPanel.querySelectorAll('.acp-login-choices button')[1].click();
+        expect(view.sendCommand).toHaveBeenLastCalledWith({ op: 'agent_login', action: 'choose', reply: '1' });
+        emit(0, { type: 'agent_login', state: 'cancelled' });
+        view.providerId = 'custom';
+        view._renderModelMenu({ options: [] }, false);
+        expect(view._providerLogin.hidden).toBe(true);
+    });
+
+    it('restores rejected prompt text and attachments back to the input box without restoring accepted prompts', () => {
+        emit(1, { type: 'agent_status', state: 'idle' });
+        view.omtcCapabilities = { attachments: true, queue: true };
+        view.textarea.value = 'Please refactor the parser';
+        view.pendingAttachments = [{
+            id: 'att-1',
+            kind: 'image',
+            name: 'shot.png',
+            path: '/tmp/shot.png',
+            mime_type: 'image/png',
+            uploading: false,
+        }];
+        view._submitPrompt();
+        expect(sent).toHaveLength(1);
+        const reqId = sent[0].client_req_id;
+        expect(reqId).toBeTruthy();
+        expect(view.textarea.value).toBe('');
+        expect(view.pendingAttachments).toHaveLength(0);
+
+        // Server rejects prompt because provider switch is in progress -> restore to composer!
+        emit(2, {
+            type: 'turn_error',
+            client_req_id: reqId,
+            message: 'LLM provider switch in progress; wait before sending prompts.',
+        });
+        expect(view.textarea.value).toBe('Please refactor the parser');
+        expect(view.pendingAttachments).toHaveLength(1);
+        expect(view.pendingAttachments[0].path).toBe('/tmp/shot.png');
+
+        // Re-submit and accept via user_message -> later turn_error with same client_req_id must NOT re-insert!
+        view._submitPrompt();
+        const reqId2 = sent[1].client_req_id;
+        expect(view.textarea.value).toBe('');
+        emit(3, { type: 'user_message', client_req_id: reqId2, text: 'Please refactor the parser' });
+        emit(4, { type: 'turn_error', client_req_id: reqId2, message: 'Upstream 500 error' });
+        expect(view.textarea.value).toBe('');
+    });
+
+    it('renders header, modes, plan, thought, tool diff, permission approval, and deduplicates replay', () => {
+        emit(1, {
+            type: 'session_ready',
+            agent_id: 'antigravity',
+            agent_name: 'Antigravity ACP',
+            agent_version: '1.5.28',
+            cwd: '/workspace/app',
+            current_mode: 'default',
+            modes: [
+                { id: 'default', name: 'Default' },
+                { id: 'plan', name: 'Plan' },
+            ],
+        });
+        expect(host.querySelector('.acp-agent-badge').textContent).toContain('Antigravity ACP');
+        expect(host.querySelector('.acp-agent-version').textContent).toBe('v1.5.28');
+        expect(host.querySelector('.acp-cwd-chip').textContent).toBe('/workspace/app');
+
+        // Switching mode via custom popover picker sends set_mode command
+        host.querySelector('.acp-mode-btn').click();
+        host.querySelector('.acp-mode-option[data-mode-id="plan"]').click();
+        expect(sent).toContainEqual({ op: 'set_mode', mode_id: 'plan' });
+
+        // Starting state disables send; idle enables send
+        const ta = host.querySelector('.acp-composer-input');
+        ta.value = 'Fix the bug';
+        ta.dispatchEvent(new Event('input'));
+        expect(host.querySelector('.acp-send-btn').disabled).toBe(true);
+        emit(2, { type: 'agent_status', state: 'idle' });
+        expect(host.querySelector('.acp-send-btn').disabled).toBe(false);
+        host.querySelector('.acp-send-btn').click();
+        expect(sent.at(-1)).toEqual({
+            op: 'prompt', text: 'Fix the bug', client_req_id: expect.stringMatching(/\S/),
+        });
+
+        // Plan, thought, tool call with diff, and permission request
+        emit(3, { type: 'user_message', turn_id: 't-1', text: 'Fix the bug' });
+        emit(4, {
+            type: 'plan',
+            turn_id: 't-1',
+            entries: [
+                { content: 'Read code', status: 'completed' },
+                { content: 'Edit file', status: 'in_progress' },
+            ],
+        });
+        expect(host.querySelector('.acp-plan-bar').hidden).toBe(false);
+        expect(host.querySelector('.acp-plan-title').textContent).toContain('1/2');
+
+        emit(5, { type: 'agent_thought_chunk', turn_id: 't-1', text: 'Inspecting lines...' });
+        emit(6, {
+            type: 'tool_call',
+            turn_id: 't-1',
+            tool_call_id: 'tc-1',
+            title: 'Edit main.rs',
+            kind: 'edit',
+            status: 'in_progress',
+            locations: [{ path: 'src/main.rs', line: 10 }],
+        });
+        emit(7, {
+            type: 'permission_request',
+            request_id: 'perm-1',
+            turn_id: 't-1',
+            tool_call_id: 'tc-1',
+            title: 'Allow editing src/main.rs',
+            kind: 'edit',
+            content: [{ type: 'diff', path: 'src/main.rs', old_text: 'a\n', new_text: 'b\n' }],
+            options: [
+                { option_id: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                { option_id: 'reject_once', name: 'Reject', kind: 'reject_once' },
+            ],
+        });
+
+        // Pre-execution diff & sticky tray are both visible before approval
+        expect(host.querySelector('.acp-perm-tray').hidden).toBe(false);
+        const permCard = host.querySelector('.acp-perm-card.pending');
+        expect(permCard).not.toBeNull();
+        expect(permCard.querySelector('.acp-diff-line.type-add').textContent).toContain('b');
+
+        // Approve permission
+        permCard.querySelector('.acp-perm-btn.allow').click();
+        expect(sent).toContainEqual({
+            op: 'permission',
+            request_id: 'perm-1',
+            option_id: 'allow_once',
+            cancelled: false,
+        });
+
+        emit(8, {
+            type: 'permission_resolved',
+            request_id: 'perm-1',
+            outcome: 'selected',
+            option_id: 'allow_once',
+            option_name: 'Allow once',
+        });
+        expect(host.querySelector('.acp-perm-tray').hidden).toBe(true);
+        expect(host.querySelector('.acp-perm-card.resolved')).not.toBeNull();
+
+        emit(9, { type: 'agent_message_chunk', turn_id: 't-1', text: 'Updated `src/main.rs`.' });
+        emit(10, { type: 'turn_done', turn_id: 't-1', stop_reason: 'end_turn' });
+        expect(host.querySelector('.acp-assistant-body').textContent).toContain('Updated src/main.rs.');
+
+        emit(11, { type: 'agent_message_chunk', turn_id: 'background-1', text: 'Separate task' });
+        const cards = host.querySelectorAll('.acp-assistant-card');
+        expect(cards).toHaveLength(2);
+        expect(cards[1].querySelector('.acp-msg-meta').textContent).toContain('Background task result');
+
+        // Duplicate seq <= 10 must be ignored
+        emit(9, { type: 'agent_message_chunk', turn_id: 't-1', text: 'DUPLICATE' });
+        expect(host.querySelector('.acp-assistant-body').textContent).not.toContain('DUPLICATE');
+    });
+
+    it('supports slash-command autocomplete and Stop button cancellation', () => {
+        emit(1, {
+            type: 'available_commands',
+            commands: [
+                { name: 'review', description: 'Review current diff' },
+                { name: 'compact', description: 'Compact context' },
+            ],
+        });
+        const ta = host.querySelector('.acp-composer-input');
+        ta.value = '/rev';
+        ta.dispatchEvent(new Event('input'));
+        expect(host.querySelector('.acp-slash-popup').hidden).toBe(false);
+        expect(host.querySelectorAll('.acp-slash-item')).toHaveLength(1);
+        host.querySelector('.acp-slash-item').click();
+        expect(ta.value).toBe('/review ');
+        expect(host.querySelector('.acp-slash-popup').hidden).toBe(true);
+
+        // When thinking, Stop button is visible and sends cancel; Send button stays disabled
+        // until omtc advertises queue capability, and queues follow-ups once advertised.
+        emit(2, { type: 'agent_status', state: 'thinking' });
+        const stopBtn = host.querySelector('.acp-stop-btn');
+        expect(stopBtn.hidden).toBe(false);
+        stopBtn.click();
+        expect(sent).toContainEqual({ op: 'cancel' });
+
+        // Without queue capability (older omtc), mid-turn send stays disabled
+        ta.value = 'Follow-up after current step';
+        ta.dispatchEvent(new Event('input'));
+        const sendBtn = host.querySelector('.acp-send-btn');
+        expect(sendBtn.disabled).toBe(true);
+
+        // Once omtc advertises queue capability, mid-turn prompt queues follow-up
+        emit(3, {
+            type: 'session_ready',
+            agent_id: 'claude',
+            agent_name: 'Claude Code',
+            capabilities: { attachments: true, queue: true },
+        });
+        emit(4, { type: 'agent_status', state: 'thinking' });
+        expect(sendBtn.disabled).toBe(false);
+        sendBtn.click();
+        expect(sent.at(-1)).toEqual({
+            op: 'prompt',
+            client_req_id: expect.stringMatching(/\S/),
+            text: 'Follow-up after current step',
+            delivery: 'queue',
+        });
+    });
+
+    it('handles incomplete streaming markdown, reject labels, send failures, configOptions modes, and gap resync', async () => {
+        // Incomplete streaming markers must never hang
+        for (const partial of ['# ', '## ', '- ', '1. ', '```']) {
+            const box = document.createElement('div');
+            box.appendChild(renderSafeMarkdown(partial));
+            expect(box.textContent.length).toBeGreaterThan(0);
+        }
+
+        // Grouped configOptions category=mode drives the custom mode picker
+        emit(1, {
+            type: 'session_ready',
+            agent_id: 'codex',
+            agent_name: 'Codex',
+            config_options: [{
+                id: 'mode',
+                category: 'mode',
+                currentValue: 'ask',
+                options: [
+                    { group: 'safety', name: 'Safety', options: [
+                        { value: 'ask', name: 'Ask' },
+                        { value: 'auto', name: 'Auto' },
+                    ] },
+                ],
+            }],
+        });
+        // Unified mode/permission picker hosts grouped configOptions category=mode (no duplicate .acp-mode-picker)
+        expect(host.querySelector('.acp-mode-picker')).toBeNull();
+        host.querySelector('.acp-mode-btn').click();
+        expect(host.querySelector('.acp-mode-option[data-mode-id="auto"]')).not.toBeNull();
+        host.querySelector('.acp-mode-option[data-mode-id="auto"]').click();
+        expect(sent).toContainEqual({ op: 'set_config', config_id: 'mode', value: 'auto' });
+
+        // Removing mode from config_update removes stale agent mode items from the unified menu
+        emit(2, { type: 'config_update', config_options: [] });
+        host.querySelector('.acp-mode-btn').click();
+        expect(host.querySelector('.acp-mode-option[data-mode-id="auto"]')).toBeNull();
+        host.querySelector('.acp-mode-btn').click();
+
+        // Failed permission send re-enables buttons; reject_once displays Rejected
+        emit(3, {
+            type: 'permission_request',
+            request_id: 'perm-r',
+            title: 'Run rm',
+            kind: 'execute',
+            options: [
+                { option_id: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                { option_id: 'reject_once', name: 'Reject', kind: 'reject_once' },
+            ],
+        });
+        const origSend = view.sendCommand;
+        view.sendCommand = () => false;
+        host.querySelector('.acp-perm-card .acp-perm-btn.reject').click();
+        expect(host.querySelector('.acp-perm-card .acp-perm-btn.reject').disabled).toBe(false);
+        view.sendCommand = origSend;
+
+        emit(4, {
+            type: 'permission_resolved',
+            request_id: 'perm-r',
+            outcome: 'selected',
+            option_id: 'reject_once',
+            option_name: 'Reject',
+        });
+        expect(host.querySelector('.acp-perm-card.resolved .acp-perm-badge').textContent).toBe('Rejected');
+
+        // Sequence gap or resync_required triggers sync request
+        vi.useFakeTimers();
+        emit(0, { type: 'resync_required', latest_seq: 12 });
+        await vi.advanceTimersByTimeAsync(150);
+        expect(sent).toContainEqual(expect.objectContaining({ op: 'sync', after_seq: 4, history_page_size: 96 }));
+        vi.useRealTimers();
+    });
+
+    it('renders v5.4.0 assistant card border, timestamps/duration, auto-collapsed permissions, YOLO badge, sleeping state, and fullscreen composer', () => {
+        emit(1, {
+            type: 'agent_status',
+            state: 'idle',
+            yolo: true,
+            provider_id: 'anthropic-main',
+        });
+        expect(host.querySelector('.acp-yolo-badge').hidden).toBe(false);
+        expect(host.querySelector('.acp-provider-badge').textContent).toBe('anthropic-main');
+
+        const startMs = 1700000100000;
+        emit(2, { type: 'user_message', turn_id: 't-9', text: 'Hello', created_at_ms: startMs });
+        emit(3, {
+            type: 'permission_request',
+            request_id: 'perm-y',
+            title: 'Edit foo.rs',
+            kind: 'edit',
+            options: [{ option_id: 'allow_once', name: 'Allow once', kind: 'allow_once' }],
+        });
+        emit(4, {
+            type: 'permission_resolved',
+            request_id: 'perm-y',
+            outcome: 'selected',
+            option_id: 'allow_once',
+            option_name: 'Allow once',
+            auto_approved: true,
+        });
+        // Resolved permission auto-collapses into a compact clickable summary row
+        const collapsedCard = host.querySelector('.acp-perm-card.resolved.collapsed');
+        expect(collapsedCard).not.toBeNull();
+        expect(collapsedCard.querySelector('.acp-perm-badge').textContent).toContain('YOLO');
+        // Clicking summary row expands details
+        collapsedCard.querySelector('.acp-perm-summary-row').click();
+        expect(host.querySelector('.acp-perm-card.resolved.collapsed')).toBeNull();
+
+        emit(5, { type: 'agent_message_chunk', turn_id: 't-9', text: 'All done.' });
+        emit(6, {
+            type: 'turn_done',
+            turn_id: 't-9',
+            stop_reason: 'end_turn',
+            completed_at_ms: startMs + 3400,
+            duration_ms: 3400,
+        });
+        const card = host.querySelector('.acp-assistant-card');
+        expect(card).not.toBeNull();
+        expect(card.nextElementSibling.textContent).toContain('3.4s');
+
+        // Sleeping state keeps composer enabled so next message wakes the agent
+        emit(7, { type: 'agent_status', state: 'sleeping' });
+        expect(host.querySelector('.acp-status-pill').textContent).toBe('Sleeping');
+        const ta = host.querySelector('.acp-composer-input');
+        expect(ta.disabled).toBe(false);
+
+        // Fullscreen composer toggle & Escape exit
+        host.querySelector('.acp-composer-expand-btn').click();
+        expect(host.querySelector('.acp-view').classList.contains('is-composer-fullscreen')).toBe(true);
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        expect(host.querySelector('.acp-view').classList.contains('is-composer-fullscreen')).toBe(false);
+    });
+
+    it('v5.5.0: formats full timestamps + adaptive durations, file:// and reversed (label)[url] links, folding, wizard, model/ctx, reconnect bar, and fuzzy slash', () => {
+        // 1. Adaptive duration formatting & full YYYY-MM-DD HH:MM:SS timestamp
+        expect(formatAcpDuration(450)).toBe('450ms');
+        expect(formatAcpDuration(3400)).toBe('3.4s');
+        expect(formatAcpDuration((5 * 60 + 3) * 1000)).toBe('5m 3s');
+        expect(formatAcpDuration((2 * 3600 + 5 * 60 + 3) * 1000)).toBe('2h 5m 3s');
+        expect(formatAcpDuration((26 * 3600 + 5 * 60 + 3) * 1000)).toBe('1d 2h 5m 3s');
+        expect(formatAcpClockTime(new Date(2026, 11, 12, 1, 6, 9).getTime())).toBe('2026-12-12 01:06:09');
+
+        // 2. Link parsing: standard [label](file:///...), reversed (label)[file:///...], and (label)[https://...]
+        expect(parseSafeFileUrl('file:///home/u/app.rs#L10-L20')).toEqual({
+            path: '/home/u/app.rs',
+            line: 10,
+            endLine: 20,
+            raw: 'file:///home/u/app.rs#L10-L20',
+        });
+        const openedFiles = [];
+        const openedUrls = [];
+        const mdHost = document.createElement('div');
+        mdHost.appendChild(renderSafeMarkdown(
+            'Open (main.rs)[file:///repo/src/main.rs#L12] and [readme](file:///repo/README.md) and (docs)[https://example.com/guide]',
+            {
+                openFilePath: (p, l) => openedFiles.push({ p, l }),
+                openExternalUrl: (u) => openedUrls.push(u),
+            },
+        ));
+        const fileBtns = mdHost.querySelectorAll('.acp-file-link');
+        expect(fileBtns).toHaveLength(2);
+        fileBtns[0].click();
+        fileBtns[1].click();
+        expect(openedFiles).toEqual([
+            { p: '/repo/src/main.rs', l: 12 },
+            { p: '/repo/README.md', l: null },
+        ]);
+        const extLinks = mdHost.querySelectorAll('a.acp-link:not(.acp-file-link)');
+        expect(extLinks).toHaveLength(1);
+        extLinks[0].click();
+        expect(openedUrls).toEqual(['https://example.com/guide']);
+
+        // 3. Live consecutive tool-chain folding & completed-turn folding + expand/collapse
+        const zhHost = document.createElement('div');
+        document.body.appendChild(zhHost);
+        const zhSent = [];
+        const zhView = new AcpSessionView(zhHost, {
+            sessionId: 'dev1~acp-zh',
+            session: { agent_id: 'antigravity', agent_name: 'Antigravity', cwd: '/repo' },
+            t: (k, v) => {
+                const map = {
+                    acp_msg_elapsed: '耗时 {duration}',
+                    acp_perm_tray_label: '等待确认：{title}',
+                };
+                let s = map[k] || k;
+                if (v) for (const [vk, vv] of Object.entries(v)) s = s.replace(`{${vk}}`, String(vv));
+                return s;
+            },
+            sendCommand: (cmd) => { zhSent.push(cmd); return true; },
+        });
+        const zEmit = (seq, event) => {
+            zhView.handleWireEvent({ v: 1, seq, ts: 1700000000000 + seq, event });
+            zhView.render();
+        };
+        zEmit(1, {
+            type: 'session_ready',
+            agent_id: 'antigravity',
+            agent_name: 'Antigravity',
+            agent_version: '1.5.28',
+            cwd: '/repo',
+            models: {
+                currentModelId: 'gemini-3-pro',
+                availableModels: [
+                    { modelId: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+                    { modelId: 'claude-sonnet', name: 'Claude Sonnet' },
+                ],
+            },
+        });
+        zEmit(2, { type: 'agent_status', state: 'idle' });
+        zEmit(3, { type: 'usage_update', used: 262144, size: 1048576 });
+        expect(zhHost.querySelector('.acp-model-ctx-btn').hidden).toBe(false);
+        expect(zhHost.querySelector('.acp-model-ctx-usage').textContent).toContain('25%');
+        zhHost.querySelector('.acp-model-ctx-btn').click();
+        expect(zhHost.querySelector('.acp-model-ctx-popover').hidden).toBe(false);
+
+        zEmit(4, { type: 'user_message', turn_id: 't-fold', text: 'Check files', created_at_ms: 1700000100000 });
+        zEmit(5, { type: 'agent_thought_chunk', turn_id: 't-fold', text: 'Let me check two files.' });
+        zEmit(6, { type: 'tool_call', turn_id: 't-fold', tool_call_id: 'tc-a', title: 'Read a.rs', kind: 'read', status: 'completed' });
+        zEmit(7, { type: 'tool_call', turn_id: 't-fold', tool_call_id: 'tc-b', title: 'Read b.rs', kind: 'read', status: 'in_progress' });
+        // Before final reply, consecutive tools auto-fold into a tool-chain group
+        expect(zhHost.querySelector('.acp-fold-group.mode-tool_chain')).not.toBeNull();
+
+        zEmit(8, { type: 'agent_message_chunk', turn_id: 't-fold', text: 'Checked both files.' });
+        zEmit(9, {
+            type: 'turn_done',
+            turn_id: 't-fold',
+            stop_reason: 'end_turn',
+            completed_at_ms: 1700000100000 + 7503000,
+            duration_ms: 7503000,
+        });
+        // After final reply, all intermediate steps (thought + 2 tools) fold into one turn-process group
+        const turnFold = zhHost.querySelector('.acp-fold-group.mode-turn_summary');
+        expect(turnFold).not.toBeNull();
+        expect(zhHost.querySelector('.acp-assistant-card + .acp-msg-meta').textContent).toContain('耗时 2h 5m 3s');
+        // Expanding reveals details + collapse footer button
+        turnFold.querySelector('.acp-fold-toggle').click();
+        expect(zhHost.querySelector('.acp-fold-body')).not.toBeNull();
+        zhHost.querySelector('.acp-fold-collapse-btn').click();
+        expect(zhHost.querySelector('.acp-fold-body')).toBeNull();
+
+        // 4. Interactive multi-tab ask_question wizard (structured AskUserQuestion)
+        zEmit(10, {
+            type: 'tool_call',
+            turn_id: 't-q',
+            tool_call_id: 'tc-ask',
+            title: 'AskUserQuestion',
+            kind: 'other',
+            status: 'in_progress',
+            raw_input: {
+                questions: [
+                    {
+                        header: 'Scope',
+                        question: 'Which package should we update?',
+                        options: [{ label: 'omtc' }, { label: 'omta' }],
+                    },
+                    {
+                        header: 'Tests',
+                        question: 'Run full tests?',
+                        options: [{ label: 'Yes' }, { label: 'No' }],
+                    },
+                ],
+            },
+        });
+        const wizard = zhHost.querySelector('.acp-q-wizard');
+        expect(wizard).not.toBeNull();
+        expect(wizard.querySelectorAll('.acp-q-tab')).toHaveLength(3); // Q1, Q2, Submit
+        // Click first option on Q1 -> auto-advances to Q2
+        wizard.querySelector('.acp-q-option').click();
+        expect(zhHost.querySelectorAll('.acp-q-tab')[1].classList.contains('active')).toBe(true);
+        // Click first option on Q2 -> auto-advances to Submit review tab
+        zhHost.querySelector('.acp-q-option').click();
+        const submitBtn = zhHost.querySelector('.acp-q-nav-btn.primary');
+        expect(submitBtn.disabled).toBe(false);
+        submitBtn.click();
+        expect(zhSent.some(c => c.op === 'prompt' && c.text.includes('omtc') && c.text.includes('Yes'))).toBe(true);
+
+        // 5. Non-blocking reconnect bar & restart-and-continue mode prompt
+        let retried = false;
+        zhView.setReconnectState({
+            status: 'reconnecting',
+            message: 'Connection lost',
+            countdownSec: 4,
+            onRetry: () => { retried = true; },
+        });
+        expect(zhHost.querySelector('.acp-reconnect-bar').hidden).toBe(false);
+        expect(zhHost.querySelector('.acp-reconnect-left').textContent).toContain('4s');
+        zhHost.querySelector('.acp-reconnect-retry-btn').click();
+        expect(retried).toBe(true);
+        zhView.setReconnectState(null);
+        expect(zhHost.querySelector('.acp-reconnect-bar').hidden).toBe(true);
+
+        zEmit(11, {
+            type: 'permission_mode_restart_required',
+            target_mode: 'yolo',
+            message: 'Restart required',
+        });
+        expect(zhHost.querySelector('.acp-restart-bar').hidden).toBe(false);
+        zhHost.querySelector('.acp-restart-btn.primary').click();
+        expect(zhSent.some(c => c.op === 'restart_and_continue' && c.mode === 'yolo')).toBe(true);
+
+        // 6. Fuzzy slash command matching
+        zEmit(12, {
+            type: 'available_commands',
+            commands: [
+                { name: 'goal', description: 'Run autonomous goal' },
+                { name: 'compact', description: 'Compact context' },
+            ],
+        });
+        const zta = zhHost.querySelector('.acp-composer-input');
+        zta.value = '/gl';
+        zta.dispatchEvent(new Event('input'));
+        expect(zhHost.querySelector('.acp-slash-popup').hidden).toBe(false);
+        expect(zhHost.querySelector('.acp-slash-name').textContent).toBe('/goal');
+    });
+
+    it('v5.5.0 R2: preserves wizard state on send failure, enforces payload/legacy-attachment guards, and fires ACP selection context menu', async () => {
+        const selCalls = [];
+        let allowSend = false;
+        const r2Host = document.createElement('div');
+        document.body.appendChild(r2Host);
+        const r2View = new AcpSessionView(r2Host, {
+            sessionId: 'acp-r2',
+            sendCommand: () => allowSend,
+            onSelectionContextMenu: (text, x, y, opts) => selCalls.push({ text, x, y, opts }),
+        });
+        const rEmit = (seq, event) => {
+            r2View.handleWireEvent({ v: 1, seq, ts: Date.now(), event });
+            r2View.render();
+        };
+        rEmit(1, { type: 'agent_status', state: 'idle' });
+        rEmit(2, {
+            type: 'tool_call',
+            turn_id: 't-q-r2',
+            tool_call_id: 'q-fail',
+            title: 'ask_question',
+            kind: 'other',
+            status: 'in_progress',
+            raw_input: {
+                questions: [{
+                    header: 'Confirm',
+                    question: 'Proceed?',
+                    options: [{ label: 'Yes' }, { label: 'No' }],
+                }],
+            },
+        });
+        r2Host.querySelector('.acp-q-option').click();
+        const submitBtn = r2Host.querySelector('.acp-q-nav-btn.primary');
+        submitBtn.click();
+        await Promise.resolve();
+        // Send failed -> wizard MUST NOT mark itself submitted!
+        expect(r2Host.querySelector('.acp-q-nav-btn.primary')).not.toBeNull();
+        expect(r2Host.querySelector('.acp-q-nav-btn.primary').disabled).toBe(false);
+        allowSend = true;
+        r2Host.querySelector('.acp-q-nav-btn.primary').click();
+        await Promise.resolve();
+        expect(r2Host.querySelector('.acp-q-wizard.is-submitted')).not.toBeNull();
+
+        // Legacy omtc (attachments=false) rejects inline-only attachment without clearing draft
+        r2View.pendingAttachments.push({
+            id: 'att-inline',
+            kind: 'image',
+            name: 'shot.png',
+            mime_type: 'image/png',
+            path: null,
+            data_b64: 'AAAA',
+            uploading: false,
+        });
+        const okLegacy = await Promise.resolve(r2View._submitPrompt());
+        expect(okLegacy).toBe(false);
+        expect(r2View.pendingAttachments).toHaveLength(1);
+
+        // Oversized inline payload (>1.5 MB) rejected without clearing draft
+        rEmit(3, {
+            type: 'session_ready',
+            agent_id: 'claude',
+            agent_name: 'Claude',
+            capabilities: { attachments: true, queue: true },
+        });
+        r2View.pendingAttachments[0].data_b64 = 'A'.repeat(1_600_000);
+        const okHuge = await Promise.resolve(r2View._submitPrompt());
+        expect(okHuge).toBe(false);
+        expect(r2View.pendingAttachments).toHaveLength(1);
+
+        // Context menu on selected text inside ACP stream forwards text to onSelectionContextMenu
+        rEmit(4, { type: 'agent_message_chunk', turn_id: 't-1', text: 'Check /etc/hosts and https://example.com' });
+        const bodyEl = r2Host.querySelector('.acp-assistant-body');
+        const range = document.createRange();
+        range.selectNodeContents(bodyEl);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        r2View.streamWrap.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 220 }));
+        expect(selCalls).toHaveLength(1);
+        expect(selCalls[0].text).toContain('/etc/hosts');
+        expect(selCalls[0].x).toBe(120);
+        sel.removeAllRanges();
+    });
+
+    it('renders single-question ask_question in one view without tabs and recalls queued prompts on edit', async () => {
+        const sent = [];
+        const qHost = document.createElement('div');
+        document.body.appendChild(qHost);
+        const qView = new AcpSessionView(qHost, {
+            sessionId: 'acp-q-edit',
+            sendCommand: (cmd) => {
+                sent.push(cmd);
+                return true;
+            },
+        });
+        const emit = (seq, event) => {
+            qView.handleWireEvent({ v: 1, seq, ts: Date.now(), event });
+            qView.render();
+        };
+
+        emit(1, {
+            type: 'session_ready',
+            agent_id: 'qoder',
+            agent_name: 'Qoder',
+            capabilities: { attachments: true, queue: true },
+        });
+        emit(2, { type: 'agent_status', state: 'idle' });
+        expect(qHost.querySelector('[data-agent-icon="qoder"]')).not.toBeNull();
+
+        // Single-question ask_question: no tablist / no 2-tab bar; select & submit in one view
+        emit(3, {
+            type: 'tool_call',
+            turn_id: 't-single-q',
+            tool_call_id: 'q-single',
+            title: 'ask_question',
+            kind: 'other',
+            status: 'in_progress',
+            raw_input: {
+                questions: [{
+                    header: 'CLI',
+                    question: 'Which CLI?',
+                    options: [{ label: 'Qoder CLI' }, { label: 'Other CLI' }],
+                }],
+            },
+        });
+        const singleWizard = qHost.querySelector('.acp-q-wizard.is-single');
+        expect(singleWizard).not.toBeNull();
+        expect(singleWizard.querySelectorAll('.acp-q-tab')).toHaveLength(0);
+        expect(singleWizard.querySelector('.acp-q-nav-btn.primary').disabled).toBe(true);
+        singleWizard.querySelector('.acp-q-option').click();
+        expect(qHost.querySelectorAll('.acp-q-tab')).toHaveLength(0);
+        const submitBtn = qHost.querySelector('.acp-q-nav-btn.primary');
+        expect(submitBtn.disabled).toBe(false);
+        submitBtn.click();
+        await Promise.resolve();
+        expect(sent.some((c) => c.op === 'prompt' && c.text.includes('Qoder CLI'))).toBe(true);
+
+        // Queued prompt Edit button withdraws from queue and restores full text + attachments into composer
+        emit(4, { type: 'agent_status', state: 'running' });
+        const longPrompt = 'Full queued prompt body: ' + 'x'.repeat(620);
+        emit(5, {
+            type: 'queue_update',
+            items: [{
+                queue_id: 'q-101',
+                text: longPrompt.slice(0, 512),
+                full_text: longPrompt,
+                attachments_count: 1,
+                attachments: [{ kind: 'file', name: 'spec.md', path: '/tmp/spec.md', mime_type: 'text/markdown' }],
+                delivery_unknown: false,
+                created_at_ms: Date.now(),
+            }],
+        });
+        expect(qHost.querySelector('.acp-queue-bar').hidden).toBe(false);
+        const editBtn = qHost.querySelector('.acp-queue-edit-btn');
+        expect(editBtn).not.toBeNull();
+        const ta = qHost.querySelector('.acp-composer-input');
+        ta.value = 'existing draft';
+        editBtn.click();
+
+        expect(sent.some((c) => c.op === 'cancel_queued' && c.queue_id === 'q-101')).toBe(true);
+        expect(qHost.querySelector('.acp-queue-bar').hidden).toBe(true);
+        expect(ta.value).toBe(`${longPrompt}\n\nexisting draft`);
+        expect(qView.pendingAttachments).toHaveLength(1);
+        expect(qView.pendingAttachments[0].name).toBe('spec.md');
+    });
+
+    it('keeps merged insert text visible and distinguishes an unanswered insert from a reply', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const view = new AcpSessionView(host, {
+            sessionId: 'insert', lang: 'zh', sendCommand: () => true, getThemeMode: () => 'light',
+        });
+        const emit = (seq, event) => {
+            view.handleWireEvent({ v: 1, seq, ts: 10000 + seq, event });
+            view.render();
+        };
+        emit(0, { type: 'snapshot_begin', after_seq: 0, agent_id: 'antigravity', state: 'running' });
+        emit(1, { type: 'user_message', turn_id: 't1', text: 'original' });
+        emit(2, { type: 'agent_thought_chunk', turn_id: 't1', text: 'planning' });
+        emit(3, { type: 'user_message', turn_id: 't1', text: 'first\n\nsecond', steering: true });
+        emit(4, { type: 'turn_done', turn_id: 't1', stop_reason: 'end_turn' });
+        expect(host.textContent).toContain('original');
+        expect(host.textContent).toContain('first\n\nsecond');
+        expect(view.items.at(-1).kind).toBe('system');
+        emit(5, { type: 'agent_status', state: 'resuming' });
+        view.textarea.value = 'draft';
+        expect(view._submitPrompt()).toBe(false);
+        expect(view.textarea.value).toBe('draft');
+        view.destroy();
+    });
+
+    it('suppresses Antigravity duplicate plain-text ask_question echo while preserving real assistant prose', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-agy-q-dedup',
+            lang: 'zh',
+            sendCommand: () => true,
+            getThemeMode: () => 'light',
+        });
+        const emit = (seq, event, ts = 1797254358000) => {
+            view.handleWireEvent({ v: 1, seq, ts, event });
+            view.render();
+        };
+
+        emit(0, { type: 'snapshot_begin', after_seq: 0, agent_id: 'antigravity', agent_name: 'Antigravity', state: 'running' });
+        emit(1, { type: 'user_message', turn_id: 't1', text: '建一下仓库' });
+        emit(2, {
+            type: 'tool_call',
+            turn_id: 't1',
+            tool_call_id: 'tc-ask-1',
+            title: 'ask_question',
+            status: 'completed',
+            raw_input: {
+                questions: [
+                    {
+                        question: 'GitHub 仓库可见性设为私有还是公开？',
+                        options: ['(Recommended) Private（私有仓库）', 'Public（公开仓库）'],
+                    },
+                    {
+                        question: '是否需要初始化仓库文件？',
+                        options: [
+                            '(Recommended) 仅初始化 README.md',
+                            '保持完全空白',
+                        ],
+                    },
+                ],
+            },
+        });
+        // Antigravity also streams a plain-text rendering of the exact same questions.
+        emit(3, {
+            type: 'agent_message_chunk',
+            turn_id: 't1',
+            text: 'GitHub 仓库可见性设为私有还是公开？\n- [1] (Recommended) Private（私有仓库）\n- [2] Public（公开仓库）\n是否需要初始化仓库文件?\n- [1] (Recommended) 仅初始化 README.md\n- [2] 保持完全空白',
+        });
+        emit(4, { type: 'turn_done', turn_id: 't1', duration_ms: 19800 });
+
+        expect(host.querySelectorAll('.acp-q-wizard')).toHaveLength(1);
+        expect(host.querySelectorAll('.acp-assistant-card')).toHaveLength(0);
+        expect(host.querySelector('.acp-q-wizard > .acp-msg-meta')?.textContent).toContain('19.8s');
+
+        // A real non-echo assistant message after a structured question must NOT be hidden.
+        emit(5, { type: 'user_message', turn_id: 't2', text: '1. Private\n2. README' });
+        emit(6, {
+            type: 'tool_call',
+            turn_id: 't2',
+            tool_call_id: 'tc-ask-2',
+            title: 'ask_question',
+            status: 'completed',
+            raw_input: {
+                questions: [{ question: '继续吗？', options: ['继续', '取消'] }],
+            },
+        });
+        emit(7, {
+            type: 'agent_message_chunk',
+            turn_id: 't2',
+            text: '补充说明：当前目录已有未提交改动，请确认后再继续。',
+        });
+        emit(8, { type: 'turn_done', turn_id: 't2', duration_ms: 1200 });
+
+        expect(host.querySelectorAll('.acp-assistant-card')).toHaveLength(1);
+        expect(host.querySelector('.acp-assistant-card').textContent).toContain('当前目录已有未提交改动');
+    });
+
+    it('renders Codex sandbox:/ links as clickable file links and expands partial ACP selections for URLs and omtc-verified paths', async () => {
+        expect(parseSafeFileUrl('sandbox:/mnt/data/iDroid-v0.7.1-tray-perf-arm64.apk')).toEqual({
+            path: '/mnt/data/iDroid-v0.7.1-tray-perf-arm64.apk',
+            line: null,
+            endLine: null,
+            raw: 'sandbox:/mnt/data/iDroid-v0.7.1-tray-perf-arm64.apk',
+        });
+        expect(parseSafeFileUrl('sandbox:///home/u/app.rs#L12-L20')).toEqual({
+            path: '/home/u/app.rs',
+            line: 12,
+            endLine: 20,
+            raw: 'sandbox:///home/u/app.rs#L12-L20',
+        });
+        expect(parseSafeFileUrl('sandbox:/home/u/app.rs:42')).toEqual({
+            path: '/home/u/app.rs',
+            line: 42,
+            endLine: null,
+            raw: 'sandbox:/home/u/app.rs:42',
+        });
+        expect(parseSafeFileUrl('sandbox://evil.example/etc/passwd')).toBeNull();
+        expect(isSafeExternalUrl('sandbox:/mnt/data/a.apk')).toBe(false);
+
+        const opened = [];
+        const mdHost = document.createElement('div');
+        document.body.appendChild(mdHost);
+        mdHost.appendChild(renderSafeMarkdown(
+            '[直接下载 APK（22.4 MB）](sandbox:/mnt/data/iDroid-v0.7.1-tray-perf-arm64.apk)\n\n`~/worktrees/idroid/oneplus-v07/build/apk/idroid.apk`\n\n`https://github.com/oh-my-term/release-omta/releases/tag/v5.8.1`',
+            { openFilePath: (p, l, e) => opened.push({ p, l, e }) },
+        ));
+        const link = mdHost.querySelector('a.acp-file-link');
+        expect(link).not.toBeNull();
+        expect(link.textContent).toBe('直接下载 APK（22.4 MB）');
+        expect(link.dataset.filePath).toBe('/mnt/data/iDroid-v0.7.1-tray-perf-arm64.apk');
+        link.click();
+        expect(opened).toEqual([{ p: '/mnt/data/iDroid-v0.7.1-tray-perf-arm64.apk', l: null, e: null }]);
+
+        // Partial path selection expands to the full token
+        const codes = mdHost.querySelectorAll('code');
+        const pathNode = codes[0].firstChild;
+        const pathRange = document.createRange();
+        const rawPathText = pathNode.textContent;
+        const pStart = rawPathText.indexOf('/oneplus-v07/bu');
+        pathRange.setStart(pathNode, pStart);
+        pathRange.setEnd(pathNode, pStart + '/oneplus-v07/bu'.length);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(pathRange);
+        const pathCtx = extractAcpSelectionContext(sel, mdHost);
+        expect(pathCtx.text).toBe('/oneplus-v07/bu');
+        expect(pathCtx.expandedText).toBe('~/worktrees/idroid/oneplus-v07/build/apk/idroid.apk');
+
+        // Partial URL selection recovers the full overlapping URL
+        const urlNode = codes[1].firstChild;
+        const urlRange = document.createRange();
+        const rawUrlText = urlNode.textContent;
+        const uStart = rawUrlText.indexOf('release-omta/rel');
+        urlRange.setStart(urlNode, uStart);
+        urlRange.setEnd(urlNode, uStart + 'release-omta/rel'.length);
+        sel.removeAllRanges();
+        sel.addRange(urlRange);
+        const urlCtx = extractAcpSelectionContext(sel, mdHost);
+        expect(urlCtx.text).toBe('release-omta/rel');
+        expect(urlCtx.overlappingUrls).toEqual(['https://github.com/oh-my-term/release-omta/releases/tag/v5.8.1']);
+        sel.removeAllRanges();
+
+        // Only ambiguous selections require a device probe.
+        const TerminalHarness = fragmentClass(readSource('js/terminal.js'));
+        const probes = [];
+        const openedFiles = [];
+        let probeResponder = () => ({ status: 'ok', data: 'application/octet-stream' });
+        const app = new TerminalHarness();
+        app.sessions = [{ id: 's1', cwd: '/home/u/code/idroid' }];
+        app.escHtml = (v) => String(v);
+        app._terminalT = (k, vars) => (vars?.preview ? k + ':' + vars.preview : k);
+        app._terminalTHtml = (k) => k;
+        app._hideTerminalSelectionOverlay = () => {};
+        app._fileSurfaceWs = () => ({ readyState: 1 });
+        app._openAcpFileLink = (sid, p, l, e) => openedFiles.push({ sid, p, l, e });
+        globalThis.WebSocket = { OPEN: 1 };
+        window.__omtAcpView = { parseSafeFileUrl };
+        app._fileSend = (msg, cb) => {
+            probes.push(msg);
+            cb(probeResponder(msg));
+            return 'req-1';
+        };
+
+        // A path with an explicit prefix can be offered synchronously.
+        app._showAcpSelectionMenu('s1', '/oneplus-v07/bu', 50, 60, {
+            desktop: true,
+            expandedText: '~/worktrees/idroid/oneplus-v07/build/apk/idroid.apk',
+        });
+        expect(probes).toHaveLength(0);
+        const viewBtn = document.querySelector('#terminalSelectionViewFiles');
+        expect(viewBtn).not.toBeNull();
+        expect(viewBtn.title).toBe('~/worktrees/idroid/oneplus-v07/build/apk/idroid.apk');
+        viewBtn.click();
+        expect(openedFiles).toEqual([{
+            sid: 's1',
+            p: '~/worktrees/idroid/oneplus-v07/build/apk/idroid.apk',
+            l: null,
+            e: null,
+        }]);
+
+        app._showAcpSelectionMenu('s1', '方案', 50, 60, {linkFilePath: './docs/功能.md'});
+        expect(document.querySelector('#terminalSelectionViewFiles')).not.toBeNull();
+        expect(probes).toHaveLength(0);
+
+        // 2. Non-existent path rejected by omtc -> View in Files is NOT shown
+        probeResponder = () => ({ status: 'error', message: 'No such file or directory (os error 2)' });
+        app._showAcpSelectionMenu('s1', '/oneplus-v07/bu', 50, 60, {
+            desktop: true,
+            expandedText: '/nonexistent/fake/path',
+        });
+        await Promise.resolve();
+        expect(document.querySelector('#terminalSelectionViewFiles')).toBeNull();
+
+        // 3. Partial URL selection shows Open Link & Copy Link for full URL while keeping Copy for selection
+        app._showAcpSelectionMenu('s1', 'release-omta/rel', 50, 60, {
+            desktop: true,
+            overlappingUrls: ['https://github.com/oh-my-term/release-omta/releases/tag/v5.8.1'],
+        });
+        expect(document.querySelector('#terminalSelectionOpenLink')?.title)
+            .toBe('https://github.com/oh-my-term/release-omta/releases/tag/v5.8.1');
+        expect(document.querySelector('#terminalSelectionCopyLink')?.title)
+            .toBe('https://github.com/oh-my-term/release-omta/releases/tag/v5.8.1');
+        expect(document.querySelector('#terminalSelectionCopy')?.hidden).toBe(false);
+        document.querySelector('#terminalSelectionMenu')?.remove();
+        delete window.__omtAcpView;
+    });
+
+    it('renders GFM markdown tables directly following a paragraph line, handles inline code pipes and alignments', () => {
+        const md = [
+            '**验证结果**',
+            '| 方向 | 结果 | 备注 |',
+            '|:---|:---:|---:|',
+            '| linux-client(trusted) → demo-server:22 | ✓ 通 | `a | b` |',
+            '| mbp(trusted) → demo-server:22 | ✓ 通 | escaped \\| pipe |',
+            '**最终状态**',
+            '- demo-server: ok',
+        ].join('\n');
+        const frag = renderSafeMarkdown(md);
+        const host = document.createElement('div');
+        host.appendChild(frag);
+        const p = host.querySelector('p.acp-md-p');
+        expect(p?.textContent).toBe('验证结果');
+        const table = host.querySelector('table.acp-md-table');
+        expect(table).not.toBeNull();
+        const ths = [...table.querySelectorAll('thead th')];
+        expect(ths.map(el => el.textContent)).toEqual(['方向', '结果', '备注']);
+        expect(ths.map(el => el.style.textAlign)).toEqual(['left', 'center', 'right']);
+        const rows = [...table.querySelectorAll('tbody tr')];
+        expect(rows).toHaveLength(2);
+        const row0Cells = [...rows[0].querySelectorAll('td')];
+        expect(row0Cells.map(el => el.textContent)).toEqual([
+            'linux-client(trusted) → demo-server:22',
+            '✓ 通',
+            'a | b',
+        ]);
+        expect(row0Cells[2].querySelector('code')?.textContent).toBe('a | b');
+        const row1Cells = [...rows[1].querySelectorAll('td')];
+        expect(row1Cells[2].textContent).toBe('escaped | pipe');
+        expect(host.querySelector('ul li')?.textContent).toBe('demo-server: ok');
+    });
+
+    it('allows resuming or forking historical sessions in place when ACP session exits unexpectedly', () => {
+        const sent = [];
+        const exHost = document.createElement('div');
+        document.body.appendChild(exHost);
+        const exView = new AcpSessionView(exHost, {
+            sessionId: 'acp-exited-1',
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+        });
+        const emit = (seq, event) => {
+            exView.handleWireEvent({ v: 1, seq, ts: Date.now(), event });
+            exView.render();
+        };
+        emit(1, {
+            type: 'session_ready',
+            agent_id: 'codex',
+            agent_name: 'Codex',
+            acp_session_id: 'agent-sid-99',
+            cwd: '/repo',
+            capabilities: { load_session: true, list_sessions: true, fork_session: true },
+        });
+        emit(2, { type: 'agent_status', state: 'exited', exit_code: 137 });
+
+        const bar = exHost.querySelector('.acp-exited-bar');
+        expect(bar.hidden).toBe(false);
+        expect(bar.textContent).toContain('137');
+        expect(exHost.querySelector('.acp-composer-input').disabled).toBe(true);
+
+        // One-click Resume & Fork from the exited recovery bar
+        exHost.querySelector('.acp-exited-resume-btn').click();
+        expect(sent.at(-1)).toEqual({
+            op: 'load_session',
+            session_id: 'agent-sid-99',
+            cwd: '/repo',
+            fork: false,
+        });
+        exHost.querySelector('.acp-exited-fork-btn').click();
+        expect(sent.at(-1)).toEqual({
+            op: 'load_session',
+            session_id: 'agent-sid-99',
+            cwd: '/repo',
+            fork: true,
+        });
+
+        // History popover also enables Resume for the current exited session ID
+        exHost.querySelector('.acp-exited-history-btn').click();
+        expect(sent.at(-1)).toEqual({ op: 'list_sessions' });
+        emit(3, {
+            type: 'session_list_result',
+            sessions: [{ session_id: 'agent-sid-99', title: 'Prior work', cwd: '/repo' }],
+            supports_list: true,
+            supports_load: true,
+            supports_fork: true,
+        });
+        const resumeBtn = exHost.querySelector('.acp-history-item .acp-popover-btn.is-primary');
+        expect(resumeBtn).not.toBeNull();
+        expect(resumeBtn.disabled).toBe(false);
+
+        // Once revived, session_ready restores idle state, hides exited bar, and unlocks composer
+        emit(4, {
+            type: 'session_ready',
+            agent_id: 'codex',
+            agent_name: 'Codex',
+            acp_session_id: 'agent-sid-100',
+            cwd: '/repo',
+            capabilities: { load_session: true, list_sessions: true, fork_session: true },
+        });
+        expect(exView.agentState).toBe('idle');
+        expect(bar.hidden).toBe(true);
+        expect(exHost.querySelector('.acp-composer-input').disabled).toBe(false);
+    });
+
+    it('renders Codex Fast mode toggle in composer footer & model menu and supports /fast command', () => {
+        const sent = [];
+        const fastHost = document.createElement('div');
+        document.body.appendChild(fastHost);
+        const fastView = new AcpSessionView(fastHost, {
+            sessionId: 'acp-codex-fast',
+            agentId: 'codex',
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+        });
+        const emit = (seq, event) => {
+            fastView.handleWireEvent({ v: 1, seq, ts: Date.now(), event });
+            fastView.render();
+        };
+        emit(1, {
+            type: 'session_ready',
+            agent_id: 'codex',
+            agent_name: 'Codex',
+            acp_session_id: 'codex-sid-1',
+            cwd: '/repo',
+            config_options: [
+                { id: 'model', category: 'model', type: 'select', currentValue: 'gpt-5.4', options: [{ value: 'gpt-5.4', name: '5.4' }] },
+                { id: 'reasoning_effort', category: 'thought_level', type: 'select', currentValue: 'medium', options: [{ value: 'medium', name: 'Medium' }] },
+                {
+                    id: 'fast-mode',
+                    name: 'Fast mode',
+                    description: '1.5x speed, increased usage',
+                    category: 'speed',
+                    type: 'select',
+                    currentValue: 'off',
+                    options: [
+                        { value: 'off', name: 'Off' },
+                        { value: 'on', name: 'On' },
+                    ],
+                },
+            ],
+        });
+        emit(2, { type: 'agent_status', state: 'idle' });
+
+        const fastBtn = fastHost.querySelector('.acp-fast-mode-btn');
+        expect(fastBtn).not.toBeNull();
+        expect(fastBtn.hidden).toBe(false);
+        expect(fastBtn.textContent).toBe('');
+        expect(fastBtn.getAttribute('aria-label')).toBeTruthy();
+        expect(fastBtn.classList.contains('is-active')).toBe(false);
+
+        // One-click footer toggle enables fast-mode via set_config
+        fastBtn.click();
+        expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast-mode', value: 'on' });
+        expect(fastBtn.classList.contains('is-active')).toBe(true);
+
+        // Model popover renders speed toggle row reflecting active state
+        fastHost.querySelector('.acp-model-ctx-btn').click();
+        const menuRow = fastHost.querySelector('.acp-speed-option[data-speed-id="fast-mode"]');
+        expect(menuRow).not.toBeNull();
+        expect(menuRow.getAttribute('aria-checked')).toBe('true');
+        menuRow.click();
+        expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast-mode', value: 'off' });
+        expect(fastBtn.classList.contains('is-active')).toBe(false);
+
+        // Slash autocomplete includes /fast and submitting `/fast on` toggles without sending a prompt turn
+        const ta = fastHost.querySelector('.acp-composer-input');
+        ta.value = '/fa';
+        ta.setSelectionRange(3, 3);
+        ta.dispatchEvent(new Event('input'));
+        expect(fastHost.querySelector('.acp-slash-popup').hidden).toBe(false);
+        expect(fastHost.querySelector('.acp-slash-popup').textContent).toContain('/fast');
+
+        ta.value = '/fast on';
+        const handled = fastView._submitPrompt();
+        expect(handled).toBe(true);
+        expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast-mode', value: 'on' });
+        expect(ta.value).toBe('');
+    });
+
+    it('applies omtc capabilities from snapshot_begin, avoids false upgrade error during cache preview, and retries stalled sync', async () => {
+        vi.useFakeTimers();
+        try {
+            const syncHost = document.createElement('div');
+            document.body.appendChild(syncHost);
+            const sent = [];
+            const toasts = [];
+            const syncView = new AcpSessionView(syncHost, {
+                sessionId: 'sess-sync-watchdog',
+                session: { id: 'sess-sync-watchdog', agent_id: 'antigravity', agent_name: 'Antigravity', cwd: '/repo' },
+                sendCommand: (cmd) => {
+                    sent.push(cmd);
+                    return true;
+                },
+                showToast: (msg) => toasts.push(msg),
+                t: (k) => k,
+            });
+
+            // 1. Cache preview showing running_tool must NOT emit false "upgrade omtc" error
+            //    and must NOT trigger silent agent reload before live sync settles.
+            const previewShown = syncView._showCachePreview({
+                historyEpoch: 'ep-cache-1',
+                lastSeq: 50,
+                localFloor: 49,
+                historyFloor: 0,
+                events: [
+                    { v: 1, seq: 49, ts: 1700000000001, event: { type: 'user_message', turn_id: 't1', text: 'Working?' } },
+                    { v: 1, seq: 50, ts: 1700000000002, event: { type: 'agent_status', state: 'running_tool' } },
+                ],
+            });
+            expect(previewShown).toBe(true);
+            syncView.acpSessionId = 'agent-sid-cache';
+            syncView._renderHistoryButton();
+            expect(sent.some(c => c.op === 'load_session')).toBe(false);
+
+            const ta = syncHost.querySelector('.acp-composer-input');
+            ta.value = 'Status update';
+            ta.dispatchEvent(new Event('input'));
+            const sendBtn = syncHost.querySelector('.acp-send-btn');
+            expect(sendBtn.title).toBe('Connecting to device…');
+            expect(syncView._submitPrompt()).toBe(false);
+            expect(syncView.items.some(it => it.kind === 'banner' && String(it.text).includes('Upgrade omtc'))).toBe(false);
+            expect(toasts).toContain('Connecting to device…');
+
+            // 2. Sync watchdog retries op:'sync' if snapshot_begin does not arrive within 4s.
+            sent.length = 0;
+            await syncView.sendHistorySync();
+            expect(sent.filter(c => c.op === 'sync')).toHaveLength(1);
+            const firstSyncId = sent[0].sync_request_id;
+            await vi.advanceTimersByTimeAsync(4100);
+            expect(sent.filter(c => c.op === 'sync')).toHaveLength(2);
+            expect(sent.at(-1).sync_request_id).not.toBe(firstSyncId);
+
+            // 3. snapshot_begin carrying capabilities unlocks mid-turn queue immediately (even without session_ready).
+            const activeSyncId = sent.at(-1).sync_request_id;
+            syncView.handleWireEvent({
+                v: 1,
+                seq: 0,
+                ts: 1700000005000,
+                event: {
+                    type: 'snapshot_begin',
+                    sync_request_id: activeSyncId,
+                    after_seq: 50,
+                    first_seq: 51,
+                    latest_seq: 50,
+                    history_epoch: 'ep-cache-1',
+                    history_paged: true,
+                    history_floor: 1,
+                    state: 'running_tool',
+                    capabilities: { attachments: true, queue: true, load_session: true, list_sessions: true, fork_session: true },
+                },
+            });
+            syncView.handleWireEvent({
+                v: 1,
+                seq: 0,
+                ts: 1700000005001,
+                event: {
+                    type: 'snapshot_end',
+                    sync_request_id: activeSyncId,
+                    latest_seq: 50,
+                    history_epoch: 'ep-cache-1',
+                    state: 'running_tool',
+                },
+            });
+            syncView.render();
+            expect(syncView.omtcCapabilities.queue).toBe(true);
+            expect(sendBtn.disabled).toBe(false);
+            expect(syncView._submitPrompt()).toBe(true);
+            expect(sent.at(-1)).toMatchObject({ op: 'prompt', text: 'Status update', delivery: 'queue' });
+
+            // Watchdog stays cleared after snapshot_begin arrived.
+            const syncCountAfter = sent.filter(c => c.op === 'sync').length;
+            await vi.advanceTimersByTimeAsync(15000);
+            expect(sent.filter(c => c.op === 'sync')).toHaveLength(syncCountAfter);
+
+            // 4. A stalled IndexedDB subscriptionCheckpoint must never block sendHistorySync past 150ms.
+            syncView._historyCache = {
+                subscriptionCheckpoint: () => new Promise(() => {}),
+            };
+            const pendingSync = syncView.sendHistorySync();
+            await vi.advanceTimersByTimeAsync(160);
+            expect(await pendingSync).toBe(true);
+            expect(sent.filter(c => c.op === 'sync')).toHaveLength(syncCountAfter + 1);
+            syncView.destroy();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe('ACP local drafts and state', () => {
+    it('restores unsent text only for its own session and clears it only after successful send', async () => {
+        let sent = false;
+        const open = key => new AcpSessionView(document.createElement('div'), {
+            sessionId: 'd~s', session: { agent_state: 'idle' }, draftKey: key,
+            historyCache: null, sendCommand: () => sent,
+        });
+        const key = 'test.acp.draft';
+        const first = open(key);
+        first.textarea.value = '  第一行\n第二行 ';
+        first.textarea.dispatchEvent(new Event('input'));
+        first.destroy();
+        const other = open(key + '.other');
+        expect(other.textarea.value).toBe('');
+        other.destroy();
+        const restored = open(key);
+        expect(restored.textarea.value).toBe('  第一行\n第二行 ');
+        await restored._submitPrompt();
+        expect(localStorage.getItem(key)).toBe('  第一行\n第二行 ');
+        sent = true;
+        await restored._submitPrompt();
+        expect(localStorage.getItem(key)).toBeNull();
+        restored.destroy();
+    });
+
+    it('reports live state, not cached replay, and explains missing history', () => {
+        const onLiveState = vi.fn();
+        const v = new AcpSessionView(document.createElement('div'), {
+            sessionId: 'd~s', historyCache: null, onLiveState, sendCommand: () => true,
+        });
+        v._applyWireEvent({ event: { type: 'agent_status', state: 'thinking' } }, true);
+        expect(onLiveState).not.toHaveBeenCalled();
+        v.handleWireEvent({ event: { type: 'agent_status', state: 'exited', exit_code: -1 } });
+        expect(onLiveState).toHaveBeenCalledWith('exited', -1);
+        v.handleWireEvent({ event: { type: 'system_banner', reason: 'missing_history', text: 'History missing' } });
+        expect(v.items.at(-1).text).toBe('History missing');
+        v.destroy();
+    });
+});

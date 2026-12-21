@@ -1,0 +1,6 @@
+{
+  "identifier": "agent",
+  "description": "omt agent command family for the terminal windows (secrets, origin-pinned HTTP egress, sandboxed filesystem grants, registry-driven MCP processes). Deliberately excludes the admin window: admin shares origin and credentials with main, and must not be able to reach agent secrets, the native egress, fs grants, or MCP processes (agent-harness contract §5 ACL).",
+  "windows": ["main", "terminal-*"],
+  "permissions": ["allow-agent"]
+}

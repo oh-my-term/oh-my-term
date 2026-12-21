@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# Oh My Term client installer — TEMPLATE.
+#
+# At CI publish time, `@@RELEASE_PUBKEY_B64@@`, `@@RELEASE_HOST@@`, and
+# `@@VERSION@@` are substituted at `make sign-release`. The rendered
+# installer is uploaded to the release host at
+# `<host>/install-v<VERSION>.sh` (versioned, immutable) alongside
+# manifests and binaries. See docs/deploy/release-ceremony.md for the publish
+# procedure.
+#
+# This script is the root of trust for first-install of `omtc`. It:
+#   1. Verifies its own SHA-256 against install-v<VERSION>.sh.sha256 at the release host.
+#   2. Downloads the versioned omtc binary (gz-only since drop-bare) + its
+#      inline-signed manifest.
+#   3. Verifies the manifest signature with the embedded Ed25519 release pubkey
+#      using `openssl pkeyutl -verify -rawin` after stripping the `signature`
+#      field and canonicalising the remainder.
+#   4. Verifies the binary's SHA-256 against the manifest.
+#   5. Atomically installs `omtc` to `~/.omt/omtc`.
+#   6. Invokes `omtc init --release-pubkey <b64>`, which records the release
+#      pubkey in ~/.omt/client.conf as the runtime trust anchor.
+
+set -euo pipefail
+
+# --- TRUST ANCHOR — rendered at CI publish time ---
+# Ed25519 release pubkey (32 bytes, standard-base64, 44 chars). This value is
+# unique per private deployment; the matching private key lives ONLY in the
+# CI/CD secret store for that deployment, NEVER on the release host and NEVER
+# on omts.
+OMT_RELEASE_PUBKEY_B64="@@RELEASE_PUBKEY_B64@@"
+
+# Default release host. This is the host that serves this install.sh, the
+# signed manifests, and the omtc binaries. Each private deployment has its
+# own release host.
+RELEASE_HOST="@@RELEASE_HOST@@"
+
+# Release version pinned at render time (matches the file name:
+# install-v@@VERSION@@.sh). Used to request the versioned omtc gzip artifact
+# omtc-<os>-<arch>-v@@VERSION@@.gz and its manifest.
+OMT_RELEASE_VERSION="@@VERSION@@"
+# --- END TRUST ANCHOR ---
+
+# Allow operator override for self-hosted mirrors. The trust anchor above
+# (OMT_RELEASE_PUBKEY_B64) still gates signature verification — a mirror
+# must serve manifests signed by the same release key.
+RELEASE_HOST="${OMT_RELEASE_HOST_OVERRIDE:-$RELEASE_HOST}"
+
+INSTALL_DIR="$HOME/.omt"
+CLIENT="$INSTALL_DIR/omtc"
+# The omtc-launcher binary was retired (gitea#29): `omtc start` bootstraps
+# the omtc-run slot itself, so this installer ships omtc alone. A leftover
+# launcher from an older install is cleaned by omtc's own autostart
+# migration (upgrade/start) — NOT here, or a scheduled task still pointing
+# at the launcher would lose its target before migration.
+TMP="$(mktemp -d -t omt-install-XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+die() { echo "[install.sh] ERROR: $*" >&2; exit 1; }
+info() { echo "[install.sh] $*"; }
+
+# Download flag set (issue #16 W7-09, same policy as install-v3.sh): -L
+# follows the channel's redirects, --max-redirs bounds the chain, and
+# --proto-redir =https keeps every redirect target on https — a channel that
+# redirects to plain http would otherwise hand the download to a network
+# attacker. The signature checks below still hold either way; this keeps the
+# bytes off the wire in the clear.
+CURL_DL="-fsSL --retry 3 --retry-delay 2 -L --max-redirs 5 --proto-redir =https"
+
+# --- Preflight tool checks ---
+for tool in curl openssl sha256sum uname xxd od base64 awk; do
+    command -v "$tool" >/dev/null 2>&1 \
+        || die "required tool not found: $tool"
+done
+
+# Enforce OpenSSL >= 3.0 for Ed25519 rawin support.
+OPENSSL_VER="$(openssl version | awk '{print $2}')"
+case "$OPENSSL_VER" in
+    3.*|4.*) : ;;
+    *) die "openssl $OPENSSL_VER is too old; need >=3.0 for Ed25519 verify" ;;
+esac
+
+# Validate the rendered pubkey is the expected 44-char base64 of 32 bytes.
+if [ "${#OMT_RELEASE_PUBKEY_B64}" != "44" ]; then
+    die "OMT_RELEASE_PUBKEY_B64 length ${#OMT_RELEASE_PUBKEY_B64} != 44 (template not rendered correctly?)"
+fi
+case "$OMT_RELEASE_PUBKEY_B64" in
+    *@@*) die "install.sh template was not rendered (placeholder still present)" ;;
+esac
+
+# --- Self-sha256 verification ---
+SELF_SCRIPT_NAME="install-v${OMT_RELEASE_VERSION}.sh"
+SELF_URL="$RELEASE_HOST/$SELF_SCRIPT_NAME"
+SHA_URL="$RELEASE_HOST/${SELF_SCRIPT_NAME}.sha256"
+
+info "Fetching canonical $SELF_SCRIPT_NAME from $SELF_URL"
+curl $CURL_DL -o "$TMP/$SELF_SCRIPT_NAME" "$SELF_URL" \
+    || die "failed to download $SELF_SCRIPT_NAME"
+curl $CURL_DL -o "$TMP/${SELF_SCRIPT_NAME}.sha256" "$SHA_URL" \
+    || die "failed to download ${SELF_SCRIPT_NAME}.sha256"
+
+EXPECTED_SHA="$(awk '{print $1}' "$TMP/${SELF_SCRIPT_NAME}.sha256")"
+if [ -z "$EXPECTED_SHA" ] || [ "${#EXPECTED_SHA}" != "64" ]; then
+    die "${SELF_SCRIPT_NAME}.sha256 malformed (expected 64-char hex)"
+fi
+ACTUAL_SHA="$(sha256sum "$TMP/$SELF_SCRIPT_NAME" | awk '{print $1}')"
+if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+    die "$SELF_SCRIPT_NAME sha256 mismatch: expected $EXPECTED_SHA got $ACTUAL_SHA"
+fi
+info "$SELF_SCRIPT_NAME self-sha256 OK ($ACTUAL_SHA)"
+
+# If $0 is a real file, compare our contents to the freshly-downloaded copy.
+# If different, re-exec the fresh copy (defends against a tampered pipe).
+if [ -f "${BASH_SOURCE[0]:-$0}" ]; then
+    RUNNING_SHA="$(sha256sum "${BASH_SOURCE[0]:-$0}" | awk '{print $1}')"
+    if [ "$RUNNING_SHA" != "$ACTUAL_SHA" ]; then
+        info "running script differs from canonical copy; re-exec'ing verified copy"
+        exec bash "$TMP/$SELF_SCRIPT_NAME" "$@"
+    fi
+fi
+
+# --- First-install trust root: print the embedded pubkey fingerprint ---
+# This installer and the pubkey it embeds come from the same origin, so a
+# compromised release host can replace both together — the manifest
+# signature checks below would still "pass" against the attacker's key.
+# The fingerprint lets the operator compare it against a trusted
+# out-of-band channel before this key is pinned as the device trust
+# anchor. See docs/deploy/release-ceremony.md "First-install trust root".
+RELEASE_PUBKEY_FINGERPRINT="$(printf '%s' "$OMT_RELEASE_PUBKEY_B64" | base64 -d | sha256sum | awk '{print $1}')"
+info "Embedded release pubkey fingerprint (sha256): $RELEASE_PUBKEY_FINGERPRINT"
+info "Compare this fingerprint via a trusted out-of-band channel before continuing."
+
+# --- Build PEM from the embedded pubkey ---
+OID_PREFIX_HEX="302a300506032b6570032100"
+
+PUBKEY_HEX="$(echo -n "$OMT_RELEASE_PUBKEY_B64" | base64 -d 2>/dev/null | od -An -tx1 | tr -d ' \n')" \
+    || die "embedded OMT_RELEASE_PUBKEY_B64 is not valid base64"
+if [ "${#PUBKEY_HEX}" != "64" ]; then
+    die "embedded OMT_RELEASE_PUBKEY_B64 decodes to ${#PUBKEY_HEX} hex chars, expected 64"
+fi
+DER_HEX="${OID_PREFIX_HEX}${PUBKEY_HEX}"
+PEM_B64="$(echo -n "$DER_HEX" | xxd -r -p | base64)"
+PEM_PATH="$TMP/release_pubkey.pem"
+{
+    echo "-----BEGIN PUBLIC KEY-----"
+    echo "$PEM_B64"
+    echo "-----END PUBLIC KEY-----"
+} > "$PEM_PATH"
+
+openssl pkey -pubin -in "$PEM_PATH" -noout 2>/dev/null \
+    || die "constructed PEM is not a valid Ed25519 pubkey (check base64 and prefix)"
+
+# --- Detect platform ---
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64)        ARCH="amd64" ;;
+    aarch64|arm64) ARCH="arm64" ;;
+    armv7l|armv7)  ARCH="armv7" ;;
+esac
+BINARY_NAME="omtc-${OS}-${ARCH}-v${OMT_RELEASE_VERSION}"
+# Windows has a `.exe` suffix (metainfo carries the `.exe` in the binary
+# key, and the release host serves it verbatim).
+if [ "$OS" = "windows" ] || [ "${OS}" = "msys" ] || [ "${OS}" = "cygwin" ]; then
+    BINARY_NAME="${BINARY_NAME}.exe"
+fi
+# omtc publishes gz-only (drop-bare, docs/plans/drop-bare-omtc.md): the
+# download + manifest + sha256 all cover the COMPRESSED bytes, then we
+# decompress locally. (After the .exe block — the published key is
+# omtc-windows-amd64-vX.Y.Z.exe.gz.)
+BINARY_DL_NAME="${BINARY_NAME}.gz"
+
+# Verify an inline-signed manifest (PR 4+ format): the manifest JSON
+# carries a `signature` field whose value is base64(Ed25519-sig) over
+# the canonical JSON of the body WITHOUT the signature field. We extract
+# the signature, strip the `"signature":"..."` token from the canonical
+# body, and hand both to openssl.
+#
+# This relies on two properties of sign-manifest.sh output:
+#   - keys emitted with `sort_keys=True` → `signature` is never first or
+#     last (alphabetically between `sha256` and `version`), so stripping
+#     `,"signature":"<b64>"` is always safe.
+#   - no whitespace anywhere in the JSON.
+verify_manifest_inline() {
+    local mf="$1" label="$2"
+
+    local sig_b64
+    sig_b64="$(
+        sed -n 's|.*"signature":"\([A-Za-z0-9+/=]*\)".*|\1|p' "$mf" | head -n1
+    )"
+    if [ -z "$sig_b64" ]; then
+        die "$label manifest missing inline 'signature' field"
+    fi
+
+    local sig_bin="$TMP/${label}.sig.bin"
+    printf '%s' "$sig_b64" | base64 -d > "$sig_bin" 2>/dev/null \
+        || die "$label signature base64 decode failed"
+    local sig_sz
+    sig_sz="$(wc -c < "$sig_bin")"
+    if [ "$sig_sz" != "64" ]; then
+        die "$label signature size $sig_sz != 64 (Ed25519)"
+    fi
+
+    # Canonical body = manifest file with the `,"signature":"<b64>"`
+    # token removed in place. This is only sound because the signer
+    # emitted sort_keys=True compact JSON; any re-pretty-printing in
+    # transit breaks verification (same rule as the Rust side).
+    local canonical="$TMP/${label}.canonical.json"
+    sed 's|,"signature":"[A-Za-z0-9+/=]*"||' "$mf" > "$canonical"
+    if ! grep -q '^{' "$canonical"; then
+        die "$label canonical body malformed after strip"
+    fi
+
+    if ! openssl pkeyutl -verify -pubin -inkey "$PEM_PATH" -rawin \
+            -in "$canonical" -sigfile "$sig_bin" >/dev/null 2>&1; then
+        die "$label MANIFEST SIGNATURE VERIFICATION FAILED — refusing to install"
+    fi
+}
+
+# --- Download manifest, binary (gz-only; verify compressed bytes) ---
+info "Downloading $BINARY_DL_NAME from $RELEASE_HOST"
+curl $CURL_DL \
+    -o "$TMP/$BINARY_DL_NAME.manifest.json" \
+    "$RELEASE_HOST/$BINARY_DL_NAME.manifest.json" \
+    || die "download manifest failed"
+curl $CURL_DL \
+    -o "$TMP/$BINARY_DL_NAME" \
+    "$RELEASE_HOST/$BINARY_DL_NAME" \
+    || die "download binary failed"
+
+# --- Verify inline signature ---
+info "Verifying manifest signature with embedded OMT_RELEASE_PUBKEY_B64..."
+verify_manifest_inline "$TMP/$BINARY_DL_NAME.manifest.json" "omtc"
+info "manifest signature OK"
+
+# --- Verify compressed binary sha256 ---
+EXPECTED_BIN_SHA="$(
+    sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' \
+        "$TMP/$BINARY_DL_NAME.manifest.json" | head -n1
+)"
+if [ -z "$EXPECTED_BIN_SHA" ]; then
+    die "manifest missing 'sha256' field (malformed)"
+fi
+ACTUAL_BIN_SHA="$(sha256sum "$TMP/$BINARY_DL_NAME" | awk '{print $1}')"
+if [ "$EXPECTED_BIN_SHA" != "$ACTUAL_BIN_SHA" ]; then
+    die "binary sha256 mismatch (expected $EXPECTED_BIN_SHA, got $ACTUAL_BIN_SHA)"
+fi
+info "binary sha256 OK"
+
+# --- Decompress and install ---
+if ! gunzip -c "$TMP/$BINARY_DL_NAME" > "$TMP/$BINARY_NAME"; then
+    die "decompressing $BINARY_DL_NAME failed"
+fi
+mkdir -p "$INSTALL_DIR"
+chmod 0700 "$INSTALL_DIR"
+chmod +x "$TMP/$BINARY_NAME"
+mv -f "$TMP/$BINARY_NAME" "$CLIENT"
+info "installed $CLIENT"
+
+
+# --- Record the trust anchor in client.conf ---
+# `omtc init --release-pubkey` is the single authoritative write of the
+# runtime trust anchor. It also creates/displays the persistent Bootstrap Commit used by
+# omta during first-install verification. The install channel is recorded as
+# the upgrade channel (gitea#14): install source and upgrade source stay the
+# same instead of degrading to whatever the server advertises.
+"$CLIENT" init --release-pubkey "$OMT_RELEASE_PUBKEY_B64" \
+    --release-host "$RELEASE_HOST" \
+    || die "omtc init failed — trust anchor NOT recorded"
+
+# --- PATH hint ---
+PATH_LINE='export PATH="$HOME/.omt:$PATH"'
+for rcfile in "$HOME/.bashrc" "$HOME/.zshrc"; do
+    if [ -f "$rcfile" ] && ! grep -qF '.omt' "$rcfile"; then
+        {
+            echo ""
+            echo "# Oh My Term client"
+            echo "$PATH_LINE"
+        } >> "$rcfile"
+        info "PATH added to $rcfile"
+    fi
+done
+export PATH="$INSTALL_DIR:$PATH"
+
+echo ""
+info "Done. Run 'omtc register --code <omts-url>/<token>' to register this device."

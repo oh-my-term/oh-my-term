@@ -1,0 +1,34 @@
+[deployment]
+role           = "production"
+ssh_host       = "sh.example.com"
+ssh_user       = "deploy"
+deploy_path    = "/tmp/fake/docker/oh-my-term"
+reboot_allowed = false
+topology       = "multi-node"
+
+[nginx]
+mode          = "shared"
+root          = "/tmp/fake/docker/nginx/html/omt-prod"
+config_dropin = "/tmp/fake/docker/nginx/conf.d/omt-prod.conf"
+domain        = "example.com"
+url_prefix    = "/omt-prod"
+public_url    = "https://example.com/omt-prod"
+tls           = "existing"
+
+[omts]
+container_name   = "omts-prod"
+listen           = "127.0.0.1:6444"
+db_path          = "/data/sessions.db"
+server_url       = "https://example.com"
+url_prefix       = "/omt-prod"
+enable_test_auth = false
+trust_proxy      = true
+egress_proxy     = "http://proxy.example.com:7890"
+metrics_allow_cidrs = ["127.0.0.1/32", "10.0.0.0/8"]
+
+[oauth.feishu]
+redirect_uri = "https://example.com/omt-prod/auth/callback"
+
+[release]
+host     = "https://example.com/omt-prod/dist"
+key_path = "/tmp/fake/secrets/release.key"

@@ -1,0 +1,21 @@
+services:
+  omts1:
+    extends:
+      file: docker-compose.yml
+      service: omts
+    command:
+      - --bootstrap-password-dir=/data
+      - --listen=127.0.0.1:6444
+      - --node-id=1
+      - --server-url=${OMT_ENV_SERVER_URL:?set OMT_ENV_SERVER_URL}
+      - --url-prefix=${OMT_ENV_URL_PREFIX:-/omt}
+  omts2:
+    extends:
+      file: docker-compose.yml
+      service: omts
+    command:
+      - --bootstrap-password-dir=/data
+      - --listen=127.0.0.1:6445
+      - --node-id=2
+      - --server-url=${OMT_ENV_SERVER_URL:?set OMT_ENV_SERVER_URL}
+      - --url-prefix=${OMT_ENV_URL_PREFIX:-/omt}

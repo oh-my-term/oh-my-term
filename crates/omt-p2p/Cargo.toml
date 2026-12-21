@@ -1,0 +1,53 @@
+[package]
+name = "omt-p2p"
+version = "0.1.0"
+edition = "2021"
+license-file.workspace = true
+
+# Shared P2P data-plane driver (#208 design record §3/§5.7): a str0m-based
+# WebRTC DataChannel endpoint used by BOTH ends — omtc-lib (device,
+# answering) and the omtn driver (viewer, controlling). Sans-IO core driven
+# by each side's own sockets/clocks; this crate owns the tokio driver,
+# signal-blob codec, fragmentation, and backpressure plumbing.
+#
+# rust-crypto = pure-Rust DTLS handshake/AEAD backend (no OpenSSL). Note:
+# cert generation routes through diml/rcgen which hard-depends on aws-lc-sys
+# (C, cmake). Verified LINKING for the omtc matrix: x86_64-musl (host
+# musl-gcc picked up automatically), aarch64-musl (needs a real musl
+# toolchain — gnu cross-gcc headers fail the link; see Makefile dist target),
+# x86_64-windows-gnu. Android (NDK) and darwin cross need cmake toolchain
+# wiring — Phase 1d.
+
+[dependencies]
+omt-common = { workspace = true }
+url = "2"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+str0m = { version = "0.23", default-features = false, features = ["rust-crypto"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util", "process"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+rand = "0.10"
+base64 = "0.23"
+ring = "0.17"
+socket2 = "0.6"
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
+poly1305 = "0.9"
+subtle = "2"
+sha2 = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+if-addrs = "0.15"
+getrandom = "0.4"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+rcgen = "0.14"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+

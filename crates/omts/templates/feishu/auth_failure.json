@@ -1,0 +1,11 @@
+{
+  "id": "auth_failure",
+  "allow_hyperlinks": false,
+  "params": [
+    {"name": "username", "kind": "free_text"},
+    {"name": "source_ip", "kind": "domain_like"},
+    {"name": "reason", "kind": "free_text"},
+    {"name": "attempt_count", "kind": "free_text"}
+  ],
+  "body": "[Oh My Term] Authentication failure\nUser: {username}\nIP: {source_ip}\nReason: {reason}\nAttempts: {attempt_count}"
+}

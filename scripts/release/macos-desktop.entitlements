@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Developer ID + hardened runtime entitlements for the omtn-mac bundle.
+	     Minimal set per issue #215 item 5: ws_proxy listens locally
+	     (network.server), omt-p2p / relay / STUN need outbound sockets
+	     (network.client). WKWebView renders out-of-process and needs no JIT
+	     entitlement. Keep sandbox OFF: the installer's save/reveal paths and
+	     arbitrary download targets require it. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+</dict>
+</plist>

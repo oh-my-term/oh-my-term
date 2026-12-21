@@ -1,0 +1,694 @@
+// omt agent — LLM provider layer.
+//
+// Internal message IR is Anthropic-native blocks (see docs/contracts/
+// agent-harness.md §3.1); protocol adapters are boundary-only conversions.
+// Two transports: `direct` (page fetch — same-origin endpoints / CORS-friendly
+// providers, key held in session memory by the caller) and `omtn`
+// (agent_http_fetch native bridge — key stays native-side, see §5.1).
+
+import { buildProviderHeaders } from './store.js';
+
+// --- token estimation / truncation ------------------------------------------
+
+// CJK-aware estimate: 1 CJK char ≈ 1 token, otherwise 4 chars ≈ 1 token.
+// Real provider usage wins when available; this is the fallback.
+export function estimateTokens(str) {
+    if (!str) return 0;
+    let cjk = 0;
+    let other = 0;
+    for (const ch of String(str)) {
+        const cp = ch.codePointAt(0);
+        if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3000 && cp <= 0x30ff)
+            || (cp >= 0xff00 && cp <= 0xffef)) cjk += 1;
+        else other += 1;
+    }
+    return cjk + Math.ceil(other / 4);
+}
+
+export function estimateMessageTokens(messages) {
+    let total = 0;
+    for (const m of messages || []) {
+        for (const b of m.blocks || []) {
+            if (b.type === 'tool_result') total += estimateTokens(b.content);
+            else if (b.type === 'raw') total += estimateTokens(JSON.stringify(b.raw));
+            else total += estimateTokens(b.text || b.input && JSON.stringify(b.input) || '');
+        }
+    }
+    return total;
+}
+
+// Middle truncation keeping head+tail, with an explicit marker so the model
+// knows what it sees is partial (docs/contracts/agent-harness.md §3.1).
+// Truncate oversized tool output by UTF-8 BYTES (契约 §3.1: 10k bytes — a
+// char budget would let CJK content through at 3x the cap). The middle is
+// dropped; an explicit marker states the original size. A byte cut can split
+// a multi-byte character at either edge — the TextDecoder drops the partial
+// sequence instead of producing replacement chars.
+export function truncateMiddle(text, maxBytes) {
+    const str = String(text == null ? '' : text);
+    if (!maxBytes) return str;
+    if (str.length * 3 <= maxBytes) return str; // fast path: 3 bytes/char covers BMP CJK
+    const bytes = new TextEncoder().encode(str);
+    if (bytes.length <= maxBytes) return str;
+    const headBytes = Math.floor(maxBytes * 0.7);
+    const tailBytes = Math.floor(maxBytes * 0.3);
+    const decoder = new TextDecoder('utf-8');
+    const headPart = decoder.decode(bytes.slice(0, headBytes), { stream: false });
+    const tailPart = decoder.decode(bytes.slice(bytes.length - tailBytes), { stream: false });
+    return headPart
+        + '\n[tool output truncated, original ' + bytes.length + ' bytes]\n'
+        + tailPart;
+}
+
+// --- URL joining -------------------------------------------------------------
+
+// base may be "https://host", "https://host/v1", "https://host/api/paas/v4",
+// "https://host/v1beta/openai", etc. When the base path already ends with a
+// version segment (or /v1beta/openai), append only the tail after /v1.
+const VERSIONED_API_BASE_RE = /\/v\d+(?:[a-z0-9]*)?(?:\/openai)?$/i;
+
+export function joinEndpoint(base, path, { v1 = '/v1' } = {}) {
+    const raw = String(base || '').trim();
+    const wantsV1 = path.startsWith(v1 + '/');
+    const append = (p) => {
+        if (wantsV1 && VERSIONED_API_BASE_RE.test(p)) {
+            return p + path.slice(v1.length);
+        }
+        return p + path;
+    };
+    if (/^https?:\/\//i.test(raw)) {
+        const parsed = new URL(raw);
+        if (parsed.username || parsed.password) {
+            throw new Error('base_url must not contain embedded credentials');
+        }
+        parsed.hash = '';
+        const p = parsed.pathname.replace(/\/+$/, '');
+        parsed.pathname = append(p);
+        return parsed.href;
+    }
+    const b = raw.replace(/\/+$/, '');
+    return append(b);
+}
+
+// --- OpenAI (chat completions) boundary conversion ----------------------------
+
+// IR blocks -> openai messages. tool_use becomes tool_calls on the assistant
+// message; tool_result blocks are split into standalone role:"tool" messages
+// (openai has no in-message tool result representation). is_error becomes a
+// text prefix because openai has no error flag.
+export function blocksToOpenAIMessages(messages) {
+    const out = [];
+    for (const msg of messages || []) {
+        let assistantToolCalls = null;
+        let assistantText = '';
+        const afterTools = [];
+        for (const block of msg.blocks || []) {
+            if (block.type === 'text') {
+                if (msg.role === 'assistant') assistantText += block.text;
+                else afterTools.push({ role: 'user', content: block.text });
+            } else if (block.type === 'tool_use') {
+                if (!assistantToolCalls) assistantToolCalls = [];
+                assistantToolCalls.push({
+                    id: block.id,
+                    type: 'function',
+                    function: {
+                        name: block.name,
+                        arguments: JSON.stringify(block.input || {}),
+                    },
+                });
+            } else if (block.type === 'tool_result') {
+                const content = typeof block.content === 'string'
+                    ? block.content : JSON.stringify(block.content ?? '');
+                afterTools.push({
+                    role: 'tool',
+                    tool_call_id: block.tool_use_id,
+                    content: (block.is_error ? '[tool execution failed] ' : '') + content,
+                });
+            }
+            // thinking / raw blocks are dropped on the openai wire.
+        }
+        if (msg.role === 'assistant') {
+            const m = { role: 'assistant' };
+            if (assistantText) m.content = assistantText;
+            else if (!assistantToolCalls) m.content = '';
+            if (assistantToolCalls) m.tool_calls = assistantToolCalls;
+            out.push(m);
+        } else {
+            if (!afterTools.length) out.push({ role: 'user', content: '' });
+            else out.push(...afterTools);
+        }
+    }
+    return out;
+}
+
+export function openaiToolDefs(tools) {
+    return (tools || []).map((t) => ({
+        type: 'function',
+        function: {
+            name: t.name,
+            description: t.description || '',
+            parameters: t.input_schema || { type: 'object', properties: {} },
+        },
+    }));
+}
+
+// Aggregate chunked streaming tool_calls by index (openai splits one call's
+// arguments across many deltas). Returns the finalized call list from the
+// accumulated state, or null while no tool calls arrived.
+export function openaiAggregateToolCalls(agg, delta) {
+    const next = agg ? { calls: agg.calls.slice(), content: agg.content } : { calls: [], content: '' };
+    if (delta && typeof delta.content === 'string') next.content += delta.content;
+    if (delta && Array.isArray(delta.tool_calls)) {
+        for (const part of delta.tool_calls) {
+            const idx = Number(part.index || 0);
+            if (!next.calls[idx]) {
+                next.calls[idx] = { id: part.id || '', name: '', args: '' };
+            }
+            const call = next.calls[idx];
+            if (part.id) call.id = part.id;
+            if (part.function && part.function.name) call.name += part.function.name;
+            if (part.function && typeof part.function.arguments === 'string') {
+                call.args += part.function.arguments;
+            }
+        }
+    }
+    return next;
+}
+
+// Aggregate state -> IR blocks. Malformed JSON arguments become an
+// {"_invalid_json": ...} input so the model can self-correct.
+export function openaiAggToBlocks(agg, { stopReason }) {
+    const blocks = [];
+    if (agg && agg.content) blocks.push({ type: 'text', text: agg.content });
+    let usedTools = false;
+    if (agg) {
+        for (const call of agg.calls) {
+            if (!call || !call.id) continue;
+            let input = {};
+            try {
+                input = call.args ? JSON.parse(call.args) : {};
+            } catch (e) {
+                input = { _invalid_json: call.args };
+            }
+            blocks.push({ type: 'tool_use', id: call.id, name: call.name, input });
+            usedTools = true;
+        }
+    }
+    return {
+        blocks,
+        stop_reason: usedTools ? 'tool_use' : (stopReason || 'end_turn'),
+    };
+}
+
+// --- Anthropic boundary conversion ---------------------------------------------
+
+export function anthropicRequestBody({ model, system, messages, tools, maxTokens }) {
+    const body = {
+        model,
+        max_tokens: maxTokens || 65536,
+        stream: true,
+        messages: (messages || []).map((m) => ({
+            role: m.role,
+            // Only text/tool_use/tool_result round-trip: thinking blocks
+            // without a signature are rejected by the API, and raw blocks are
+            // internal-only.
+            content: (m.blocks || []).filter(
+                (b) => b.type === 'text' || b.type === 'tool_use' || b.type === 'tool_result',
+            ),
+        })),
+    };
+    if (system) body.system = system;
+    if (tools && tools.length) {
+        body.tools = tools.map((t) => ({
+            name: t.name,
+            description: t.description || '',
+            input_schema: t.input_schema || { type: 'object', properties: {} },
+        }));
+    }
+    return body;
+}
+
+// Anthropic SSE stream assembler. Feed it parsed event objects
+// ({event, data}) in order; it produces IR blocks + usage.
+export function createAnthropicAggregator() {
+    const blocks = [];
+    const usage = {};
+    let stopReason = 'end_turn';
+    let streamError = null;
+    let current = null; // {index, type, text|inputJson}
+    return {
+        handle(event, data) {
+            const d = typeof data === 'string' ? safeJson(data) : data;
+            if (!d) return;
+            switch (event || d.type) {
+                case 'message_start':
+                    Object.assign(usage, d.message && d.message.usage || {});
+                    break;
+                case 'content_block_start': {
+                    const cb = d.content_block || {};
+                    current = { index: d.index, type: cb.type, text: '', inputJson: '' };
+                    if (cb.type === 'tool_use') {
+                        current.id = cb.id;
+                        current.name = cb.name;
+                    }
+                    break;
+                }
+                case 'content_block_delta': {
+                    const delta = d.delta || {};
+                    if (!current) break;
+                    if (delta.type === 'text_delta') current.text += delta.text || '';
+                    if (delta.type === 'input_json_delta') current.inputJson += delta.partial_json || '';
+                    if (delta.type === 'thinking_delta') current.text += delta.thinking || '';
+                    break;
+                }
+                case 'content_block_stop': {
+                    if (!current) break;
+                    if (current.type === 'text') blocks.push({ type: 'text', text: current.text });
+                    if (current.type === 'tool_use') {
+                        let input = {};
+                        try { input = current.inputJson ? JSON.parse(current.inputJson) : {}; }
+                        catch (e) { input = { _invalid_json: current.inputJson }; }
+                        blocks.push({ type: 'tool_use', id: current.id, name: current.name, input });
+                    }
+                    current = null;
+                    break;
+                }
+                case 'message_delta':
+                    if (d.delta && d.delta.stop_reason) stopReason = d.delta.stop_reason;
+                    if (d.usage) Object.assign(usage, d.usage);
+                    break;
+                case 'error':
+                    // Mid-stream provider error (overloaded, over_limit…).
+                    // Record it — throwing directly from handle() is swallowed
+                    // by the omtn event-dispatch layer; finalize() re-raises
+                    // where both transports can see it.
+                    streamError = new Error('anthropic stream error: '
+                        + ((d.error && d.error.message) || JSON.stringify(d.error || d)));
+                    break;
+                default:
+                    break;
+            }
+        },
+        finalize() {
+            if (streamError) throw streamError;
+            if (current) { // stream cut mid-block: keep what we have
+                if (current.type === 'text' && current.text) blocks.push({ type: 'text', text: current.text });
+            }
+            const usedTools = blocks.some((b) => b.type === 'tool_use');
+            return {
+                blocks,
+                stop_reason: usedTools ? 'tool_use' : stopReason,
+                usage: { input_tokens: usage.input_tokens || 0, output_tokens: usage.output_tokens || 0 },
+            };
+        },
+        // Read-only view for the streaming UI emitter (streamCompletion's
+        // emit() polls closed blocks per event). P1 bug caught on a real
+        // device: the emitter accessed a closure variable that was never
+        // exposed, so the FIRST chunk's onText threw "agg.blocks is not
+        // iterable" and every following SSE event was silently dropped.
+        get blocks() { return blocks; },
+    };
+}
+
+function safeJson(text) {
+    try { return JSON.parse(text); } catch (e) { return null; }
+}
+
+// --- SSE parser -----------------------------------------------------------------
+
+// Stateful SSE line parser (one instance per stream — no shared state).
+// feed(chunk) accumulates text and returns the [{event, data}] entries that
+// became complete. Handles CRLF, comments (heartbeats), multi-line data.
+export function createSSEParser() {
+    let buffer = '';
+    let pendingEvent = null;
+    let pendingData = null;
+    return {
+        feed(chunk) {
+            const events = [];
+            buffer += chunk;
+            let idx;
+            // eslint-disable-next-line no-cond-assign
+            while ((idx = buffer.indexOf('\n')) >= 0) {
+                const line = buffer.slice(0, idx).replace(/\r$/, '');
+                buffer = buffer.slice(idx + 1);
+                if (line === '') {
+                    if (pendingEvent !== null || pendingData !== null) {
+                        events.push({ event: pendingEvent, data: pendingData || '' });
+                    }
+                    pendingEvent = null;
+                    pendingData = null;
+                } else if (line.startsWith(':')) {
+                    // comment / heartbeat
+                } else if (line.startsWith('event:')) {
+                    pendingEvent = line.slice(6).trim();
+                } else if (line.startsWith('data:')) {
+                    const d = line.slice(5).replace(/^ /, '');
+                    pendingData = pendingData === null ? d : pendingData + '\n' + d;
+                }
+            }
+            return events;
+        },
+    };
+}
+
+// --- Transports -------------------------------------------------------------------
+
+// direct: page fetch with an absolute URL. Key/auth headers are supplied by
+// the caller (session memory for direct profiles — never persisted).
+export function createDirectTransport(fetchImpl = (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null)) {
+    return {
+        kind: 'direct',
+        async postStream({ url, headers, body, signal, onText, rejectRedirects = false }) {
+            if (typeof fetchImpl !== 'function') throw new Error('direct transport unavailable (no fetch)');
+            const resp = await fetchImpl(url, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(body),
+                redirect: rejectRedirects ? 'error' : 'follow',
+                signal,
+            });
+            if (!resp.ok) {
+                let detail = '';
+                try { detail = (await resp.text()).slice(0, 500); } catch (e) { /* ignore */ }
+                const err = new Error('provider HTTP ' + resp.status + (detail ? ': ' + detail : ''));
+                err.status = resp.status;
+                throw err;
+            }
+            if (!resp.body || typeof resp.body.getReader !== 'function') {
+                // Non-streaming endpoint: deliver whole body as one chunk.
+                const text = await resp.text();
+                onText(text);
+                return { status: resp.status };
+            }
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                onText(decoder.decode(value, { stream: true }));
+            }
+            return { status: resp.status };
+        },
+    };
+}
+
+// omtn: agent_http_fetch native bridge (docs/contracts/agent-harness.md §5.1).
+// secret_name/secret_scheme are resolved natively — the key never enters JS.
+export function createOmtnTransport(invoke, listen, opts = {}) {
+    // Production fetch = the Tauri `invoke` passed in; opts.invokeFetch is
+    // the test hook (it must actually run agent_http_fetch or the transport
+    // throws 'omtn transport unavailable' on every call).
+    const fetchImpl = opts.invokeFetch
+        || (typeof invoke === 'function' ? (cmd, args) => invoke(cmd, args) : null);
+    async function request({ method, url, headers, body, secretName, secretScheme, signal, onText, headersOnly = false }) {
+        if (typeof fetchImpl !== 'function') {
+            throw new Error('omtn transport unavailable');
+        }
+        const requestId = 'agent-http-' + Math.random().toString(36).slice(2, 10);
+        const unlisteners = [];
+        let settled = false;
+        let cleanedUp = false;
+        let started = false;
+        let rejectDone;
+        let resolveDone;
+        const donePromise = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
+        donePromise.catch(() => {});
+        const decoder = new TextDecoder();
+        const finish = (error, status) => {
+            if (settled) return;
+            settled = true;
+            if (error) rejectDone(error); else resolveDone(status);
+        };
+        let cancelRequested = false;
+        const cancelNative = () => {
+            cancelRequested = true;
+            if (started && opts.canCancel) {
+                Promise.resolve().then(() => fetchImpl('agent_http_cancel', { request_id: requestId })).catch(() => {});
+            }
+        };
+        const onAbort = () => { cancelNative(); finish(new DOMException('aborted', 'AbortError')); };
+        const listenTimeoutMs = Number(opts.listenTimeoutMs) || 5000;
+        const registerListener = (eventName, handler) => {
+            let resolvedUnlisten = null;
+            let abandoned = false;
+            const reg = Promise.resolve(listen(eventName, handler)).then((fn) => {
+                if (abandoned || cleanedUp) {
+                    try { if (typeof fn === 'function') fn(); } catch (_) {}
+                    return null;
+                }
+                resolvedUnlisten = fn;
+                unlisteners.push(fn);
+                return fn;
+            });
+            return raceAbortAndTimeout(reg, signal, listenTimeoutMs, 'omtn listen timeout').catch((err) => {
+                abandoned = true;
+                if (typeof resolvedUnlisten === 'function') {
+                    try { resolvedUnlisten(); } catch (_) {}
+                }
+                throw err;
+            });
+        };
+        try {
+            if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            await registerListener('agent-http:' + requestId + ':chunk', (ev) => {
+                if (settled || !onText) return;
+                const b64 = ev.payload && (ev.payload.data_b64 || ev.payload.dataB64) || '';
+                const bytes = b64decode(b64);
+                if (bytes) onText(decoder.decode(bytes, { stream: true }));
+            });
+            await registerListener('agent-http:' + requestId + ':done', (ev) => {
+                finish(null, (ev.payload && ev.payload.status) || 0);
+            });
+            await registerListener('agent-http:' + requestId + ':error', (ev) => {
+                const msg = (ev.payload && (ev.payload.message || ev.payload.error)) || 'agent_http_fetch failed';
+                finish(new Error('omtn http: ' + msg));
+            });
+            if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+            started = true;
+            const invokeArgs = {
+                request_id: requestId, url, method, headers,
+                body_b64: body === undefined ? null : b64encode(JSON.stringify(body)),
+                secret_name: secretName || null, secret_scheme: secretScheme || null,
+            };
+            if (headersOnly) invokeArgs.headers_only = true;
+            const invocation = Promise.resolve(fetchImpl('agent_http_fetch', invokeArgs)).then(() => {
+                if (cancelRequested) cancelNative();
+            }).catch((error) => finish(error));
+            void invocation;
+            const status = await withTimeout(donePromise, opts.deadlineMs || 300000, 'agent_http_fetch timeout');
+            return { status };
+        } catch (error) {
+            if (!settled) cancelNative();
+            throw error;
+        } finally {
+            settled = true;
+            cleanedUp = true;
+            if (signal) signal.removeEventListener('abort', onAbort);
+            for (const unlisten of unlisteners) {
+                try { if (typeof unlisten === 'function') await unlisten(); } catch (e) { /* best effort cleanup */ }
+            }
+        }
+    }
+    return {
+        kind: 'omtn',
+        get(options) {
+            return request({ ...options, method: 'GET', body: undefined });
+        },
+        async postStream(options) {
+            const result = await request({ ...options, method: 'POST' });
+            if (result.status >= 400) {
+                const error = new Error('provider HTTP ' + result.status + ' (omtn)');
+                error.status = result.status;
+                throw error;
+            }
+            return result;
+        },
+    };
+}
+
+function withTimeout(promise, ms, message) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            const err = new Error(message);
+            err.code = 'timeout';
+            reject(err);
+        }, ms);
+        promise.then(
+            (v) => { clearTimeout(timer); resolve(v); },
+            (e) => { clearTimeout(timer); reject(e); },
+        );
+    });
+}
+
+function raceAbortAndTimeout(promise, signal, ms, message) {
+    return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) {
+            reject(new DOMException('aborted', 'AbortError'));
+            return;
+        }
+        let done = false;
+        const finish = (fn, val) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (signal) signal.removeEventListener('abort', onAbort);
+            fn(val);
+        };
+        const onAbort = () => finish(reject, new DOMException('aborted', 'AbortError'));
+        const timer = setTimeout(() => {
+            const err = new Error(message);
+            err.code = 'timeout';
+            finish(reject, err);
+        }, ms);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(promise).then(
+            (v) => finish(resolve, v),
+            (e) => finish(reject, e),
+        );
+    });
+}
+
+// Minimal base64 helpers (UTF-8 safe) — TextEncoder/Decoder based.
+export function b64encode(text) {
+    const bytes = new TextEncoder().encode(String(text == null ? '' : text));
+    if (bytes.toBase64) return bytes.toBase64();
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return (typeof btoa !== 'undefined' ? btoa(bin) : Buffer.from(bytes).toString('base64'));
+}
+
+export function b64decode(b64) {
+    if (!b64) return new Uint8Array(0);
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(b64);
+    const bin = (typeof atob !== 'undefined' ? atob(b64) : Buffer.from(b64, 'base64').toString('binary'));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+}
+
+// --- Stream entry point -------------------------------------------------------------
+
+// Classify provider errors for loop control flow (docs/contracts/
+// agent-harness.md §4: error classes drive control flow).
+export function classifyProviderError(err) {
+    const status = err && err.status;
+    const msg = String((err && err.message) || '');
+    if (status === 429 || /rate.?limit/i.test(msg)) return 'rate_limited';
+    if (status === 401 || status === 403 || /unauthorized|invalid.*api.?key/i.test(msg)) return 'unauthorized';
+    if (status === 400 && /context|token|maximum.*length/i.test(msg)) return 'context_window_exceeded';
+    if (/Failed to fetch|NetworkError|CORS|omtn http|timeout/i.test(msg)) return 'transport';
+    return 'api_error';
+}
+
+export function providerHeaders(profile, options) {
+    try {
+        return buildProviderHeaders(profile, options);
+    } catch (error) {
+        if (error.headerError && options?.headerErrorMessage) {
+            error.message = options.headerErrorMessage(error);
+        }
+        throw error;
+    }
+}
+
+// Stream one assistant turn. Returns {blocks, stop_reason, usage}.
+// onDelta(text) streams visible text increments to the UI as they arrive.
+export async function streamCompletion({ profile, transport, system, messages, tools, signal, onDelta, directApiKey, sessionId }) {
+    const protocol = profile.protocol || 'openai';
+    const url = protocol === 'anthropic'
+        ? joinEndpoint(profile.base_url, '/v1/messages')
+        : joinEndpoint(profile.base_url, '/v1/chat/completions');
+    const baseOpts = {
+        url,
+        headers: providerHeaders(profile, {
+            directApiKey, sessionId, transportKind: transport.kind,
+            headerErrorMessage: transport.headerErrorMessage,
+        }),
+        signal,
+        secretName: profile.secret_name || null,
+        secretScheme: profile.secret_name
+            ? (profile.secret_scheme || (protocol === 'anthropic' ? 'x-api-key' : 'bearer'))
+            : null,
+    };
+
+    if (protocol === 'anthropic') {
+        const agg = createAnthropicAggregator();
+        // Per-block emitted length: one shared counter would swallow the
+        // first delta of every text block after the first.
+        const emitted = new WeakMap();
+        const emit = () => {
+            for (const b of agg.blocks) {
+                if (b.type !== 'text') continue;
+                const last = emitted.get(b) || 0;
+                if (b.text.length > last) {
+                    onDelta && onDelta(b.text.slice(last));
+                    emitted.set(b, b.text.length);
+                }
+            }
+        };
+        await transport.postStream({
+            ...baseOpts,
+            body: anthropicRequestBody({
+                model: profile.model,
+                system,
+                messages,
+                tools,
+                maxTokens: ((typeof window !== 'undefined' && window.__omtAgentStore)
+                    ? window.__omtAgentStore.effectiveMaxOutput(profile)
+                    : 0)
+                    || profile.max_output_tokens,
+            }),
+            onText: wireSSE((event, data) => { agg.handle(event, data); emit(); }, signal),
+        });
+        const finalized = agg.finalize();
+        finalized.usage = finalized.usage || { input_tokens: 0, output_tokens: 0 };
+        return finalized;
+    }
+
+    // openai chat completions
+    let agg = null;
+    let usage = { input_tokens: 0, output_tokens: 0 };
+    let finishReason = null;
+    await transport.postStream({
+        ...baseOpts,
+        body: {
+            model: profile.model,
+            messages: [{ role: 'system', content: system || '' }].concat(blocksToOpenAIMessages(messages)),
+            ...(tools && tools.length ? { tools: openaiToolDefs(tools) } : {}),
+            stream: true,
+            stream_options: { include_usage: true },
+        },
+        onText: wireSSE((event, data) => {
+            if (data === '[DONE]') return;
+            const d = safeJson(data);
+            if (!d) return;
+            if (d.usage) {
+                usage = {
+                    input_tokens: d.usage.prompt_tokens || 0,
+                    output_tokens: d.usage.completion_tokens || 0,
+                };
+            }
+            const choice = d.choices && d.choices[0];
+            if (!choice) return;
+            if (choice.finish_reason) finishReason = choice.finish_reason;
+            agg = openaiAggregateToolCalls(agg, choice.delta || {});
+            const delta = (choice.delta && choice.delta.content) || '';
+            if (delta) onDelta && onDelta(delta);
+        }, signal),
+    });
+    const finalized = openaiAggToBlocks(agg, { stopReason: finishReason === 'tool_calls' ? 'tool_use' : 'end_turn' });
+    finalized.usage = usage;
+    return finalized;
+}
+
+// Wire a raw-text stream into {event, data} SSE events. Works for both
+// protocols (anthropic uses `event:` lines; openai only `data:`).
+function wireSSE(onEvent, signal) {
+    const parser = createSSEParser();
+    return (text) => {
+        if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+        for (const ev of parser.feed(text)) onEvent(ev.event, ev.data);
+    };
+}

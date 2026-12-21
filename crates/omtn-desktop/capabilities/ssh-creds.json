@@ -1,0 +1,6 @@
+{
+    "identifier": "ssh-creds",
+  "description": "The native SSH credential window (gitea oh-my-term#5): loader entry + credential submit/cancel, nothing else.",
+  "windows": ["ssh-creds"],
+  "permissions": ["allow-ssh-creds"]
+}

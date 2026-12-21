@@ -1,0 +1,218 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+import { install } from "../claude_turns.mjs";
+
+class Stream {
+    events = [];
+    push(value) {
+        if (this.resolve) {
+            this.resolve({ value });
+            this.resolve = null;
+        } else this.events.push(value);
+    }
+    end() { this.resolve?.({ done: true }); }
+    [Symbol.asyncIterator]() {
+        return { next: () => this.events.length
+            ? Promise.resolve({ value: this.events.shift() })
+            : new Promise(resolve => { this.resolve = resolve; }) };
+    }
+}
+
+class Agent {
+    background = [];
+    foreground = [];
+    client = { sessionUpdate: ({ update }) => this.background.push(update) };
+    sdk = new Stream();
+    async createSession(params) {
+        this.options = params._meta.claudeCode.options;
+        this.sessions = { s: { input: new Stream(), query: this.sdk[Symbol.asyncIterator]() } };
+        return { sessionId: "s" };
+    }
+    async prompt({ sessionId, text }) {
+        const { input, query } = this.sessions[sessionId];
+        input.push({ message: { content: [{ type: "text", text }] } });
+        for (;;) {
+            const { value } = await query.next();
+            if (value.type === "result") return value.result;
+            this.foreground.push(value);
+        }
+    }
+    send(text) { return this.prompt({ sessionId: "s", text }); }
+    result(result) { this.sdk.push({ type: "result", result }); }
+}
+install(Agent);
+
+test("idle completions and a late background turn cannot complete the next prompt", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+    assert.equal(agent.options.extraArgs["replay-user-messages"], null);
+    for (let i = 0; i < 4; i++) {
+        agent.sdk.push({ type: "system", subtype: "task_notification" });
+        agent.result("old" + i);
+    }
+    await setImmediate();
+    assert.equal(agent.background.length, 4);
+    let done = false;
+    const answer = agent.send("go").then(value => { done = true; return value; });
+    const { uuid } = agent.sessions.s.input.events[0];
+    agent.sdk.push({ type: "stream_event", text: "stale" });
+    agent.sdk.push({ type: "user", isReplay: true, uuid: "other" });
+    agent.result("late");
+    await setImmediate();
+    assert.equal(done, false);
+    assert.deepEqual(agent.foreground, []);
+    assert.equal(new Set(agent.background.map(u => u._meta.omtBackground)).size, 5);
+    agent.sdk.push({ type: "stream_event", text: "new" });
+    agent.sdk.push({ type: "user", isReplay: true, uuid });
+    agent.sdk.push({ type: "assistant", tool: "test" });
+    agent.result("actual");
+    assert.equal(await answer, "actual");
+    assert.deepEqual(agent.foreground, [{ type: "stream_event", text: "new" }, { type: "assistant", tool: "test" }]);
+});
+
+test("matched submit streams before replay, next local command gets its own result", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+    const answer = agent.send("go");
+    await agent.options.hooks.UserPromptSubmit[0].hooks[0]({ prompt: "go" });
+    agent.sdk.push({ type: "system", subtype: "init" });
+    agent.sdk.push({ type: "stream_event", text: "early" });
+    await setImmediate();
+    assert.equal(agent.foreground.at(-1).text, "early");
+    await assert.rejects(agent.send("duplicate"), /in progress/);
+    agent.result("first");
+    assert.equal(await answer, "first");
+    const local = agent.send("/cost");
+    agent.sdk.push({ type: "user", isReplay: true, message: { content: "<local-command-stdout>ok" } });
+    agent.result("local");
+    assert.equal(await local, "local");
+    const aborted = agent.send("cancel");
+    agent.sessions.s.cancelled = true;
+    agent.result("stopped");
+    assert.equal(await aborted, "stopped");
+    const interrupted = agent.send("last");
+    agent.sdk.end();
+    await assert.rejects(interrupted, /stream closed/);
+});
+
+test("real SDK 0.16.2 task lifecycle uses structured launch and notification fields", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+
+    // Replayed user messages and unrelated tool results must not keep the session awake.
+    agent.sdk.push({
+        type: "user", isReplay: true, uuid: "old",
+        tool_use_result: { backgroundTaskId: "replayed-bg" },
+    });
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: { stdout: "ok", stderr: "", code: 0, backgroundTaskId: "" },
+    });
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: { status: "async_launched", isAsync: false, agentId: "not-async" },
+    });
+    agent.sdk.push({ type: "system", subtype: "task_notification", status: "completed" });
+    await setImmediate();
+    assert.equal(agent.background.length, 0);
+
+    // Background Bash launch: type=user with tool_use_result.backgroundTaskId.
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: { stdout: "", stderr: "", code: 0, interrupted: false, backgroundTaskId: "bg-123" },
+    });
+    // Async subagent launch: status=async_launched, isAsync=true, agentId.
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: {
+            isAsync: true, status: "async_launched", agentId: "agent-9",
+            description: "background work", prompt: "go", outputFile: "/tmp/out",
+        },
+    });
+    await setImmediate();
+    const starts = agent.background.map(u => u._meta?.omtBackgroundTask).filter(Boolean);
+    assert.deepEqual(starts, [
+        { task_id: "bg-123", state: "started" },
+        { task_id: "agent-9", state: "started" },
+    ]);
+    assert.ok(agent.background.every(u => u.sessionUpdate === "session_info_update"));
+
+    // Real task_notification completion fields.
+    agent.sdk.push({ type: "system", subtype: "task_notification", task_id: "bg-123", status: "completed" });
+    agent.sdk.push({ type: "system", subtype: "task_notification", task_id: "agent-9", status: "failed" });
+    agent.sdk.push({ type: "system", subtype: "task_notification", task_id: "other", status: "stopped" });
+    await setImmediate();
+    assert.deepEqual(
+        agent.background.map(u => u._meta?.omtBackgroundTask).filter(Boolean),
+        [
+            { task_id: "bg-123", state: "started" },
+            { task_id: "agent-9", state: "started" },
+            { task_id: "bg-123", state: "completed" },
+            { task_id: "agent-9", state: "failed" },
+            { task_id: "other", state: "stopped" },
+        ],
+    );
+
+    // Autonomous completion reply is forwarded exactly once with its own background marker.
+    agent.result("background done");
+    await setImmediate();
+    const replies = agent.background.filter(u => u.sessionUpdate === "agent_message_chunk");
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].content.text, "background done");
+    assert.match(replies[0]._meta.omtBackground, /^[0-9a-f-]{36}$/);
+    assert.equal(agent.foreground.length, 0);
+});
+
+test("launch and completion metadata are emitted before foreground routing", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+    const answer = agent.send("go");
+    await agent.options.hooks.UserPromptSubmit[0].hooks[0]({ prompt: "go" });
+    agent.sdk.push({ type: "system", subtype: "init" });
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: { backgroundTaskId: "bg-live" },
+    });
+    agent.sdk.push({ type: "system", subtype: "task_notification", task_id: "bg-live", status: "completed" });
+    agent.result("foreground ok");
+    assert.equal(await answer, "foreground ok");
+    const lifecycle = agent.background.map(u => u._meta?.omtBackgroundTask).filter(Boolean);
+    assert.deepEqual(lifecycle, [
+        { task_id: "bg-live", state: "started" },
+        { task_id: "bg-live", state: "completed" },
+    ]);
+});
+
+test("side questions use the current provider and an isolated read-only fork", async () => {
+    class SideAgent {
+        async createSession() {
+            const query = { supportedCommands: async () => [{name: "btw"}], next: () => new Promise(() => {}) };
+            this.sessions = { s: { input: new Stream(), query } };
+            return { sessionId: "s" };
+        }
+    }
+    let invocation;
+    install(SideAgent, async function* (params) {
+        invocation = params;
+        yield { type: "result", result: "answer" };
+    });
+    const a = new SideAgent();
+    await a.createSession({cwd: "/project", _meta: {claudeCode: {options: {extraArgs: {settings: "provider"}}}}});
+    const commands = await a.sessions.s.query.supportedCommands();
+    assert.deepEqual(commands.map(c => c.name), ["btw"]);
+    const request = { sessionId: "s", question: "why?", model: "test" };
+    const answer = a.extMethod("_omt/btw", request);
+    await assert.rejects(a.extMethod("_omt/btw", request), /unavailable/);
+    assert.deepEqual(await answer, {answer: "answer"});
+    const { options, prompt } = invocation;
+    assert.equal(prompt, "why?");
+    assert.equal(options.resume, "s");
+    assert.equal(options.model, "test");
+    assert.equal(options.extraArgs.settings, "provider");
+    assert.equal(options.forkSession, true);
+    assert.equal(options.persistSession, false);
+    assert.deepEqual(options.tools, []);
+    assert.equal(options.strictMcpConfig, true);
+    assert.equal(a.sessions.s.asking, false);
+});

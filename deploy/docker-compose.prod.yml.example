@@ -1,0 +1,53 @@
+services:
+  omts:
+    image: debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
+    network_mode: host
+    user: "65532:65532"
+    volumes:
+      - ./bin/omts:/usr/local/bin/omts:ro
+      - ./data:/data
+    restart: unless-stopped
+    stop_grace_period: 75s
+    cap_drop: [ALL]
+    pids_limit: 512
+    # issue #16 W7-10: omts writes nothing outside /data (its only on-disk
+    # artifacts are under the mounted data dir), so the container's own root
+    # filesystem stays read-only and /tmp is a small tmpfs; no-new-privileges
+    # closes the setuid path to container root; a memory ceiling and bounded
+    # logs keep a runaway process from taking the host down with it
+    # (OMT_CONTAINER_MEM_LIMIT, exported in the deploy shell, raises or
+    # lowers the ceiling: render-compose-env.sh renders it into the remote
+    # .env — do not edit that file by hand, the next deploy refuses a key
+    # it would drop; a hand-managed deployment sets it in the .env next to
+    # this file).
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    mem_limit: "${OMT_CONTAINER_MEM_LIMIT:-2g}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    environment:
+      OMT_REG_TOKEN: ${SC_REG_TOKEN:?set SC_REG_TOKEN}
+      OMT_JWT_SECRET: ${SC_JWT_SECRET:?set SC_JWT_SECRET}
+      OMT_CRYPTO_SECRET: ${SC_CRYPTO_SECRET:?set SC_CRYPTO_SECRET}
+      OMT_DB_URL: ${SC_DB_URL:?set SC_DB_URL}
+      OMT_ENV_ROLE: production
+      OMT_TRUST_PROXY: "true"
+      OMT_METRICS_ALLOW_CIDRS: 127.0.0.1/32
+      # OAuth sign-in finished in the system browser: the result may only be
+      # collected from the same network (enforce) — see deploy-omts-single-node.md.
+      OMT_OAUTH_POLL_NET_PIN: ${OMT_OAUTH_POLL_NET_PIN:-enforce}
+      OMT_OAUTH_ALLOW_LEGACY_SYSTEM_BROWSER: ${OMT_OAUTH_ALLOW_LEGACY_SYSTEM_BROWSER:-true}
+      # Password sign-ins allowed per client address per 5 minutes, successful
+      # ones included. Raise it for a shared test rig behind one address.
+      OMT_IP_LOGIN_ATTEMPT_LIMIT: ${OMT_IP_LOGIN_ATTEMPT_LIMIT:-300}
+    entrypoint: [omts]
+    command:
+      - --bootstrap-password-dir=/data
+      - --listen=127.0.0.1:6444
+      - --server-url=${OMT_ENV_SERVER_URL:?set OMT_ENV_SERVER_URL}
+      - --url-prefix=${OMT_ENV_URL_PREFIX:-/omt}

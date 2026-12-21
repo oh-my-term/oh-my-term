@@ -1,0 +1,287 @@
+# App-level ACL for omtn-desktop (issue #182).
+#
+# Without this directory Tauri skips ACL checks for app commands entirely
+# (tauri checks only plugin commands unless `__app-acl__` exists), so any
+# page that lands in a webview — including the remote IdP page shown in the
+# OAuth popup — could invoke every native command. The permissions below
+# are deliberately window-scoped:
+#
+#   allow-omta-shell        main / admin / terminal-* — the full command set
+#                           the bundled omta needs to run. The confirm
+#                           lookup/resolve commands are NOT here: only the
+#                           sensitive-confirm window may resolve a pending
+#                           confirmation, so a compromised main window can
+#                           never approve its own gated change (caught on
+#                           win-test real-device verification, 2026-09-05).
+#   allow-sensitive-confirm the native confirmation window — loader entry
+#                           plus its two commands and nothing else.
+#   allow-agent             main / terminal-* ONLY — the omt agent command
+#                           family (secrets + http_fetch + fs grants + mcp
+#                           registry/processes). Deliberately a separate
+#                           identifier with its own capability so the admin
+#                           window (same origin, shared credentials) can
+#                           never reach agent secrets, the native HTTP
+#                           egress, fs grants, or MCP processes
+#                           (agent-harness §5 ACL).
+#
+# The `oauth` window intentionally gets NO app permission: it renders a
+# remote origin (the IdP authorize page) and must not reach IPC at all.
+# Keep the source-parse tests in main.rs in sync when adding commands.
+
+[[permission]]
+identifier = "allow-omta-shell"
+description = "Full omtn-desktop command set for the bundled omta in the main, admin, and terminal windows."
+commands.allow = [
+    "omta_load_entry",
+    "clipboard_document_start",
+    "clipboard_note_paste_key",
+    "clipboard_read_image",
+    "clipboard_write_text",
+    "clipboard_write_image",
+    "clipboard_read_text",
+    "omta_update_get_config",
+    "proxy_config_get",
+    "proxy_config_set",
+    "omta_update_set_config",
+    "omta_update_check",
+    "omta_update_version",
+    "omta_update_probe",
+    "omta_update_channel_validate",
+    "omta_update_activate_now",
+    "omta_update_get_status",
+    "omtn_update_check_settings",
+    "omtn_update_check_set",
+    "omtn_update_check_now",
+    "omtn_update_channel_validate",
+    "omtn_store_update_check",
+    "omta_ready",
+    "get_identity_pubkey_ssh",
+    "sign_with_identity",
+    "get_identity_fingerprint",
+    "get_identity_key_info",
+    "identity_custom_key_pick",
+    "identity_custom_key_set",
+    "identity_custom_key_clear",
+    "identity_custom_key_status",
+    "unlock_identity",
+    "identity_key_registry",
+    "identity_device_binding_set",
+    "identity_unlock_cancel",
+    "identity_device_binding_clear",
+    "identity_default_key_set",
+    "onboarding_is_complete",
+    "onboarding_get_server_url",
+    "onboarding_validate_server_url",
+    "omtn_reconfigure",
+    "remote_debug_direct_start",
+    "remote_debug_direct_stop",
+    "remote_debug_direct_send",
+    "remote_debug_direct_extend",
+    "shell_set_window_title",
+    "set_global_shortcut",
+    "omtn_set_theme",
+    "open_oauth_window",
+    "close_oauth_window",
+    "open_admin_window",
+    "open_terminal_window",
+    "split_window_state",
+    "open_external_url",
+    "installer_metainfo_verify",
+    "installer_download_start",
+    "installer_download_save",
+    "installer_download_cancel",
+    "installer_download_reveal",
+    "save_file_begin",
+    "save_file_write",
+    "save_file_commit",
+    "save_file_commit_as",
+    "save_file_abort",
+    "save_file_open",
+    "save_file_reveal",
+    "ws_proxy_open",
+    "ws_proxy_claim",
+    "ws_proxy_send",
+    "ws_proxy_close",
+    "p2p_start",
+    "p2p_signal_in",
+    "p2p_send",
+    "p2p_check_path",
+    "p2p_close",
+    # Issue #18: a business window may read only ITS OWN profile identity and
+    # may ask for the trusted switcher window. The cross-profile list /
+    # create / update / delete / open-window commands live exclusively in
+    # allow-profile-switcher below.
+    "profile_current",
+    "profile_workspace_list",
+    "profile_workspace_store_trust",
+    "profile_workspace_clear_trust",
+    "profile_workspace_read_trust",
+    "profile_workspace_update_trust",
+    "profile_workspace_sync",
+    "profile_workspace_request",
+    "open_profile_switcher",
+    "local_direct_device_add",
+    "local_direct_device_probe",
+    "local_direct_device_remove",
+    "tailscale_probe_derp",
+    "tailscale_parse_derp_map",
+    "tailscale_local_peers",
+    "local_omtc_installed",
+    "local_omtc_add",
+]
+
+# Admin windows share the main window's origin and JWT but do NOT need the
+# identity signing/key-management, proxy, WebSocket/P2P, installer, save-file
+# or agent command families (issue #18 review P1-7). Keeping them out of the
+# full business set means a compromised admin page cannot sign as the device
+# identity, re-root the server address, or open a relayed terminal.
+[[permission]]
+identifier = "allow-omta-admin"
+description = "Minimal command set for the bundled omta admin window: loader, theme/title chrome, update status and read-only profile views."
+commands.allow = [
+    "omta_load_entry",
+    "clipboard_read_image",
+    "clipboard_write_text",
+    "omta_update_get_config",
+    "omta_update_check",
+    "omta_update_version",
+    "omta_update_probe",
+    "omta_update_channel_validate",
+    "omta_update_activate_now",
+    "omta_update_get_status",
+    "omtn_update_check_settings",
+    "omtn_update_check_set",
+    "omtn_update_check_now",
+    "omtn_update_channel_validate",
+    "omtn_store_update_check",
+    "omta_ready",
+    "omtn_reconfigure",
+    "shell_set_window_title",
+    "omtn_set_theme",
+    "open_external_url",
+    "profile_current",
+    "open_profile_switcher",
+]
+
+# gitea oh-my-term#5: the SSH install channel is an "arbitrary target
+# connection + remote execution" capability — strictly wider than ws_proxy
+# — so it gets its OWN permission identifier, granted only to the windows
+# that host the new-device wizard (main + terminal-*), never to admin and
+# never as part of allow-omta-shell. The credential-window commands live in
+# allow-ssh-creds (ssh-creds window only) so a compromised omta page can
+# never answer its own credential prompt.
+[[permission]]
+identifier = "allow-ssh-install"
+description = "SSH install channel (gitea oh-my-term#5): probe/run/cancel/status + known-hosts management for the new-device wizard windows."
+commands.allow = [
+    "ssh_install_probe",
+    "ssh_install_run",
+    "ssh_install_cancel",
+    "ssh_install_status",
+    "ssh_install_forget",
+    "ssh_known_hosts_list",
+    "ssh_known_hosts_remove",
+]
+
+[[permission]]
+identifier = "allow-ssh-creds"
+description = "The native SSH credential window only: entry loader plus the two submit/cancel commands. Pages never see the credentials themselves."
+commands.allow = [
+    "omta_load_entry",
+    "ssh_creds_submit",
+    "ssh_creds_cancel",
+    "ssh_creds_pick_key",
+]
+
+[[permission]]
+identifier = "allow-sensitive-confirm"
+description = "Minimal command set for the native sensitive-confirm window: the omta loader entry plus its two lookup/resolve commands."
+commands.allow = [
+    "omta_load_entry",
+    "native_confirm_lookup",
+    "native_confirm_resolve",
+]
+
+[[permission]]
+identifier = "allow-agent"
+description = "omt agent command family (secrets + HTTP egress with origin pinning, sandboxed filesystem grants, registry-driven MCP processes) for the main and terminal windows only — NOT the admin window."
+commands.allow = [
+    "agent_secret_set",
+    "agent_secret_remove",
+    "agent_secret_list",
+    "agent_secret_status",
+    "agent_http_fetch",
+    "agent_http_cancel",
+    "agent_fs_grant_add",
+    "agent_fs_grant_list",
+    "agent_fs_grant_remove",
+    "agent_fs_read",
+    "agent_fs_write",
+    "agent_fs_list",
+    "agent_fs_glob",
+    "agent_fs_delete",
+    "agent_mcp_registry_add",
+    "agent_mcp_registry_list",
+    "agent_mcp_registry_remove",
+    "agent_mcp_spawn",
+    "agent_mcp_send",
+    "agent_mcp_close",
+    "agent_mcp_list",
+]
+
+# Issue #18: the native trusted profile-switcher window is the ONLY surface
+# that may enumerate / create / rename / delete profiles or open a window for
+# another profile. It never renders business content (no terminal/admin
+# commands) and it cannot resolve a confirmation itself (the confirm window
+# remains separate), so a compromised business page that could somehow reach
+# this page still cannot approve its own profile-create request.
+[[permission]]
+identifier = "allow-profile-switcher"
+description = "Trusted profile switcher: loader entry plus the profile registry commands. No terminal, agent, ssh, identity or admin commands."
+commands.allow = [
+    "omta_load_entry",
+    "profile_list",
+    "profile_create",
+    "profile_probe_server",
+    "local_omtc_installed",
+    "local_omtc_add",
+    "profile_update",
+    "profile_set_default",
+    "profile_delete",
+    "profile_open_window",
+    "profile_current",
+    "omtn_set_theme",
+]
+
+[[permission]]
+identifier = "allow-profile-admin-picker"
+description = "Read the profile list and open Admin for the profile chosen in the native picker."
+commands.allow = [
+    "omta_load_entry",
+    "profile_list",
+    "profile_open_admin",
+    "omtn_set_theme",
+]
+
+# Issue #19: omtn↔omtn direct peer transfer. Its own permission set so the
+# final ACL union for admin/switcher/confirm/oauth windows excludes the whole
+# family, instead of relying only on the per-command window check.
+[[permission]]
+identifier = "allow-peer-transfer"
+description = "Peer transfer: the per-window native service, pairing roster and encrypted transfer commands. Granted only to business windows (main / terminal-*)."
+commands.allow = [
+    "peer_service_start",
+    "peer_service_stop",
+    "peer_local_info",
+    "peer_discovery_set",
+    "peer_paired_list",
+    "peer_connect",
+    "peer_connect_paired",
+    "peer_file_receive_set",
+    "peer_saved_file_open",
+    "peer_disconnect",
+    "peer_send_text",
+    "peer_send_file",
+    "peer_unpair",
+    "peer_refresh_cert",
+]

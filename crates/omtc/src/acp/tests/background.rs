@@ -1,0 +1,970 @@
+use super::*;
+
+fn ready_state() -> SessionState {
+    SessionState {
+        running: true,
+        acp_session_id: Some("sid-bg".into()),
+        supports_load_session: true,
+        child_gen: 1,
+        background_tasks_gen: 1,
+        ..Default::default()
+    }
+}
+
+#[cfg(unix)]
+fn write_script(
+    dir: &tempfile::TempDir,
+    name: &str,
+    src: &str,
+) -> std::path::PathBuf {
+    let path = dir.path().join(name);
+    std::fs::write(&path, src).unwrap();
+    path
+}
+
+#[test]
+fn background_tasks_track_multiple_concurrent_ids_and_terminals() {
+    let mut st = ready_state();
+    st.last_activity_ms = 10;
+    assert!(st.background_reap_eligible());
+
+    assert!(st.record_background_task(1, "claude", "task-a", "started"));
+    assert!(st.record_background_task(1, "claude", "task-b", "started"));
+    assert_eq!(st.active_background_task_count(), 2);
+    assert!(st.has_active_background_tasks());
+    assert!(!st.background_reap_eligible());
+
+    // Duplicate starts are deduplicated by the namespaced HashSet key.
+    let before = st.last_activity_ms;
+    assert!(st.record_background_task(1, "claude", "task-a", "started"));
+    assert_eq!(st.active_background_task_count(), 2);
+    assert!(st.last_activity_ms >= before);
+
+    // Invented lifecycle names, blank/oversized ids, and stale generations are ignored.
+    assert!(!st.record_background_task(1, "claude", "   ", "started"));
+    assert!(!st.record_background_task(1, "claude", &"x".repeat(257), "started"));
+    assert!(!st.record_background_task(1, "claude", "task-c", "task_started"));
+    assert!(!st.record_background_task(1, "claude", "task-c", "task_progress"));
+    assert!(!st.record_background_task(2, "claude", "task-c", "started"));
+    assert_eq!(st.active_background_task_count(), 2);
+
+    // Each terminal status clears only its own task.
+    assert!(st.record_background_task(1, "claude", "task-a", "completed"));
+    assert_eq!(st.active_background_task_count(), 1);
+    assert!(st.has_active_background_tasks());
+    assert!(st.record_background_task(1, "claude", "task-b", "failed"));
+    assert_eq!(st.active_background_task_count(), 0);
+    assert!(st.background_reap_eligible());
+
+    assert!(st.record_background_task(1, "claude", "task-c", "stopped"));
+    assert_eq!(st.active_background_task_count(), 0);
+    assert!(st.background_reap_eligible());
+}
+
+#[test]
+fn background_task_generation_and_explicit_lifecycle_gates() {
+    let mut st = ready_state();
+    assert!(st.record_background_task(1, "claude", "live", "started"));
+
+    // A respawned child starts a new generation; old tasks are stale even before clear runs.
+    st.child_gen = 2;
+    assert!(!st.has_active_background_tasks());
+    assert_eq!(st.active_background_task_count(), 0);
+    assert!(!st.record_background_task(1, "claude", "late", "completed"));
+    assert!(st.record_background_task(2, "claude", "new", "started"));
+    assert_eq!(st.active_background_task_count(), 1);
+    assert!(!st.background_tasks.contains("claude:live"));
+
+    // Terminal-only notifications for an unknown id do not create active state.
+    assert!(st.record_background_task(2, "claude", "ghost", "completed"));
+    assert_eq!(st.active_background_task_count(), 1);
+
+    for blocked in [
+        |st: &mut SessionState| st.running = false,
+        |st: &mut SessionState| st.sleeping = true,
+        |st: &mut SessionState| st.resuming = true,
+        |st: &mut SessionState| st.deleted = true,
+    ] {
+        let mut gated = ready_state();
+        blocked(&mut gated);
+        assert!(!gated.record_background_task(1, "claude", "blocked", "started"));
+        assert!(!gated.has_active_background_tasks());
+        assert!(!gated.record_tool_lifecycle(
+            1,
+            &json!({
+                "toolCallId": "blocked-tool",
+                "status": "in_progress",
+                "rawInput": {"run_in_background": true}
+            }),
+        ));
+        assert_eq!(gated.active_background_task_count(), 0);
+    }
+
+    let mut cleared = ready_state();
+    assert!(cleared.record_background_task(1, "claude", "live", "started"));
+    cleared.clear_background_tasks();
+    assert!(!cleared.has_active_background_tasks());
+    assert_eq!(cleared.active_background_task_count(), 0);
+}
+
+#[test]
+fn idle_timeout_progression_waits_for_background_and_resets_after_completion() {
+    let mut st = ready_state();
+    let idle_ms = 10_000;
+    st.last_activity_ms = 1_000;
+
+    // Normal time progression before any background task.
+    assert!(!st.idle_reap_eligible_now(10_999, idle_ms));
+    assert!(st.idle_reap_eligible_now(11_000, idle_ms));
+
+    // Active background tasks suppress reaping no matter how old the activity is.
+    assert!(st.record_background_task(1, "claude", "bg", "started"));
+    st.last_activity_ms = 1_000;
+    assert!(!st.idle_reap_eligible_now(1_000_000, idle_ms));
+
+    // Delivery of a background reply refreshes activity.
+    st.note_background_activity();
+    let refreshed = st.last_activity_ms;
+    assert!(refreshed > 1_000);
+
+    // Completion also refreshes activity and restores the idle timer from that point.
+    st.last_activity_ms = 2_000;
+    let before_complete = now_ms();
+    assert!(st.record_background_task(1, "claude", "bg", "completed"));
+    let completed_at = st.last_activity_ms;
+    assert!(completed_at >= before_complete);
+    assert!(st.background_reap_eligible());
+    assert!(!st.idle_reap_eligible_now(completed_at.saturating_add(idle_ms - 1), idle_ms));
+    assert!(st.idle_reap_eligible_now(completed_at.saturating_add(idle_ms), idle_ms));
+
+    // Foreground turn activity and keep-alive still block reaping.
+    st.turn_active = true;
+    assert!(!st.idle_reap_eligible_now(u64::MAX, idle_ms));
+    st.turn_active = false;
+    st.keep_alive = true;
+    assert!(!st.idle_reap_eligible_now(u64::MAX, idle_ms));
+}
+
+#[test]
+fn tool_lifecycle_tracks_verifiable_background_signals_in_separate_namespace() {
+    let mut st = ready_state();
+
+    // Ordinary tool calls are ignored.
+    assert!(!st.record_tool_lifecycle(
+        1,
+        &json!({"toolCallId": "plain", "status": "in_progress"}),
+    ));
+    assert_eq!(st.active_background_task_count(), 0);
+
+    // A Claude task and a generic tool call can share an id without colliding:
+    // the ACP tool_call completing must not cancel the real Claude task.
+    assert!(st.record_background_task(1, "claude", "same-id", "started"));
+    assert!(!st.record_tool_lifecycle(
+        1,
+        &json!({"toolCallId": "same-id", "status": "completed"}),
+    ));
+    assert_eq!(st.active_background_task_count(), 1);
+    assert!(st.background_tasks.contains("claude:same-id"));
+    assert!(st.has_active_background_tasks());
+
+    // Explicit rawInput markers start tracking; duplicates stay deduplicated.
+    assert!(st.record_tool_lifecycle(
+        1,
+        &json!({
+            "toolCallId": "tc-1",
+            "status": "in_progress",
+            "rawInput": {"run_in_background": true}
+        }),
+    ));
+    assert!(st.record_tool_lifecycle(
+        1,
+        &json!({"toolCallId": "tc-1", "status": "pending", "raw_input": {"background": true}}),
+    ));
+    assert_eq!(st.active_background_task_count(), 2);
+
+    // Structured rawOutput identifiers are also verifiable signals.
+    assert!(st.record_tool_lifecycle(
+        1,
+        &json!({
+            "tool_call_id": "tc-2",
+            "status": "in_progress",
+            "raw_output": {"shell_id": "sh-9"}
+        }),
+    ));
+    assert_eq!(st.active_background_task_count(), 3);
+
+    // Titles and free-form text never activate tracking.
+    assert!(!st.record_tool_lifecycle(
+        1,
+        &json!({
+            "toolCallId": "tc-title",
+            "status": "in_progress",
+            "title": "run_in_background backgroundTaskId",
+            "rawOutput": {"text": "backgroundTaskId: fake"}
+        }),
+    ));
+    assert_eq!(st.active_background_task_count(), 3);
+
+    // A terminal tool status clears only its own `tool:` key.
+    assert!(st.record_tool_lifecycle(
+        1,
+        &json!({"toolCallId": "tc-1", "status": "completed"}),
+    ));
+    assert_eq!(st.active_background_task_count(), 2);
+    assert!(st.background_tasks.contains("tool:tc-2"));
+    assert!(st.background_tasks.contains("claude:same-id"));
+
+    // Terminal status for an unknown/unmarked tool is ignored.
+    assert!(!st.record_tool_lifecycle(
+        1,
+        &json!({"toolCallId": "plain", "status": "completed"}),
+    ));
+    assert!(!st.record_tool_lifecycle(
+        1,
+        &json!({
+            "toolCallId": "tc-3",
+            "status": "completed",
+            "rawInput": {"background": true}
+        }),
+    ));
+    assert!(!st.background_tasks.contains("tool:tc-3"));
+
+    // Stale generation cannot remove the current task; matching terminal can.
+    assert!(!st.record_tool_lifecycle(
+        2,
+        &json!({"toolCallId": "tc-2", "status": "failed"}),
+    ));
+    assert!(st.background_tasks.contains("tool:tc-2"));
+    assert!(st.record_tool_lifecycle(
+        1,
+        &json!({"toolCallId": "tc-2", "status": "failed"}),
+    ));
+    assert!(!st.background_tasks.contains("tool:tc-2"));
+    assert_eq!(st.active_background_task_count(), 1);
+
+    assert!(st.record_background_task(1, "claude", "same-id", "stopped"));
+    assert_eq!(st.active_background_task_count(), 0);
+}
+
+#[test]
+fn tool_markers_accept_all_structured_id_fields_and_reject_non_true_flags() {
+    for (idx, key) in [
+        "agent_id",
+        "agentId",
+        "backgroundTaskId",
+        "background_task_id",
+        "shell_id",
+        "task_id",
+        "taskId",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut st = ready_state();
+        assert!(
+            st.record_tool_lifecycle(
+                1,
+                &json!({
+                    "toolCallId": format!("raw-{idx}"),
+                    "status": "in_progress",
+                    "rawOutput": { (*key): format!("bg-{idx}") }
+                }),
+            ),
+            "field {key} should be accepted"
+        );
+        assert_eq!(st.active_background_task_count(), 1);
+    }
+
+    let mut st = ready_state();
+    assert!(!st.record_tool_lifecycle(
+        1,
+        &json!({
+            "toolCallId": "not-bg",
+            "status": "pending",
+            "rawInput": {"run_in_background": false, "background": "true"}
+        }),
+    ));
+    assert_eq!(st.active_background_task_count(), 0);
+}
+
+const MOCK_CLAUDE_BG_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+sid = "s-claude-" + str(os.getpid())
+tag = os.environ.get("BG_TAG", "t")
+gate = os.environ.get("BG_GATE", "")
+write_lock = threading.Lock()
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def update(u):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
+
+def emit_background():
+    if gate:
+        while not os.path.exists(gate):
+            time.sleep(0.02)
+    update({
+        "sessionUpdate": "session_info_update",
+        "_meta": {"omtBackgroundTask": {"task_id": "bg-" + tag, "state": "completed"}}
+    })
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "bg-reply-" + tag},
+        "_meta": {"omtBackground": "11111111-2222-3333-4444-555555555555"}
+    })
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True}
+        }})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = blocks[0].get("text", "") if blocks else ""
+        if text == "start":
+            update({
+                "sessionUpdate": "session_info_update",
+                "_meta": {"omtBackgroundTask": {"task_id": "bg-" + tag, "state": "started"}}
+            })
+            # The tool call is already completed while the real background task keeps running.
+            update({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-" + tag,
+                "title": "Bash",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": {"run_in_background": True}
+            })
+            update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "fg-" + tag}
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            if gate:
+                threading.Thread(target=emit_background, daemon=True).start()
+        elif text == "next":
+            update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "next-" + tag}
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "plain-" + tag}
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+
+const MOCK_CLAUDE_CRASH_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+sid = "s-claude-crash-" + str(os.getpid())
+write_lock = threading.Lock()
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def update(u):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True}
+        }})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = blocks[0].get("text", "") if blocks else ""
+        if text == "hold":
+            update({
+                "sessionUpdate": "session_info_update",
+                "_meta": {"omtBackgroundTask": {"task_id": "bg-hold", "state": "started"}}
+            })
+            update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "held"}
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif text == "crash":
+            update({
+                "sessionUpdate": "session_info_update",
+                "_meta": {"omtBackgroundTask": {"task_id": "bg-crash", "state": "started"}}
+            })
+            update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "before crash"}
+            })
+            sys.stdout.flush()
+            os._exit(7)
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_background_task_blocks_reaping_forwards_and_persists_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_bg.py", MOCK_CLAUDE_BG_SCRIPT);
+    let gate = dir.path().join("release-background");
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let mgr = Arc::new(AcpManager::new_with_store_dir(store.clone()));
+    let mut desc = python_agent("claude", "Claude", &script);
+    desc.env.insert("BG_TAG".into(), "main".into());
+    desc.env.insert("BG_GATE".into(), gate.to_string_lossy().into_owned());
+    let (sess, _tx, mut rx) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-main",
+        &dir.path().to_string_lossy(),
+        desc,
+    )
+    .await;
+    wait_test_acp_idle(&sess).await;
+
+    sess.submit_prompt("start".into(), vec![], None, None).await;
+    loop {
+        let ev = recv_event(&mut rx).await;
+        if ev["event"]["type"] == "turn_done" {
+            break;
+        }
+    }
+    {
+        let st = sess.state.lock().unwrap();
+        assert_eq!(st.agent_state, "idle");
+        assert_eq!(st.active_background_task_count(), 1);
+        assert!(st.has_active_background_tasks());
+        assert!(!st.background_reap_eligible());
+        assert!(!st.idle_reap_eligible_now(now_ms().saturating_add(10_000_000), 1_000));
+        assert!(st.history.iter().all(|(ev, _)| {
+            !ev.event.to_string().contains("omtBackgroundTask")
+                && ev.event["text"].as_str() != Some("bg-reply-main")
+        }));
+    }
+    let activity_before = sess.state.lock().unwrap().last_activity_ms;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Releasing the background task is not a new user prompt: the reply must still arrive.
+    std::fs::write(&gate, "go").unwrap();
+    let mut background = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let ev = recv_event(&mut rx).await;
+        let event = &ev["event"];
+        if event["type"] == "agent_message_chunk" && event["text"] == "bg-reply-main" {
+            background.push(event.clone());
+            break;
+        }
+    }
+    assert_eq!(background.len(), 1);
+    assert_eq!(
+        background[0]["turn_id"],
+        "background-11111111-2222-3333-4444-555555555555"
+    );
+    {
+        let st = sess.state.lock().unwrap();
+        assert_eq!(st.active_background_task_count(), 0);
+        assert!(st.background_reap_eligible());
+        assert!(st.last_activity_ms > activity_before);
+        let history_replies = st
+            .history
+            .iter()
+            .filter(|(ev, _)| {
+                ev.event["type"] == "agent_message_chunk"
+                    && ev.event["text"] == "bg-reply-main"
+            })
+            .count();
+        assert_eq!(history_replies, 1);
+    }
+
+    // Reply is persisted once in the disk JSONL archive.
+    let archive_path = crate::acp::history_archive::persisted_history_archive_path(&store, &sess.id);
+    let raw = std::fs::read_to_string(&archive_path).unwrap();
+    let archived: Vec<Value> = raw
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(
+        archived
+            .iter()
+            .filter(|wire| {
+                wire["event"]["type"] == "agent_message_chunk"
+                    && wire["event"]["text"] == "bg-reply-main"
+            })
+            .count(),
+        1
+    );
+
+    // No duplicate delivery after the initial forwarded reply.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(msg) = rx.try_recv() {
+        let ev = decode_event(&msg);
+        assert_ne!(ev["event"]["text"].as_str(), Some("bg-reply-main"));
+    }
+
+    // Foreground turns continue to work normally afterwards.
+    sess.submit_prompt("next".into(), vec![], None, None).await;
+    let mut saw_next = false;
+    loop {
+        let ev = recv_event(&mut rx).await;
+        if ev["event"]["type"] == "agent_message_chunk" && ev["event"]["text"] == "next-main" {
+            saw_next = true;
+        }
+        if ev["event"]["type"] == "turn_done" {
+            break;
+        }
+    }
+    assert!(saw_next);
+    sess.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_background_tasks_are_isolated_between_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_bg_iso.py", MOCK_CLAUDE_BG_SCRIPT);
+    let gate_a = dir.path().join("release-a");
+    let mgr = Arc::new(AcpManager::new(None));
+
+    let mut desc_a = python_agent("claude", "Claude", &script);
+    desc_a.env.insert("BG_TAG".into(), "a".into());
+    desc_a.env.insert("BG_GATE".into(), gate_a.to_string_lossy().into_owned());
+    let (sess_a, _tx_a, mut rx_a) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-iso-a",
+        &dir.path().to_string_lossy(),
+        desc_a,
+    )
+    .await;
+    let mut desc_b = python_agent("claude", "Claude", &script);
+    desc_b.env.insert("BG_TAG".into(), "b".into());
+    let (sess_b, _tx_b, mut rx_b) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-iso-b",
+        &dir.path().to_string_lossy(),
+        desc_b,
+    )
+    .await;
+    wait_test_acp_idle(&sess_a).await;
+    wait_test_acp_idle(&sess_b).await;
+
+    sess_a.submit_prompt("start".into(), vec![], None, None).await;
+    loop {
+        let ev = recv_event(&mut rx_a).await;
+        if ev["event"]["type"] == "turn_done" {
+            break;
+        }
+    }
+    assert!(sess_a.state.lock().unwrap().has_active_background_tasks());
+    assert!(!sess_b.state.lock().unwrap().has_active_background_tasks());
+    assert!(sess_b.state.lock().unwrap().background_reap_eligible());
+
+    sess_b.submit_prompt("plain".into(), vec![], None, None).await;
+    let mut saw_plain = false;
+    loop {
+        let ev = recv_event(&mut rx_b).await;
+        if ev["event"]["type"] == "agent_message_chunk" && ev["event"]["text"] == "plain-b" {
+            saw_plain = true;
+        }
+        if ev["event"]["type"] == "turn_done" {
+            break;
+        }
+    }
+    assert!(saw_plain);
+    assert!(sess_b.state.lock().unwrap().background_reap_eligible());
+
+    std::fs::write(&gate_a, "go").unwrap();
+    let mut reply_a = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let ev = recv_event(&mut rx_a).await;
+        if ev["event"]["type"] == "agent_message_chunk" && ev["event"]["text"] == "bg-reply-a" {
+            reply_a.push(ev["event"].clone());
+            break;
+        }
+    }
+    assert_eq!(reply_a.len(), 1);
+
+    // Session B must never see session A's background reply, live or in history.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(msg) = rx_b.try_recv() {
+        let ev = decode_event(&msg);
+        assert_ne!(ev["event"]["text"].as_str(), Some("bg-reply-a"));
+    }
+    {
+        let b = sess_b.state.lock().unwrap();
+        assert!(b.history.iter().all(|(ev, _)| {
+            ev.event.to_string().find("bg-reply-a").is_none()
+                && ev.event.to_string().find("bg-a").is_none()
+        }));
+    }
+    sess_a.kill().await;
+    sess_b.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reaper_race_guard_rejects_stale_snapshots_and_respects_background_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_crash.py", MOCK_CLAUDE_CRASH_SCRIPT);
+    let mgr = Arc::new(AcpManager::new(None));
+    let desc = python_agent("claude", "Claude", &script);
+    let (sess, _tx, _rx) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-race",
+        &dir.path().to_string_lossy(),
+        desc,
+    )
+    .await;
+    wait_test_acp_idle(&sess).await;
+    let generation = sess.state.lock().unwrap().child_gen;
+
+    sess.handle_session_update(
+        json!({"update": {
+            "sessionUpdate": "session_info_update",
+            "_meta": {"omtBackgroundTask": {"task_id": "bg-race", "state": "started"}}
+        }}),
+        generation,
+    );
+    assert_eq!(sess.state.lock().unwrap().active_background_task_count(), 1);
+
+    // Direct idle sleep and the planner guard both refuse while background work is active.
+    sess.sleep_idle_with_reason("idle_timeout").await;
+    {
+        let st = sess.state.lock().unwrap();
+        assert!(st.running);
+        assert!(!st.sleeping);
+        assert_eq!(st.child_gen, generation);
+        assert_eq!(st.active_background_task_count(), 1);
+    }
+    let stale_last = sess.state.lock().unwrap().last_activity_ms;
+    assert!(
+        !sess
+            .sleep_reaped_if_eligible("idle_timeout", stale_last.saturating_sub(1), generation, 0)
+            .await
+    );
+    assert!(
+        !sess
+            .sleep_reaped_if_eligible("idle_timeout", stale_last, generation.saturating_add(1), 0)
+            .await
+    );
+    assert!(!sess.state.lock().unwrap().sleeping);
+
+    sess.handle_session_update(
+        json!({"update": {
+            "sessionUpdate": "session_info_update",
+            "_meta": {"omtBackgroundTask": {"task_id": "bg-race", "state": "completed"}}
+        }}),
+        generation,
+    );
+    let (last, current_gen) = {
+        let st = sess.state.lock().unwrap();
+        assert_eq!(st.active_background_task_count(), 0);
+        assert!(st.background_reap_eligible());
+        (st.last_activity_ms, st.child_gen)
+    };
+
+    // Stale activity timestamp or stale child generation cannot reap the session.
+    assert!(
+        !sess
+            .sleep_reaped_if_eligible("idle_timeout", last.saturating_sub(1), current_gen, 0)
+            .await
+    );
+    assert!(
+        !sess
+            .sleep_reaped_if_eligible("idle_timeout", last, current_gen.saturating_sub(1), 0)
+            .await
+    );
+    assert!(!sess.state.lock().unwrap().sleeping);
+
+    // Exact snapshot with the idle threshold reached succeeds and clears tasks.
+    assert!(
+        sess.sleep_reaped_if_eligible("idle_timeout", last, current_gen, 0)
+            .await
+    );
+    {
+        let st = sess.state.lock().unwrap();
+        assert!(st.sleeping);
+        assert!(st.running);
+        assert_eq!(st.child_gen, current_gen.saturating_add(1));
+        assert_eq!(st.active_background_task_count(), 0);
+    }
+    sess.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_kill_and_process_exit_clear_background_tasks_and_ignore_stale_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_crash.py", MOCK_CLAUDE_CRASH_SCRIPT);
+    let mgr = Arc::new(AcpManager::new(None));
+
+    // Explicit stop: kill clears active tasks and increments generation.
+    let desc = python_agent("claude", "Claude", &script);
+    let (sess, _tx, mut rx) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-kill",
+        &dir.path().to_string_lossy(),
+        desc.clone(),
+    )
+    .await;
+    wait_test_acp_idle(&sess).await;
+    sess.submit_prompt("hold".into(), vec![], None, None).await;
+    loop {
+        let ev = recv_event(&mut rx).await;
+        if ev["event"]["type"] == "turn_done" {
+            break;
+        }
+    }
+    assert!(sess.state.lock().unwrap().has_active_background_tasks());
+    let old_gen = sess.state.lock().unwrap().child_gen;
+    sess.kill().await;
+    {
+        let st = sess.state.lock().unwrap();
+        assert!(!st.running);
+        assert_eq!(st.agent_state, "exited");
+        assert_eq!(st.active_background_task_count(), 0);
+        assert!(!st.has_active_background_tasks());
+        assert!(st.child_gen > old_gen);
+    }
+    sess.handle_session_update(
+        json!({"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "stale-after-kill"},
+            "_meta": {"omtBackground": "11111111-2222-3333-4444-555555555555"}
+        }}),
+        old_gen,
+    );
+    sess.handle_session_update(
+        json!({"update": {"sessionUpdate": "session_info_update",
+            "_meta": {"omtBackgroundTask": {"task_id": "bg-hold", "state": "started"}}}}),
+        old_gen + 1,
+    );
+    {
+        let st = sess.state.lock().unwrap();
+        assert_eq!(st.active_background_task_count(), 0);
+        assert!(
+            st.history
+                .iter()
+                .all(|(ev, _)| ev.event.to_string().find("stale-after-kill").is_none())
+        );
+    }
+
+    // Process exit: a resumable Claude child exiting unexpectedly transitions to
+    // sleeping and clears tracked tasks at the new generation.
+    let desc2 = python_agent("claude", "Claude", &script);
+    let (sess2, _tx2, mut rx2) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-crash",
+        &dir.path().to_string_lossy(),
+        desc2,
+    )
+    .await;
+    wait_test_acp_idle(&sess2).await;
+    let crash_gen = sess2.state.lock().unwrap().child_gen;
+    sess2.submit_prompt("crash".into(), vec![], None, None).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = sess2.state.lock().unwrap();
+            st.sleeping
+                && !st.has_active_background_tasks()
+                && st.active_background_task_count() == 0
+                && st.child_gen > crash_gen
+        };
+        if done || tokio::time::Instant::now() >= deadline {
+            assert!(done, "child exit did not clear background state");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Drain any events emitted by the crashed turn.
+    while let Ok(msg) = rx2.try_recv() {
+        let ev = decode_event(&msg);
+        assert_ne!(ev["event"]["text"].as_str(), Some("stale-after-crash"));
+    }
+    let sleeping_gen = sess2.state.lock().unwrap().child_gen;
+    sess2.handle_session_update(
+        json!({"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "stale-after-crash"},
+            "_meta": {"omtBackground": "11111111-2222-3333-4444-555555555555"}
+        }}),
+        crash_gen,
+    );
+    sess2.handle_session_update(
+        json!({"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "stale-after-crash"},
+            "_meta": {"omtBackground": "11111111-2222-3333-4444-555555555555"}
+        }}),
+        sleeping_gen,
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    while let Ok(msg) = rx2.try_recv() {
+        let ev = decode_event(&msg);
+        assert_ne!(ev["event"]["text"].as_str(), Some("stale-after-crash"));
+    }
+    {
+        let st = sess2.state.lock().unwrap();
+        assert_eq!(st.active_background_task_count(), 0);
+        assert!(
+            st.history
+                .iter()
+                .all(|(ev, _)| ev.event.to_string().find("stale-after-crash").is_none())
+        );
+    }
+    sess2.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_meta_requires_current_session_and_rejects_replay_and_stale_gen() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_meta.py", MOCK_CLAUDE_CRASH_SCRIPT);
+    let mgr = Arc::new(AcpManager::new(None));
+    let desc = python_agent("claude", "Claude", &script);
+    let (sess, _tx, _rx) =
+        spawn_test_acp_ready(&mgr, "acp-bg-meta", &dir.path().to_string_lossy(), desc).await;
+    wait_test_acp_idle(&sess).await;
+    let (sid, child_gen) = {
+        let st = sess.state.lock().unwrap();
+        (st.acp_session_id.clone().unwrap(), st.child_gen)
+    };
+    assert!(child_gen > 0);
+    let stale_gen = child_gen - 1;
+    let task_update = |task_id: &str, state: &str, session_id: Option<&str>| {
+        let mut params = json!({"update": {
+            "sessionUpdate": "session_info_update",
+            "_meta": {"omtBackgroundTask": {"task_id": task_id, "state": state}}
+        }});
+        if let Some(sid) = session_id {
+            params["sessionId"] = json!(sid);
+        }
+        params
+    };
+
+    // Explicit mismatched sessionId and stale generations/replays are dropped.
+    sess.handle_session_update(task_update("bg-meta", "started", Some("other")), child_gen);
+    assert_eq!(sess.state.lock().unwrap().active_background_task_count(), 0);
+    sess.handle_session_update(task_update("bg-meta", "started", Some(&sid)), stale_gen);
+    assert_eq!(sess.state.lock().unwrap().active_background_task_count(), 0);
+    sess.state.lock().unwrap().replaying_history = true;
+    sess.handle_session_update(task_update("bg-meta", "started", Some(&sid)), child_gen);
+    sess.state.lock().unwrap().replaying_history = false;
+    assert_eq!(sess.state.lock().unwrap().active_background_task_count(), 0);
+
+    // Missing sessionId remains compatible; matching sessionId drives lifecycle.
+    sess.handle_session_update(task_update("bg-meta", "started", None), child_gen);
+    assert_eq!(sess.state.lock().unwrap().active_background_task_count(), 1);
+    sess.handle_session_update(task_update("bg-meta", "completed", Some("other")), child_gen);
+    assert_eq!(sess.state.lock().unwrap().active_background_task_count(), 1);
+    sess.handle_session_update(task_update("bg-meta", "completed", Some(&sid)), child_gen);
+    assert_eq!(sess.state.lock().unwrap().active_background_task_count(), 0);
+
+    // Autonomous background reply: drop mismatches, replay, and stale generations.
+    let reply_update = |session_id: Option<&str>| {
+        let mut params = json!({"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "bg-cross"},
+            "_meta": {"omtBackground": "11111111-2222-3333-4444-555555555555"}
+        }});
+        if let Some(sid) = session_id {
+            params["sessionId"] = json!(sid);
+        }
+        params
+    };
+    {
+        let mut st = sess.state.lock().unwrap();
+        st.pending_text = None;
+        st.last_activity_ms = 10;
+    }
+    sess.handle_session_update(reply_update(Some("other")), child_gen);
+    sess.handle_session_update(reply_update(Some(&sid)), stale_gen);
+    for (replaying, suppress) in [(true, false), (false, true)] {
+        {
+            let mut st = sess.state.lock().unwrap();
+            st.replaying_history = replaying;
+            st.suppress_replay_updates = suppress;
+        }
+        sess.handle_session_update(reply_update(Some(&sid)), child_gen);
+        let st = sess.state.lock().unwrap();
+        assert!(st.pending_text.is_none());
+        assert_eq!(st.last_activity_ms, 10);
+    }
+    {
+        let mut st = sess.state.lock().unwrap();
+        st.replaying_history = false;
+        st.suppress_replay_updates = false;
+    }
+    // Missing id is accepted compatibly, then the matching id is accepted too.
+    sess.handle_session_update(reply_update(None), child_gen);
+    assert!(sess.state.lock().unwrap().pending_text.is_some());
+    sess.state.lock().unwrap().pending_text = None;
+    sess.state.lock().unwrap().last_activity_ms = 10;
+    sess.handle_session_update(reply_update(Some(&sid)), child_gen);
+    {
+        let st = sess.state.lock().unwrap();
+        assert_eq!(
+            st.pending_text.as_ref().map(|p| p.turn_id.as_str()),
+            Some("background-11111111-2222-3333-4444-555555555555")
+        );
+        assert!(st.last_activity_ms > 10);
+    }
+    sess.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_handoff_reports_failure_when_sibling_stays_awake() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_handoff.py", MOCK_CLAUDE_CRASH_SCRIPT);
+    let mgr = Arc::new(AcpManager::new(None));
+    let desc = python_agent("claude", "Claude", &script);
+    let (sess, _tx, _rx) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-handoff",
+        &dir.path().to_string_lossy(),
+        desc,
+    )
+    .await;
+    wait_test_acp_idle(&sess).await;
+    let sid = sess.state.lock().unwrap().acp_session_id.clone().unwrap();
+    // keep_alive blocks the manual sleep path while still holding the target.
+    sess.state.lock().unwrap().keep_alive = true;
+    let err = mgr
+        .release_conflicting_session_for_resume("exclude-me", "claude", &sid)
+        .await
+        .unwrap_err();
+    assert!(err.contains("currently busy"), "unexpected error: {err}");
+    assert!(!sess.state.lock().unwrap().sleeping);
+    sess.kill().await;
+}

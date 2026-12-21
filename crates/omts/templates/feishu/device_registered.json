@@ -1,0 +1,10 @@
+{
+  "id": "device_registered",
+  "allow_hyperlinks": false,
+  "params": [
+    {"name": "device_name", "kind": "free_text"},
+    {"name": "source_ip", "kind": "domain_like"},
+    {"name": "user_name", "kind": "free_text"}
+  ],
+  "body": "[Oh My Term] New device registered\nDevice: {device_name}\nRegistered by: {user_name}\nFrom: {source_ip}"
+}

@@ -1,0 +1,6 @@
+{
+    "identifier": "ssh-install",
+  "description": "SSH install channel for the new-device wizard windows (gitea oh-my-term#5) — main and terminal-* only, never admin.",
+  "windows": ["main", "terminal-*"],
+  "permissions": ["allow-ssh-install"]
+}

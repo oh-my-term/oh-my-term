@@ -1,0 +1,230 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <!-- viewport-fit=cover (omtn#4): this LOADER document is the webview's
+       initial document — the real entry is document.write'n into it, and
+       WebKit keys the viewport policy on the initial meta, so the written
+       entry's own viewport-fit=cover never takes effect. Without cover here
+       the layout viewport is clamped into the safe area (sim-measured
+       810x1088 of a 834x1210 screen), env(safe-area-inset-*) reads 0 and the
+       app header renders under the iOS status bar. Android WebView ignores
+       the unknown value — its insets ride the native bridge either way. -->
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Oh My Term</title>
+  <style>
+    /* 启动状态层：对标 omta 的 #disconnectedOverlay / .overlay-spinner 观感。
+       loader 是 omtn 自有 bundle（非 omts 提供），无法引用 web/src/styles.css，
+       故内联最小样式，读取 omta 保存的最小颜色快照；首次启动跟随系统。
+       document.write 注入真实 omta 后整个文档被替换，
+       状态层自然消失——即"直到 omta 加载完"。 */
+    #omt-startup { position: fixed; inset: 0; display: flex; align-items: center;
+      justify-content: center; background: var(--omt-startup-bg, #17140f);
+      color: var(--omt-startup-text, #eee5d3); font: 14px/1.5 system-ui, "Segoe UI", Roboto, sans-serif;
+      opacity: 0; transition: opacity .2s ease; z-index: 2147483647; }
+    /* 环境光：从 accent 快照推导（color-mix），对标 omta 的 body::before 光晕。
+       声明序渐进增强——不支持 color-mix 的老 WebView 丢弃这条，保留上面的纯色。 */
+    #omt-startup.supports-glow { background:
+      radial-gradient(circle at 18% 12%, color-mix(in srgb, var(--omt-startup-accent, #64e6a2) 8%, transparent), transparent 42%),
+      radial-gradient(circle at 85% 90%, color-mix(in srgb, var(--omt-startup-accent, #64e6a2) 5%, transparent), transparent 40%),
+      var(--omt-startup-bg, #17140f); }
+    #omt-startup.show { opacity: 1; }
+    #omt-startup .panel { display: flex; flex-direction: column; align-items: center; gap: 14px;
+      max-width: 80%; text-align: center; }
+    #omt-startup .spin { width: 32px; height: 32px; border-radius: 50%;
+      border: 3px solid var(--omt-startup-ring, #64e6a238); border-top-color: var(--omt-startup-accent, #64e6a2);
+      animation: omt-startup-spin .9s linear infinite; }
+    #omt-startup .msg { margin: 0; opacity: .92; }
+    @keyframes omt-startup-spin { to { transform: rotate(360deg); } }
+    @media (prefers-color-scheme: light) {
+      #omt-startup { background: var(--omt-startup-bg, #f7f0dc); color: var(--omt-startup-text, #29251c); }
+      #omt-startup .spin { border-color: var(--omt-startup-ring, #16744738); border-top-color: var(--omt-startup-accent, #167447); }
+    }
+  </style>
+</head>
+<body>
+  <div id="omt-startup" role="status" aria-live="polite">
+    <div class="panel">
+      <div class="spin" aria-hidden="true"></div>
+      <p class="msg">Starting Oh My Term…</p>
+    </div>
+  </div>
+  <script>
+  // OMT_STARTUP_COLORS_START
+  function applyStartupColors() {
+    var pref, snapshot;
+    try {
+      pref = localStorage.getItem('theme');
+      snapshot = JSON.parse(localStorage.getItem('omt_startup_colors_v1') || 'null');
+    } catch (_) {}
+    var dark = pref === 'dark' || (pref !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    var defaults = dark ? {bg:'#17140f',text:'#eee5d3',accent:'#64e6a2'} : {bg:'#f7f0dc',text:'#29251c',accent:'#167447'};
+    var saved = snapshot && snapshot[dark ? 'dark' : 'light'];
+    ['bg','text','accent'].forEach(function (key) {
+      var value = saved && saved[key];
+      var safe = typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : defaults[key];
+      document.documentElement.style.setProperty('--omt-startup-' + key, safe);
+      if (key === 'accent') document.documentElement.style.setProperty('--omt-startup-ring', safe + '38');
+    });
+  }
+  applyStartupColors();
+  // color-mix 可用才挂光晕层（见上方 supports-glow 规则）。
+  if (window.CSS && CSS.supports && CSS.supports('background', 'radial-gradient(circle, color-mix(in srgb, red 5%, transparent), transparent)')) {
+    document.getElementById('omt-startup').classList.add('supports-glow');
+  }
+  window.addEventListener('storage', function (event) {
+    if (event.key === 'theme' || event.key === 'omt_startup_colors_v1' || event.key === null) applyStartupColors();
+  });
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyStartupColors);
+  // OMT_STARTUP_COLORS_END
+  // 延迟显示：暖导航（entry 已在内存、document.write 很快）不闪烁；冷启动
+  // 等桥/大 HTML 解析慢时才露出。阈值远小于原生 watchdog 的 30s。
+  var OMT_STARTUP_REVEAL_MS = 400;
+  var startupEl = document.getElementById('omt-startup');
+  var startupTimer = setTimeout(function () { startupEl.classList.add('show'); }, OMT_STARTUP_REVEAL_MS);
+  function setStartupMessage(text) {
+    var m = startupEl.querySelector('.msg');
+    if (m && text) m.textContent = text;
+  }
+  // loader 阶段还没有 omta 的 i18n，按 navigator.language 取 zh/en 文案。
+  var ZH = (navigator.language || '').toLowerCase().indexOf('zh') === 0;
+  var COPY = ZH ? {
+    starting: '正在启动 Oh My Term…',
+    loading: '正在加载终端界面…',
+    activating: '正在校验新版本终端界面，首次启动可能稍慢…',
+    rolledback: '上一版本异常，已回滚到稳定版本，正在加载…',
+    error: '无法加载 Oh My Term：',
+  } : {
+    starting: 'Starting Oh My Term…',
+    loading: 'Loading terminal…',
+    activating: 'Verifying the new terminal version; first launch may be slower…',
+    rolledback: 'Previous version failed; rolled back to a stable build, loading…',
+    error: 'Unable to load Oh My Term: ',
+  };
+  setStartupMessage(COPY.starting);
+
+  async function waitForNativeBridge() {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const invoke = window.__OMT_SHELL_INVOKE__
+        || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+      if (typeof invoke === 'function') return invoke;
+      await new Promise(function (resolve) { setTimeout(resolve, 25); });
+    }
+    throw new Error('native omta bridge unavailable');
+  }
+  // Root cause (issue #100, ace-diagnosed): on a cold Android WebView the FIRST
+  // invoke's return — Tauri eval `window.__TAURI_INTERNALS__.runCallback(...)`
+  // — is occasionally dropped (Tauri/wry Android init; `ipc` is already ready,
+  // Rust serves in ~1ms, but the JS promise never resolves). Subsequent invokes
+  // on the same page are fine. Fix: fire a cheap throwaway invoke first + a
+  // short delay so its return-attempt lands, then the real load invoke is NOT
+  // the first and its return is delivered. No timeout/reload on the hot path
+  // (ace: 16/16 cold starts 0.07–0.19s, zero slow). The guard below is only a
+  // safety net for the unexpected (the native watchdog does not arm on a normal
+  // non-HealthCheck cold start).
+  var OMTA_PRIME_DELAY_MS = 100;
+  var OMTA_LOAD_GUARD_MS = 15000;
+  function invokeWithGuard(fn, cmd, args, ms) {
+    return Promise.race([
+      fn(cmd, args),
+      new Promise(function (_, reject) {
+        setTimeout(function () { reject(new Error('invoke guard timeout: ' + cmd)); }, ms);
+      }),
+    ]);
+  }
+  (async function () {
+    const invoke = await waitForNativeBridge();
+    setStartupMessage(COPY.loading);
+    // Prime the ipc return channel. On a cold Android WebView the FIRST
+    // invoke's return (Tauri eval `__TAURI_INTERNALS__.runCallback`) is
+    // occasionally dropped; subsequent invokes on the same page are fine (ace
+    // verified — a same-page retry resolves in ~0ms). Fire a cheap throwaway
+    // invoke first + let its return-attempt land, so the real load invoke
+    // below is NOT the first — its return is delivered and the page loads with
+    // no timeout/reload. This addresses the root cause (issue #100), not a
+    // timeout workaround.
+    invoke('omta_update_get_status')
+      .then(function (st) {
+        if (st && st.state === 'activating') setStartupMessage(COPY.activating);
+        else if (st && st.state === 'quarantined') setStartupMessage(COPY.rolledback);
+      })
+      .catch(function () { /* 老 omtn 无此命令或查询失败：保持默认文案 */ });
+    await new Promise(function (r) { setTimeout(r, OMTA_PRIME_DELAY_MS); });
+    const entry = location.pathname.replace(/^.*\//, '') || 'index.html';
+    const html = await invokeWithGuard(invoke, 'omta_load_entry', { entry: entry }, OMTA_LOAD_GUARD_MS);
+    if (typeof html !== 'string' || html.length === 0) throw new Error('native omta entry is empty');
+    // Cold-start race (omtn-win e2e, ~30-50%): document.write builds the DOM
+    // but the written scripts are silently skipped — AND any code placed
+    // after the write() call may never execute either. The entry renders yet
+    // never boots (observed: onboarding.html painted, boot branch never ran,
+    // no console error). Therefore the verification must be armed as a timer
+    // BEFORE the write: a pre-registered setTimeout always fires afterwards,
+    // no matter what the write path drops. The marker script injected after
+    // <head> proves the written scripts ran; a real navigation reload re-runs
+    // everything and is immune to whatever stalled the write path.
+    const marked = html.replace(
+      /<head[^>]*>/i,
+      function (m) {
+        // omtn#1 bug 1 forensics: ARCHIVE the retry count instead of just
+        // dropping it — the in-app startup diagnostic (debug console
+        // `startup-diag`) needs to see how many reloads THIS session took
+        // even after a successful boot. Main key keeps counting the CURRENT
+        // failure episode; the *Last key carries the previous one.
+        return m + '<script>window.__omtEntryBooted = true; '
+          + "try { var n = sessionStorage.getItem('omtEntryBootReloads'); "
+          + "if (n) sessionStorage.setItem('omtEntryBootReloadsLast', n); "
+          + "} catch (_) {} "
+          // The archive write is best-effort (quota/private mode may refuse);
+          // clearing the CURRENT counter must happen regardless, or a failed
+          // archive write would exhaust the next boot's reload budget.
+          + "try { sessionStorage.removeItem('omtEntryBootReloads'); } catch (_) {}</scr" + 'ipt>';
+      }
+    );
+    setTimeout(function () {
+      if (window.__omtEntryBooted === true) return;
+      var entryReloads = (sessionStorage.omtEntryBootReloads | 0) + 1;
+      sessionStorage.omtEntryBootReloads = entryReloads;
+      // Generous bound: the write race applies to every load (~50% observed),
+      // so a small cap strands unlucky sessions; 10 leaves a <0.2% chance of
+      // back-to-back failures while a healthy reload still lands in ~2s.
+      if (entryReloads <= 10) location.reload();
+    }, 3000);
+    // gitea#19: document.write reuses the WINDOW, so globals set by the
+    // previously written entry survive into the new document. If the new
+    // entry's own stamp script (`window.__OMT_WEB_ASSETS_VERSION__ = '…'`,
+    // set by assemble mid-document) is one of the scripts the write race
+    // drops, the previous page's version would keep masquerading as the live
+    // one — exactly the stale global that made omta_ready report a
+    // pre-update version and doomed every OTA on shipped shells. Clear it so
+    // a dropped stamp reads as "unknown" (the page-side fallback treats it as
+    // absent) instead of as a wrong version. The written entry re-stamps it
+    // immediately when its scripts survive.
+    try { window.__OMT_WEB_ASSETS_VERSION__ = undefined; } catch (_) {}
+    document.open();
+    document.write(marked);
+    document.close();
+  }()).catch(function (error) {
+    // Cold-start transients (bridge not injected yet, dropped invoke return)
+    // are re-rolled with a real navigation reload — bounded, and the entry-
+    // boot timer below covers the case where the write itself drops scripts.
+    if (/invoke guard timeout|native omta bridge unavailable/.test(String(error))) {
+      var reloads = (sessionStorage.omtLoaderGuardReloads | 0) + 1;
+      sessionStorage.omtLoaderGuardReloads = reloads;
+      if (reloads <= 10) { location.reload(); return; }
+    }
+    clearTimeout(startupTimer);
+    startupEl.classList.add('show');
+    // Stuck-loader forensics (omtn#1 bug 1): this page cannot open the app's
+    // debug console, so surface the reload counters right here — they tell
+    // which guard loop (entry-boot 3s vs invoke-guard 15s) exhausted itself.
+    var loaderDiag = '';
+    try {
+      loaderDiag = ' [entry reloads: ' + (sessionStorage.omtEntryBootReloads | 0)
+        + ', guard reloads: ' + (sessionStorage.omtLoaderGuardReloads | 0) + ']';
+    } catch (_) {}
+    startupEl.querySelector('.msg').textContent = COPY.error + String(error) + loaderDiag;
+  });
+  </script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- issue #16 W5-09: the app data dir holds the device identity key and other
+     secrets — none of it may leave the device through Android's backup or the
+     device-to-device migration. android:allowBackup="false" (manifest) turns
+     off cloud backup everywhere; on Android 12+ with targetSdk 31+ the
+     device-to-device transfer is governed by THIS file on some devices, so
+     every mode excludes everything here as well. codex r1: the default backup
+     agent walks the file/database/sharedpref roots — and the
+     device-protected counterparts — as INDEPENDENT traversal roots, and an
+     exclude matches by canonical path WITHIN one domain, so excluding the
+     app root alone does not close the other entries: each mode lists all
+     nine domains, each rooted at ".". -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>

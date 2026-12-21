@@ -1,0 +1,2433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta name="omt-omta-caps" content="multi-profile-v1">
+    <title>Oh My Term - Admin</title>
+    <link rel="icon" type="image/png" href="omt-mobile-icon.png">
+    <style>
+        * { box-sizing: border-box; }
+        :root {
+            /* viewport-fit=cover (meta above) makes the real insets readable;
+               the mobile shell can override via inline vars. */
+            --omt-safe-top: env(safe-area-inset-top, 0px);
+            --omt-safe-left: env(safe-area-inset-left, 0px);
+            --omt-safe-right: env(safe-area-inset-right, 0px);
+            --omt-safe-bottom: env(safe-area-inset-bottom, 0px);
+            --admin-width: 1100px;
+            --admin-gutter: max(16px, (100% - var(--admin-width)) / 2);
+            --admin-control-radius: 8px;
+            color-scheme: dark;
+        }
+        html, body { min-height: 100%; }
+        body {
+            min-height: 100vh;
+            font-family: var(--omt-ui-font);
+            margin: 0;
+            background: var(--omt-bg);
+            color: var(--omt-text);
+            overflow-y: auto;
+            padding-bottom: var(--omt-safe-bottom, 0px);
+            line-height: 1.5;
+        }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: var(--omt-bg); }
+        ::-webkit-scrollbar-thumb { background: var(--omt-border); border-radius: 999px; }
+        ::-webkit-scrollbar-thumb:hover { background: var(--omt-scroll-hover); }
+        button, input, select, textarea { font: inherit; }
+        .admin-header {
+            background: var(--omt-surface);
+            border-bottom: 1px solid var(--omt-border-soft);
+            padding-top: calc(8px + var(--omt-safe-top, 0px));
+            padding-right: calc(var(--admin-gutter) + var(--omt-safe-right, 0px));
+            padding-bottom: 10px;
+            padding-left: calc(var(--admin-gutter) + var(--omt-safe-left, 0px));
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+        .admin-header-brand { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+        #admin-profile-target { color: var(--omt-subtle); overflow-wrap: anywhere; }
+        .admin-header-brand::before {
+            content: '>'; display: inline-grid; place-items: center; width: 26px; height: 26px;
+            border-radius: var(--admin-control-radius); color: var(--omt-accent);
+            background: var(--omt-accent-sheen);
+            font-weight: 700; font-size: 14px; line-height: 1; flex-shrink: 0;
+        }
+        .admin-header h1 {
+            font-size: 15px;
+            font-weight: 600;
+            letter-spacing: 0.02em;
+            margin: 0;
+            color: var(--omt-text);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .admin-header a {
+            display: inline-flex;
+            align-items: center;
+            min-height: 40px;
+            padding: 5px 10px;
+            border-radius: var(--admin-control-radius);
+            color: var(--omt-muted);
+            font-size: 12px;
+            text-decoration: none;
+            flex-shrink: 0;
+            transition: color 160ms ease, background 160ms ease;
+        }
+        .admin-header a::before { content: '←'; margin-right: 7px; font-size: 14px; }
+        .admin-header a:hover { color: var(--omt-text); background: var(--omt-surface-hover); }
+        .admin-tabs {
+            display: flex;
+            gap: 6px;
+            padding-top: 14px;
+            padding-right: calc(var(--admin-gutter) + var(--omt-safe-right, 0px));
+            padding-bottom: 2px;
+            padding-left: calc(var(--admin-gutter) + var(--omt-safe-left, 0px));
+            overflow-x: auto;
+            overscroll-behavior-x: contain;
+            scrollbar-width: none;
+        }
+        .admin-tabs::-webkit-scrollbar { display: none; }
+        .admin-tabs[hidden] { display: none; }
+        .admin-tab {
+            min-height: 40px;
+            padding: 7px 14px;
+            font-size: 12px;
+            line-height: 1.2;
+            background: transparent;
+            border: 0;
+            border-radius: var(--admin-control-radius);
+            color: var(--omt-muted);
+            cursor: pointer;
+            font-family: inherit;
+            flex: 0 0 auto;
+            transition: color 160ms ease, background 160ms ease;
+        }
+        .admin-tab:hover { color: var(--omt-text); background: var(--omt-surface-hover); }
+        .admin-tab.active { color: var(--omt-accent); background: var(--omt-accent-sheen); }
+        .admin-content {
+            width: min(var(--admin-width), calc(100% - 32px));
+            min-height: 260px;
+            padding-top: clamp(20px, 3vw, 30px);
+            padding-right: clamp(18px, 3vw, 30px);
+            padding-bottom: clamp(24px, 4vw, 38px);
+            padding-left: clamp(18px, 3vw, 30px);
+            margin: 14px auto 42px;
+            background: var(--omt-surface);
+            border: 1px solid var(--omt-border-soft);
+            border-radius: var(--omt-radius);
+        }
+        .admin-section-heading {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            margin-bottom: 20px;
+        }
+        .admin-section-heading > div { min-width: 0; }
+        .admin-section-title { color: var(--omt-text); font-size: 18px; font-weight: 600; margin: 0; }
+        .admin-count { color: var(--omt-muted); font-size: 12px; font-weight: 400; margin-left: 4px; }
+        .admin-table {
+            width: 100%;
+            border: 1px solid var(--omt-border-soft);
+            border-radius: var(--omt-radius);
+            border-spacing: 0;
+            border-collapse: separate;
+            overflow: hidden;
+            font-size: 12px;
+            background: var(--omt-surface);
+        }
+        .admin-table th {
+            text-align: left;
+            padding: 12px 14px;
+            color: var(--omt-muted);
+            background: var(--omt-table-head);
+            border-bottom: 1px solid var(--omt-row-border);
+            font-weight: 600;
+            font-size: 10px;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+        }
+        .admin-table td {
+            padding: 13px 14px;
+            border-bottom: 1px solid var(--omt-row-border);
+            color: var(--omt-text);
+            vertical-align: top;
+        }
+        .admin-table tbody tr:last-child td { border-bottom: 0; }
+        .admin-table tbody tr { transition: background 160ms ease; }
+        .admin-table tbody tr:hover td { background: var(--omt-surface-hover); }
+        .admin-actions { white-space: normal; }
+        .admin-cell-muted { color: var(--omt-muted) !important; font-size: 11px; }
+        .admin-cell-mono { font-family: inherit; font-size: 11px; overflow-wrap: anywhere; }
+        .admin-cell-details { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--omt-muted) !important; font-size: 11px; }
+        .admin-btn {
+            min-height: 34px;
+            padding: 7px 12px;
+            font-size: 12px;
+            line-height: 1.2;
+            background: var(--omt-surface-raised);
+            border: 1px solid transparent;
+            border-radius: var(--admin-control-radius);
+            color: var(--omt-text);
+            cursor: pointer;
+            font-family: inherit;
+            margin: 0 4px 4px 0;
+            transition: color 160ms ease, background 160ms ease;
+        }
+        .admin-btn:hover:enabled { background: var(--omt-surface-hover); }
+        .admin-btn.primary { background: var(--omt-accent); color: var(--omt-accent-ink); font-weight: 600; }
+        .admin-btn.primary:hover:enabled { background: var(--omt-accent-hover); }
+        .admin-btn.danger { color: var(--omt-danger); background: var(--omt-danger-bg); }
+        .admin-btn.danger:hover:enabled { background: var(--omt-danger-soft); }
+        .admin-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+        .admin-field { margin-bottom: 16px; }
+        .admin-field label { display: block; font-size: 11px; color: var(--omt-muted); margin-bottom: 6px; letter-spacing: 0.02em; }
+        .admin-field :is(input:where(:not([type="checkbox"], [type="radio"])), select, textarea, .omt-dd-btn) {
+            width: 100%; min-width: 0; min-height: 42px; padding: 9px 12px;
+            border: 1px solid var(--omt-border); border-radius: var(--admin-control-radius);
+            font: inherit; font-size: 13px; background: var(--omt-input-bg); color: var(--omt-text);
+        }
+        .admin-field .omt-dd-btn { text-align: left; }
+        body .omt-dd-menu { border-radius: var(--omt-radius); padding: 5px; background: var(--omt-surface); box-shadow: var(--omt-shadow); }
+        body.theme-light .omt-dd-menu { background: var(--omt-surface); }
+        body .omt-dd-item { border-radius: var(--admin-control-radius); min-height: 36px; }
+        .admin-field input::placeholder, .admin-field textarea::placeholder { color: var(--omt-muted); opacity: 0.7; }
+        .admin-field textarea { min-height: 120px; resize: vertical; line-height: 1.55; }
+        .admin-field :is(input, textarea):focus:not([readonly]) { border-color: var(--omt-accent); }
+        .admin-field :is(input, select, textarea, .omt-dd-btn):disabled { cursor: not-allowed; opacity: 0.55; background: var(--omt-surface-raised); }
+        .admin-field :is(input, textarea)[readonly] { color: var(--omt-muted); }
+        .admin-field-hint { margin-top: 6px; color: var(--omt-muted); font-size: 10px; line-height: 1.55; }
+        .admin-settings-description code { color: var(--omt-text); font-size: 0.95em; }
+        .admin-custom-type-field { display: none; }
+        .admin-custom-type-field.is-visible { display: block; }
+        .admin-checkbox-field { margin-bottom: 12px; }
+        .admin-check-label { display: flex !important; align-items: flex-start; gap: 9px; color: var(--omt-text) !important; cursor: pointer; line-height: 1.45; }
+        .admin-check-label input { flex: 0 0 auto; width: 16px; min-height: 16px; margin: 2px 0 0; accent-color: var(--omt-accent); }
+        /* P2P relay availability: segmented control over visually-hidden
+           (sr-only, NOT display:none) radios — the native inputs keep
+           keyboard/arrow-key + form semantics, only the face is styled. */
+        .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; clip: rect(0 0 0 0); clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+        .p2p-segmented { display: inline-flex; gap: 2px; margin-top: 8px; padding: 3px; border-radius: var(--omt-radius); background: var(--omt-surface-raised); }
+        .ft-bps-row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+        .ft-bps-row input { width: 120px; }
+        .ft-bps-row select { width: auto; }
+        .p2p-segment-face { display: block; min-height: 40px; padding: 9px 14px; border-radius: var(--admin-control-radius); font-size: 12px; color: var(--omt-muted); background: transparent; cursor: pointer; user-select: none; transition: background 140ms ease, color 140ms ease; }
+        .p2p-segment-face:hover { background: var(--omt-surface-hover); color: var(--omt-text); }
+        .p2p-segment input:checked + .p2p-segment-face { background: var(--omt-accent-sheen); color: var(--omt-accent); }
+        .p2p-segment input:focus-visible + .p2p-segment-face { outline: 2px solid var(--omt-accent); outline-offset: -2px; }
+        /* Relay allow list: selected users as [✓] rows under the picker. */
+        .p2p-allowlist-count { color: var(--omt-muted); font-weight: 400; }
+        .p2p-allowlist-rows { display: flex; flex-direction: column; border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); background: var(--omt-surface); max-height: 220px; overflow-y: auto; }
+        .p2p-allowlist-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; border: 0; border-bottom: 1px solid var(--omt-border-soft); background: transparent; color: var(--omt-text); font-size: 13px; font-family: inherit; text-align: left; cursor: pointer; }
+        .p2p-allowlist-row:last-child { border-bottom: 0; }
+        .p2p-allowlist-row:hover { background: var(--omt-surface-hover); }
+        .p2p-allowlist-check { color: var(--omt-accent); font-weight: 600; flex: 0 0 auto; }
+        .p2p-allowlist-name { overflow-wrap: anywhere; }
+        .p2p-allowlist-empty { padding: 8px 10px; color: var(--omt-muted); font-size: 12px; }
+        .admin-p2p-unsupported { min-height: 0; }
+        .p2p-userpicker { position: relative; }
+        .p2p-candidates { position: absolute; z-index: 40; top: calc(100% + 4px); left: 0; right: 0; max-height: 190px; overflow: auto; padding: 5px; border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); background: var(--omt-surface); box-shadow: var(--omt-shadow); }
+        .p2p-candidate { padding: 8px 12px; cursor: pointer; color: var(--omt-text); font-size: 13px; border-radius: var(--admin-control-radius); }
+        .p2p-candidate:hover { background: var(--omt-surface-hover); }
+        .p2p-candidate.is-selected { opacity: .45; cursor: default; }
+        .p2p-candidate-name { color: var(--omt-muted); font-size: 12px; margin-left: 6px; }
+        .p2p-candidate-empty { padding: 7px 10px; color: var(--omt-muted); font-size: 12px; }
+        .admin-form-error { display: none; margin: 0 0 12px; color: var(--omt-danger); font-size: 12px; line-height: 1.45; }
+        .admin-form-message { display: none; margin: 0 0 12px; color: var(--omt-muted); font-size: 12px; line-height: 1.45; }
+        .admin-setting-card { display: flex; align-items: center; min-height: 54px; padding: 15px 16px; margin-bottom: 16px; background: var(--omt-surface-raised); border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); }
+        .admin-settings-title { margin-bottom: 20px; }
+        .admin-settings-view .admin-btn,
+        .admin-settings-modal .admin-btn { min-height: 40px; }
+        .admin-settings-view .admin-field,
+        .admin-settings-modal .admin-field { min-width: 0; margin-bottom: 18px; }
+        .admin-settings-view .admin-field label,
+        .admin-settings-modal .admin-field label { color: var(--omt-text); font-size: 12px; letter-spacing: 0.01em; line-height: 1.45; margin-bottom: 7px; }
+        .admin-settings-view .admin-field input,
+        .admin-settings-view .admin-field select,
+        .admin-settings-view .admin-field textarea,
+        .admin-settings-modal .admin-field input,
+        .admin-settings-modal .admin-field select,
+        .admin-settings-modal .admin-field textarea {
+            display: block; width: 100%; max-width: 100%; min-width: 0; min-height: 42px;
+        }
+        .admin-settings-view .admin-field textarea,
+        .admin-settings-modal .admin-field textarea { overflow-wrap: anywhere; }
+        .admin-settings-view .admin-field-hint,
+        .admin-settings-modal .admin-field-hint { margin-top: 7px; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+        .admin-settings-view .admin-field-hint code,
+        .admin-settings-modal .admin-field-hint code { color: var(--omt-text); font-size: 0.95em; }
+        .admin-settings-view .admin-field-required,
+        .admin-settings-modal .admin-field-required { color: var(--omt-accent); font-size: 10px; font-weight: 500; margin-left: 4px; }
+        .admin-settings-view .admin-check-label,
+        .admin-settings-modal .admin-check-label { min-height: 44px; padding: 9px 10px; gap: 10px; border-radius: var(--admin-control-radius); }
+        .admin-settings-view .admin-check-label:hover,
+        .admin-settings-modal .admin-check-label:hover { background: var(--omt-surface-hover); }
+        .admin-settings-view .admin-form-message { margin-bottom: 14px; padding: 10px 12px; border: 1px solid var(--omt-border-soft); border-radius: var(--admin-control-radius); background: var(--omt-muted-bg); line-height: 1.5; overflow-wrap: anywhere; }
+        .admin-settings-view .admin-form-message.is-visible { display: block; }
+        .admin-settings-view .admin-form-message.success { color: var(--omt-accent); border-color: var(--omt-accent); background: var(--omt-accent-sheen); }
+        .admin-settings-view .admin-form-message.error { color: var(--omt-danger); border-color: var(--omt-danger-border); background: var(--omt-danger-bg); }
+        .admin-settings-modal .admin-form-error { margin-bottom: 14px; padding: 10px 12px; border: 1px solid var(--omt-danger-border); border-radius: var(--admin-control-radius); background: var(--omt-danger-bg); line-height: 1.5; overflow-wrap: anywhere; }
+        .admin-settings-view .admin-setting-card { align-items: flex-start; padding: 10px; }
+        .admin-settings-page-title { margin: 0 0 8px; color: var(--omt-accent); font-size: 17px; line-height: 1.35; }
+        /* Form dialogs (provider modal): fixed header + scrollable body +
+           pinned footer — only the settings sections scroll. */
+        .admin-settings-modal .admin-modal-content {
+            display: flex; flex-direction: column; overflow: hidden;
+            padding: 0; min-width: 0;
+            width: min(75vw, 1080px); max-width: min(1080px, calc(100vw - 24px));
+        }
+        .admin-settings-modal .admin-modal-head { flex: none; padding: 26px 26px 14px; }
+        .admin-settings-modal .admin-modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 26px; }
+        .admin-settings-modal .admin-modal-footer { margin-top: 0; padding: 16px 26px 20px; border-top: 1px solid var(--omt-border-soft); }
+        .admin-callback-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+        .admin-callback-list:empty { display: none; }
+        .admin-callback-url { display: block; padding: 8px 10px; border: 1px solid var(--omt-border-soft); border-radius: var(--admin-control-radius); background: var(--omt-surface); color: var(--omt-text); font-family: var(--admin-mono, monospace); font-size: 12px; line-height: 1.5; word-break: break-all; white-space: normal; }
+        /* Read-only callback/scope rows with a per-row copy button on the
+           right (2026-11-14): the value must stay selectable while the
+           button never pushes it off-screen on narrow shells. */
+        .admin-callback-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+        .admin-callback-row > input[type="text"] { flex: 1 1 auto; min-width: 0; }
+        .admin-callback-item { display: flex; align-items: center; gap: 6px; }
+        .admin-callback-item > .admin-callback-url { flex: 1 1 auto; min-width: 0; }
+        .admin-copy-btn { flex: 0 0 auto; margin: 0; min-width: 56px; }
+        .admin-oauth-guide li { display: flex; align-items: center; gap: 6px; }
+        .admin-oauth-guide li > code { flex: 1 1 auto; min-width: 0; }
+        .admin-callback-empty { color: var(--omt-muted); font-size: 12px; line-height: 1.5; }
+        .admin-settings-modal .admin-modal-actions .admin-btn { margin: 0; min-width: 112px; }
+        .admin-settings-description { margin: 0 0 22px; color: var(--omt-muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+        .admin-settings-form { min-width: 0; }
+        .admin-settings-group { min-width: 0; margin: 0 0 20px; padding: 16px; border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); background: var(--omt-surface); }
+        .admin-settings-group-title { margin: 0 0 4px; color: var(--omt-text); font-size: 13px; line-height: 1.45; }
+        .admin-settings-group-description { margin: 0 0 16px; color: var(--omt-muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+        .admin-settings-group .admin-field:last-child { margin-bottom: 0; }
+        .admin-setting-card .admin-check-label { width: 100%; }
+        .admin-setting-copy { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 3px; }
+        .admin-setting-label { color: var(--omt-text); font-size: 12px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+        .admin-choice-card { margin-bottom: 12px; padding: 4px; border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); background: var(--omt-surface-raised); }
+        .admin-choice-card:last-of-type { margin-bottom: 0; }
+        .admin-choice-hint { margin: -2px 10px 10px 40px; color: var(--omt-muted); font-size: 10px; line-height: 1.55; overflow-wrap: anywhere; }
+        .admin-form-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding-top: 16px; border-top: 1px solid var(--omt-border-soft); }
+        .admin-form-actions .admin-btn { margin: 0; }
+        .admin-modal-form { min-width: 0; }
+        .admin-modal-intro { margin: -4px 0 20px; color: var(--omt-muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+        .admin-form-section { min-width: 0; margin: 0 0 20px; padding-top: 17px; border-top: 1px solid var(--omt-border-soft); }
+        .admin-form-section:first-of-type { padding-top: 0; border-top: 0; }
+        .admin-form-section-title { margin: 0 0 4px; color: var(--omt-text); font-size: 13px; line-height: 1.45; }
+        .admin-form-section-description { margin: 0 0 16px; color: var(--omt-muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+        .admin-oauth-guide { margin: -8px 0 16px; padding: 10px 12px; border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); background: var(--omt-surface-raised); }
+        .admin-oauth-guide[hidden] { display: none; }
+        .admin-oauth-guide p { margin: 0 0 8px; color: var(--omt-muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+        .admin-oauth-guide p:last-child { margin-bottom: 0; }
+        .admin-oauth-guide ul { margin: 0; padding-left: 18px; color: var(--omt-muted); font-size: 11px; line-height: 1.75; overflow-wrap: anywhere; }
+        .admin-oauth-guide code { color: var(--omt-text); font-family: var(--admin-mono, monospace); font-size: 11px; }
+        .admin-advanced { min-width: 0; margin: 0 0 20px; border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); background: var(--omt-surface-raised); }
+        .admin-advanced summary { min-height: 44px; padding: 11px 12px; color: var(--omt-text); cursor: pointer; font-size: 12px; font-weight: 600; line-height: 1.45; list-style-position: inside; }
+        .admin-advanced summary::marker { color: var(--omt-accent); }
+        .admin-advanced summary { border-radius: inherit; }
+        .admin-advanced[open] summary { border-bottom: 1px solid var(--omt-border-soft); }
+        .admin-advanced-body { padding: 14px 12px 2px; }
+        .admin-cell-nowrap { white-space: nowrap; }
+        .admin-modal {
+            position: fixed;
+            inset: 0;
+            padding-top: calc(12px + var(--omt-safe-top, 0px));
+            padding-right: calc(12px + var(--omt-safe-right, 0px));
+            padding-bottom: calc(12px + var(--omt-safe-bottom, 0px));
+            padding-left: calc(12px + var(--omt-safe-left, 0px));
+            background: var(--omt-overlay); backdrop-filter: blur(12px);
+            z-index: 50; display: flex; align-items: center; justify-content: center;
+            animation: adminModalIn 160ms ease-out;
+        }
+        .admin-modal-content {
+            background: var(--omt-surface);
+            border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); padding: 26px;
+            width: min(520px, 100%); max-width: 520px; max-height: min(90vh, 760px); overflow-y: auto;
+            box-shadow: var(--omt-shadow); animation: adminModalContentIn 180ms ease-out;
+        }
+        .admin-modal-content h3, .admin-modal-title { color: var(--omt-text); font-size: 17px; line-height: 1.3; margin: 0 0 14px; }
+        .admin-modal-title.error { color: var(--omt-danger); }
+        .admin-modal-title.success { color: var(--omt-accent); }
+        .admin-modal-title.info { color: var(--omt-text); }
+        .admin-modal-message { font-size: 13px; color: var(--omt-muted); margin: 0 0 18px; line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
+        .admin-modal-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 18px; }
+        .admin-oauth-helper {
+            margin: 0 0 16px; padding: 14px; border: 1px solid var(--omt-border-soft); border-radius: 10px;
+            background: linear-gradient(145deg, var(--omt-table-head), transparent 60%), var(--omt-surface); color: var(--omt-muted); font-size: 11px;
+        }
+        .admin-oauth-helper-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+        .badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 999px; font-size: 10px; line-height: 1.2; font-weight: 600; white-space: nowrap; }
+        .badge::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: 0.8; }
+        .badge-green { background: var(--omt-accent-sheen); color: var(--omt-accent); }
+        .badge-red { background: var(--omt-danger-soft); color: var(--omt-danger); }
+        .badge-gray { background: var(--omt-muted-soft); color: var(--omt-muted); }
+        .badge-blue { background: var(--omt-info-soft); color: var(--omt-info); }
+        .admin-toast {
+            position: fixed;
+            top: calc(12px + var(--omt-safe-top, 0px));
+            right: calc(16px + var(--omt-safe-right, 0px));
+            z-index: 100;
+            padding: 11px 15px; border-radius: 10px; font-size: 12px;
+            font-family: inherit; border: 1px solid; animation: toastIn 0.2s ease-out;
+            max-width: min(400px, calc(100vw - 32px)); word-break: break-word; box-shadow: var(--omt-shadow);
+        }
+        .admin-toast.success { background: var(--omt-accent-sheen); border-color: var(--omt-accent); color: var(--omt-accent); }
+        .admin-toast.error { background: var(--omt-danger-soft); border-color: var(--omt-danger); color: var(--omt-danger); }
+        .admin-loading { display: flex; align-items: center; gap: 9px; color: var(--omt-muted); font-size: 12px; padding: 10px 0; }
+        .admin-loading-spinner { width: 12px; height: 12px; border: 2px solid var(--omt-border); border-top-color: var(--omt-accent); border-radius: 50%; animation: adminSpin 0.8s linear infinite; }
+        .admin-state-error { color: var(--omt-danger); font-size: 12px; padding: 12px 14px; border: 1px solid var(--omt-danger-border); border-radius: 9px; background: var(--omt-danger-bg); }
+        .empty-state { text-align: center; padding: 64px 20px 56px; color: var(--omt-muted); border: 1px solid var(--omt-border-soft); border-radius: var(--omt-radius); background: var(--omt-muted-bg); }
+        .empty-state svg { margin-bottom: 14px; opacity: 0.72; color: var(--omt-accent); }
+        .empty-state p { font-size: 12px; color: var(--omt-muted); margin: 0; }
+        .admin-shell-error { margin: 24px; padding: 18px; color: var(--omt-danger); border: 1px solid var(--omt-danger-border); border-radius: 10px; background: var(--omt-danger-bg); }
+        @keyframes adminSpin { to { transform: rotate(360deg); } }
+        @keyframes adminModalIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes adminModalContentIn { from { opacity: 0; transform: translateY(8px) scale(0.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+        @keyframes toastIn { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
+        @media (max-width: 640px) {
+            .admin-header {
+                gap: 10px;
+                padding-right: calc(12px + var(--omt-safe-right, 0px));
+                padding-left: calc(12px + var(--omt-safe-left, 0px));
+            }
+            .admin-header h1 { font-size: 14px; }
+            .admin-header a { font-size: 11px; padding-right: 5px; padding-left: 5px; }
+            .admin-header a::before { margin-right: 4px; }
+            .admin-tabs {
+                overflow-x: auto;
+                padding-right: calc(8px + var(--omt-safe-right, 0px));
+                padding-left: calc(8px + var(--omt-safe-left, 0px));
+            }
+            .admin-tab { min-height: 44px; padding: 8px 10px; }
+            .admin-content {
+                width: calc(100% - 20px);
+                padding-top: 18px;
+                padding-right: 12px;
+                padding-bottom: 24px;
+                padding-left: 12px;
+                margin-top: 12px;
+                margin-bottom: 24px;
+                border-radius: 10px;
+            }
+            .admin-section-heading { align-items: flex-start; flex-wrap: wrap; margin-bottom: 16px; padding-bottom: 14px; }
+            .admin-section-heading .admin-btn.primary { margin-left: auto; }
+            .admin-table,
+            .admin-table tbody,
+            .admin-table tr,
+            .admin-table td { display: block; width: 100%; }
+            .admin-table { border: 0; background: transparent; overflow: visible; }
+            .admin-table thead {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                overflow: hidden;
+                clip: rect(0 0 0 0);
+            }
+            .admin-table tr {
+                margin-bottom: 12px;
+                padding: 8px 12px;
+                border: 1px solid var(--omt-border-soft);
+                border-radius: var(--omt-radius);
+                background: var(--omt-surface-raised);
+            }
+            .admin-table td {
+                display: grid;
+                grid-template-columns: minmax(82px, 34%) minmax(0, 1fr);
+                gap: 10px;
+                padding: 8px 0;
+                border-bottom: 1px solid var(--omt-row-border);
+                overflow-wrap: anywhere;
+                white-space: normal !important;
+                max-width: none !important;
+            }
+            .admin-table td:last-child { border-bottom: 0; }
+            .admin-table td::before {
+                content: attr(data-label);
+                color: var(--omt-muted);
+                font-size: 10px;
+                font-weight: 600;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+            }
+            .admin-table td.admin-actions {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                white-space: normal;
+            }
+            .admin-table td.admin-actions::before { flex: 0 0 100%; }
+            .admin-table td button { margin: 0; min-height: 32px; padding: 6px 9px; font-size: 10px; }
+            .admin-cell-details { max-width: none; white-space: normal; }
+            .admin-modal-content { width: 100%; padding: 20px; border-radius: 13px; }
+            .admin-settings-modal .admin-modal-actions { flex-direction: column; align-items: stretch; }
+            .admin-settings-view .admin-table td button { min-height: 44px; padding: 9px 10px; }
+            .admin-settings-modal .admin-modal-content { width: 100%; }
+            .admin-settings-modal .admin-modal-head { padding: 16px 16px 10px; }
+            .admin-settings-modal .admin-modal-body { padding: 0 16px; }
+            .admin-settings-modal .admin-modal-footer { padding: 12px 16px 14px; }
+            .admin-settings-modal .admin-modal-actions .admin-btn { width: 100%; min-width: 0; }
+            .admin-settings-group { padding: 13px; }
+            .admin-settings-view .admin-setting-card { padding: 6px; }
+            .admin-form-actions { flex-direction: column; align-items: stretch; }
+            .admin-form-actions .admin-btn { width: 100%; }
+            .admin-settings-view .admin-field input,
+            .admin-settings-view .admin-field select,
+            .admin-settings-view .admin-field textarea,
+            .admin-settings-modal .admin-field input,
+            .admin-settings-modal .admin-field select,
+            .admin-settings-modal .admin-field textarea { font-size: 16px; }
+            .admin-field .omt-dd-btn { font-size: 16px; }
+            .admin-choice-hint { margin-left: 38px; }
+            .admin-toast {
+                left: calc(12px + var(--omt-safe-left, 0px));
+                right: calc(12px + var(--omt-safe-right, 0px));
+                max-width: none;
+            }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+        }
+
+        .admin-settings-view .admin-field select.omt-dd-native,
+        .admin-settings-modal .admin-field select.omt-dd-native {
+            position: absolute;
+            width: 1px;
+            min-width: 0;
+            max-width: 1px;
+            height: 1px;
+            min-height: 0;
+            padding: 0;
+            margin: 0;
+            border: 0;
+            opacity: 0;
+            pointer-events: none;
+            clip-path: inset(50%);
+        }
+    </style>
+</head>
+<body>
+<!-- OMT_I18N_RUNTIME -->
+<!-- OMT_DROPDOWN_JS -->
+<script>
+const adminI18n = window.__omtI18n.createOmtI18n({
+    admin: {
+        admin_title: { en: 'Oh My Term - Admin', zh: 'Oh My Term - 管理' },
+        back_dashboard: { en: 'Back to Dashboard', zh: '返回控制台' },
+        users: { en: 'Users', zh: '用户' },
+        oauth_providers: { en: 'OAuth Providers', zh: 'OAuth 提供方' },
+        oauth_settings_description: { en: 'Manage the sign-in providers available on this omts instance. Register every browser callback URL in the provider console.', zh: '管理此 omts 实例提供的登录方式；请将所有浏览器回调地址登记到提供方后台。' },
+        system_settings: { en: 'System Settings', zh: '系统设置' },
+        audit_log: { en: 'Audit Log', zh: '审计日志' },
+        loading: { en: 'Loading...', zh: '加载中...' },
+        save_settings: { en: 'Save Settings', zh: '保存设置' },
+        settings_saved: { en: 'Settings saved.', zh: '设置已保存。' },
+        settings_description: { en: 'Control account registration and the web origins that may use this omts instance.', zh: '管理账号注册，以及哪些网页来源可以使用此 omts 实例。' },
+        registration_section: { en: 'Account registration', zh: '账号注册' },
+        registration_section_description: { en: 'Choose whether new users can create an account from the login page.', zh: '选择是否允许新用户在登录页创建账号。' },
+        open_registration: { en: 'Open registration', zh: '开放注册' },
+        open_registration_hint: { en: 'Master switch for self-service registration. Choose which registration methods to allow below.', zh: '自助注册总开关。开启后，可在下方选择允许的注册方式。' },
+        password_registration_enabled: { en: 'Allow password registration', zh: '允许用户名密码自助注册' },
+        password_registration_enabled_hint: { en: 'Shows a registration tab when password sign-in is also enabled. Recommended for private networks only.', zh: '同时允许密码登录时，登录页会显示注册 tab。建议仅在内网环境开启。' },
+        provider_registration_enabled: { en: 'Allow registration through OAuth providers', zh: '允许第三方登录自助注册' },
+        provider_registration_enabled_hint: { en: 'First sign-in can create an account if automatic registration is enabled for that provider.', zh: '该提供方开启「登录后自动创建用户」时，首次登录可以建号。' },
+        password_login_enabled: { en: 'Allow username and password sign-in', zh: '允许用户名密码登录' },
+        password_login_enabled_hint: { en: 'When off, users sign in through a configured OAuth provider. Password sign-up is also unavailable.', zh: '关闭后，用户通过已配置的第三方登录方式登录，用户名密码注册入口也会隐藏。' },
+        registration_approval_required: { en: 'Require approval for new registrations', zh: '注册审批模式' },
+        registration_approval_required_hint: { en: 'An administrator must enable each account created by password registration or automatic OAuth registration before it can sign in.', zh: '密码注册和第三方登录自动创建的账号需要管理员启用后才能登录。' },
+        pending_approval: { en: 'Pending approval', zh: '待审批' },
+        p2p_section: { en: 'P2P data plane', zh: 'P2P 数据面' },
+        p2p_data_plane_tab: { en: 'P2P Data Plane', zh: 'P2P 数据面' },
+        p2p_relay_section: { en: 'Relay fallback', zh: '中继回退' },
+        p2p_relay_section_description: { en: 'Controls whether the relayed input fallback exists at all. Per-user relay access is configured in the user list (Configure dialog). P2P negotiation itself is always available to every signed-in viewer.', zh: '控制中继回退是否整体可用。按用户的中继权限在用户列表的「配置」对话框里单独设置。P2P 协商本身对所有已登录用户开放。' },
+        p2p_unsupported_title: { en: 'This omts does not expose P2P settings', zh: '此 omts 未提供 P2P 设置' },
+        p2p_unsupported_hint: { en: 'The connected server predates the P2P data plane or does not expose its settings. Upgrade omts to configure the relay master switch here.', zh: '已连接的服务器版本早于 P2P 数据面，或未暴露相关设置。请升级 omts 后在此配置中继回退总开关。' },
+        p2p_section_description: { en: 'Direct terminal data channels between omtn viewers and omtc devices, negotiated through this server. Signaling and credentials always stay end-to-end encrypted; the server only relays the negotiation and answers ICE/STUN lookups.', zh: '在 omtn 观看端与 omtc 设备之间建立直连的终端数据通道，协商经由本服务器中转。信令与凭据始终端到端加密；服务器只转发协商并响应 ICE/STUN 查询。' },
+        p2p_relay_toggle: { en: 'Allow relay fallback', zh: '允许中继回退' },
+        p2p_relay_toggle_hint: { en: 'When off, relay fallback is disabled for everyone and new accounts start with their own relay access off. Configure individual accounts in the user list.', zh: '关闭后，所有用户都不能使用中继回退，新账号的个人中继权限也默认关闭。可在用户列表中按账号配置。' },
+        ft_section: { en: 'File transfer', zh: '文件传输' },
+        ft_section_description: { en: 'Relay bandwidth for file transfers. P2P direct transfers bypass this server entirely and are never limited here.', zh: '文件传输经中继时的带宽限制。P2P 直连传输不经过本服务器，不受此处限制。' },
+        ft_relay_bps: { en: 'Relay bandwidth limit', zh: '中继带宽限制' },
+        ft_relay_bps_hint: { en: 'Default for every user, both directions combined. 0 = unlimited. Per-user overrides live in the user list.', zh: '对所有用户生效（两个方向合并计算）。0 = 不限。可在用户列表中按用户单独覆盖。' },
+        ft_unlimited: { en: 'unlimited', zh: '不限' },
+        ft_button: { en: 'Configure', zh: '配置' },
+        ft_title: { en: 'Configure — {username}', zh: '配置 — {username}' },
+        ft_allow_relay: { en: 'Allow file transfer over relay', zh: '允许经中继传输文件' },
+        ft_allow_relay_hint: { en: 'When off, this user can only transfer files over a P2P direct channel.', zh: '关闭后，该用户只能通过 P2P 直连传输文件。' },
+        ft_bandwidth: { en: 'Relay bandwidth', zh: '中继带宽' },
+        ft_bandwidth_hint: { en: 'Both directions combined.', zh: '两个方向合并计算。' },
+        ft_follow_global: { en: 'Follow global ({value})', zh: '遵循全局（{value}）' },
+        ft_custom: { en: 'Custom', zh: '自定义' },
+        ft_custom_hint: { en: 'Limit in KB/s or MB/s.', zh: '以 KB/s 或 MB/s 为单位。' },
+        ft_invalid_bps: { en: 'Enter a limit of at least 1 KB/s.', zh: '请输入不小于 1 KB/s 的限制值。' },
+        ft_saved: { en: 'Configuration updated.', zh: '配置已更新。' },
+        uc_p2p_section: { en: 'P2P relay fallback', zh: 'P2P 中继回退' },
+        uc_p2p_toggle: { en: 'Allow relay fallback', zh: '允许中继回退' },
+        uc_p2p_toggle_hint: { en: 'When this user’s direct channel is down, their viewer input may be relayed through this server (the global master switch still applies). Takes effect at the next connection or lease renewal.', zh: '该用户的直连通道不可用时，观看端输入可经本服务器转发（仍受全局总开关限制）。在下一次连接或租约续期时生效。' },
+        uc_p2p_unsupported: { en: 'Per-user relay settings need a newer omts; only file transfer is shown.', zh: '按用户的中继设置需要更新版本的 omts，此处仅显示文件传输设置。' },
+        uc_p2p_partial: { en: 'File transfer saved, but the P2P relay setting failed to save: {error}', zh: '文件传输设置已保存，但 P2P 中继设置保存失败：{error}' },
+        discard_changes: { en: 'Discard changes', zh: '放弃修改' },
+        settings_changes_take_effect: { en: 'Changes take effect immediately after saving.', zh: '保存后立即生效。' },
+        cancel: { en: 'Cancel', zh: '取消' },
+        confirm: { en: 'Confirm', zh: '确认' },
+        ok: { en: 'OK', zh: '确定' },
+        required: { en: 'required', zh: '必填' },
+        save: { en: 'Save', zh: '保存' },
+        saving: { en: 'Saving...', zh: '保存中...' },
+        create: { en: 'Create', zh: '创建' },
+        edit: { en: 'Edit', zh: '编辑' },
+        delete: { en: 'Delete', zh: '删除' },
+        disable: { en: 'Disable', zh: '禁用' },
+        enable: { en: 'Enable', zh: '启用' },
+        demote: { en: 'Demote', zh: '降级' },
+        promote: { en: 'Promote', zh: '提升' },
+        active: { en: 'active', zh: '启用' },
+        disabled: { en: 'disabled', zh: '禁用' },
+        enabled: { en: 'enabled', zh: '启用' },
+        admin_role: { en: 'admin', zh: '管理员' },
+        user_role: { en: 'user', zh: '用户' },
+        user_label: { en: 'User', zh: '用户' },
+        totp_on: { en: 'on', zh: '开启' },
+        totp_off: { en: 'off', zh: '关闭' },
+        username: { en: 'Username', zh: '用户名' },
+        password: { en: 'Password', zh: '密码' },
+        display_name: { en: 'Display Name', zh: '显示名称' },
+        role: { en: 'Role', zh: '角色' },
+        status: { en: 'Status', zh: '状态' },
+        totp: { en: 'TOTP', zh: 'TOTP' },
+        actions: { en: 'Actions', zh: '操作' },
+        name: { en: 'Name', zh: '名称' },
+        type: { en: 'Type', zh: '类型' },
+        app_id: { en: 'OAuth client ID', zh: 'OAuth 客户端 ID' },
+        app_secret: { en: 'OAuth client secret', zh: 'OAuth 客户端密钥' },
+        oauth_provider_intro: { en: 'Connect this service to an OAuth app from the provider console. Users will see it as a sign-in option.', zh: '连接提供方后台创建的 OAuth 应用，用户会看到对应的登录选项。' },
+        provider_details_section: { en: 'Provider details', zh: '提供方信息' },
+        provider_details_description: { en: 'The provider ID is part of the callback URL. Keep it stable after setup.', zh: '提供方 ID 会出现在回调地址中，配置完成后请保持不变。' },
+        provider_id: { en: 'Provider ID', zh: '提供方 ID' },
+        id_unique: { en: 'Provider ID', zh: '提供方 ID' },
+        provider_id_hint: { en: 'Use 1–64 letters, numbers, underscores, or hyphens. It is used in the callback path, for example /oauth-callback/github.', zh: '使用 1–64 个字母、数字、下划线或连字符。它会用于回调路径，例如 /oauth-callback/github。' },
+        display_name_hint: { en: 'The name shown on the sign-in button.', zh: '显示在登录按钮上的名称。' },
+        provider_type_hint: { en: 'Choose the service that issued this OAuth app.', zh: '选择创建此 OAuth 应用的服务。' },
+        oauth_client_section: { en: 'OAuth client credentials', zh: 'OAuth 客户端凭据' },
+        oauth_client_description: { en: 'Copy these values from the provider console. The client secret is stored encrypted and is never shown when you edit this provider.', zh: '从提供方后台复制这些值。客户端密钥会加密保存，编辑提供方时不会回显。' },
+        app_id_hint: { en: 'The public identifier of the OAuth app.', zh: 'OAuth 应用的公开标识。' },
+        app_id_hint_dingtalk: { en: 'DingTalk: this is the app’s Client ID, shown as AppKey under the app’s basic information in the open platform console.', zh: '钉钉：填应用的 Client ID，即开放平台后台应用「基础信息」里展示的 AppKey。' },
+        app_secret_hint_new: { en: 'Required for a new provider. It is stored encrypted and cannot be read back.', zh: '新建提供方时必填。它会加密保存，之后无法从页面读回。' },
+        app_secret_hint_edit: { en: 'Leave blank to keep the stored secret. Enter a value only when rotating the secret.', zh: '留空以保留已保存的密钥；只有更换密钥时才填写新值。' },
+        callback_section: { en: 'Redirect URLs', zh: '回调地址' },
+        server_callback_label: { en: 'Server callback URL', zh: '服务器回调 URL' },
+        server_callback_hint: { en: 'Web sign-in AND mobile system-browser sign-in both resolve to this https page on this server. It is submitted automatically on save; you only need to register it in the provider console.', zh: '网页登录与移动端系统浏览器登录都会回到这个服务器上的 https 页面。保存时会自动提交；你只需把它登记到提供方后台。' },
+        permissions_section: { en: 'Permissions', zh: '权限管理' },
+        permissions_section_description: { en: 'Sign-in reads the user profile through OAuth scopes. Enable the required scope in the provider console and publish the new version before users sign in.', zh: '登录需要通过 OAuth 权限读取用户信息。请先在提供方后台开通所需权限并发布新版本，再让用户登录。' },
+        redirect_uri_native: { en: 'omtn callback URL', zh: 'omtn 回调地址' },
+        redirect_uri_native_hint: { en: 'Generated for the bundled omtn. Copy it to the provider console only when native sign-in is supported.', zh: '由内置 omtn 自动生成。只有提供方支持原生登录时，才将它登记到提供方后台。' },
+        native_redirect_registered: { en: 'All redirect URLs above have been added in the provider console', zh: '已在提供方后台添加以上全部重定向 URL' },
+        native_redirect_registered_hint: { en: 'Add the omtn callback URL to the provider console\u2019s Redirect URLs list, then check this box.', zh: '把上面的 omtn 回调地址加入提供方后台的重定向 URL 列表后再勾选。' },
+        feishu_redirect_hint: { en: 'For Feishu: open the console → Security settings and add every URL below to Redirect URLs:', zh: '飞书请在 开放平台 → 安全设置 里把下面的地址逐字加入「重定向 URL」（Redirect URLs）：' },
+        feishu_scope_hint: { en: 'For Feishu: open the console → Permissions, enable the required scope and publish a new version:', zh: '飞书请在 开放平台 → 权限管理 里开通所需权限并发布新版本：' },
+        feishu_scope_confirmed: { en: 'contact:user.base:readonly is enabled and published', zh: '已开通并发布 contact:user.base:readonly 权限' },
+        feishu_scope_confirmed_hint: { en: 'Sign-in reads the Feishu user profile through this scope; without it every sign-in attempt fails.', zh: '登录需要通过该权限读取飞书用户信息；未开通时所有登录都会失败。' },
+        feishu_scope_missing_error: { en: 'Enable the scope first: open {link} → Permissions → add contact:user.base:readonly → publish the new version, then check the box above and save again.', zh: '请先开通权限：打开 {link} → 权限管理 → 开通 contact:user.base:readonly → 发布新版本，然后回到本页勾选确认后再保存。' },
+        feishu_redirect_missing_title: { en: 'Redirect URL not confirmed', zh: '重定向 URL 未确认' },
+        feishu_redirect_missing_confirm: { en: 'The redirect URL is not confirmed yet. Open {link} → Security settings → add this URL to Redirect URLs:\n{url}\n\nSave anyway?', zh: '还没有确认重定向 URL。请打开 {link} → 安全设置 → 把下面的地址加入「重定向 URL」（Redirect URLs）：\n{url}\n\n仍要保存吗？' },
+        feishu_link_needs_app_id: { en: 'enter the app id above for the console link', zh: '先填写上方应用 App ID 以生成后台链接' },
+        dingtalk_redirect_hint: { en: 'For DingTalk: open the open platform console → your app → Security settings and add every URL below to Redirect URLs:', zh: '钉钉请在 开放平台 → 应用 → 安全设置 里把下面的地址逐字加入「重定向 URL」（Redirect URLs）：' },
+        dingtalk_scope_hint: { en: 'For DingTalk: open the console → Permissions, enable ALL THREE permissions below (verified required for sign-in), then publish a new version:', zh: '钉钉请在 开放平台 → 权限管理 里开通下面三项权限（登录实测必需），并发布新版本：' },
+        dingtalk_perm_contact_read: { en: 'DingTalk contact personal info read (users/me → unionId)', zh: '通讯录个人信息读权限（users/me 取 unionId）' },
+        dingtalk_perm_member_read: { en: 'Member information read (getbyunionid)', zh: '成员信息读权限（getbyunionid）' },
+        dingtalk_perm_field_email: { en: 'Employee mobile numbers and emails — sensitive (the org_email field)', zh: '企业员工手机号信息和邮箱等个人信息（敏感权限，取 org_email 字段）' },
+        dingtalk_scope_confirmed: { en: 'The required contact permissions are enabled and published', zh: '已开通并发布上述通讯录权限' },
+        dingtalk_scope_confirmed_hint: { en: 'Sign-in reads the DingTalk unionId and corporate email through these permissions; without them every sign-in attempt fails.', zh: '登录需要通过这些权限读取钉钉 unionId 与企业邮箱；未开通时所有登录都会失败。' },
+        dingtalk_scope_missing_error: { en: 'Enable the permissions first: open the DingTalk console → Permissions → enable all three permissions listed above → publish the new version, then check the box above and save again.', zh: '请先开通权限：打开钉钉开放平台 → 权限管理 → 开通上面列出的三项权限 → 发布新版本，然后回到本页勾选确认后再保存。' },
+        google_redirect_hint: { en: 'For Google: open Google Cloud Console → APIs & Services → Credentials → your OAuth client and add every URL below to Authorized redirect URIs:', zh: 'Google 请在 Google Cloud 控制台 → API 和服务 → 凭据 → 对应 OAuth 客户端里，把下面的地址逐字加入「已获授权的重定向 URI」（Authorized redirect URIs）：' },
+        google_scope_hint: { en: 'For Google: sign-in requests the OpenID scopes below (openid email profile). Confirm the OAuth consent screen is published and nothing blocks these scopes:', zh: 'Google 登录会请求下面三个 OpenID scope（openid email profile）。请确认 OAuth 同意屏幕已发布，且没有任何配置拦截这些 scope：' },
+        google_scope_confirmed: { en: 'The OAuth consent screen is configured and available for these scopes', zh: 'OAuth 同意屏幕已配置且上述 scope 可用' },
+        google_scope_confirmed_hint: { en: 'Sign-in reads the Google account id and the verified email through these scopes. Without a configured consent screen every sign-in fails. While the app stays in Testing, sign-in shows an extra warning page and refresh tokens expire after 7 days — publishing removes both.', zh: '登录需要通过这些 scope 读取 Google 账号 ID 与已验证邮箱；同意屏幕未配置时所有登录都会失败。应用处于 Testing 状态时登录会多一个警告页、refresh token 7 天过期——发布后两者都会消除。' },
+        google_scope_missing_error: { en: 'Configure the OAuth consent screen first: open Google Cloud Console → APIs & Services → OAuth consent screen, finish the setup, then check the box above and save again.', zh: '请先配置 OAuth 同意屏幕：打开 Google Cloud 控制台 → API 和服务 → OAuth 同意屏幕完成配置，然后回到本页勾选确认后再保存。' },
+        redirect_uri_native_hint_google: { en: 'Google does not accept the omtn callback host (tauri.localhost). Keep "native redirect registered" unchecked. The desktop shell signs in through the server callback (verify with a real Google client); the Android shell uses an in-app WebView, which Google’s OAuth policy disallows — Android Google sign-in is NOT supported yet.', zh: 'Google 不接受 omtn 的回调域名（tauri.localhost）。请保持「原生回调已登记」不勾选。桌面壳改走服务器回调完成登录（需真实 Google 客户端验证）；Android 壳为应用内 WebView，被 Google OAuth 政策禁止——暂不支持 Android 的 Google 登录。' },
+        auto_create_user: { en: 'Auto-create users on first sign-in', zh: '登录后自动创建用户' },
+        auto_create_user_hint: { en: 'The first sign-in creates a local account using the DingTalk organization email or Google verified email. To link an existing account with that username, sign in to it first.', zh: '首次登录时用钉钉企业邮箱或 Google 已验证邮箱创建本地账号。已有同名账号的用户需先登录原账号，再绑定第三方账号。' },
+        github_auto_create_user_hint: { en: 'GitHub requests user:email to create and link a local account on first sign-in using the verified primary email. To link an existing account with that username, sign in to it first.', zh: '开启后会向 GitHub 请求 user:email。首次登录时用已验证的主邮箱创建本地账号并绑定 GitHub。已有同名账号的用户需先登录原账号，再绑定 GitHub。' },
+        oauth_callback_hint: { en: 'Register every browser callback URL in the provider console. If you enable native callbacks, register the omtn URL too.', zh: '请将服务器和镜像回调地址登记到提供方后台。启用原生回调时，再登记 omtn 回调地址。' },
+        github_docs: { en: 'GitHub app settings', zh: 'GitHub 应用设置' },
+        copy_callback_url: { en: 'Copy browser callbacks', zh: '复制浏览器回调地址' },
+        copy_value: { en: 'Copy', zh: '复制' },
+        value_copied: { en: 'Copied.', zh: '已复制。' },
+        value_copy_failed: { en: 'Failed to copy.', zh: '复制失败。' },
+        callback_url_copied: { en: 'Callback URL copied.', zh: '回调地址已复制。' },
+        callback_url_copy_failed: { en: 'Failed to copy callback URL.', zh: '复制回调地址失败。' },
+        provider_type: { en: 'Provider Type', zh: '提供方类型' },
+        custom_type: { en: 'Custom provider type', zh: '自定义提供方类型' },
+        custom_type_hint: { en: 'Use the provider type name expected by your server integration.', zh: '填写服务器集成所使用的提供方类型名称。' },
+        custom_ellipsis: { en: 'Custom…', zh: '自定义…' },
+        advanced_provider_options: { en: 'Advanced provider options', zh: '高级提供方选项' },
+        config_json_label: { en: 'Provider-specific JSON', zh: '提供方专用 JSON' },
+        config_json_hint: { en: 'Optional. Use only JSON options documented for this provider. Never put the client secret here; it is stored separately and encrypted.', zh: '可选。仅填写该提供方文档说明的 JSON 选项。请勿将客户端密钥写在这里；密钥会单独加密保存。' },
+        config_json_invalid: { en: 'Provider settings must be valid JSON for this provider type.', zh: '提供方设置必须是该类型要求的有效 JSON。' },
+        provider_id_invalid: { en: 'Provider ID may contain only letters, numbers, underscores, and hyphens (up to 64 characters).', zh: '提供方 ID 只能包含字母、数字、下划线和连字符，最长 64 个字符。' },
+        callback_required: { en: 'Add at least one browser callback URL.', zh: '请至少填写一个浏览器回调地址。' },
+        callback_invalid: { en: 'Each browser callback must be an HTTPS URL without a username, password, query, or fragment.', zh: '浏览器回调地址必须是 HTTPS URL，且不能包含用户名、密码、查询参数或片段。' },
+        callback_too_many: { en: 'You can add up to 8 browser callback URLs.', zh: '最多可添加 8 个浏览器回调地址。' },
+        leave_blank_keep_existing: { en: '(leave blank to keep existing)', zh: '（留空则保持不变）' },
+        create_user: { en: 'Create User', zh: '创建用户' },
+        no_users_found: { en: 'No users found', zh: '暂无用户' },
+        reset_pw: { en: 'Reset PW', zh: '重置密码' },
+        disable_totp: { en: 'Disable TOTP', zh: '禁用 TOTP' },
+        reset_password: { en: 'Reset Password', zh: '重置密码' },
+        new_password_for: { en: 'New password for {username}:', zh: '{username} 的新密码：' },
+        password_reset_success: { en: 'Password reset successfully.', zh: '密码已重置。' },
+        disable_totp_confirm: { en: 'Disable TOTP for this user?', zh: '确定要禁用该用户的 TOTP？' },
+        totp_disabled: { en: 'TOTP disabled.', zh: 'TOTP 已禁用。' },
+        confirm_action: { en: 'Confirm {action}', zh: '确认{action}' },
+        confirm_user_action: { en: 'Are you sure you want to {action} this user?', zh: '确定要{action}该用户？' },
+        user_status_updated: { en: 'User status updated.', zh: '用户状态已更新。' },
+        change_role: { en: 'Change Role', zh: '更改角色' },
+        change_role_confirm: { en: 'Change this user\'s role to {role}?', zh: '确定将该用户角色改为 {role}？' },
+        role_updated: { en: 'Role updated.', zh: '角色已更新。' },
+        username_password_required: { en: 'Username and password required.', zh: '需要填写用户名和密码。' },
+        add_provider: { en: 'Add Provider', zh: '添加提供方' },
+        add_oauth_signin_method: { en: 'Add OAuth sign-in method', zh: '添加 OAuth 登录方式' },
+        edit_oauth_signin_method: { en: 'Edit OAuth sign-in method', zh: '编辑 OAuth 登录方式' },
+        no_oauth_providers: { en: 'No OAuth providers configured', zh: '尚未配置 OAuth 提供方' },
+        oauth_provider: { en: 'OAuth Provider', zh: 'OAuth 提供方' },
+        provider_updated: { en: 'Provider updated.', zh: '提供方已更新。' },
+        provider_created: { en: 'Provider created.', zh: '提供方已创建。' },
+        provider_enabled: { en: 'Provider enabled.', zh: '提供方已启用。' },
+        provider_disabled: { en: 'Provider disabled.', zh: '提供方已禁用。' },
+        delete_provider: { en: 'Delete Provider', zh: '删除提供方' },
+        delete_provider_confirm: { en: 'Delete this OAuth provider?', zh: '确定删除该 OAuth 提供方？' },
+        provider_deleted: { en: 'Provider deleted.', zh: '提供方已删除。' },
+        name_app_id_required: { en: 'Display name and OAuth client ID are required.', zh: '需要填写显示名称和 OAuth 客户端 ID。' },
+        provider_type_required: { en: 'Provider type required.', zh: '需要填写提供方类型。' },
+        id_required_new_providers: { en: 'Provider ID is required for new providers.', zh: '新提供方需要填写提供方 ID。' },
+        app_secret_required_new_providers: { en: 'OAuth client secret is required for new providers.', zh: '新提供方需要填写 OAuth 客户端密钥。' },
+        time: { en: 'Time', zh: '时间' },
+        action: { en: 'Action', zh: '动作' },
+        details: { en: 'Details', zh: '详情' },
+        forbidden: { en: 'Forbidden', zh: '无权访问' },
+        profile_sign_in_required: { en: 'Sign in to this server from the terminal before opening Admin.', zh: '请先在终端登录这个服务器，再打开管理后台。' },
+        error_with_message: { en: 'Error: {message}', zh: '错误：{message}' },
+        no_audit_log: { en: 'No audit log entries', zh: '暂无审计日志' },
+    },
+});
+</script>
+<script>
+    // Apply theme synchronously before any content paints. Mirrors logic
+    // from web/src/js/sidebar.js (_getThemePref / applyTheme). Runs inline
+    // during body parse so document.body is already defined.
+    (function() {
+        try {
+            var pref = localStorage.getItem('theme') || 'system';
+            var isDark;
+            if (pref === 'dark') isDark = true;
+            else if (pref === 'light') isDark = false;
+            else isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            if (!isDark) document.body.classList.add('theme-light');
+        } catch (e) { /* localStorage unavailable — stay on dark default */ }
+    })();
+</script>
+
+<div class="admin-header">
+    <div class="admin-header-brand">
+        <h1 data-i18n="admin_title">Oh My Term - Admin</h1>
+        <small id="admin-profile-target" hidden></small>
+    </div>
+    <a href="#" data-i18n="back_dashboard" data-act="admin-back">Back to Dashboard</a>
+</div>
+
+<div class="admin-tabs" id="adminTabs">
+    <button class="admin-tab active" data-i18n="users" data-act="admin-switch-tab" data-arg-tab="users">Users</button>
+    <button class="admin-tab" data-i18n="oauth_providers" data-act="admin-switch-tab" data-arg-tab="oauth">OAuth Providers</button>
+    <button class="admin-tab" data-i18n="system_settings" data-act="admin-switch-tab" data-arg-tab="settings">System Settings</button>
+    <button class="admin-tab" data-i18n="p2p_data_plane_tab" data-act="admin-switch-tab" data-arg-tab="p2p">P2P Data Plane</button>
+    <button class="admin-tab" data-i18n="audit_log" data-act="admin-switch-tab" data-arg-tab="audit">Audit Log</button>
+</div>
+
+<div class="admin-content" id="adminContent">
+    <div class="admin-loading"><span class="admin-loading-spinner" aria-hidden="true"></span><span data-i18n="loading">Loading...</span></div>
+</div>
+
+<script>
+// Prefix helper: standalone pages don't have TerminalApp's _deducedPrefix,
+// so we inline the same logic. When this page is served from
+// /omt-prod/admin (or /omt-prod/ui/admin.<hash>.html), OMT_PREFIX is '/omt-prod'.
+// When served from / root, OMT_PREFIX is ''.
+const OMT_PREFIX = (() => {
+    const segs = location.pathname.split('/').filter(Boolean);
+    const parts = [];
+    for (const s of segs) {
+        if (s.includes('.')) break;
+        parts.push(s);
+    }
+    if (parts.length > 0 && parts[parts.length - 1] === 'ui') parts.pop();
+    // Strip the path segment that identifies this page ("admin") so
+    // OMT_PREFIX really is just the mount point.
+    if (parts.length > 0 && parts[parts.length - 1] === 'admin') parts.pop();
+    return parts.length ? '/' + parts.join('/') : '';
+})();
+// Desktop shell mode: admin.html is loaded locally (tauri.localhost) by omtn,
+// not served from the omts origin, so same-origin cookies don't apply. API
+// requests target the configured server URL with the JWT from localStorage
+// (shared with the main window — same origin). Browser mode keeps using
+// same-origin cookies as before.
+const OMT_SHELL = (typeof window !== 'undefined' && window.__OMT_SHELL__) || null;
+const IS_SHELL = !!(OMT_SHELL && (OMT_SHELL.desktop_shell === true || OMT_SHELL.mobile_shell === true));
+const USES_BEARER = IS_SHELL;
+const PICKED_SERVER_URL = IS_SHELL && window.__omtAdminServerUrl;
+const SHELL_SERVER_URL = USES_BEARER ? (PICKED_SERVER_URL || localStorage.getItem('omt_server_url') || '').replace(/\/+$/, '') : '';
+const MOBILE_ADMIN_PROFILE = IS_SHELL && OMT_SHELL.mobile_workspace_accounts
+    && new URLSearchParams(location.search).has('profile');
+const fetchAdmin = async (method, path, opts, body) => {
+    if (!MOBILE_ADMIN_PROFILE) return fetch(omtPath(path), opts);
+    const { status, data } = await window.__TAURI__.core.invoke('mobile_profile_admin_request', {
+        method, path, body: body ?? null,
+    });
+    return {
+        ok: status >= 200 && status < 300, status,
+        json: async () => data,
+        text: async () => typeof data === 'string' ? data : JSON.stringify(data),
+    };
+};
+const SHELL_JWT = () => (USES_BEARER ? (localStorage.getItem('omt_jwt_token') || '') : '');
+const omtPath = (p) => (USES_BEARER ? SHELL_SERVER_URL + p : OMT_PREFIX + p);
+const pageRoot = () => omtPath('/');
+
+class AdminApp {
+    constructor() {
+        this._tab = 'users';
+        this._i18n = adminI18n;
+    }
+
+    _applyAndroidInsets(payload) {
+        if (!payload || typeof payload !== 'object') return;
+        const root = document.documentElement;
+        if (!root) return;
+        root.style.setProperty('--omt-safe-top', (Number(payload.safeTop) || 0) + 'px');
+        root.style.setProperty('--omt-safe-left', (Number(payload.safeLeft) || 0) + 'px');
+        root.style.setProperty('--omt-safe-right', (Number(payload.safeRight) || 0) + 'px');
+        root.style.setProperty('--omt-safe-bottom', (Number(payload.safeBottom) || 0) + 'px');
+    }
+
+    _installAndroidInsetsBridge() {
+        window.addEventListener('omt:android-insets', (event) => {
+            this._applyAndroidInsets(event?.detail || null);
+        });
+        let payload = window.__OMT_ANDROID_INSETS__ || null;
+        if (!payload) {
+            try {
+                const bridge = window.__OMT_ANDROID_NATIVE_INSETS__;
+                const raw = bridge && typeof bridge.readInsets === 'function' ? bridge.readInsets() : null;
+                payload = raw ? JSON.parse(String(raw)) : null;
+            } catch (_) {}
+        }
+        this._applyAndroidInsets(payload);
+    }
+
+    async init() {
+        this._installAndroidInsetsBridge();
+        this._i18n.apply(document);
+        document.title = this.t('admin_title');
+        if (IS_SHELL && OMT_SHELL.profile) {
+            const target = document.getElementById('admin-profile-target');
+            target.textContent = [OMT_SHELL.profile.name, OMT_SHELL.profile.host].filter(Boolean).join(' · ');
+            target.hidden = !target.textContent;
+        }
+        if (IS_SHELL && OMT_SHELL && OMT_SHELL.desktop_shell === true) {
+            // Desktop: admin runs in its own omtn window; hide "Back to
+            // Dashboard" (closing the window returns to main). Mobile keeps it
+            // — admin is the same window, navigated from terminal.html.
+            const back = document.querySelector('[data-i18n="back_dashboard"]');
+            if (back) { const li = back.closest('li') || back; li.style.display = 'none'; }
+        }
+        // Stabilize address bar to $prefix/?page=admin so refresh survives
+        // release-hash rotation via the shell redirect. Spec §2 / item #3.
+        if (/\/ui\/admin\.[0-9a-f]+\.html$/.test(location.pathname)) {
+            history.replaceState(null, '', OMT_PREFIX + '/?page=admin');
+        }
+        // Check auth. Shell/remote modes authenticate with the JWT in
+        // localStorage (same-origin cookies are unavailable across origins).
+        try {
+            const jwt = SHELL_JWT();
+            const opts = USES_BEARER
+                ? { headers: jwt ? { Authorization: 'Bearer ' + jwt } : {}, redirect: 'error' }
+                : { credentials: 'same-origin' };
+            const resp = await fetchAdmin('GET', '/auth/status', opts);
+            if (!resp.ok) {
+                if (IS_SHELL) {
+                    throw new Error(resp.status === 401
+                        ? this.t('profile_sign_in_required')
+                        : this.t('error_with_message', { message: String(resp.status) }));
+                }
+                window.location.href = pageRoot(); return;
+            }
+            const data = await resp.json();
+            if (data.role !== 'admin') {
+                if (IS_SHELL) throw new Error(this.t(jwt || MOBILE_ADMIN_PROFILE ? 'forbidden' : 'profile_sign_in_required'));
+                window.location.href = pageRoot(); return;
+            }
+            this._currentUserId = data.user_id;
+        } catch (e) {
+            if (IS_SHELL) {
+                document.getElementById('adminTabs').hidden = true;
+                const error = document.createElement('div');
+                error.className = 'admin-shell-error';
+                error.setAttribute('role', 'alert');
+                error.textContent = e?.message || this.t('forbidden');
+                document.getElementById('adminContent').replaceChildren(error);
+                return;
+            }
+            window.location.href = pageRoot(); return;
+        }
+        this.switchTab('users');
+    }
+
+    escHtml(s) {
+        if (s == null) return '';
+        const d = document.createElement('div');
+        d.textContent = String(s);
+        return d.innerHTML;
+    }
+
+    escAttr(s) {
+        if (s == null) return '';
+        return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    jsArg(s) {
+        return this.escAttr(JSON.stringify(String(s ?? '')));
+    }
+
+    t(key, vars) {
+        return this._i18n.t(key, vars);
+    }
+
+    tHtml(key, vars) {
+        return this._i18n.tHtml(key, vars);
+    }
+
+    errorText(e) {
+        const message = e && e.message ? e.message : String(e || '');
+        return this.t('error_with_message', { message });
+    }
+
+    errorHtml(e) {
+        const message = e && e.message ? e.message : String(e || '');
+        return this.tHtml('error_with_message', { message });
+    }
+
+    showMessage(title, message, type = 'info') {
+        return new Promise(resolve => {
+            const modal = document.createElement('div');
+            modal.className = 'admin-modal';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
+            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="admin-modal-content">
+                <h3 class="admin-modal-title ${this.escAttr(type)}">${this.escHtml(title)}</h3>
+                <p class="admin-modal-message">${this.escHtml(message)}</p>
+                <div class="admin-modal-actions"><button class="admin-btn primary" id="_msgOk">${this.tHtml('ok')}</button></div>
+            </div>`);
+            document.body.appendChild(modal);
+            modal.querySelector('#_msgOk').onclick = () => { modal.remove(); resolve(); };
+            modal.onclick = (e) => { if (e.target === modal) { modal.remove(); resolve(); } };
+        });
+    }
+
+    showConfirm(title, message) {
+        return new Promise(resolve => {
+            const modal = document.createElement('div');
+            modal.className = 'admin-modal';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
+            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="admin-modal-content">
+                <h3 class="admin-modal-title">${this.escHtml(title)}</h3>
+                <p class="admin-modal-message">${this.escHtml(message)}</p>
+                <div class="admin-modal-actions">
+                    <button class="admin-btn" id="_cfmNo">${this.tHtml('cancel')}</button>
+                    <button class="admin-btn danger" id="_cfmYes">${this.tHtml('confirm')}</button>
+                </div>
+            </div>`);
+            document.body.appendChild(modal);
+            modal.querySelector('#_cfmYes').onclick = () => { modal.remove(); resolve(true); };
+            modal.querySelector('#_cfmNo').onclick = () => { modal.remove(); resolve(false); };
+            modal.onclick = (e) => { if (e.target === modal) { modal.remove(); resolve(false); } };
+        });
+    }
+
+    showPrompt(title, message, options = {}) {
+        return new Promise(resolve => {
+            const modal = document.createElement('div');
+            modal.className = 'admin-modal';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
+            const inputType = options.type || 'text';
+            const placeholder = options.placeholder || '';
+            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="admin-modal-content">
+                <h3 class="admin-modal-title">${this.escHtml(title)}</h3>
+                <p class="admin-modal-message">${this.escHtml(message)}</p>
+                <div class="admin-field"><input id="_promptInput" type="${inputType}" placeholder="${this.escAttr(placeholder)}" autofocus></div>
+                <div class="admin-modal-actions">
+                    <button class="admin-btn" id="_promptCancel">${this.tHtml('cancel')}</button>
+                    <button class="admin-btn primary" id="_promptOk">${this.tHtml('ok')}</button>
+                </div>
+            </div>`);
+            document.body.appendChild(modal);
+            const input = modal.querySelector('#_promptInput');
+            // IME guards mirroring utils.js showPrompt: the Enter that
+            // commits a composition must not submit (macOS WebKit fires
+            // compositionend before that keydown).
+            let lastCompositionEnd = 0;
+            input.addEventListener('compositionend', () => { lastCompositionEnd = Date.now(); });
+            input.addEventListener('keydown', (e) => {
+                if (e.isComposing || e.keyCode === 229) return;
+                if (lastCompositionEnd && Date.now() - lastCompositionEnd < 100) return;
+                if (e.key === 'Enter') { modal.remove(); resolve(input.value); }
+            });
+            modal.querySelector('#_promptOk').onclick = () => { modal.remove(); resolve(input.value); };
+            modal.querySelector('#_promptCancel').onclick = () => { modal.remove(); resolve(null); };
+            modal.onclick = (e) => { if (e.target === modal) { modal.remove(); resolve(null); } };
+            setTimeout(() => {
+                input.focus();
+                try {
+                    const end = input.value.length;
+                    input.setSelectionRange(end, end);
+                } catch (_) {}
+            }, 100);
+        });
+    }
+
+    toast(msg, type = 'success') {
+        const existing = document.querySelector('.admin-toast');
+        if (existing) existing.remove();
+        const el = document.createElement('div');
+        el.className = 'admin-toast ' + type;
+        el.textContent = msg;
+        document.body.appendChild(el);
+        setTimeout(() => { if (el.parentNode) el.remove(); }, 3000);
+    }
+
+    loadingHtml() {
+        return '<div class="admin-loading"><span class="admin-loading-spinner" aria-hidden="true"></span><span>' + this.tHtml('loading') + '</span></div>';
+    }
+
+    async api(method, path, body) {
+        const opts = { method, headers: { 'Content-Type': 'application/json' } };
+        if (USES_BEARER) {
+            const jwt = SHELL_JWT();
+            if (jwt) opts.headers['Authorization'] = 'Bearer ' + jwt;
+            // A credentialed request must not follow a redirect onto another
+            // profile's mount on a shared host (issue #18 review P1-8).
+            opts.redirect = 'error';
+        } else {
+            opts.credentials = 'same-origin';
+        }
+        if (body) opts.body = JSON.stringify(body);
+        const res = await fetchAdmin(method, path, opts, body);
+        if (res.status === 401) {
+            // Shell mode: separate window, no server-session fallback. Surface
+            // the error instead of navigating (the main window owns re-login).
+            if (IS_SHELL) throw new Error(this.t('forbidden') || 'unauthorized');
+            window.location.href = pageRoot(); return;
+        }
+        if (res.status === 403) { throw new Error(this.t('forbidden')); }
+        if (!res.ok) { const text = await res.text(); throw new Error(text || res.statusText); }
+        return res.json();
+    }
+
+    switchTab(tab) {
+        this._tab = tab;
+        // Match on data-arg-tab, not DOM order: the tab list is markup-owned
+        // and a position index breaks the moment a tab is inserted/removed.
+        document.querySelectorAll('.admin-tab').forEach((btn) => {
+            btn.classList.toggle('active', btn.getAttribute('data-arg-tab') === tab);
+        });
+        // Render-generation guard: a slow GET for a tab the user already
+        // left must never overwrite the page they are now looking at.
+        const gen = (this._renderGen = (this._renderGen || 0) + 1);
+        this._activeRenderGen = gen;
+        const el = document.getElementById('adminContent');
+        switch (tab) {
+            case 'users': this.renderUsers(el); break;
+            case 'oauth': this.renderOAuth(el); break;
+            case 'settings': this.renderSettings(el); break;
+            case 'p2p': this.renderP2p(el); break;
+            case 'audit': this.renderAuditLog(el); break;
+        }
+    }
+
+    _staleRender(gen) { return gen !== this._activeRenderGen; }
+
+    // --- Users ---
+    async renderUsers(el) {
+        el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(this.loadingHtml());
+        const gen = this._activeRenderGen;
+        try {
+            const users = await this.api('GET', '/api/v1/admin/users');
+            let html = '<div class="admin-section-heading"><div><h3 class="admin-section-title">' + this.tHtml('users') + ' <span class="admin-count">(' + (users || []).length + ')</span></h3></div><button class="admin-btn primary" data-act="admin-create-user">+ ' + this.tHtml('create_user') + '</button></div>';
+            if (!users || users.length === 0) {
+                html += '<div class="empty-state"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><p>' + this.tHtml('no_users_found') + '</p></div>';
+            } else {
+                html += '<table class="admin-table"><thead><tr><th>' + this.tHtml('username') + '</th><th>' + this.tHtml('display_name') + '</th><th>' + this.tHtml('role') + '</th><th>' + this.tHtml('status') + '</th><th>' + this.tHtml('totp') + '</th><th>' + this.tHtml('actions') + '</th></tr></thead><tbody>';
+                users.forEach(u => {
+                    const statusBadge = u.status === 'active'
+                        ? '<span class="badge badge-green">' + this.tHtml('active') + '</span>'
+                        : '<span class="badge badge-red">' + this.tHtml(u.status === 'pending_approval' ? 'pending_approval' : 'disabled') + '</span>';
+                    const roleBadge = u.role === 'admin' ? '<span class="badge badge-blue">' + this.tHtml('admin_role') + '</span>' : '<span class="badge badge-gray">' + this.tHtml('user_role') + '</span>';
+                    const totpBadge = u.totp_enabled ? '<span class="badge badge-green">' + this.tHtml('totp_on') + '</span>' : '<span class="badge badge-gray">' + this.tHtml('totp_off') + '</span>';
+                    const isSelf = u.id === this._currentUserId;
+                    html += `<tr>
+                        <td data-label="${this.escAttr(this.t('username'))}">${this.escHtml(u.username)}</td>
+                        <td data-label="${this.escAttr(this.t('display_name'))}">${this.escHtml(u.display_name || '-')}</td>
+                        <td data-label="${this.escAttr(this.t('role'))}">${roleBadge}</td>
+                        <td data-label="${this.escAttr(this.t('status'))}">${statusBadge}</td>
+                        <td data-label="${this.escAttr(this.t('totp'))}">${totpBadge}</td>
+                        <td class="admin-actions" data-label="${this.escAttr(this.t('actions'))}">
+                            <button class="admin-btn" data-act="admin-reset-password" data-arg-id="${this.escAttr(u.id)}" data-arg-name="${this.escAttr(u.username)}">${this.tHtml('reset_pw')}</button>
+                            <button class="admin-btn" data-act="admin-user-config" data-arg-id="${this.escAttr(u.id)}" data-arg-name="${this.escAttr(u.username)}" data-arg-policy="${this.escAttr(u.file_relay_policy || 'global')}" data-arg-bps="${this.escAttr(u.file_relay_bps || 0)}" data-arg-deny="${u.p2p_relay_deny === true ? '1' : '0'}" data-arg-has-p2p="${u.p2p_relay_deny !== undefined ? '1' : '0'}">${this.tHtml('ft_button')}</button>
+                            ${u.totp_enabled ? `<button class="admin-btn" data-act="admin-disable-totp" data-arg-id="${this.escAttr(u.id)}">${this.tHtml('disable_totp')}</button>` : ''}
+                            ${isSelf ? '' : `<button class="admin-btn" data-act="admin-toggle-user" data-arg-id="${this.escAttr(u.id)}" data-arg-status="${this.escAttr(u.status === 'active' ? 'disabled' : 'active')}">${u.status === 'active' ? this.tHtml('disable') : this.tHtml('enable')}</button>`}
+                            ${isSelf ? '' : `<button class="admin-btn" data-act="admin-change-role" data-arg-id="${this.escAttr(u.id)}" data-arg-role="${this.escAttr(u.role === 'admin' ? 'user' : 'admin')}">${u.role === 'admin' ? this.tHtml('demote') : this.tHtml('promote')}</button>`}
+                        </td>
+                    </tr>`;
+                });
+                html += '</tbody></table>';
+            }
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        } catch (e) {
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="admin-state-error">' + this.errorHtml(e) + '</div>');
+        }
+    }
+
+    showCreateUser() {
+        const modal = document.createElement('div');
+        modal.className = 'admin-modal';
+        modal.id = 'createUserModal';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
+        modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="admin-modal-content">
+            <h3>${this.tHtml('create_user')}</h3>
+            <div class="admin-field"><label>${this.tHtml('username')}</label><input id="cuUsername" type="text"></div>
+            <div class="admin-field"><label>${this.tHtml('password')}</label><input id="cuPassword" type="password"></div>
+            <div class="admin-field"><label>${this.tHtml('display_name')}</label><input id="cuDisplayName" type="text"></div>
+            <div class="admin-field"><label for="cuRole">${this.tHtml('role')}</label><select id="cuRole" class="omt-dd"><option value="user">${this.tHtml('user_role')}</option><option value="admin">${this.tHtml('admin_role')}</option></select></div>
+            <div id="cuError" class="admin-form-error"></div>
+            <div class="admin-modal-actions"><button class="admin-btn" data-act="admin-close-create-user">${this.tHtml('cancel')}</button><button class="admin-btn primary" data-act="admin-create-user-confirm">${this.tHtml('create')}</button></div>
+        </div>`);
+        document.body.appendChild(modal);
+        window.__omtDropdowns?.mountOmtDropdownsIn(modal);
+    }
+
+    async createUser() {
+        const errEl = document.getElementById('cuError');
+        const username = document.getElementById('cuUsername').value.trim();
+        const password = document.getElementById('cuPassword').value;
+        const display_name = document.getElementById('cuDisplayName').value.trim();
+        const role = document.getElementById('cuRole').value;
+        if (!username || !password) { errEl.textContent = this.t('username_password_required'); errEl.style.display = 'block'; return; }
+        try {
+            await this.api('POST', '/api/v1/admin/users', { username, password, display_name, role });
+            document.getElementById('createUserModal').remove();
+            this.switchTab('users');
+        } catch (e) {
+            errEl.textContent = e.message;
+            errEl.style.display = 'block';
+        }
+    }
+
+    // Per-user configuration dialog: file-transfer relay policy (see
+    // omts::file_relay — the checkbox and the bandwidth radio together cover
+    // the four server-side policies: off => deny; on => global | unlimited |
+    // custom(bps)) plus the per-user P2P relay-fallback toggle (see
+    // omts::p2p_policy). The P2P section only renders when the server's
+    // user rows carry p2p_relay_deny (an older omts hides it entirely).
+    async showUserConfigDialog(id, username, policy, bps, deny, hasP2p) {
+        let globalBps = 0;
+        try {
+            const settings = await this.api('GET', '/api/v1/admin/settings');
+            globalBps = Number(settings.file_transfer_relay_bps) || 0;
+        } catch (e) { /* the follow-global label just shows "unlimited" */ }
+        const allow = policy !== 'deny';
+        const mode = allow && policy !== 'global' ? policy : 'global';
+        const custom = this._ftBpsToValue(allow && policy === 'custom' ? (Number(bps) || 0) : 0);
+        const p2pCard = hasP2p ? `
+            <div class="admin-setting-card">
+                <label class="admin-check-label" for="ucP2pRelay">
+                    <input type="checkbox" id="ucP2pRelay" ${deny ? '' : 'checked'}>
+                    <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('uc_p2p_toggle')}</span><span class="admin-field-hint">${this.tHtml('uc_p2p_toggle_hint')}</span></span>
+                </label>
+            </div>` : `
+            <div class="admin-setting-card">
+                <div class="admin-setting-copy"><span class="admin-field-hint">${this.tHtml('uc_p2p_unsupported')}</span></div>
+            </div>`;
+        const modal = document.createElement('div');
+        modal.className = 'admin-modal';
+        modal.id = 'userConfigModal';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
+        modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="admin-modal-content">
+            <h3>${this.tHtml('ft_title', { username: this.escHtml(username) })}</h3>
+            <div class="admin-setting-card">
+                <label class="admin-check-label" for="ftAllowRelay">
+                    <input type="checkbox" id="ftAllowRelay" ${allow ? 'checked' : ''}>
+                    <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('ft_allow_relay')}</span><span class="admin-field-hint">${this.tHtml('ft_allow_relay_hint')}</span></span>
+                </label>
+            </div>
+            <div class="admin-field" id="ftBandwidthField">
+                <label>${this.tHtml('ft_bandwidth')}</label>
+                <div class="p2p-segmented" role="radiogroup" aria-label="${this.escAttr(this.t('ft_bandwidth'))}">
+                    <label class="p2p-segment">
+                        <input class="sr-only" type="radio" name="ftBandwidth" value="global" ${mode === 'global' ? 'checked' : ''}>
+                        <span class="p2p-segment-face">${this.tHtml('ft_follow_global', { value: this._ftHumanBps(globalBps) })}</span>
+                    </label>
+                    <label class="p2p-segment">
+                        <input class="sr-only" type="radio" name="ftBandwidth" value="unlimited" ${mode === 'unlimited' ? 'checked' : ''}>
+                        <span class="p2p-segment-face">${this.tHtml('ft_unlimited')}</span>
+                    </label>
+                    <label class="p2p-segment">
+                        <input class="sr-only" type="radio" name="ftBandwidth" value="custom" ${mode === 'custom' ? 'checked' : ''}>
+                        <span class="p2p-segment-face">${this.tHtml('ft_custom')}</span>
+                    </label>
+                </div>
+                <div class="ft-bps-row" id="ftCustomRow" hidden>
+                    <input type="number" id="ftCustomBps" min="1" step="any" value="${custom.value}">
+                    <select id="ftCustomUnit" class="omt-dd" aria-label="${this.escAttr(this.t('ft_custom_hint'))}">
+                        <option value="kb" ${custom.unit === 'kb' ? 'selected' : ''}>KB/s</option>
+                        <option value="mb" ${custom.unit === 'mb' ? 'selected' : ''}>MB/s</option>
+                    </select>
+                    <span class="admin-field-hint">${this.tHtml('ft_custom_hint')}</span>
+                </div>
+                <div class="admin-field-hint">${this.tHtml('ft_bandwidth_hint')}</div>
+            </div>
+            <h4 class="admin-settings-group-title">${this.tHtml('uc_p2p_section')}</h4>
+            ${p2pCard}
+            <div id="ftRelayError" class="admin-form-error"></div>
+            <div class="admin-modal-actions"><button class="admin-btn" data-act="admin-user-config-close">${this.tHtml('cancel')}</button><button class="admin-btn primary" data-act="admin-user-config-save" data-arg-id="${this.escAttr(id)}">${this.tHtml('save')}</button></div>
+        </div>`);
+        document.body.appendChild(modal);
+        window.__omtDropdowns?.mountOmtDropdownsIn(modal);
+        // A save still in flight from a previous dialog would silently drop
+        // this one's save clicks — mirror the busy state onto THIS button.
+        if (this._ucSaving) {
+            const btn = modal.querySelector('[data-act="admin-user-config-save"]');
+            if (btn) btn.disabled = true;
+        }
+        const syncRow = () => {
+            const checked = document.getElementById('ftAllowRelay').checked;
+            const row = document.getElementById('ftBandwidthField');
+            if (row) row.hidden = !checked;
+            const modeRadio = document.querySelector('input[name="ftBandwidth"]:checked');
+            const customRow = document.getElementById('ftCustomRow');
+            if (customRow) customRow.hidden = !checked || !modeRadio || modeRadio.value !== 'custom';
+        };
+        modal.addEventListener('change', syncRow);
+        syncRow();
+    }
+
+    async saveUserConfig(id) {
+        // Snapshot EVERYTHING before the first await: the admin may close
+        // this dialog and open another user's while a PUT is in flight, so
+        // the second PUT must carry THIS user's id and THIS dialog's values
+        // read off THIS modal — never whatever the freshly-opened one shows.
+        const modal = document.getElementById('userConfigModal');
+        if (!modal) return;
+        // One in-flight save at a time, process-wide: overlapping saves for
+        // the same user would let a STALE snapshot write last (save "allow"
+        // hangs, save "deny" lands, "allow" resumes and wins). The disabled
+        // button keeps the dropped click from being a surprise.
+        if (this._ucSaving) return;
+        const errEl = modal.querySelector('#ftRelayError');
+        const allow = !!(modal.querySelector('#ftAllowRelay') || {}).checked;
+        let policy = 'deny';
+        let bps;
+        if (allow) {
+            const modeRadio = modal.querySelector('input[name="ftBandwidth"]:checked');
+            policy = modeRadio ? modeRadio.value : 'global';
+            if (policy === 'custom') {
+                const value = modal.querySelector('#ftCustomBps').value;
+                const unit = modal.querySelector('#ftCustomUnit').value;
+                bps = this._ftValueToBps(value, unit);
+                if (!Number.isFinite(bps) || bps <= 0) {
+                    errEl.textContent = this.t('ft_invalid_bps');
+                    errEl.style.display = 'block';
+                    return;
+                }
+            }
+        }
+        const p2pToggle = modal.querySelector('#ucP2pRelay');
+        const p2pEnabled = p2pToggle ? p2pToggle.checked : null;
+        const ftBody = { policy };
+        if (bps !== undefined) ftBody.bps = bps;
+        const fail = (message) => {
+            // The dialog may have been closed mid-flight; fall back to a
+            // toast so the failure never vanishes.
+            if (errEl && document.contains(errEl)) {
+                errEl.textContent = message;
+                errEl.style.display = 'block';
+            } else {
+                this.toast(message, 'error');
+            }
+        };
+        const saveBtn = modal.querySelector('[data-act="admin-user-config-save"]');
+        if (saveBtn) saveBtn.disabled = true;
+        this._ucSaving = true;
+        try {
+            try {
+                await this.api('PUT', '/api/v1/admin/users/' + id + '/file-transfer', ftBody);
+            } catch (e) {
+                fail(this.errorText(e));
+                return;
+            }
+            // Two partitions, two endpoints: if the P2P PUT fails after the
+            // file transfer one landed, say so explicitly and keep the
+            // dialog open — retrying re-sends the (idempotent) file-transfer
+            // PUT too.
+            if (p2pEnabled !== null) {
+                try {
+                    await this.api('PUT', '/api/v1/admin/users/' + id + '/p2p-relay', { enabled: p2pEnabled });
+                } catch (e) {
+                    fail(this.t('uc_p2p_partial', { error: this.errorText(e) }));
+                    return;
+                }
+            }
+        } finally {
+            this._ucSaving = false;
+            // Re-enable whichever dialog's save button is live now — this
+            // dialog, or a replacement the admin opened mid-flight (that
+            // one rendered with the button disabled).
+            const liveBtn = document.querySelector('#userConfigModal [data-act="admin-user-config-save"]');
+            if (liveBtn) liveBtn.disabled = false;
+        }
+        modal.remove();
+        this.toast(this.t('ft_saved'));
+        this.switchTab('users');
+    }
+
+    async resetPassword(id, username) {
+        const newPw = await this.showPrompt(this.t('reset_password'), this.t('new_password_for', { username }), { type: 'password' });
+        if (!newPw) return;
+        try {
+            await this.api('POST', '/api/v1/admin/users/' + id + '/reset-password', { new_password: newPw });
+            this.toast(this.t('password_reset_success'));
+        } catch (e) {
+            this.toast(this.errorText(e), 'error');
+        }
+    }
+
+    async disableUserTotp(id) {
+        if (!await this.showConfirm(this.t('disable_totp'), this.t('disable_totp_confirm'))) return;
+        try {
+            await this.api('DELETE', '/api/v1/admin/users/' + id + '/totp');
+            this.toast(this.t('totp_disabled'));
+            this.switchTab('users');
+        } catch (e) {
+            this.toast(this.errorText(e), 'error');
+        }
+    }
+
+    async toggleUserStatus(id, newStatus) {
+        const actionKey = newStatus === 'disabled' ? 'disable' : 'enable';
+        const action = this.t(actionKey);
+        if (!await this.showConfirm(this.t('confirm_action', { action }), this.t('confirm_user_action', { action }))) return;
+        try {
+            await this.api('PUT', '/api/v1/admin/users/' + id + '/status', { status: newStatus });
+            this.toast(this.t('user_status_updated'));
+            this.switchTab('users');
+        } catch (e) {
+            this.toast(this.errorText(e), 'error');
+        }
+    }
+
+    async changeRole(id, newRole) {
+        const role = newRole === 'admin' ? this.t('admin_role') : this.t('user_role');
+        if (!await this.showConfirm(this.t('change_role'), this.t('change_role_confirm', { role }))) return;
+        try {
+            await this.api('PUT', '/api/v1/admin/users/' + id + '/role', { role: newRole });
+            this.toast(this.t('role_updated'));
+            this.switchTab('users');
+        } catch (e) {
+            this.toast(this.errorText(e), 'error');
+        }
+    }
+
+    // --- OAuth Providers ---
+    async renderOAuth(el) {
+        el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(this.loadingHtml());
+        const gen = this._activeRenderGen;
+        try {
+            const providers = await this.api('GET', '/api/v1/admin/oauth-providers');
+            let html = '<div class="admin-settings-view admin-oauth-view"><div class="admin-section-heading"><div><h3 class="admin-section-title">' + this.tHtml('oauth_providers') + ' <span class="admin-count">(' + (providers || []).length + ')</span></h3></div><button class="admin-btn primary" data-act="admin-add-provider">+ ' + this.tHtml('add_provider') + '</button></div><p class="admin-settings-description">' + this.tHtml('oauth_settings_description') + '</p>';
+            if (!providers || providers.length === 0) {
+                html += '<div class="empty-state"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><p>' + this.tHtml('no_oauth_providers') + '</p></div>';
+            } else {
+                html += '<table class="admin-table"><thead><tr><th>ID</th><th>' + this.tHtml('name') + '</th><th>' + this.tHtml('type') + '</th><th>' + this.tHtml('app_id') + '</th><th>' + this.tHtml('status') + '</th><th>' + this.tHtml('actions') + '</th></tr></thead><tbody>';
+                providers.forEach(p => {
+                    const statusBadge = p.enabled ? '<span class="badge badge-green">' + this.tHtml('enabled') + '</span>' : '<span class="badge badge-red">' + this.tHtml('disabled') + '</span>';
+                    html += `<tr>
+                        <td data-label="ID" class="admin-cell-muted">${this.escHtml(p.id)}</td>
+                        <td data-label="${this.escAttr(this.t('name'))}">${this.escHtml(p.display_name)}</td>
+                        <td data-label="${this.escAttr(this.t('type'))}">${this.escHtml(p.provider_type)}</td>
+                        <td data-label="${this.escAttr(this.t('app_id'))}" class="admin-cell-muted">${this.escHtml(p.app_id)}</td>
+                        <td data-label="${this.escAttr(this.t('status'))}">${statusBadge}</td>
+                        <td class="admin-actions" data-label="${this.escAttr(this.t('actions'))}">
+                            <button class="admin-btn" data-act="admin-edit-provider" data-arg-id="${this.escAttr(p.id)}">${this.tHtml('edit')}</button>
+                            <button class="admin-btn" data-act="admin-toggle-provider" data-arg-id="${this.escAttr(p.id)}" data-arg-enabled="${p.enabled ? '0' : '1'}">${p.enabled ? this.tHtml('disable') : this.tHtml('enable')}</button>
+                            <button class="admin-btn danger" data-act="admin-delete-provider" data-arg-id="${this.escAttr(p.id)}">${this.tHtml('delete')}</button>
+                        </td>
+                    </tr>`;
+                });
+                html += '</tbody></table>';
+            }
+            html += '</div>';
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+            this._providers = providers;
+        } catch (e) {
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="admin-state-error">' + this.errorHtml(e) + '</div>');
+        }
+    }
+
+    showProviderDialog(provider) {
+        const isEdit = !!provider;
+        const hasConfig = isEdit && String(provider.config_json || '').trim();
+        // A stale dialog (e.g. double-click edit) must not linger — its
+        // element ids would shadow the new dialog's.
+        const stale = document.getElementById('providerModal');
+        if (stale) stale.remove();
+        // Only provider types the server can actually resolve (oauth.rs):
+        // listing phantom options would let an admin save a provider whose
+        // sign-in init then 400s (field guidance, not just cosmetics).
+        const supportedTypes = ['feishu', 'github', 'dingtalk', 'google'];
+        const currentType = provider ? String(provider.provider_type || '') : '';
+        const types = supportedTypes.includes(currentType) || !currentType
+            ? supportedTypes
+            : supportedTypes.concat([currentType]);
+        // A stored type outside supportedTypes is still listed so the admin
+        // can see and change it — but the server does not validate the
+        // string (issue #16 W4-03): escape both slots, or it closes the
+        // <select> and plants markup (fake data-act buttons) in the dialog.
+        const typeOptions = types.map(t =>
+            `<option value="${this.escAttr(t)}" ${provider && provider.provider_type === t ? 'selected' : ''}>${this.escHtml(t.charAt(0).toUpperCase() + t.slice(1))}</option>`
+        ).join('') + `<option value="_custom" ${provider && !supportedTypes.includes(provider.provider_type) ? 'selected' : ''}>${this.tHtml('custom_ellipsis')}</option>`;
+        const modal = document.createElement('div');
+        modal.className = 'admin-modal admin-settings-modal';
+        modal.id = 'providerModal';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-labelledby', 'providerModalTitle');
+        modal.onclick = (e) => { if (e.target === modal && !this._providerSaving) modal.remove(); };
+        modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="admin-modal-content">
+            <div class="admin-modal-head">
+                <h3 id="providerModalTitle">${this.tHtml(isEdit ? 'edit_oauth_signin_method' : 'add_oauth_signin_method')}</h3>
+                <p class="admin-modal-intro">${this.tHtml('oauth_provider_intro')}</p>
+            </div>
+            <form id="providerForm" class="admin-modal-form admin-modal-body" novalidate>
+                <input type="hidden" id="opEditId" value="${isEdit ? this.escAttr(provider.id) : ''}">
+                <section class="admin-form-section" aria-labelledby="providerDetailsTitle">
+                    <h4 class="admin-form-section-title" id="providerDetailsTitle">${this.tHtml('provider_details_section')}</h4>
+                    <p class="admin-form-section-description">${this.tHtml('provider_details_description')}</p>
+                    ${isEdit ? '' : `<div class="admin-field"><label for="opId">${this.tHtml('provider_id')}<span class="admin-field-required">${this.tHtml('required')}</span></label><input id="opId" type="text" placeholder="my-provider" maxlength="64" pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off" required aria-describedby="opIdHint"><div class="admin-field-hint" id="opIdHint">${this.tHtml('provider_id_hint')}</div></div>`}
+                    <div class="admin-field"><label for="opDisplayName">${this.tHtml('display_name')}<span class="admin-field-required">${this.tHtml('required')}</span></label><input id="opDisplayName" type="text" value="${isEdit ? this.escAttr(provider.display_name) : ''}" autocomplete="off" required aria-describedby="opDisplayNameHint"><div class="admin-field-hint" id="opDisplayNameHint">${this.tHtml('display_name_hint')}</div></div>
+                    <div class="admin-field"><label for="opType">${this.tHtml('provider_type')}<span class="admin-field-required">${this.tHtml('required')}</span></label><select id="opType" class="omt-dd" required aria-describedby="opTypeHint">${typeOptions}</select><div class="admin-field-hint" id="opTypeHint">${this.tHtml('provider_type_hint')}</div></div>
+                    <div class="admin-field admin-custom-type-field${provider && !supportedTypes.includes(provider.provider_type) ? ' is-visible' : ''}" id="opCustomTypeField" aria-hidden="${provider && !supportedTypes.includes(provider.provider_type) ? 'false' : 'true'}"><label for="opCustomType">${this.tHtml('custom_type')}<span class="admin-field-required">${this.tHtml('required')}</span></label><input id="opCustomType" type="text" value="${provider && !supportedTypes.includes(provider.provider_type) ? this.escAttr(provider.provider_type) : ''}" placeholder="e.g. okta" autocomplete="off" aria-describedby="opCustomTypeHint"><div class="admin-field-hint" id="opCustomTypeHint">${this.tHtml('custom_type_hint')}</div></div>
+                </section>
+                <section class="admin-form-section" aria-labelledby="providerCredentialsTitle">
+                    <h4 class="admin-form-section-title" id="providerCredentialsTitle">${this.tHtml('oauth_client_section')}</h4>
+                    <p class="admin-form-section-description">${this.tHtml('oauth_client_description')}</p>
+                    <div class="admin-field"><label for="opAppId">${this.tHtml('app_id')}<span class="admin-field-required">${this.tHtml('required')}</span></label><input id="opAppId" type="text" value="${isEdit ? this.escAttr(provider.app_id) : ''}" autocomplete="off" required aria-describedby="opAppIdHint"><div class="admin-field-hint" id="opAppIdHint">${this.tHtml('app_id_hint')}</div></div>
+                    <div class="admin-field"><label for="opAppSecret">${this.tHtml('app_secret')}<span class="admin-field-required">${isEdit ? '' : this.tHtml('required')}</span></label><input id="opAppSecret" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="opAppSecretHint"><div class="admin-field-hint" id="opAppSecretHint">${this.tHtml(isEdit ? 'app_secret_hint_edit' : 'app_secret_hint_new')}</div></div>
+                </section>
+                <section class="admin-form-section" aria-labelledby="providerCallbackTitle">
+                    <h4 class="admin-form-section-title" id="providerCallbackTitle">${this.tHtml('callback_section')}</h4>
+                    <p class="admin-form-section-description" id="providerCallbackDescription">${this.tHtml('oauth_callback_hint')}</p>
+                    <div id="feishuRedirectGuide" class="admin-oauth-guide" hidden><p>${this.tHtml('feishu_redirect_hint')}</p><p><a id="feishuSafeLink" href="#" target="_blank" rel="noopener noreferrer">open.feishu.cn/app/&lt;app id&gt;/safe</a></p></div>
+                    <div id="dingtalkRedirectGuide" class="admin-oauth-guide" hidden><p>${this.tHtml('dingtalk_redirect_hint')}</p><p><a id="dingtalkConsoleLink" href="https://open-dev.dingtalk.com/fe/app" target="_blank" rel="noopener noreferrer">open-dev.dingtalk.com/fe/app</a></p></div>
+                    <div id="googleRedirectGuide" class="admin-oauth-guide" hidden><p>${this.tHtml('google_redirect_hint')}</p><p><a id="googleConsoleLink" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">console.cloud.google.com/apis/credentials</a></p></div>
+                    <div class="admin-field"><label for="opRedirectServer">${this.tHtml('server_callback_label')}<span class="admin-field-required">${this.tHtml('required')}</span></label><div class="admin-callback-row"><input id="opRedirectServer" type="text" readonly aria-readonly="true" value="${this.escAttr(this._computeServerOAuthCallbackUrl(isEdit ? provider.id : ''))}" aria-describedby="opRedirectServerHint"><button type="button" id="opServerCopyBtn" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="${this.escAttr(this._computeServerOAuthCallbackUrl(isEdit ? provider.id : ''))}">${this.tHtml('copy_value')}</button></div><div class="admin-field-hint" id="opRedirectServerHint">${this.tHtml('server_callback_hint')}</div></div>
+                    <div class="admin-field"><label for="opRedirectNative">${this.tHtml('redirect_uri_native')}<span class="admin-field-required">${this.tHtml('required')}</span></label><div class="admin-callback-row"><input id="opRedirectNative" type="text" readonly aria-readonly="true" value="${isEdit ? this.escAttr(this._computeNativeOAuthCallbackUrl(provider.id)) : ''}" aria-describedby="opRedirectNativeHint"><button type="button" id="opNativeCopyBtn" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="${this.escAttr(this._computeNativeOAuthCallbackUrl(isEdit ? provider.id : ''))}">${this.tHtml('copy_value')}</button></div><div class="admin-field-hint" id="opRedirectNativeHint">${this.tHtml('redirect_uri_native_hint')}</div></div>
+                    <div class="admin-choice-card"><label for="opNativeRegistered" class="admin-check-label"><input id="opNativeRegistered" type="checkbox" ${isEdit && provider.native_callback_registered ? 'checked' : ''} aria-describedby="opNativeRegisteredHint"><span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('native_redirect_registered')}</span></span></label><div class="admin-choice-hint" id="opNativeRegisteredHint">${this.tHtml('native_redirect_registered_hint')}</div></div>
+                </section>
+                <section class="admin-form-section" aria-labelledby="providerPermsTitle" id="providerPermsSection" hidden>
+                    <h4 class="admin-form-section-title" id="providerPermsTitle">${this.tHtml('permissions_section')}</h4>
+                    <p class="admin-form-section-description">${this.tHtml('permissions_section_description')}</p>
+                    <div id="feishuScopeGuide" class="admin-oauth-guide" hidden><p>${this.tHtml('feishu_scope_hint')}</p><p><a id="feishuAuthLink" href="#" target="_blank" rel="noopener noreferrer">open.feishu.cn/app/&lt;app id&gt;/auth</a></p><ul><li><code>contact:user.base:readonly</code><button type="button" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="contact:user.base:readonly">${this.tHtml('copy_value')}</button></li></ul></div>
+                    <div id="dingtalkScopeGuide" class="admin-oauth-guide" hidden><p>${this.tHtml('dingtalk_scope_hint')}</p><p><a id="dingtalkPermLink" href="https://open-dev.dingtalk.com/fe/app" target="_blank" rel="noopener noreferrer">open-dev.dingtalk.com/fe/app</a></p><ul><li><code>Contact.User.Read</code> — ${this.tHtml('dingtalk_perm_contact_read')}<button type="button" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="Contact.User.Read">${this.tHtml('copy_value')}</button></li><li><code>qyapi_get_member</code> — ${this.tHtml('dingtalk_perm_member_read')}<button type="button" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="qyapi_get_member">${this.tHtml('copy_value')}</button></li><li><code>fieldEmail</code> — ${this.tHtml('dingtalk_perm_field_email')}<button type="button" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="fieldEmail">${this.tHtml('copy_value')}</button></li></ul></div>
+                    <div id="googleScopeGuide" class="admin-oauth-guide" hidden><p>${this.tHtml('google_scope_hint')}</p><ul><li><code>openid</code><button type="button" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="openid">${this.tHtml('copy_value')}</button></li><li><code>email</code><button type="button" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="email">${this.tHtml('copy_value')}</button></li><li><code>profile</code><button type="button" class="admin-btn admin-copy-btn" data-act="admin-copy-value" data-arg-value="profile">${this.tHtml('copy_value')}</button></li></ul></div>
+                    <div class="admin-choice-card feishu-scope-card" id="feishuScopeCard" hidden><label for="opScopeConfirmed" class="admin-check-label"><input id="opScopeConfirmed" type="checkbox" ${isEdit && provider.native_scope_confirmed ? 'checked' : ''} aria-describedby="opScopeConfirmedHint"><span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('feishu_scope_confirmed')}</span></span></label><div class="admin-choice-hint" id="opScopeConfirmedHint">${this.tHtml('feishu_scope_confirmed_hint')}</div></div>
+                    <div class="admin-choice-card feishu-scope-card" id="dingtalkScopeCard" hidden><label for="opScopeConfirmedDt" class="admin-check-label"><input id="opScopeConfirmedDt" type="checkbox" aria-describedby="opScopeConfirmedDtHint"><span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('dingtalk_scope_confirmed')}</span></span></label><div class="admin-choice-hint" id="opScopeConfirmedDtHint">${this.tHtml('dingtalk_scope_confirmed_hint')}</div></div>
+                    <div class="admin-choice-card feishu-scope-card" id="googleScopeCard" hidden><label for="opScopeConfirmedG" class="admin-check-label"><input id="opScopeConfirmedG" type="checkbox" aria-describedby="opScopeConfirmedGHint"><span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('google_scope_confirmed')}</span></span></label><div class="admin-choice-hint" id="opScopeConfirmedGHint">${this.tHtml('google_scope_confirmed_hint')}</div></div>
+                    <div class="admin-choice-card" id="opAutoCreateUserCard" hidden><label for="opAutoCreateUser" class="admin-check-label"><input id="opAutoCreateUser" type="checkbox" aria-describedby="opAutoCreateUserHint"><span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('auto_create_user')}</span></span></label><div class="admin-choice-hint" id="opAutoCreateUserHint">${this.tHtml('auto_create_user_hint')}</div></div>
+                </section>
+                <details class="admin-advanced"${hasConfig ? ' open' : ''}>
+                    <summary>${this.tHtml('advanced_provider_options')}</summary>
+                    <div class="admin-advanced-body">
+                        <div class="admin-field"><label for="opConfigJson">${this.tHtml('config_json_label')}</label><textarea id="opConfigJson" spellcheck="false" aria-describedby="opConfigJsonHint">${isEdit ? this.escHtml(provider.config_json || '') : ''}</textarea><div class="admin-field-hint" id="opConfigJsonHint">${this.tHtml('config_json_hint')}</div></div>
+                    </div>
+                </details>
+                <div id="opError" class="admin-form-error" role="alert" aria-live="assertive"></div>
+            </form>
+            <div class="admin-modal-actions admin-modal-footer"><button type="button" class="admin-btn" data-act="admin-close-provider">${this.tHtml('cancel')}</button><button type="submit" form="providerForm" class="admin-btn primary" id="opSaveBtn" data-act="admin-save-provider">${this.tHtml('save')}</button></div>
+        </div>`);
+        document.body.appendChild(modal);
+        const configJsonInput = document.getElementById('opConfigJson');
+        if (configJsonInput) {
+            configJsonInput.dataset.originalValue = configJsonInput.value;
+        }
+        const autoCreateInput = document.getElementById('opAutoCreateUser');
+        if (autoCreateInput && isEdit && this._supportsProviderAutoCreate(provider.provider_type)) {
+            try {
+                const cfg = JSON.parse(String(provider.config_json || '{}'));
+                autoCreateInput.defaultChecked = cfg.auto_create_user === true;
+            } catch (_) { /* malformed config keeps the flag off */ }
+        }
+        // Baseline for the scope-confirmation reset (see _syncScopeConfirmState).
+        this._providerDialogScopeConfirmed = isEdit && !!provider.native_scope_confirmed;
+        // The form has no desktop/android callback inputs (browser callbacks
+        // are implicit, native is computed) — remember the stored lists so a
+        // save re-submits them verbatim instead of the server clobbering
+        // them with a browser-clone (split-origin desktop/android setups).
+        this._providerDialogRedirectUris = isEdit ? (provider.redirect_uris || null) : null;
+        const typeSelect = document.getElementById('opType');
+        typeSelect.dataset.originalValue = typeSelect.value;
+        const appIdInput = document.getElementById('opAppId');
+        if (appIdInput) appIdInput.dataset.originalValue = appIdInput.value;
+        typeSelect.addEventListener('change', () => {
+            if (!isEdit) {
+                const idInput = document.getElementById('opId');
+                const v = typeSelect.value;
+                if (v !== '_custom' && idInput && !idInput.value) idInput.value = v;
+            }
+            this._onProviderTypeChange();
+        });
+        if (!isEdit) {
+            const idInput = document.getElementById('opId');
+            if (idInput) idInput.addEventListener('input', () => this._syncProviderRedirectUris());
+        }
+        if (appIdInput) appIdInput.addEventListener('input', () => {
+            this._syncFeishuConsoleGuide();
+            this._syncDingtalkConsoleGuide();
+            this._syncScopeConfirmState();
+        });
+        this._onProviderTypeChange();
+        // Styled dropdown for the provider-type select: mount AFTER the
+        // initial value and change listeners exist (the menu writes
+        // select.value + dispatches change, so the source-of-truth flow is
+        // unchanged). modal is in the DOM already.
+        if (window.__omtDropdowns && typeof window.__omtDropdowns.mountOmtDropdownsIn === 'function') {
+            window.__omtDropdowns.mountOmtDropdownsIn(modal);
+        }
+        modal.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && !this._providerSaving) {
+                event.preventDefault();
+                modal.remove();
+            }
+        });
+        setTimeout(() => {
+            // Skip the visually-hidden native select (omt-dd-native): its
+            // styled button is the real focus target.
+            const firstField = modal.querySelector('input:not([type="hidden"]):not(.omt-dd-native), select:not(.omt-dd-native), textarea, .omt-dd-btn');
+            if (firstField) firstField.focus();
+        }, 0);
+    }
+
+    // The SERVER's own https callback — what mobile system-browser sign-in
+    // (Feishu/Google/GitHub) and web sign-in resolve to. Derived from the
+    // API base this page is talking to, NOT the page origin: in the omtn
+    // shells the page origin is the local
+    // bundle origin, which can never serve the https callback the provider
+    // redirects to (2026-11-14 sg incident — an implicitly-empty browser
+    // list left every mobile login dead at the authorize step).
+    _computeServerOAuthCallbackUrl(providerId) {
+        const id = (providerId || '').trim();
+        if (!id) return '';
+        const base = (USES_BEARER ? SHELL_SERVER_URL : (location.origin + OMT_PREFIX))
+            .replace(/\/+$/, '');
+        // Degenerate base (shell with no configured server, plain-http dev
+        // origin): no derivable https callback — return empty and let the
+        // server's fail-closed validation explain, instead of submitting a
+        // relative/invalid URL.
+        if (!/^https:\/\//.test(base)) return '';
+        return base + '/oauth-callback/' + encodeURIComponent(id);
+    }
+
+    _copyValueToClipboard(value) {
+        const text = String(value || '');
+        if (!text) return Promise.resolve();
+        return (navigator.clipboard && navigator.clipboard.writeText
+            ? navigator.clipboard.writeText(text)
+            : Promise.reject(new Error('copy unavailable'))
+        ).then(() => {
+            this.toast(this.t('value_copied'));
+        }).catch(() => {
+            this.toast(this.t('value_copy_failed'));
+        });
+    }
+
+    _computeNativeOAuthCallbackUrl(providerId) {
+        const id = (providerId || '').trim();
+        if (!id) return '';
+        return 'https://tauri.localhost/oauth-callback/' + encodeURIComponent(id);
+    }
+
+    _syncProviderRedirectUris() {
+        const idInput = document.getElementById('opId');
+        if (!idInput) return;
+        const nativeUrl = this._computeNativeOAuthCallbackUrl(idInput.value);
+        const nativeInput = document.getElementById('opRedirectNative');
+        if (nativeInput) nativeInput.value = nativeUrl;
+        // Both copy buttons must track the readonly inputs (codex review
+        // 2026-11-14: a stale data-arg-value silently copies the wrong URL).
+        const nativeCopyBtn = document.getElementById('opNativeCopyBtn');
+        if (nativeCopyBtn) nativeCopyBtn.setAttribute('data-arg-value', nativeUrl);
+        const serverInput = document.getElementById('opRedirectServer');
+        const serverCopyBtn = document.getElementById('opServerCopyBtn');
+        const serverUrl = this._computeServerOAuthCallbackUrl(idInput.value);
+        if (serverInput) serverInput.value = serverUrl;
+        if (serverCopyBtn) serverCopyBtn.setAttribute('data-arg-value', serverUrl);
+    }
+
+    _renderGitHubHelper() {
+        const description = document.getElementById('providerCallbackDescription');
+        if (!description || document.getElementById('opGithubHelper')) return;
+        const helper = document.createElement('div');
+        helper.id = 'opGithubHelper';
+        helper.className = 'admin-oauth-helper';
+        helper.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="admin-oauth-helper-actions">
+                <a id="opGithubDocsLink" class="admin-btn" href="https://github.com/settings/developers" target="_blank" rel="noreferrer">${this.tHtml('github_docs')}</a>
+                <button type="button" id="opCopyCallbackBtn" class="admin-btn" data-act="admin-copy-callback-urls">${this.tHtml('copy_callback_url')}</button>
+            </div>`);
+        description.after(helper);
+    }
+
+    async _copyProviderCallbackUrls() {
+        const urls = [document.getElementById('opRedirectServer').value.trim()];
+        const value = urls.filter(Boolean).join('\n');
+        if (!value) return;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(value);
+            } else {
+                throw new Error('copy unavailable');
+            }
+            this.toast(this.t('callback_url_copied'));
+        } catch (_) {
+            this.toast(this.t('callback_url_copy_failed'), 'error');
+        }
+    }
+
+    _onProviderTypeChange() {
+        const sel = document.getElementById('opType');
+        const customField = document.getElementById('opCustomTypeField');
+        const isCustom = sel.value === '_custom';
+        customField.classList.toggle('is-visible', isCustom);
+        customField.setAttribute('aria-hidden', isCustom ? 'false' : 'true');
+        const customInput = document.getElementById('opCustomType');
+        if (customInput) customInput.required = isCustom;
+        const helper = document.getElementById('opGithubHelper');
+        this._syncProviderRedirectUris();
+        const isFeishu = sel.value === 'feishu';
+        const isDingtalk = sel.value === 'dingtalk';
+        const isGoogle = sel.value === 'google';
+        const isGithub = sel.value === 'github';
+        const supportsAutoCreate = this._supportsProviderAutoCreate(sel.value);
+        const appIdHint = document.getElementById('opAppIdHint');
+        if (appIdHint) appIdHint.textContent = this.t(isDingtalk ? 'app_id_hint_dingtalk' : 'app_id_hint');
+        const guide = document.getElementById('feishuRedirectGuide');
+        if (guide) guide.hidden = !isFeishu;
+        const dtGuide = document.getElementById('dingtalkRedirectGuide');
+        if (dtGuide) dtGuide.hidden = !isDingtalk;
+        const googleGuide = document.getElementById('googleRedirectGuide');
+        if (googleGuide) googleGuide.hidden = !isGoogle;
+        // Google cannot register the omtn callback host at all — swap the
+        // hint so the admin knows the native checkbox must stay off.
+        const nativeHint = document.getElementById('opRedirectNativeHint');
+        if (nativeHint) nativeHint.textContent = this.t(isGoogle ? 'redirect_uri_native_hint_google' : 'redirect_uri_native_hint');
+        const scopeGuide = document.getElementById('feishuScopeGuide');
+        if (scopeGuide) scopeGuide.hidden = !isFeishu;
+        const dtScopeGuide = document.getElementById('dingtalkScopeGuide');
+        if (dtScopeGuide) dtScopeGuide.hidden = !isDingtalk;
+        const googleScopeGuide = document.getElementById('googleScopeGuide');
+        if (googleScopeGuide) googleScopeGuide.hidden = !isGoogle;
+        const permsSection = document.getElementById('providerPermsSection');
+        if (permsSection) permsSection.hidden = !(isFeishu || supportsAutoCreate);
+        const feishuCard = document.getElementById('feishuScopeCard');
+        if (feishuCard) feishuCard.hidden = !isFeishu;
+        const dtCard = document.getElementById('dingtalkScopeCard');
+        if (dtCard) dtCard.hidden = !isDingtalk;
+        const googleCard = document.getElementById('googleScopeCard');
+        if (googleCard) googleCard.hidden = !isGoogle;
+        const autoCreateCard = document.getElementById('opAutoCreateUserCard');
+        if (autoCreateCard) autoCreateCard.hidden = !supportsAutoCreate;
+        const autoCreateHint = document.getElementById('opAutoCreateUserHint');
+        if (autoCreateHint) autoCreateHint.textContent = this.t(isGithub ? 'github_auto_create_user_hint' : 'auto_create_user_hint');
+        this._syncScopeConfirmState();
+        if (isFeishu) this._syncFeishuConsoleGuide();
+        if (isDingtalk) this._syncDingtalkConsoleGuide();
+        if (isGithub) {
+            this._renderGitHubHelper();
+        } else if (helper) {
+            helper.remove();
+        }
+    }
+
+    // Scope confirmations are app-level: switching the provider type or the
+    // app id invalidates the stored checkmark (the server refuses to inherit
+    // it), so the checkboxes reset — and restore when the values go back to
+    // what was saved.
+    _syncScopeConfirmState() {
+        const modal = document.getElementById('providerModal');
+        if (!modal) return;
+        const typeSelect = document.getElementById('opType');
+        const appIdInput = document.getElementById('opAppId');
+        if (!typeSelect || !appIdInput) return;
+        const unchanged = typeSelect.value === (typeSelect.dataset.originalValue || '')
+            && appIdInput.value === (appIdInput.dataset.originalValue || '');
+        const confirmed = unchanged && this._providerDialogScopeConfirmed === true;
+        for (const id of ['opScopeConfirmed', 'opScopeConfirmedDt', 'opScopeConfirmedG']) {
+            const el = document.getElementById(id);
+            if (el) el.checked = confirmed;
+        }
+    }
+
+    // Keep the feishu console deep links in sync with the app id being
+    // typed (callbacks live in the readonly fields and checklist below).
+    _syncFeishuConsoleGuide() {
+        const appId = (document.getElementById('opAppId') || {}).value || '';
+        const safeLink = document.getElementById('feishuSafeLink');
+        const authLink = document.getElementById('feishuAuthLink');
+        if (appId) {
+            const base = 'https://open.feishu.cn/app/' + encodeURIComponent(appId.trim());
+            if (safeLink) { safeLink.href = base + '/safe'; safeLink.textContent = 'open.feishu.cn/app/' + appId.trim() + '/safe'; }
+            if (authLink) { authLink.href = base + '/auth'; authLink.textContent = 'open.feishu.cn/app/' + appId.trim() + '/auth'; }
+        } else {
+            if (safeLink) { safeLink.removeAttribute('href'); safeLink.textContent = this.t('feishu_link_needs_app_id'); }
+            if (authLink) { safeLink.removeAttribute('href'); authLink.textContent = this.t('feishu_link_needs_app_id'); }
+        }
+    }
+
+    // DingTalk's OAuth client id is the AppKey; console deep links are built
+    // from it. Without it fall back to the plain app list — the permission
+    // page path carries a corpId segment we cannot reconstruct, so no
+    // deeper link than the app detail page is attempted.
+    _syncDingtalkConsoleGuide() {
+        const appId = ((document.getElementById('opAppId') || {}).value || '').trim();
+        const consoleLink = document.getElementById('dingtalkConsoleLink');
+        const permLink = document.getElementById('dingtalkPermLink');
+        if (appId) {
+            if (consoleLink) { consoleLink.href = 'https://open-dev.dingtalk.com/fe/app/' + encodeURIComponent(appId) + '/security'; consoleLink.textContent = 'open-dev.dingtalk.com/fe/app/…/security'; }
+            if (permLink) { permLink.href = 'https://open-dev.dingtalk.com/fe/app/' + encodeURIComponent(appId); permLink.textContent = 'open-dev.dingtalk.com/fe/app/…'; }
+        } else {
+            if (consoleLink) { consoleLink.href = 'https://open-dev.dingtalk.com/fe/app'; consoleLink.textContent = 'open-dev.dingtalk.com/fe/app'; }
+            if (permLink) { permLink.href = 'https://open-dev.dingtalk.com/fe/app'; permLink.textContent = 'open-dev.dingtalk.com/fe/app'; }
+        }
+    }
+
+    closeProviderDialog() {
+        if (this._providerSaving) return;
+        const modal = document.getElementById('providerModal');
+        if (modal) modal.remove();
+        // The dropdown menu mounts on body, outside the modal — never leave
+        // one floating after the dialog is gone.
+        if (window.__omtDropdowns && typeof window.__omtDropdowns.closeAll === 'function') {
+            window.__omtDropdowns.closeAll();
+        }
+    }
+
+    async editProvider(id) {
+        const p = this._providers && this._providers.find(p => p.id === id);
+        if (p) this.showProviderDialog(p);
+    }
+
+    _setProviderError(message) {
+        const errEl = document.getElementById('opError');
+        if (!errEl) return;
+        errEl.textContent = message || '';
+        errEl.style.display = message ? 'block' : 'none';
+    }
+
+    _validateProviderId(id) {
+        return /^[A-Za-z0-9_-]{1,64}$/.test(id);
+    }
+
+    _validateBrowserCallbacks(callbacks) {
+        if (callbacks.length > 8) return 'callback_too_many';
+        for (const callback of callbacks) {
+            let parsed;
+            try { parsed = new URL(callback); } catch (_) { return 'callback_invalid'; }
+            if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password
+                || parsed.search || parsed.hash) return 'callback_invalid';
+        }
+        return null;
+    }
+
+    _supportsProviderAutoCreate(providerType) {
+        return ['dingtalk', 'google', 'github'].includes(providerType);
+    }
+
+    _validateProviderConfig(providerType, value, changed) {
+        if (!changed || !this._supportsProviderAutoCreate(providerType) || !value.trim()) return null;
+        let parsed;
+        try { parsed = JSON.parse(value); } catch (_) { return 'config_json_invalid'; }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'config_json_invalid';
+        if ('auto_create_user' in parsed && typeof parsed.auto_create_user !== 'boolean') return 'config_json_invalid';
+        return null;
+    }
+
+    async saveProvider() {
+        const errEl = document.getElementById('opError');
+        if (!errEl) return;
+        const editId = document.getElementById('opEditId').value;
+        const typeSelect = document.getElementById('opType').value;
+        const providerType = typeSelect === '_custom' ? document.getElementById('opCustomType').value.trim() : typeSelect;
+        const configJsonInput = document.getElementById('opConfigJson');
+        // The SERVER's own browser callback (what web sign-in AND mobile
+        // system-browser sign-in resolve to) is now ALWAYS submitted,
+        // derived from the API base this page talks to — shown in the
+        // readonly "server callback URL" row above. The old implicit
+        // derivation (page origin only, empty in the shells) shipped
+        // providers with NO browser callback, which is dead-on-arrival for
+        // every mobile Feishu/Google/GitHub login (2026-11-14 sg incident);
+        // the server now fail-closes on an empty list for those types.
+        const mainCallback = this._computeServerOAuthCallbackUrl(
+            editId || document.getElementById('opId').value.trim());
+        const browserCallbacks = mainCallback ? [mainCallback] : [];
+        const secret = document.getElementById('opAppSecret').value;
+        const saveBtn = document.getElementById('opSaveBtn');
+        const configChanged = !editId || (configJsonInput && configJsonInput.value !== (configJsonInput.dataset.originalValue || ''));
+        const showError = (key) => {
+            this._setProviderError(this.t(key));
+            return false;
+        };
+        this._setProviderError('');
+        if (!editId) {
+            const newId = document.getElementById('opId').value.trim();
+            if (!newId) return showError('id_required_new_providers');
+            if (!this._validateProviderId(newId)) return showError('provider_id_invalid');
+        }
+        if (!document.getElementById('opDisplayName').value.trim() || !document.getElementById('opAppId').value.trim()) return showError('name_app_id_required');
+        if (!providerType) return showError('provider_type_required');
+        // Browser callbacks are REQUIRED for feishu/google/github (the
+        // server fail-closes on an empty list): mobile system-browser
+        // sign-in has no other landing page. The server callback row always
+        // submits one, so this validation guards only the degenerate
+        // no-API-base case.
+        const callbackError = this._validateBrowserCallbacks(browserCallbacks);
+        if (callbackError) return showError(callbackError);
+        if (!editId && !secret) return showError('app_secret_required_new_providers');
+        const configError = this._validateProviderConfig(providerType, configJsonInput ? configJsonInput.value : '', configChanged);
+        if (configError) return showError(configError);
+        const appId = document.getElementById('opAppId').value.trim();
+        const nativeCallback = this._computeNativeOAuthCallbackUrl(editId || document.getElementById('opId').value.trim());
+        // Feishu/DingTalk/Google hard gate: without the console permissions
+        // or a published consent screen the server cannot read the user
+        // profile and every sign-in fails — the checkboxes are done-it
+        // ceremonies the backend enforces.
+        const scopeCheckbox = document.getElementById('opScopeConfirmed');
+        const dtScopeCheckbox = document.getElementById('opScopeConfirmedDt');
+        const googleScopeCheckbox = document.getElementById('opScopeConfirmedG');
+        if (providerType === 'feishu' && scopeCheckbox && !scopeCheckbox.checked) {
+            this._setProviderError(this.t('feishu_scope_missing_error', { link: 'https://open.feishu.cn/app/' + appId + '/auth' }));
+            return false;
+        }
+        if (providerType === 'dingtalk' && dtScopeCheckbox && !dtScopeCheckbox.checked) {
+            this._setProviderError(this.t('dingtalk_scope_missing_error'));
+            return false;
+        }
+        if (providerType === 'google' && googleScopeCheckbox && !googleScopeCheckbox.checked) {
+            this._setProviderError(this.t('google_scope_missing_error'));
+            return false;
+        }
+        // Redirect URL ceremony: warn (allowing an informed continue) when
+        // the admin has not confirmed the console registration yet. Google
+        // is exempt: its correct state is native-registered OFF (Google
+        // rejects the omtn callback host), and the google redirect guide
+        // already lists the URLs that DO need console registration.
+        const registeredCheckbox = document.getElementById('opNativeRegistered');
+        const consoleLink = providerType === 'dingtalk'
+            ? 'https://open-dev.dingtalk.com/'
+            : 'https://open.feishu.cn/app/' + appId + '/safe';
+        if (providerType !== 'google' && registeredCheckbox && !registeredCheckbox.checked
+            && !await this.showConfirm(this.t('feishu_redirect_missing_title'), this.t('feishu_redirect_missing_confirm', { link: consoleLink, url: nativeCallback }))) {
+            return false;
+        }
+        const existingUris = this._providerDialogRedirectUris || null;
+        const body = {
+            display_name: document.getElementById('opDisplayName').value.trim(),
+            provider_type: providerType,
+            app_id: appId,
+            redirect_uris: {
+                browser: browserCallbacks,
+                desktop: existingUris && Array.isArray(existingUris.desktop)
+                    ? existingUris.desktop.filter(Boolean) : [],
+                android: existingUris && Array.isArray(existingUris.android)
+                    ? existingUris.android.filter(Boolean) : [],
+            },
+            redirect_uri: browserCallbacks[0] || '',
+            native_callback_supported: true,
+            native_callback_registered: registeredCheckbox ? registeredCheckbox.checked : true,
+            native_scope_confirmed: providerType === 'feishu'
+                ? !!(scopeCheckbox && scopeCheckbox.checked)
+                : providerType === 'dingtalk'
+                    ? !!(dtScopeCheckbox && dtScopeCheckbox.checked)
+                    : providerType === 'google'
+                        ? !!(googleScopeCheckbox && googleScopeCheckbox.checked)
+                        : false,
+        };
+        if (secret) body.app_secret = secret;
+        // Keep untouched GitHub options as stored, including older configs.
+        // When the checkbox changes, merge it into the existing object.
+        const autoCreate = document.getElementById('opAutoCreateUser');
+        const autoCreateChanged = autoCreate && autoCreate.checked !== autoCreate.defaultChecked;
+        if (this._supportsProviderAutoCreate(providerType) && (providerType !== 'github' || autoCreateChanged)) {
+            let cfg = {};
+            const raw = (configJsonInput.value || '').trim();
+            if (raw) {
+                try { cfg = JSON.parse(raw); } catch (_) { cfg = null; }
+            }
+            if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return showError('config_json_invalid');
+            if (autoCreate && autoCreate.checked) cfg.auto_create_user = true;
+            else delete cfg.auto_create_user;
+            body.config_json = JSON.stringify(cfg);
+        } else if (editId) {
+            if (configChanged) {
+                body.config_json = configJsonInput.value;
+            }
+        } else if (configJsonInput) {
+            body.config_json = configJsonInput.value;
+        }
+        if (saveBtn && saveBtn.disabled) return;
+        this._providerSaving = true;
+        const cancelBtn = document.querySelector('#providerModal [data-act="admin-close-provider"]');
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.setAttribute('aria-busy', 'true');
+            saveBtn.textContent = this.t('saving');
+        }
+        try {
+            if (editId) {
+                await this.api('PUT', '/api/v1/admin/oauth-providers/' + editId, body);
+            } else {
+                const idInput = document.getElementById('opId');
+                const newId = idInput ? idInput.value.trim() : '';
+                body.id = newId;
+                await this.api('POST', '/api/v1/admin/oauth-providers', body);
+            }
+            this._providerSaving = false;
+            const modal = document.getElementById('providerModal');
+            if (modal) modal.remove();
+            this.toast(editId ? this.t('provider_updated') : this.t('provider_created'));
+            this.switchTab('oauth');
+        } catch (e) {
+            this._providerSaving = false;
+            this._setProviderError(this.errorText(e));
+            if (cancelBtn) cancelBtn.disabled = false;
+            if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.removeAttribute('aria-busy');
+                saveBtn.textContent = this.t('save');
+            }
+        }
+    }
+
+    async toggleProvider(id, enable) {
+        try {
+            const p = this._providers && this._providers.find(p => p.id === id);
+            if (p) {
+                await this.api('PUT', '/api/v1/admin/oauth-providers/' + id, { enabled: enable });
+                this.toast(enable ? this.t('provider_enabled') : this.t('provider_disabled'));
+                this.switchTab('oauth');
+            }
+        } catch (e) { this.toast(this.errorText(e), 'error'); }
+    }
+
+    async deleteProvider(id) {
+        if (!await this.showConfirm(this.t('delete_provider'), this.t('delete_provider_confirm'))) return;
+        try {
+            await this.api('DELETE', '/api/v1/admin/oauth-providers/' + id);
+            this.toast(this.t('provider_deleted'));
+            this.switchTab('oauth');
+        } catch (e) { this.toast(this.errorText(e), 'error'); }
+    }
+
+    // --- System Settings ---
+    async renderSettings(el) {
+        el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(this.loadingHtml());
+        const gen = this._activeRenderGen;
+        try {
+            const settings = await this.api('GET', '/api/v1/admin/settings');
+            if (this._staleRender(gen)) return;
+            this._settingsInitial = {
+                openRegistration: !!settings.open_registration,
+                passwordLoginEnabled: settings.password_login_enabled !== false,
+                registrationApprovalRequired: settings.registration_approval_required === true,
+                passwordRegistrationEnabled: settings.password_registration_enabled === true,
+                providerRegistrationEnabled: settings.provider_registration_enabled === true,
+                ftRelayBps: Number(settings.file_transfer_relay_bps) || 0,
+            };
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
+                <div class="admin-settings-view admin-system-settings-view">
+                <h3 class="admin-settings-page-title" id="systemSettingsTitle">${this.tHtml('system_settings')}</h3>
+                <p class="admin-settings-description">${this.tHtml('settings_description')}</p>
+                <form id="systemSettingsForm" class="admin-settings-form" novalidate>
+                    <section class="admin-settings-group" aria-labelledby="registrationSettingsTitle">
+                        <h4 class="admin-settings-group-title" id="registrationSettingsTitle">${this.tHtml('registration_section')}</h4>
+                        <p class="admin-settings-group-description">${this.tHtml('registration_section_description')}</p>
+                        <div class="admin-setting-card">
+                            <label for="settPasswordLogin" class="admin-check-label">
+                                <input type="checkbox" id="settPasswordLogin" ${this._settingsInitial.passwordLoginEnabled ? 'checked' : ''} aria-describedby="settPasswordLoginHint">
+                                <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('password_login_enabled')}</span><span class="admin-field-hint" id="settPasswordLoginHint">${this.tHtml('password_login_enabled_hint')}</span></span>
+                            </label>
+                        </div>
+                        <div class="admin-setting-card">
+                            <label for="settOpenReg" class="admin-check-label">
+                                <input type="checkbox" id="settOpenReg" ${settings.open_registration ? 'checked' : ''} aria-describedby="settOpenRegHint">
+                                <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('open_registration')}</span><span class="admin-field-hint" id="settOpenRegHint">${this.tHtml('open_registration_hint')}</span></span>
+                            </label>
+                        </div>
+                        <div class="admin-setting-card">
+                            <label for="settRegistrationApproval" class="admin-check-label">
+                                <input type="checkbox" id="settRegistrationApproval" ${this._settingsInitial.registrationApprovalRequired ? 'checked' : ''} aria-describedby="settRegistrationApprovalHint">
+                                <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('registration_approval_required')}</span><span class="admin-field-hint" id="settRegistrationApprovalHint">${this.tHtml('registration_approval_required_hint')}</span></span>
+                            </label>
+                        </div>
+                        <div class="admin-setting-card">
+                            <label for="settPasswordRegistration" class="admin-check-label">
+                                <input type="checkbox" id="settPasswordRegistration" ${this._settingsInitial.passwordRegistrationEnabled ? 'checked' : ''} aria-describedby="settPasswordRegistrationHint">
+                                <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('password_registration_enabled')}</span><span class="admin-field-hint" id="settPasswordRegistrationHint">${this.tHtml('password_registration_enabled_hint')}</span></span>
+                            </label>
+                        </div>
+                        <div class="admin-setting-card">
+                            <label for="settProviderRegistration" class="admin-check-label">
+                                <input type="checkbox" id="settProviderRegistration" ${this._settingsInitial.providerRegistrationEnabled ? 'checked' : ''} aria-describedby="settProviderRegistrationHint">
+                                <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('provider_registration_enabled')}</span><span class="admin-field-hint" id="settProviderRegistrationHint">${this.tHtml('provider_registration_enabled_hint')}</span></span>
+                            </label>
+                        </div>
+                    </section>
+                    <section class="admin-settings-group" aria-labelledby="ftSettingsTitle">
+                        <h4 class="admin-settings-group-title" id="ftSettingsTitle">${this.tHtml('ft_section')}</h4>
+                        <p class="admin-settings-group-description">${this.tHtml('ft_section_description')}</p>
+                        <div class="admin-setting-card">
+                            <div class="admin-field" id="ftRelayBpsField">
+                                <label for="settFtRelayBps">${this.tHtml('ft_relay_bps')}</label>
+                                <div class="ft-bps-row">
+                                    <input type="number" id="settFtRelayBps" min="0" step="any" value="${this._ftBpsToValue(settings.file_transfer_relay_bps ?? 0).value}" aria-describedby="settFtRelayBpsHint">
+                                    <select id="settFtRelayBpsUnit" class="omt-dd" aria-label="${this.escAttr(this.t('ft_relay_bps'))}">
+                                        <option value="kb" ${this._ftBpsToValue(settings.file_transfer_relay_bps ?? 0).unit === 'kb' ? 'selected' : ''}>KB/s</option>
+                                        <option value="mb" ${this._ftBpsToValue(settings.file_transfer_relay_bps ?? 0).unit === 'mb' ? 'selected' : ''}>MB/s</option>
+                                    </select>
+                                </div>
+                                <div class="admin-field-hint" id="settFtRelayBpsHint">${this.tHtml('ft_relay_bps_hint')}</div>
+                            </div>
+                        </div>
+                    </section>
+                    <div id="sysSettMsg" class="admin-form-message" role="status" aria-live="polite"></div>
+                    <p class="admin-field-hint">${this.tHtml('settings_changes_take_effect')}</p>
+                    <div class="admin-form-actions">
+                        <button type="button" class="admin-btn" id="sysSettResetBtn" data-act="admin-reset-settings" disabled>${this.tHtml('discard_changes')}</button>
+                        <button type="submit" class="admin-btn primary" id="sysSettSaveBtn" data-act="admin-save-settings">${this.tHtml('save_settings')}</button>
+                    </div>
+                </form>
+                </div>
+            `);
+            if (this._staleRender(gen)) return;
+            this._bindSettingsForm();
+        } catch (e) {
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="admin-state-error">' + this.errorHtml(e) + '</div>');
+        }
+    }
+
+    // --- P2P data plane (own tab; the P2P section used to live inside
+    // System Settings and made every save drag the relay fields along) ---
+    async renderP2p(el) {
+        el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(this.loadingHtml());
+        const gen = this._activeRenderGen;
+        try {
+            const settings = await this.api('GET', '/api/v1/admin/settings');
+            if (this._staleRender(gen)) return;
+            const p2pSupported = settings.p2p_relay_enabled !== undefined;
+            const p2pRelayEnabled = settings.p2p_relay_enabled !== undefined
+                ? !!settings.p2p_relay_enabled
+                : true;
+            this._p2pInitial = { p2pRelayEnabled };
+            if (!p2pSupported) {
+                el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
+                    <div class="admin-settings-view admin-p2p-view">
+                    <h3 class="admin-settings-page-title">${this.tHtml('p2p_data_plane_tab')}</h3>
+                    <div class="admin-setting-card admin-p2p-unsupported">
+                        <div class="admin-setting-copy">
+                            <span class="admin-setting-label">${this.tHtml('p2p_unsupported_title')}</span>
+                            <span class="admin-field-hint">${this.tHtml('p2p_unsupported_hint')}</span>
+                        </div>
+                    </div>
+                    </div>`);
+                return;
+            }
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
+                <div class="admin-settings-view admin-p2p-view">
+                <h3 class="admin-settings-page-title">${this.tHtml('p2p_data_plane_tab')}</h3>
+                <p class="admin-settings-description">${this.tHtml('p2p_section_description')}</p>
+                <form id="p2pSettingsForm" class="admin-settings-form" novalidate>
+                    <section class="admin-settings-group" aria-labelledby="p2pRelayTitle">
+                        <h4 class="admin-settings-group-title" id="p2pRelayTitle">${this.tHtml('p2p_relay_section')}</h4>
+                        <p class="admin-settings-group-description">${this.tHtml('p2p_relay_section_description')}</p>
+                        <div class="admin-setting-card">
+                            <label class="admin-check-label" for="settP2pRelayEnabled">
+                                <input type="checkbox" id="settP2pRelayEnabled" ${p2pRelayEnabled ? 'checked' : ''} aria-describedby="settP2pRelayHint">
+                                <span class="admin-setting-copy"><span class="admin-setting-label">${this.tHtml('p2p_relay_toggle')}</span><span class="admin-field-hint" id="settP2pRelayHint">${this.tHtml('p2p_relay_toggle_hint')}</span></span>
+                            </label>
+                        </div>
+                    </section>
+                    <div id="p2pSettMsg" class="admin-form-message" role="status" aria-live="polite"></div>
+                    <p class="admin-field-hint">${this.tHtml('settings_changes_take_effect')}</p>
+                    <div class="admin-form-actions">
+                        <button type="button" class="admin-btn" id="p2pSettResetBtn" data-act="admin-reset-p2p" disabled>${this.tHtml('discard_changes')}</button>
+                        <button type="submit" class="admin-btn primary" id="p2pSettSaveBtn" data-act="admin-save-p2p">${this.tHtml('save_settings')}</button>
+                    </div>
+                </form>
+                </div>
+            `);
+            this._bindP2pForm();
+        } catch (e) {
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="admin-state-error">' + this.errorHtml(e) + '</div>');
+        }
+    }
+
+
+    // File-transfer relay bandwidth: the input speaks KB/s or MB/s, the
+    // API speaks bytes/sec (0 = unlimited).
+    _ftBpsToValue(bps) {
+        const n = Number(bps) || 0;
+        if (n >= 1048576 && n % 1024 === 0) return { value: String(n / 1048576), unit: 'mb' };
+        return { value: String(Math.round(n / 1024)), unit: 'kb' };
+    }
+
+    _ftValueToBps(value, unit) {
+        const n = Number(value);
+        if (!isFinite(n) || n < 0) return NaN;
+        const bps = Math.round(n * (unit === 'mb' ? 1048576 : 1024));
+        return bps > 1000000000000 ? NaN : bps;
+    }
+
+    _ftHumanBps(bps) {
+        const n = Number(bps) || 0;
+        if (n <= 0) return this.t('ft_unlimited');
+        if (n >= 1048576 && n % 1048576 === 0) return (n / 1048576) + ' MB/s';
+        if (n >= 1024) return Math.round(n / 1024) + ' KB/s';
+        return n + ' B/s';
+    }
+
+    _settingsValues() {
+        const checkbox = document.getElementById('settOpenReg');
+        const passwordLogin = document.getElementById('settPasswordLogin');
+        const registrationApproval = document.getElementById('settRegistrationApproval');
+        const bpsInput = document.getElementById('settFtRelayBps');
+        const bpsUnit = document.getElementById('settFtRelayBpsUnit');
+        return {
+            openRegistration: !!(checkbox && checkbox.checked),
+            passwordLoginEnabled: passwordLogin ? passwordLogin.checked : this._settingsInitial.passwordLoginEnabled,
+            registrationApprovalRequired: registrationApproval ? registrationApproval.checked : this._settingsInitial.registrationApprovalRequired,
+            passwordRegistrationEnabled: document.getElementById('settPasswordRegistration').checked,
+            providerRegistrationEnabled: document.getElementById('settProviderRegistration').checked,
+            ftRelayBps: (bpsInput && bpsUnit)
+                ? this._ftValueToBps(bpsInput.value, bpsUnit.value)
+                : 0,
+        };
+    }
+
+    _p2pValues() {
+        const relayToggle = document.getElementById('settP2pRelayEnabled');
+        return {
+            p2pRelayEnabled: !!(relayToggle && relayToggle.checked),
+        };
+    }
+
+    _bindSettingsForm() {
+        const form = document.getElementById('systemSettingsForm');
+        if (!form) return;
+        window.__omtDropdowns?.mountOmtDropdownsIn(form);
+        const update = () => {
+            this._setSettingsMessage('');
+            this._updateSettingsDirty();
+        };
+        form.addEventListener('input', update);
+        form.addEventListener('change', update);
+        this._updateSettingsDirty();
+    }
+
+    _bindP2pForm() {
+        const form = document.getElementById('p2pSettingsForm');
+        if (!form) return;
+        const update = () => {
+            this._setP2pMessage('');
+            this._updateP2pDirty();
+        };
+        form.addEventListener('input', update);
+        form.addEventListener('change', update);
+        this._updateP2pDirty();
+    }
+
+    _updateSettingsDirty() {
+        const resetBtn = document.getElementById('sysSettResetBtn');
+        if (!resetBtn || !this._settingsInitial) return;
+        const current = this._settingsValues();
+        const dirty = current.openRegistration !== this._settingsInitial.openRegistration
+            || current.passwordLoginEnabled !== this._settingsInitial.passwordLoginEnabled
+            || current.registrationApprovalRequired !== this._settingsInitial.registrationApprovalRequired
+            || current.passwordRegistrationEnabled !== this._settingsInitial.passwordRegistrationEnabled
+            || current.providerRegistrationEnabled !== this._settingsInitial.providerRegistrationEnabled
+            || (Number.isFinite(current.ftRelayBps) && current.ftRelayBps !== this._settingsInitial.ftRelayBps);
+        resetBtn.disabled = !dirty || !!this._settingsSaving;
+    }
+
+    _updateP2pDirty() {
+        const resetBtn = document.getElementById('p2pSettResetBtn');
+        if (!resetBtn || !this._p2pInitial) return;
+        const current = this._p2pValues();
+        const dirty = current.p2pRelayEnabled !== this._p2pInitial.p2pRelayEnabled;
+        resetBtn.disabled = !dirty || !!this._p2pSaving;
+    }
+
+    _setSettingsMessage(message, type = '') {
+        const el = document.getElementById('sysSettMsg');
+        if (!el) return;
+        el.textContent = message || '';
+        el.className = 'admin-form-message' + (message ? ' is-visible' : '') + (type ? ' ' + type : '');
+        el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    }
+
+    _setP2pMessage(message, type = '') {
+        const el = document.getElementById('p2pSettMsg');
+        if (!el) return;
+        el.textContent = message || '';
+        el.className = 'admin-form-message' + (message ? ' is-visible' : '') + (type ? ' ' + type : '');
+        el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+    }
+
+    resetSettings() {
+        if (!this._settingsInitial || this._settingsSaving) return;
+        const checkbox = document.getElementById('settOpenReg');
+        const passwordLogin = document.getElementById('settPasswordLogin');
+        const registrationApproval = document.getElementById('settRegistrationApproval');
+        if (checkbox) checkbox.checked = this._settingsInitial.openRegistration;
+        if (passwordLogin) passwordLogin.checked = this._settingsInitial.passwordLoginEnabled;
+        if (registrationApproval) registrationApproval.checked = this._settingsInitial.registrationApprovalRequired;
+        document.getElementById('settPasswordRegistration').checked = this._settingsInitial.passwordRegistrationEnabled;
+        document.getElementById('settProviderRegistration').checked = this._settingsInitial.providerRegistrationEnabled;
+        const bpsInput = document.getElementById('settFtRelayBps');
+        const bpsUnit = document.getElementById('settFtRelayBpsUnit');
+        if (bpsInput && bpsUnit) {
+            const restored = this._ftBpsToValue(this._settingsInitial.ftRelayBps);
+            bpsInput.value = restored.value;
+            bpsUnit.value = restored.unit;
+        }
+        this._setSettingsMessage('');
+        this._updateSettingsDirty();
+    }
+
+    resetP2p() {
+        if (!this._p2pInitial || this._p2pSaving) return;
+        const relayToggle = document.getElementById('settP2pRelayEnabled');
+        if (relayToggle) relayToggle.checked = this._p2pInitial.p2pRelayEnabled;
+        this._setP2pMessage('');
+        this._updateP2pDirty();
+    }
+
+    async saveSettings() {
+        if (this._settingsSaving) return;
+        const btn = document.getElementById('sysSettSaveBtn');
+        const values = this._settingsValues();
+        this._settingsSaving = true;
+        if (btn) {
+            btn.disabled = true;
+            btn.setAttribute('aria-busy', 'true');
+            btn.textContent = this.t('saving');
+        }
+        this._updateSettingsDirty();
+        try {
+            const payload = { open_registration: values.openRegistration };
+            if (values.passwordLoginEnabled !== this._settingsInitial.passwordLoginEnabled) {
+                payload.password_login_enabled = values.passwordLoginEnabled;
+            }
+            if (values.registrationApprovalRequired !== this._settingsInitial.registrationApprovalRequired) {
+                payload.registration_approval_required = values.registrationApprovalRequired;
+            }
+            if (values.passwordRegistrationEnabled !== this._settingsInitial.passwordRegistrationEnabled) {
+                payload.password_registration_enabled = values.passwordRegistrationEnabled;
+            }
+            if (values.providerRegistrationEnabled !== this._settingsInitial.providerRegistrationEnabled) {
+                payload.provider_registration_enabled = values.providerRegistrationEnabled;
+            }
+            if (Number.isFinite(values.ftRelayBps)) {
+                payload.file_transfer_relay_bps = values.ftRelayBps;
+            } else {
+                this._setSettingsMessage(this.t('ft_invalid_bps'), 'error');
+                this._settingsSaving = false;
+                if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); btn.textContent = this.t('save_settings'); }
+                return;
+            }
+            await this.api('PUT', '/api/v1/admin/settings', payload);
+            // Re-baseline so dirty tracking matches what a fresh GET would
+            // return.
+            this._settingsInitial = { ...values };
+            this._setSettingsMessage(this.t('settings_saved'), 'success');
+            this.toast(this.t('settings_saved'));
+        } catch (e) {
+            this._setSettingsMessage(this.errorText(e), 'error');
+            this.toast(this.errorText(e), 'error');
+        } finally {
+            this._settingsSaving = false;
+            if (btn) {
+                btn.disabled = false;
+                btn.removeAttribute('aria-busy');
+                btn.textContent = this.t('save_settings');
+            }
+            this._updateSettingsDirty();
+        }
+    }
+
+    async saveP2p() {
+        if (this._p2pSaving || !this._p2pInitial) return;
+        const btn = document.getElementById('p2pSettSaveBtn');
+        const values = this._p2pValues();
+        this._p2pSaving = true;
+        if (btn) {
+            btn.disabled = true;
+            btn.setAttribute('aria-busy', 'true');
+            btn.textContent = this.t('saving');
+        }
+        this._updateP2pDirty();
+        try {
+            // Only the master switch: per-user relay access lives on the
+            // users row (PUT /admin/users/{id}/p2p-relay), and omts PATCHes
+            // exactly the keys present.
+            const payload = {
+                p2p_relay_enabled: values.p2pRelayEnabled,
+            };
+            await this.api('PUT', '/api/v1/admin/settings', payload);
+            this._p2pInitial = { ...values };
+            this._setP2pMessage(this.t('settings_saved'), 'success');
+            this.toast(this.t('settings_saved'));
+        } catch (e) {
+            this._setP2pMessage(this.errorText(e), 'error');
+            this.toast(this.errorText(e), 'error');
+        } finally {
+            this._p2pSaving = false;
+            if (btn) {
+                btn.disabled = false;
+                btn.removeAttribute('aria-busy');
+                btn.textContent = this.t('save_settings');
+            }
+            this._updateP2pDirty();
+        }
+    }
+
+    // --- Audit Log ---
+    async renderAuditLog(el) {
+        el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(this.loadingHtml());
+        const gen = this._activeRenderGen;
+        try {
+            const logs = await this.api('GET', '/api/v1/admin/audit-log');
+            let html = '<h3 class="admin-section-title admin-settings-title">' + this.tHtml('audit_log') + '</h3>';
+            html += '<table class="admin-table"><thead><tr><th>' + this.tHtml('time') + '</th><th>' + this.tHtml('user_label') + '</th><th>' + this.tHtml('action') + '</th><th>' + this.tHtml('details') + '</th></tr></thead><tbody>';
+            (logs || []).forEach(e => {
+                const time = e.created_at ? new Date(e.created_at).toLocaleString() : '-';
+                html += `<tr>
+                    <td data-label="${this.escAttr(this.t('time'))}" class="admin-cell-muted admin-cell-nowrap">${this.escHtml(time)}</td>
+                    <td data-label="${this.escAttr(this.t('user_label'))}">${this.escHtml(e.username || e.user_id || '-')}</td>
+                    <td data-label="${this.escAttr(this.t('action'))}">${this.escHtml(e.action || '-')}</td>
+                    <td data-label="${this.escAttr(this.t('details'))}" class="admin-cell-details">${this.escHtml(e.details || '-')}</td>
+                </tr>`;
+            });
+            html += '</tbody></table>';
+            if (!logs || logs.length === 0) html = '<h3 class="admin-section-title admin-settings-title">' + this.tHtml('audit_log') + '</h3><div class="empty-state"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/></svg><p>' + this.tHtml('no_audit_log') + '</p></div>';
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        } catch (e) {
+            if (this._staleRender(gen)) return;
+            el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="admin-state-error">' + this.errorHtml(e) + '</div>');
+        }
+    }
+}
+
+const adminApp = new AdminApp();
+
+// data-act delegation (CSP: script-src has no 'unsafe-inline', so inline
+// onclick attributes never run on this page either). One listener per event
+// type on document; the table maps action names to AdminApp calls, with
+// arguments riding escAttr-escaped data-arg-* attributes.
+const ADMIN_DATA_ACTS = {
+    click: {
+        'admin-back': (el, ev) => {
+            ev.preventDefault();
+            location.href = IS_SHELL ? 'terminal.html' : ((typeof OMT_PREFIX !== 'undefined' ? OMT_PREFIX : '') + '/');
+        },
+        'admin-switch-tab': (el) => adminApp.switchTab(el.getAttribute('data-arg-tab')),
+        'admin-create-user': () => adminApp.showCreateUser(),
+        'admin-create-user-confirm': () => adminApp.createUser(),
+        'admin-close-create-user': () => document.getElementById('createUserModal').remove(),
+        'admin-reset-password': (el) => adminApp.resetPassword(el.getAttribute('data-arg-id'), el.getAttribute('data-arg-name')),
+        'admin-user-config': (el) => adminApp.showUserConfigDialog(el.getAttribute('data-arg-id'), el.getAttribute('data-arg-name'), el.getAttribute('data-arg-policy'), el.getAttribute('data-arg-bps'), el.getAttribute('data-arg-deny') === '1', el.getAttribute('data-arg-has-p2p') === '1'),
+        'admin-user-config-close': () => document.getElementById('userConfigModal').remove(),
+        'admin-user-config-save': (el) => adminApp.saveUserConfig(el.getAttribute('data-arg-id')),
+        'admin-disable-totp': (el) => adminApp.disableUserTotp(el.getAttribute('data-arg-id')),
+        'admin-toggle-user': (el) => adminApp.toggleUserStatus(el.getAttribute('data-arg-id'), el.getAttribute('data-arg-status')),
+        'admin-change-role': (el) => adminApp.changeRole(el.getAttribute('data-arg-id'), el.getAttribute('data-arg-role')),
+        'admin-add-provider': () => adminApp.showProviderDialog(),
+        'admin-edit-provider': (el) => adminApp.editProvider(el.getAttribute('data-arg-id')),
+        'admin-toggle-provider': (el) => adminApp.toggleProvider(el.getAttribute('data-arg-id'), el.getAttribute('data-arg-enabled') === '1'),
+        'admin-delete-provider': (el) => adminApp.deleteProvider(el.getAttribute('data-arg-id')),
+        'admin-close-provider': () => adminApp.closeProviderDialog(),
+        'admin-save-provider': (el, ev) => { ev.preventDefault(); adminApp.saveProvider(); },
+        'admin-copy-callback-urls': () => adminApp._copyProviderCallbackUrls(),
+        'admin-copy-value': (el) => adminApp._copyValueToClipboard(el.getAttribute('data-arg-value')),
+        'admin-save-settings': (el, ev) => { ev.preventDefault(); adminApp.saveSettings(); },
+        'admin-reset-settings': () => adminApp.resetSettings(),
+        'admin-save-p2p': (el, ev) => { ev.preventDefault(); adminApp.saveP2p(); },
+        'admin-reset-p2p': () => adminApp.resetP2p(),
+    },
+};
+((acts) => {
+    const dispatch = (ev) => {
+        const target = ev.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const el = target.closest('[data-act]');
+        if (!el) return;
+        const table = acts[ev.type];
+        const name = el.getAttribute('data-act');
+        const handler = table && Object.prototype.hasOwnProperty.call(table, name) ? table[name] : null;
+        if (handler) handler(el, ev);
+    };
+    document.addEventListener('click', dispatch);
+})(ADMIN_DATA_ACTS);
+document.addEventListener('submit', (event) => {
+    const form = event.target;
+    if (!form || !form.id) return;
+    if (form.id === 'providerForm') {
+        event.preventDefault();
+        adminApp.saveProvider();
+    } else if (form.id === 'systemSettingsForm') {
+        event.preventDefault();
+        adminApp.saveSettings();
+    } else if (form.id === 'p2pSettingsForm') {
+        event.preventDefault();
+        adminApp.saveP2p();
+    }
+});
+document.addEventListener('DOMContentLoaded', () => adminApp.init());
+</script>
+
+</body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "id": "oauth_linked",
+  "allow_hyperlinks": false,
+  "params": [
+    {"name": "provider", "kind": "domain_like"},
+    {"name": "user_name", "kind": "free_text"},
+    {"name": "external_user_id", "kind": "free_text"},
+    {"name": "source_ip", "kind": "domain_like"}
+  ],
+  "body": "[Oh My Term] OAuth account linked\nProvider: {provider}\nUser: {user_name}\nExternal ID: {external_user_id}\nFrom: {source_ip}"
+}

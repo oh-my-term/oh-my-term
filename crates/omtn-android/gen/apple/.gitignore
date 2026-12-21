@@ -1,0 +1,8 @@
+xcuserdata/
+build/
+Externals/
+DebugLib/
+*.xcodeproj
+Podfile
+Podfile.lock
+assets/web-bundle/bundle.bin

@@ -1,0 +1,1273 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use omt_common::acp_agents::{ALL_BUILTIN_ACP_AGENTS, BuiltinAcpAgent};
+use serde::{Deserialize, Serialize};
+
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcpAgentDescriptor {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    pub available: bool,
+    /// `"native"` | `"adapter"` | `"custom"`
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub install_hint: String,
+}
+
+/// Sanitized agent metadata safe to expose in `CatalogPage.acp_agents`
+/// (omits `command`, `args`, and `env` so custom credentials never leave the device).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcpAgentPublicInfo {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub install_hint: String,
+}
+
+impl AcpAgentDescriptor {
+    pub(crate) fn to_public(&self) -> AcpAgentPublicInfo {
+        AcpAgentPublicInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            available: self.available,
+            source: self.source.clone(),
+            install_hint: self.install_hint.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CustomAgentEntry {
+    id: String,
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+}
+
+struct CachedDiscovery {
+    at: Instant,
+    agents: Vec<AcpAgentDescriptor>,
+}
+
+static DISCOVERY_CACHE: OnceLock<Mutex<Option<CachedDiscovery>>> = OnceLock::new();
+
+pub(crate) fn default_acp_agents_config_path() -> PathBuf {
+    omtc_lib::config::ClientConfig::default_config_path().with_file_name("acp-agents.json")
+}
+
+/// Parse a leading semver triple (`v22.14.0` or `22.14.0`) for sorting nvm/fnm versions.
+#[cfg(unix)]
+fn parse_node_semver(name: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = name.trim().strip_prefix('v').unwrap_or(name.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.split('-').next())
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.split('-').next())
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+#[cfg(unix)]
+fn resolve_nvm_alias_target(nvm_dir: &Path, start: &str) -> Option<String> {
+    let mut cur = start.trim().to_string();
+    for _ in 0..8 {
+        if cur.is_empty() {
+            return None;
+        }
+        let alias_file = nvm_dir.join("alias").join(&cur);
+        if alias_file.is_file()
+            && let Ok(next) = std::fs::read_to_string(&alias_file)
+        {
+            let next = next.trim();
+            if !next.is_empty() && next != cur {
+                cur = next.to_string();
+                continue;
+            }
+        }
+        if cur == "lts/*" {
+            let lts_dir = nvm_dir.join("alias").join("lts");
+            if let Ok(rd) = std::fs::read_dir(&lts_dir) {
+                let mut lts_names: Vec<String> = rd
+                    .flatten()
+                    .filter(|e| e.path().is_file())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n != "*")
+                    .collect();
+                lts_names.sort();
+                if let Some(latest_lts) = lts_names.pop() {
+                    cur = format!("lts/{latest_lts}");
+                    continue;
+                }
+            }
+        }
+        return Some(cur);
+    }
+    Some(cur)
+}
+
+#[cfg(unix)]
+fn collect_nvm_bin_dirs(nvm_dir: &Path) -> Vec<PathBuf> {
+    let versions_dir = nvm_dir.join("versions").join("node");
+    let Ok(rd) = std::fs::read_dir(&versions_dir) else {
+        return Vec::new();
+    };
+    let mut installed: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let bin = entry.path().join("bin");
+            bin.is_dir().then_some((name, bin))
+        })
+        .collect();
+    if installed.is_empty() {
+        return Vec::new();
+    }
+    installed.sort_by(|a, b| {
+        let va = parse_node_semver(&a.0);
+        let vb = parse_node_semver(&b.0);
+        vb.cmp(&va).then_with(|| b.0.cmp(&a.0))
+    });
+
+    let mut out = Vec::with_capacity(installed.len());
+    if let Some(default_spec) = resolve_nvm_alias_target(nvm_dir, "default") {
+        let normalized = default_spec.trim();
+        let wanted_prefix = if normalized.eq_ignore_ascii_case("node")
+            || normalized.eq_ignore_ascii_case("stable")
+        {
+            None
+        } else if normalized.starts_with('v') {
+            Some(normalized.to_string())
+        } else if normalized
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            Some(format!("v{normalized}"))
+        } else {
+            None
+        };
+        let default_idx = match wanted_prefix.as_deref() {
+            None => Some(0),
+            Some(prefix) => installed
+                .iter()
+                .position(|(name, _)| name == prefix)
+                .or_else(|| {
+                    let dot_prefix = format!("{prefix}.");
+                    installed
+                        .iter()
+                        .position(|(name, _)| name.starts_with(&dot_prefix))
+                }),
+        };
+        if let Some(idx) = default_idx {
+            out.push(installed[idx].1.clone());
+        }
+    }
+    for (_, bin) in installed {
+        if !out.contains(&bin) {
+            out.push(bin);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn collect_fnm_bin_dirs(fnm_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let default_bin = fnm_dir
+        .join("aliases")
+        .join("default")
+        .join("installation")
+        .join("bin");
+    if default_bin.is_dir() {
+        out.push(default_bin);
+    }
+    let versions_dir = fnm_dir.join("node-versions");
+    if let Ok(rd) = std::fs::read_dir(&versions_dir) {
+        let mut installed: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let bin = entry.path().join("installation").join("bin");
+                bin.is_dir().then_some((name, bin))
+            })
+            .collect();
+        installed.sort_by(|a, b| {
+            let va = parse_node_semver(&a.0);
+            let vb = parse_node_semver(&b.0);
+            vb.cmp(&va).then_with(|| b.0.cmp(&a.0))
+        });
+        for (_, bin) in installed {
+            if !out.contains(&bin) {
+                out.push(bin);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn cached_login_shell_path() -> &'static [PathBuf] {
+    static LOGIN_SHELL_PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    LOGIN_SHELL_PATH
+        .get_or_init(|| probe_login_shell_path().unwrap_or_default())
+        .as_slice()
+}
+
+#[cfg(unix)]
+fn probe_login_shell_path() -> Option<Vec<PathBuf>> {
+    use std::process::{Command, Stdio};
+    const BEGIN: &str = "__OMT_PATH_BEGIN__";
+    const END: &str = "__OMT_PATH_END__";
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let shell = std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .or_else(|| {
+            let candidates: &[&str] = if cfg!(target_os = "macos") {
+                &["/bin/zsh", "/bin/bash", "/bin/sh"]
+            } else {
+                &["/bin/bash", "/bin/zsh", "/bin/sh"]
+            };
+            candidates
+                .iter()
+                .find(|p| Path::new(p).is_file())
+                .map(|p| (*p).to_string())
+        })?;
+    let mut child = Command::new(&shell)
+        .args(["-lc", "printf '__OMT_PATH_BEGIN__%s__OMT_PATH_END__' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let start = stdout.find(BEGIN)? + BEGIN.len();
+    let rest = &stdout[start..];
+    let end = rest.find(END)?;
+    let raw_path = &rest[..end];
+    if raw_path.is_empty() {
+        return None;
+    }
+    Some(
+        std::env::split_paths(OsStr::new(raw_path))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect(),
+    )
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf) {
+    if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+        dirs.push(dir);
+    }
+}
+
+fn push_unique_existing_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf) {
+    if dir.is_dir() {
+        push_unique_dir(dirs, seen, dir);
+    }
+}
+
+fn effective_agent_path_for(
+    base_path: Option<&OsStr>,
+    home: Option<&Path>,
+    nvm_dir_env: Option<&Path>,
+    include_login_shell: bool,
+) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    if let Some(base) = base_path {
+        for dir in std::env::split_paths(base) {
+            push_unique_dir(&mut dirs, &mut seen, dir);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if include_login_shell {
+            for dir in cached_login_shell_path() {
+                push_unique_existing_dir(&mut dirs, &mut seen, dir.clone());
+            }
+        }
+
+        let resolved_nvm = nvm_dir_env
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| home.map(|h| h.join(".nvm")));
+        if let Some(nvm_dir) = resolved_nvm {
+            for bin in collect_nvm_bin_dirs(&nvm_dir) {
+                push_unique_existing_dir(&mut dirs, &mut seen, bin);
+            }
+        }
+
+        if let Some(h) = home {
+            let mut fnm_roots = Vec::new();
+            if let Some(env_fnm) = std::env::var_os("FNM_DIR").filter(|v| !v.is_empty()) {
+                fnm_roots.push(PathBuf::from(env_fnm));
+            }
+            fnm_roots.push(h.join(".local/share/fnm"));
+            fnm_roots.push(h.join(".fnm"));
+            #[cfg(target_os = "macos")]
+            fnm_roots.push(h.join("Library/Application Support/fnm"));
+            for fnm_root in fnm_roots {
+                for bin in collect_fnm_bin_dirs(&fnm_root) {
+                    push_unique_existing_dir(&mut dirs, &mut seen, bin);
+                }
+            }
+
+            for rel in [
+                ".local/bin",
+                ".opencode/bin",
+                ".claude/local",
+                ".antigravity/antigravity/bin",
+                ".qoder/bin",
+                ".volta/bin",
+                ".local/share/mise/shims",
+                ".asdf/shims",
+                ".bun/bin",
+                ".cargo/bin",
+                ".npm-global/bin",
+                ".pnpm",
+                ".local/share/pnpm",
+                ".yarn/bin",
+                "bin",
+            ] {
+                push_unique_existing_dir(&mut dirs, &mut seen, h.join(rel));
+            }
+            #[cfg(target_os = "macos")]
+            push_unique_existing_dir(&mut dirs, &mut seen, h.join("Library/pnpm"));
+        }
+
+        for sys_dir in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/snap/bin",
+        ] {
+            push_unique_existing_dir(&mut dirs, &mut seen, PathBuf::from(sys_dir));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = (nvm_dir_env, include_login_shell);
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            push_unique_existing_dir(&mut dirs, &mut seen, PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(nvm_sym) = std::env::var_os("NVM_SYMLINK").filter(|v| !v.is_empty()) {
+            push_unique_existing_dir(&mut dirs, &mut seen, PathBuf::from(nvm_sym));
+        }
+        if let Some(h) = home {
+            for rel in [".local\\bin", ".cargo\\bin", ".volta\\bin", ".bun\\bin"] {
+                push_unique_existing_dir(&mut dirs, &mut seen, h.join(rel));
+            }
+        }
+    }
+
+    std::env::join_paths(&dirs)
+        .unwrap_or_else(|_| base_path.map(OsStr::to_os_string).unwrap_or_default())
+}
+
+/// Build the effective `PATH` for discovering and spawning ACP agents.
+/// Preserves the process `PATH` first and appends user toolchain directories
+/// (login shell, nvm, fnm, volta, mise, asdf, bun, cargo, ~/.local/bin,
+/// ~/.opencode/bin, Homebrew, etc.) so daemons launched by cron/systemd/launchd
+/// still detect and run user-installed agents and `#!/usr/bin/env node` shims.
+pub(crate) fn effective_agent_path() -> OsString {
+    let base = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let nvm_dir = std::env::var_os("NVM_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    effective_agent_path_for(
+        base.as_deref(),
+        home.as_deref(),
+        nvm_dir.as_deref(),
+        !cfg!(test),
+    )
+}
+
+/// Find an executable in the effective agent `PATH` (or verify an explicit path).
+pub(crate) fn find_executable(program: &str) -> Option<PathBuf> {
+    let path_var = effective_agent_path();
+    find_executable_in_path(program, &path_var)
+}
+
+fn find_executable_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let path = Path::new(program);
+    let resolve = |candidate: PathBuf| {
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            // npm installs a POSIX shell script next to the Windows shim.
+            return ["exe", "cmd", "bat", "com"].into_iter()
+                .map(|ext| candidate.with_extension(ext))
+                .find(|p| is_executable_file(p));
+        }
+        is_executable_file(&candidate).then_some(candidate)
+    };
+    if path.components().count() > 1 {
+        return resolve(path.to_owned());
+    }
+    std::env::split_paths(path_var).find_map(|dir| resolve(dir.join(program)))
+}
+
+/// Point the proxy launcher at the same Codex executable the ACP adapter would use.
+pub(crate) fn configure_codex_proxy_launcher(
+    command: &str,
+    launch_envs: &[&HashMap<String, String>],
+    proxy_env: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    if !proxy_env.contains_key("CODEX_PATH") {
+        return Ok(());
+    }
+
+    // A configured empty CODEX_PATH still requests the adapter's bundled CLI.
+    let explicit = launch_envs
+        .iter()
+        .find_map(|env| {
+            let configured = env.get("CODEX_PATH");
+            #[cfg(windows)]
+            let configured = configured.or_else(|| {
+                env.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_PATH"))
+                    .map(|(_, path)| path)
+            });
+            configured
+        })
+        .cloned()
+        .or_else(|| std::env::var("CODEX_PATH").ok());
+    if let Some(executable) = explicit.filter(|path| !path.is_empty()) {
+        #[cfg(windows)]
+        if executable.contains('"') || executable.chars().any(char::is_control) {
+            return Err("CODEX_PATH contains characters invalid in a Windows path".into());
+        }
+        proxy_env.insert("OMT_CODEX_EXECUTABLE".into(), executable);
+        return Ok(());
+    }
+
+    // npm installations can use @agentclientprotocol/codex-acp without a
+    // globally installed Codex CLI. Locate the bundled Node entry through
+    // the adapter's installation, including npm's bin symlinks and shims.
+    let adapter = find_executable(command).unwrap_or_else(|| PathBuf::from(command));
+    let canonical = adapter.canonicalize().ok();
+    let bundled = [canonical.as_deref(), Some(adapter.as_path())]
+        .into_iter()
+        .flatten()
+        .flat_map(Path::ancestors)
+        .find_map(|dir| {
+            let modules = if dir.file_name().is_some_and(|part| part == "node_modules") {
+                dir.to_path_buf()
+            } else {
+                dir.join("node_modules")
+            };
+            let entry = modules.join("@openai/codex/bin/codex.js");
+            entry.is_file().then_some(entry)
+        })
+        .ok_or("Cannot locate the Codex executable for the LLM proxy")?;
+    let entry = bundled
+        .to_str()
+        .ok_or("Codex entry path is not valid UTF-8")?;
+    proxy_env.insert("OMT_CODEX_JS_ENTRY".into(), entry.to_owned());
+    Ok(())
+}
+
+/// Find an executable in `PATH` whose stem starts with `prefix`, skipping any
+/// names listed in `excluded` (e.g. `claude-env`, `claude-code-acp`).
+/// Supports `claude-env` alias binaries such as `claude-ds`, `claude-glm`, etc.
+pub(crate) fn find_executable_with_prefix(prefix: &str, excluded: &[&str]) -> Option<PathBuf> {
+    let path_var = effective_agent_path();
+    find_executable_with_prefix_in_path(prefix, excluded, &path_var)
+}
+
+pub(crate) fn find_executable_with_prefix_in_path(
+    prefix: &str,
+    excluded: &[&str],
+    path_var: &std::ffi::OsStr,
+) -> Option<PathBuf> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let prefix_lower = prefix.to_ascii_lowercase();
+    for dir in std::env::split_paths(path_var) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut matches: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_executable_file(&path) {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            #[cfg(windows)]
+            let Some(stem) = file_name
+                .len()
+                .checked_sub(4)
+                .and_then(|idx| {
+                    let ext = file_name.get(idx..)?;
+                    if ext.eq_ignore_ascii_case(".exe")
+                        || ext.eq_ignore_ascii_case(".cmd")
+                        || ext.eq_ignore_ascii_case(".bat")
+                    {
+                        file_name.get(..idx)
+                    } else {
+                        None
+                    }
+                })
+            else {
+                continue;
+            };
+            #[cfg(not(windows))]
+            let stem = file_name;
+            let stem_lower = stem.to_ascii_lowercase();
+            if !stem_lower.starts_with(&prefix_lower) || stem_lower.len() <= prefix_lower.len() {
+                continue;
+            }
+            if excluded
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(stem))
+            {
+                continue;
+            }
+            matches.push((stem_lower, path));
+        }
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, best)) = matches.into_iter().next() {
+            return Some(best);
+        }
+    }
+    None
+}
+
+const CLAUDE_PREFIX_EXCLUDED: &[&str] = &[
+    "claude-env",
+    "claude-code-acp",
+    "claude-agent-acp",
+];
+
+fn find_claude_cli() -> (Option<PathBuf>, bool) {
+    if let Some(exact) = find_executable("claude") {
+        return (Some(exact), false);
+    }
+    if let Some(prefixed) = find_executable_with_prefix("claude-", CLAUDE_PREFIX_EXCLUDED) {
+        return (Some(prefixed), true);
+    }
+    (None, false)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct AgentConfig {
+    #[serde(default)]
+    agents: Vec<CustomAgentEntry>,
+    #[serde(default)]
+    builtin_env: HashMap<String, HashMap<String, String>>,
+}
+
+fn load_agent_config(path: &Path) -> AgentConfig {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return AgentConfig::default();
+    };
+    if let Ok(agents) = serde_json::from_str::<Vec<CustomAgentEntry>>(&raw) {
+        return AgentConfig { agents, ..Default::default() };
+    }
+    serde_json::from_str(&raw).unwrap_or_else(|err| {
+        tracing::warn!(%err, path = %path.display(), "ignoring invalid acp-agents.json");
+        AgentConfig::default()
+    })
+}
+
+fn custom_agents(entries: Vec<CustomAgentEntry>) -> Vec<AcpAgentDescriptor> {
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let id = entry.id.trim().to_string();
+            let name = entry.name.trim().to_string();
+            let command = entry.command.trim().to_string();
+            if id.is_empty()
+                || name.is_empty()
+                || command.is_empty()
+                || id.len() > 64
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return None;
+            }
+            let resolved = find_executable(&command);
+            Some(AcpAgentDescriptor {
+                id,
+                name,
+                command: resolved
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(command),
+                args: entry.args,
+                env: entry.env,
+                available: resolved.is_some(),
+                source: "custom".to_string(),
+                install_hint: String::new(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn discover_agents_uncached() -> Vec<AcpAgentDescriptor> {
+    discover_agents_with_config_path(&default_acp_agents_config_path())
+}
+
+fn discover_builtin_agent(
+    agent: BuiltinAcpAgent,
+    npx_path: Option<&Path>,
+) -> Option<AcpAgentDescriptor> {
+    let spec = agent.spec();
+    match agent {
+        BuiltinAcpAgent::Antigravity => {
+            if let Some(agy) = find_executable("agy") {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: agy.to_string_lossy().into_owned(),
+                    args: vec!["acp".into()],
+                    env: HashMap::new(),
+                    available: true,
+                    source: "native".into(),
+                    install_hint: String::new(),
+                })
+            } else {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: "agy".into(),
+                    args: vec!["acp".into()],
+                    env: HashMap::new(),
+                    available: false,
+                    source: "native".into(),
+                    install_hint: "Install Antigravity CLI (`agy`)".into(),
+                })
+            }
+        }
+        BuiltinAcpAgent::Claude => {
+            let (claude_cli, claude_cli_is_prefixed) = find_claude_cli();
+            let mut claude_env = HashMap::new();
+            if claude_cli_is_prefixed && let Some(ref cli_path) = claude_cli {
+                claude_env.insert(
+                    "CLAUDE_CODE_EXECUTABLE".into(),
+                    cli_path.to_string_lossy().into_owned(),
+                );
+            }
+            if let Some(bin) = find_executable("claude-code-acp")
+                .or_else(|| find_executable("claude-agent-acp"))
+            {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: bin.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: claude_env,
+                    available: true,
+                    source: "native".into(),
+                    install_hint: String::new(),
+                })
+            } else if claude_cli.is_some()
+                && let Some(npx) = npx_path
+            {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: npx.to_string_lossy().into_owned(),
+                    args: vec!["-y".into(), "@zed-industries/claude-code-acp".into()],
+                    env: claude_env,
+                    available: true,
+                    source: "adapter".into(),
+                    install_hint: "npm i -g @zed-industries/claude-code-acp".into(),
+                })
+            } else {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: "claude-code-acp".into(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                    available: false,
+                    source: "adapter".into(),
+                    install_hint: "Install `claude` + `npm i -g @zed-industries/claude-code-acp`"
+                        .into(),
+                })
+            }
+        }
+        BuiltinAcpAgent::Codex => {
+            // Always pass `CODEX_PATH` when a local `codex` binary is found so `@agentclientprotocol/codex-acp`
+            // reuses the host's installed Codex binary instead of failing on optional npm platform deps.
+            let codex_cli = find_executable("codex");
+            let mut codex_env = HashMap::new();
+            if let Some(ref cli_path) = codex_cli {
+                codex_env.insert("CODEX_PATH".into(), cli_path.to_string_lossy().into_owned());
+            }
+            if let Some(bin) = find_executable("codex-acp") {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: bin.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: codex_env,
+                    available: true,
+                    source: "native".into(),
+                    install_hint: String::new(),
+                })
+            } else if codex_cli.is_some()
+                && let Some(npx) = npx_path
+            {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: npx.to_string_lossy().into_owned(),
+                    args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()],
+                    env: codex_env,
+                    available: true,
+                    source: "adapter".into(),
+                    install_hint: "npm i -g @agentclientprotocol/codex-acp".into(),
+                })
+            } else {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: "codex-acp".into(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                    available: false,
+                    source: "adapter".into(),
+                    install_hint: "Install `codex` + `npm i -g @agentclientprotocol/codex-acp`"
+                        .into(),
+                })
+            }
+        }
+        BuiltinAcpAgent::Pi => {
+            if let Some(bin) =
+                find_executable("pi-acp").or_else(|| find_executable("openma-pi-acp"))
+            {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: bin.to_string_lossy().into_owned(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                    available: true,
+                    source: "native".into(),
+                    install_hint: String::new(),
+                })
+            } else if find_executable("pi").is_some()
+                && let Some(npx) = npx_path
+            {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: npx.to_string_lossy().into_owned(),
+                    args: vec!["-y".into(), "@openma/pi-acp".into()],
+                    env: HashMap::new(),
+                    available: true,
+                    source: "adapter".into(),
+                    install_hint: "npm i -g @openma/pi-acp".into(),
+                })
+            } else {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: "pi-acp".into(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                    available: false,
+                    source: "adapter".into(),
+                    install_hint: "Install `pi` + `npm i -g @openma/pi-acp`".into(),
+                })
+            }
+        }
+        BuiltinAcpAgent::OpenCode => {
+            if let Some(opencode) = find_executable("opencode") {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: opencode.to_string_lossy().into_owned(),
+                    args: vec!["acp".into()],
+                    env: HashMap::new(),
+                    available: true,
+                    source: "native".into(),
+                    install_hint: String::new(),
+                })
+            } else {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: "opencode".into(),
+                    args: vec!["acp".into()],
+                    env: HashMap::new(),
+                    available: false,
+                    source: "native".into(),
+                    install_hint:
+                        "Install OpenCode (`curl -fsSL https://opencode.ai/install | bash` or `npm i -g opencode-ai`)"
+                            .into(),
+                })
+            }
+        }
+        BuiltinAcpAgent::Qoder => {
+            if let Some(bin) =
+                find_executable("qodercli").or_else(|| find_executable("qoder"))
+            {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: bin.to_string_lossy().into_owned(),
+                    args: vec!["--acp".into()],
+                    env: HashMap::new(),
+                    available: true,
+                    source: "native".into(),
+                    install_hint: String::new(),
+                })
+            } else {
+                Some(AcpAgentDescriptor {
+                    id: spec.id.into(),
+                    name: spec.display_name.into(),
+                    command: "qodercli".into(),
+                    args: vec!["--acp".into()],
+                    env: HashMap::new(),
+                    available: false,
+                    source: "native".into(),
+                    install_hint: "Install Qoder CLI (`npm i -g @qoder-ai/qodercli`)".into(),
+                })
+            }
+        }
+    }
+}
+
+pub(crate) fn discover_agents_with_config_path(config_path: &Path) -> Vec<AcpAgentDescriptor> {
+    let npx_path = find_executable("npx");
+    let mut agents: Vec<AcpAgentDescriptor> = ALL_BUILTIN_ACP_AGENTS
+        .iter()
+        .filter_map(|&agent| discover_builtin_agent(agent, npx_path.as_deref()))
+        .collect();
+
+    let mut config = load_agent_config(config_path);
+    for agent in &mut agents {
+        if let Some(env) = config.builtin_env.remove(&agent.id) {
+            agent.env.extend(env);
+        }
+    }
+    for custom in custom_agents(config.agents) {
+        if let Some(existing) = agents.iter_mut().find(|a| a.id == custom.id) {
+            *existing = custom;
+        } else {
+            agents.push(custom);
+        }
+    }
+
+    agents
+}
+
+pub(crate) fn discover_agents_cached() -> Vec<AcpAgentDescriptor> {
+    let lock = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref()
+        && cached.at.elapsed() < DISCOVERY_CACHE_TTL
+    {
+        return cached.agents.clone();
+    }
+    let agents = discover_agents_uncached();
+    *guard = Some(CachedDiscovery {
+        at: Instant::now(),
+        agents: agents.clone(),
+    });
+    agents
+}
+
+pub(crate) fn resolve_agent(agent_id: &str) -> Result<AcpAgentDescriptor, String> {
+    resolve_agent_with_config_path(agent_id, &default_acp_agents_config_path())
+}
+
+pub(crate) fn resolve_agent_with_config_path(
+    agent_id: &str,
+    config_path: &Path,
+) -> Result<AcpAgentDescriptor, String> {
+    let id = agent_id.trim();
+    if id.is_empty() {
+        return Err("missing ACP agent_id".into());
+    }
+    let agents = discover_agents_with_config_path(config_path);
+    let canonical_id = BuiltinAcpAgent::from_id(id).map(BuiltinAcpAgent::id);
+    let Some(agent) = agents
+        .into_iter()
+        .find(|a| a.id == id || canonical_id.is_some_and(|cid| a.id == cid))
+    else {
+        return Err(format!("unknown ACP agent '{id}'"));
+    };
+    if !agent.available {
+        let hint = if agent.install_hint.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", agent.install_hint)
+        };
+        return Err(format!(
+            "ACP agent '{}' is not installed on this device{}",
+            agent.name, hint
+        ));
+    }
+    Ok(agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Node.js and npm installed on the Windows rig"]
+    fn windows_installed_npx_launch() {
+        let path = find_executable("npx").expect("npx on PATH");
+        let output = std::process::Command::new(path).arg("--version").output().unwrap();
+        assert!(output.status.success(), "{:?}", output.status);
+        assert!(String::from_utf8_lossy(&output.stdout).trim().starts_with(|c: char| c.is_ascii_digit()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_npm_shim_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Program Files").join("nodejs");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("npx"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("npx.cmd"), "@echo %~1\r\n").unwrap();
+        for name in ["npx", root.join("npx").to_str().unwrap()] {
+            let program = find_executable_in_path(name, root.as_os_str()).unwrap();
+            assert_eq!(program, root.join("npx.cmd"));
+            let output = std::process::Command::new(program).arg("hello world").output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hello world");
+        }
+        std::fs::write(root.join("npx.exe"), "test").unwrap();
+        assert_eq!(find_executable_in_path("npx", root.as_os_str()), Some(root.join("npx.exe")));
+    }
+
+    #[test]
+    fn custom_acp_agents_json_overrides_and_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("acp-agents.json");
+        let fake_bin = dir.path().join("mock-acp").with_extension(std::env::consts::EXE_EXTENSION);
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).unwrap();
+        }
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!([
+                {
+                    "id": "mock-agent",
+                    "name": "Mock Agent",
+                    "command": fake_bin.to_string_lossy(),
+                    "args": ["--stdio"]
+                },
+                {
+                    "id": "claude",
+                    "name": "Claude Custom",
+                    "command": fake_bin.to_string_lossy(),
+                    "args": ["--custom"]
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let agents = discover_agents_with_config_path(&cfg_path);
+        let mock = agents.iter().find(|a| a.id == "mock-agent").unwrap();
+        assert!(mock.available);
+        assert_eq!(mock.source, "custom");
+        assert_eq!(mock.args, vec!["--stdio"]);
+
+        let claude = agents.iter().find(|a| a.id == "claude").unwrap();
+        assert_eq!(claude.name, "Claude Custom");
+        assert_eq!(claude.args, vec!["--custom"]);
+        assert!(claude.available);
+
+        let resolved = resolve_agent_with_config_path("mock-agent", &cfg_path).unwrap();
+        assert_eq!(resolved.name, "Mock Agent");
+    }
+
+    #[test]
+    fn builtin_env_preserves_discovery_and_reloads_on_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acp-agents.json");
+        let discover = || discover_agents_with_config_path(&path);
+        let original = discover();
+        let mut expected = original.clone();
+        let codex = expected.iter_mut().find(|a| a.id == "codex").unwrap();
+        let proxy = "http://proxy.example.com:3128";
+        codex.env.insert("https_proxy".into(), proxy.into());
+
+        std::fs::write(
+            &path,
+            serde_json::json!({"builtin_env": {
+                "codex": {"https_proxy": proxy},
+                "unknown": {"https_proxy": proxy}
+            }}).to_string(),
+        ).unwrap();
+        let configured = discover();
+        assert_eq!(configured, expected);
+        let agent = configured.iter().find(|a| a.id == "codex").unwrap();
+        let public = serde_json::to_value(agent.to_public()).unwrap();
+        assert!(public.get("env").is_none());
+        let command = crate::acp::agent_command_with_options(
+            agent, &HashMap::new(), dir.path(), false, false,
+        ).unwrap();
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "https_proxy" && value == Some(OsStr::new(proxy))
+        }));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(discover(), original);
+    }
+
+    #[test]
+    fn custom_command_does_not_inherit_builtin_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acp-agents.json");
+        std::fs::write(&path, r#"{
+            "builtin_env": {"codex": {"https_proxy": "private"}},
+            "agents": [{"id":"codex","name":"Custom","command":"custom-codex"}]
+        }"#).unwrap();
+        let agents = discover_agents_with_config_path(&path);
+        let codex = agents.iter().find(|a| a.id == "codex").unwrap();
+        assert_eq!(codex.source, "custom");
+        assert!(codex.env.is_empty());
+    }
+
+    #[test]
+    fn custom_acp_agents_rejects_bad_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("acp-agents.json");
+        std::fs::write(
+            &cfg_path,
+            r#"[{"id":"../evil","name":"Bad","command":"/bin/sh"}]"#,
+        )
+        .unwrap();
+        let agents = discover_agents_with_config_path(&cfg_path);
+        assert!(!agents.iter().any(|a| a.id == "../evil"));
+    }
+
+    #[test]
+    fn claude_prefix_detection_matches_claude_env_aliases_and_skips_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_exec = |name: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+            }
+            p
+        };
+        #[cfg(windows)]
+        {
+            make_exec("claude-env.cmd");
+            make_exec("claude-code-acp.exe");
+            make_exec("claude-notes.txt");
+            make_exec("claude-ds"); // extensionless file must be ignored on Windows
+        }
+        #[cfg(not(windows))]
+        {
+            make_exec("claude-env");
+            make_exec("claude-code-acp");
+        }
+        assert!(
+            find_executable_with_prefix_in_path(
+                "claude-",
+                CLAUDE_PREFIX_EXCLUDED,
+                dir.path().as_os_str(),
+            )
+            .is_none(),
+            "excluded names and non-executable files must not count as a claude-* alias"
+        );
+        #[cfg(windows)]
+        let ds = make_exec("claude-ds.cmd");
+        #[cfg(not(windows))]
+        let ds = make_exec("claude-ds");
+        let found = find_executable_with_prefix_in_path(
+            "claude-",
+            CLAUDE_PREFIX_EXCLUDED,
+            dir.path().as_os_str(),
+        );
+        assert_eq!(found, Some(ds));
+    }
+
+    #[test]
+    fn qoder_is_registered_and_resolves_qodercli_and_qcoder_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("acp-agents.json");
+        let agents = discover_agents_with_config_path(&cfg_path);
+        let qoder = agents.iter().find(|a| a.id == "qoder").expect("qoder built-in entry");
+        assert_eq!(qoder.name, "Qoder");
+        assert_eq!(qoder.args, vec!["--acp"]);
+        let opencode = agents
+            .iter()
+            .find(|a| a.id == "opencode")
+            .expect("opencode built-in entry should always be discoverable");
+        assert_eq!(opencode.name, "OpenCode");
+        assert_eq!(opencode.args, vec!["acp"]);
+        if !opencode.available {
+            assert!(!opencode.install_hint.is_empty());
+        }
+
+        let fake_bin = dir.path().join("qodercli-fake").with_extension(std::env::consts::EXE_EXTENSION);
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_bin, perms).unwrap();
+        }
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!([{
+                "id": "qoder",
+                "name": "Qoder",
+                "command": fake_bin.to_string_lossy(),
+                "args": ["--acp"]
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        for alias in ["qoder", "qodercli", "qcoder"] {
+            let resolved = resolve_agent_with_config_path(alias, &cfg_path).unwrap();
+            assert_eq!(resolved.id, "qoder");
+            assert_eq!(resolved.args, vec!["--acp"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn effective_agent_path_finds_nvm_default_and_user_tool_dirs_under_minimal_cron_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let make_exec = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        let nvm_v18_bin = home.join(".nvm/versions/node/v18.20.0/bin");
+        let nvm_v22_bin = home.join(".nvm/versions/node/v22.14.0/bin");
+        let nvm_v24_bin = home.join(".nvm/versions/node/v24.1.0/bin");
+        make_exec(&nvm_v18_bin.join("codex"));
+        make_exec(&nvm_v22_bin.join("codex"));
+        make_exec(&nvm_v24_bin.join("node"));
+        make_exec(&home.join(".opencode/bin/opencode"));
+
+        // Configure nvm alias chain: default -> lts/jod -> v22
+        let alias_dir = home.join(".nvm/alias/lts");
+        std::fs::create_dir_all(&alias_dir).unwrap();
+        std::fs::write(home.join(".nvm/alias/default"), "lts/jod\n").unwrap();
+        std::fs::write(alias_dir.join("jod"), "v22\n").unwrap();
+
+        let cron_path = OsStr::new("/usr/bin:/bin");
+        let effective = effective_agent_path_for(Some(cron_path), Some(home), None, false);
+        let split: Vec<PathBuf> = std::env::split_paths(&effective).collect();
+
+        // Explicit base PATH stays first.
+        assert_eq!(split[0], PathBuf::from("/usr/bin"));
+        assert_eq!(split[1], PathBuf::from("/bin"));
+
+        // Default nvm alias (v22.14.0) precedes higher non-default (v24.1.0) and older (v18.20.0).
+        let idx_v22 = split.iter().position(|p| p == &nvm_v22_bin).expect("v22 bin present");
+        let idx_v24 = split.iter().position(|p| p == &nvm_v24_bin).expect("v24 bin present");
+        let idx_v18 = split.iter().position(|p| p == &nvm_v18_bin).expect("v18 bin present");
+        assert!(idx_v22 < idx_v24 && idx_v24 < idx_v18);
+
+        assert_eq!(
+            find_executable_in_path("codex", &effective),
+            Some(nvm_v22_bin.join("codex"))
+        );
+        assert_eq!(
+            find_executable_in_path("opencode", &effective),
+            Some(home.join(".opencode/bin/opencode"))
+        );
+    }
+}

@@ -1,0 +1,204 @@
+import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+// claude-code-acp 0.16.2 reads the SDK iterator only inside prompt(). The
+// SDK can also run entire turns on its own when background tasks finish.
+// Real 0.16.2 signals:
+//   - launch (background bash): type=user, tool_use_result.backgroundTaskId
+//   - launch (async subagent): type=user, tool_use_result.{status:"async_launched",isAsync:true,agentId}
+//   - end: system.task_notification {task_id, status: completed|failed|stopped}
+// Replayed user messages and unrelated results are ignored.
+function cleanTaskId(value) {
+    if (typeof value === "string") {
+        const id = value.trim();
+        return id && id.length <= 256 ? id : null;
+    }
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+    return null;
+}
+
+function backgroundTaskIdentity(message) {
+    if (!message) return null;
+    if (message.type === "system" && message.subtype === "task_notification") {
+        if (message.isReplay === true) return null;
+        const taskId = cleanTaskId(message.task_id);
+        if (!taskId) return null;
+        const status = typeof message.status === "string" ? message.status.trim().toLowerCase() : "";
+        if (status !== "completed" && status !== "failed" && status !== "stopped") return null;
+        return { task_id: taskId, state: status };
+    }
+    if (message.type !== "user" || message.isReplay === true) return null;
+    const result = message.tool_use_result;
+    if (!result || typeof result !== "object" || Array.isArray(result)) return null;
+    const backgroundTaskId = cleanTaskId(result.backgroundTaskId);
+    if (backgroundTaskId) return { task_id: backgroundTaskId, state: "started" };
+    if (result.status === "async_launched" && result.isAsync === true) {
+        const agentId = cleanTaskId(result.agentId);
+        if (agentId) return { task_id: agentId, state: "started" };
+    }
+    return null;
+}
+
+export function install(Agent, ask) {
+    const extension = Agent.prototype.extMethod;
+    Agent.prototype.extMethod = async function (method, params) {
+        if (method !== "_omt/btw" || !ask) {
+            if (extension) return extension.call(this, method, params);
+            throw new Error("Unsupported extension");
+        }
+        const session = this.sessions[params.sessionId];
+        if (!session?.sideOptions || session.asking) throw new Error("Side question unavailable");
+        session.asking = true;
+        const abortController = new AbortController();
+        const timer = setTimeout(() => abortController.abort(), 90000);
+        try {
+            const stream = ask({ prompt: params.question, options: {
+                ...session.sideOptions, abortController,
+                resume: params.sessionId, forkSession: true, persistSession: false,
+                model: params.model || undefined, maxTurns: 1, tools: [], strictMcpConfig: true,
+                permissionMode: "dontAsk", settingSources: [],
+                systemPrompt: "Answer the side question using the existing conversation. Do not perform actions.",
+            } });
+            for await (const msg of stream) {
+                if (msg.type !== "result") continue;
+                if (msg.is_error || !msg.result) throw new Error(msg.result || msg.errors?.join(", ") || "No answer");
+                return { answer: msg.result };
+            }
+            throw new Error("Side question ended without an answer");
+        } finally {
+            clearTimeout(timer);
+            abortController.abort();
+            session.asking = false;
+        }
+    };
+    const { createSession, prompt } = Agent.prototype;
+    Agent.prototype.createSession = async function (params, ...rest) {
+        const options = ((params._meta ??= {}).claudeCode ??= {}).options ??= {};
+        options.extraArgs = { ...options.extraArgs, "replay-user-messages": null };
+        let pending;
+        const hooks = options.hooks ??= {};
+        (hooks.UserPromptSubmit ??= []).push({ hooks: [async ({ prompt }) => {
+            // The SDK acknowledges the UUID only after the first content block.
+            if (pending && prompt === pending.text) pending.submitted = true;
+            return {};
+        }] });
+        const response = await createSession.call(this, params, ...rest);
+        const { sessionId } = response;
+        const session = this.sessions[sessionId];
+        const { input, query } = session;
+        if (ask) {
+            const settings = options.extraArgs.settings;
+            session.sideOptions = {
+                cwd: params.cwd,
+                ...(settings && { extraArgs: { settings } }),
+                ...(process.env.CLAUDE_CODE_EXECUTABLE && { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE }),
+            };
+            const supported = query.supportedCommands.bind(query);
+            query.supportedCommands = async () => [
+                { name: "btw", description: "Ask a side question", argumentHint: "omt:side-question" },
+                ...(await supported()).filter(c => c.name !== "btw"),
+            ];
+        }
+        const read = query.next.bind(query);
+        const push = input.push.bind(input);
+        let closed;
+        input.push = message => {
+            if (closed) throw closed;
+            if (pending) throw new Error("Claude prompt already in progress");
+            const uuid = randomUUID();
+            const text = message.message.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+            const output = new input.constructor();
+            pending = { uuid, text, output, iterator: output[Symbol.asyncIterator](), buffer: [] };
+            push({ ...message, uuid });
+        };
+        query.next = async () => {
+            const turn = pending;
+            const item = await turn.iterator.next();
+            if (item.done && closed) throw closed;
+            return item;
+        };
+        session.finishPrompt = () => { pending = undefined; };
+
+        const consume = async () => {
+            for (;;) {
+                const { value: m, done } = await read();
+                if (done) throw new Error("Claude SDK stream closed");
+                // Capture task lifecycle before routing the event to a foreground prompt.
+                const backgroundTask = backgroundTaskIdentity(m);
+                if (backgroundTask) {
+                    await this.client.sessionUpdate({ sessionId, update: {
+                        sessionUpdate: "session_info_update",
+                        _meta: { omtBackgroundTask: backgroundTask },
+                    } });
+                }
+                const turn = pending;
+                if (turn && !turn.finished) {
+                    if (m.type === "system" && m.subtype === "init" && turn.submitted) {
+                        turn.buffer.length = 0;
+                        turn.matched = true;
+                    }
+                    if (m.type === "user" && m.isReplay) {
+                        if (m.uuid === turn.uuid) turn.matched = true;
+                        if (turn.text.startsWith("/") && typeof m.message.content === "string"
+                            && /<local-command-std(out|err)>/.test(m.message.content)) turn.matched = true;
+                    }
+                    // Local slash commands can bypass both the submit hook and UUID replay.
+                    if (m.type === "result" && turn.text.startsWith("/") &&
+                        /^(Unknown skill|Unknown command):/.test(m.result)) turn.matched = true;
+                    if (turn.matched || session.cancelled) {
+                        for (const event of turn.buffer) turn.output.push(event);
+                        turn.buffer.length = 0;
+                        if (m.type === "result") turn.finished = true;
+                        if (!(m.type === "user" && m.isReplay && m.uuid === turn.uuid)) turn.output.push(m);
+                        continue;
+                    }
+                    if (m.type !== "result") {
+                        if (turn.buffer.length >= 16384) throw new Error("Claude SDK did not acknowledge the current prompt");
+                        turn.buffer.push(m);
+                        continue;
+                    }
+                    turn.buffer.length = 0;
+                }
+                if (m.type === "result" && (m.result || m.errors?.length)) {
+                    await this.client.sessionUpdate({ sessionId, update: {
+                        sessionUpdate: "agent_message_chunk", content: { type: "text", text: m.result || m.errors.join("\n") },
+                        _meta: { omtBackground: randomUUID() },
+                    } });
+                }
+            }
+        };
+        consume().catch(error => {
+            closed = error;
+            pending?.output.end();
+        });
+        return response;
+    };
+    Agent.prototype.prompt = async function (params) {
+        const session = this.sessions[params.sessionId];
+        if (session?.promptBusy) throw new Error("Claude prompt already in progress");
+        if (session) session.promptBusy = true;
+        try {
+            return await prompt.call(this, params);
+        } finally {
+            if (session) {
+                session.finishPrompt?.();
+                session.promptBusy = false;
+            }
+        }
+    };
+}
+
+if (import.meta.url.startsWith("data:") && process.argv[1]) {
+    const entry = pathToFileURL(realpathSync(process.argv[1]));
+    if (entry.pathname.endsWith("/@zed-industries/claude-code-acp/dist/index.js")) {
+        process.env.NODE_OPTIONS = (process.env.NODE_OPTIONS ?? "").replace("--import=" + import.meta.url, "").trim();
+        const pkg = JSON.parse(readFileSync(new URL("../package.json", entry), "utf8"));
+        if (pkg.version === "0.16.2") {
+            const { ClaudeAcpAgent } = await import(new URL("./acp-agent.js", entry));
+            const sdk = createRequire(entry).resolve("@anthropic-ai/claude-agent-sdk");
+            install(ClaudeAcpAgent, (await import(pathToFileURL(sdk))).query);
+        }
+    }
+}

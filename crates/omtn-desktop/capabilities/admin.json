@@ -1,0 +1,18 @@
+{
+  "identifier": "admin",
+  "description": "The bundled omta admin page (issue #18): loader + chrome + read-only profile views. Deliberately excludes identity signing/key management, proxy changes, ws/p2p, installer, save-file and agent commands, and page-level event emit.",
+  "windows": [
+    "admin-*"
+  ],
+  "permissions": [
+    "core:path:default",
+    "core:app:default",
+    "core:image:default",
+    "core:resources:default",
+    "core:menu:default",
+    "core:tray:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-omta-admin"
+  ]
+}

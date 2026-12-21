@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Oh My Term</title>
+    <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        html { min-height: 100%; }
+        body {
+            min-height: 100vh;
+            margin: 0;
+            padding: clamp(24px, 6vw, 72px) 20px;
+            display: grid;
+            place-items: center;
+            background: var(--omt-bg);
+            color: var(--omt-text);
+            font: 14px/1.6 var(--omt-ui-font);
+            overflow-x: hidden;
+            position: relative;
+            isolation: isolate;
+        }
+        body::before {
+            content: '';
+            position: fixed;
+            inset: 0;
+            z-index: -2;
+            pointer-events: none;
+            background: radial-gradient(circle at 10% 12%, var(--omt-accent-glow), transparent 30%), radial-gradient(circle at 88% 82%, var(--omt-bg-cool-glow), transparent 34%), linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%);
+        }
+        body::after {
+            content: '';
+            position: fixed;
+            inset: 0;
+            z-index: -1;
+            pointer-events: none;
+            opacity: .42;
+            background-image: linear-gradient(#ffffff04 1px, transparent 1px), linear-gradient(90deg, #ffffff04 1px, transparent 1px);
+            background-size: 32px 32px;
+            mask-image: linear-gradient(135deg, #000, transparent 72%);
+        }
+        /* Height budget lives HERE, not on the card: the shell (brand +
+           card) never outgrows the viewport, the card takes what remains,
+           so the pinned action row stays on screen at ANY window height
+           (gitea #9, codex P2). */
+        .page-shell { width: min(100%, 520px); max-height: calc(100vh - 48px); display: flex; flex-direction: column; }
+        .brand { display: flex; align-items: center; gap: 12px; margin: 0 0 18px 4px; color: var(--omt-muted); }
+        .brand-mark { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid var(--omt-accent); border-radius: 9px; color: var(--omt-accent); font: 700 14px/1 var(--omt-ui-font); letter-spacing: -2px; box-shadow: 0 0 0 4px var(--omt-accent-softer), 0 0 22px var(--omt-accent-glow); }
+        .brand-copy { display: grid; gap: 1px; }
+        .brand-name { color: var(--omt-text); font-size: 12px; font-weight: 700; letter-spacing: .16em; }
+        .brand-sub { color: var(--omt-muted); font-size: 10px; letter-spacing: .12em; }
+        .confirm-card { position: relative; overflow: hidden; padding: clamp(24px, 5vw, 40px); border: 1px solid var(--omt-border); border-radius: var(--omt-radius); background: linear-gradient(145deg, var(--omt-table-head), transparent 60%), var(--omt-surface); box-shadow: var(--omt-shadow); display: flex; flex-direction: column; flex: 1; min-height: 0; }
+        /* The decision buttons stay on screen no matter how many fields the
+           request carries (gitea #9): the card never outgrows the viewport
+           and only the copy (message + fields) scrolls — the action row is
+           flex-pinned to the card bottom. */
+        .card-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+        .confirm-card::before { content: ''; position: absolute; top: 0; left: 32px; right: 32px; height: 2px; background: linear-gradient(90deg, transparent, var(--omt-accent), transparent); opacity: .85; }
+        .card-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 25px; color: var(--omt-muted); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+        .eyebrow { color: var(--omt-accent); font-weight: 700; }
+        .state-mark { width: 46px; height: 46px; margin-bottom: 18px; display: grid; place-items: center; border: 1px solid var(--omt-accent); border-radius: 50%; color: var(--omt-accent); font-size: 20px; box-shadow: 0 0 0 6px var(--omt-accent-softer); }
+        h1 { margin: 0 0 8px; color: var(--omt-text); font-size: clamp(20px, 4vw, 24px); font-weight: 650; letter-spacing: -.03em; line-height: 1.25; }
+        p { margin: 0; color: var(--omt-muted); font-size: 13px; line-height: 1.7; }
+        dl { margin: 24px 0 0; padding-top: 18px; display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; border-top: 1px solid var(--omt-border); }
+        dt { color: var(--omt-muted); font-size: 11px; white-space: nowrap; }
+        dd { min-width: 0; margin: 0; color: var(--omt-text); font: 12px/1.55 var(--omt-ui-font); word-break: break-all; }
+        .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 28px; }
+        button { min-height: 44px; padding: 11px 16px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid var(--omt-border); border-radius: 9px; background: var(--omt-surface-raised); color: var(--omt-text); cursor: pointer; font: 700 12px/1 var(--omt-ui-font); transition: transform .18s ease, box-shadow .18s ease, background .18s ease, border-color .18s ease, opacity .18s ease; }
+        button:hover:not(:disabled) { border-color: var(--omt-accent); background: var(--omt-accent-soft); transform: translateY(-1px); }
+        button:active:not(:disabled) { transform: translateY(0); }
+        button:focus-visible { box-shadow: var(--omt-focus); }
+        button.approve { border-color: var(--omt-accent); background: var(--omt-accent); color: var(--omt-accent-ink); }
+        button.approve:hover:not(:disabled) { background: var(--omt-accent-hover); }
+        button.is-loading { cursor: wait; }
+        .button-spinner { display: none; width: 13px; height: 13px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
+        button.is-pending .button-spinner { display: inline-block; }
+        .confirm-card[data-state="error"] { border-color: var(--omt-danger-border); }
+        .confirm-card[data-state="error"] .state-mark { border-color: var(--omt-danger); color: var(--omt-danger); box-shadow: 0 0 0 6px var(--omt-danger-bg); }
+        .confirm-card[data-state="error"] .card-meta .eyebrow { color: var(--omt-danger); }
+        .confirm-card[data-state="success"] .state-mark { color: var(--omt-accent); }
+        .remember-option:not([hidden]) { display: flex; align-items: center; gap: 8px; margin-top: 14px; color: var(--omt-text); font-size: 13px; }
+        .remember-option input { margin: 0; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        body.theme-light { color-scheme: light; }
+        body.theme-light::before { background: radial-gradient(circle at 10% 12%, var(--omt-accent-sheen), transparent 30%), radial-gradient(circle at 88% 82%, var(--omt-bg-cool-glow), transparent 34%), linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%); }
+        body.theme-light::after { opacity: .3; background-image: linear-gradient(#4b3e1c0b 1px, transparent 1px), linear-gradient(90deg, #4b3e1c0b 1px, transparent 1px); }
+        body.theme-light .confirm-card { background: linear-gradient(145deg, var(--omt-table-head), transparent 60%), var(--omt-surface); }
+        body.theme-light .confirm-card[data-state="error"] { border-color: var(--omt-danger-border); }
+        body.theme-light button.approve:hover:not(:disabled) { background: var(--omt-accent-hover); }
+        /* omtn opens this confirmation resizable at 560 × 520 (min 420 × 320). */
+        @media (max-height: 540px) {
+            body { padding: 12px; }
+            .brand, .state-mark { display: none; }
+            .page-shell { max-height: calc(100vh - 24px); }
+            .confirm-card { padding: 20px; }
+            .card-meta { margin-bottom: 12px; }
+            h1 { font-size: 20px; }
+            dl { margin-top: 16px; padding-top: 12px; gap: 6px 12px; }
+            .actions { margin-top: 16px; }
+        }
+    </style>
+</head>
+<body>
+<script data-theme-init>
+// Sync theme before first paint (docs/mistakes.md: standalone pages need their
+// own theme hook reading localStorage 'theme').
+(function () {
+    try {
+        var theme = localStorage.getItem('theme');
+        var followSystem = !theme || theme === 'system';
+        var light = theme === 'light'
+            || (followSystem && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+        if (light) document.body.classList.add('theme-light');
+    } catch (e) { /* storage unavailable — dark default */ }
+})();
+</script>
+<main class="page-shell">
+    <header class="brand" aria-label="Oh My Term">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span>
+        <span class="brand-copy"><span class="brand-name">OH MY TERM</span><span class="brand-sub" data-i18n="native_confirm_brand"></span></span>
+    </header>
+    <section class="confirm-card" id="confirm-card" data-state="loading" aria-labelledby="title">
+        <div class="card-meta"><span class="eyebrow" id="confirm-label" data-i18n="native_confirm_label"></span></div>
+        <div class="state-mark" id="state-mark" aria-hidden="true">?</div>
+        <h1 id="title" data-i18n="native_confirm_title"></h1>
+        <div class="card-scroll">
+            <p id="message" aria-live="polite"></p>
+            <dl id="fields"></dl>
+            <label id="remember-option" class="remember-option" hidden>
+                <input type="checkbox" id="remember">
+                <span data-i18n="peers_auto_receive"></span>
+            </label>
+        </div>
+    <div class="actions" id="actions" hidden>
+        <button id="deny" type="button"><span class="button-spinner" aria-hidden="true"></span><span id="deny-copy" data-i18n="native_confirm_deny"></span></button>
+        <button id="approve" class="approve" type="button"><span class="button-spinner" aria-hidden="true"></span><span id="approve-copy" data-i18n="native_confirm_approve"></span></button>
+    </div>
+    </div>
+</section>
+</main>
+<!-- OMT_I18N_RUNTIME -->
+<script>
+(() => {
+    'use strict';
+    // Native confirmation page (issue #128). Loaded ONLY by the omtn shells in
+    // a native-created window/desktop flow; the token arrives via ?token= and
+    // never transits the invoking page. All displayed content comes from the
+    // native `native_confirm_lookup` command — this page renders, it never
+    // decides what is being approved.
+    const i18n = window.__omtI18n.createOmtI18n(window.__omtI18n.OMT_I18N_DICTIONARIES,
+        { storage: localStorage, document, navigator });
+    const t = (key, vars) => i18n.t(key, vars);
+    i18n.apply(document);
+    document.title = t('native_confirm_title') + ' — Oh My Term';
+    document.documentElement.lang = i18n.getLanguage();
+    const titleEl = document.getElementById('title');
+    const messageEl = document.getElementById('message');
+    const fieldsEl = document.getElementById('fields');
+    const actionsEl = document.getElementById('actions');
+    const cardEl = document.getElementById('confirm-card');
+    const stateMarkEl = document.getElementById('state-mark');
+    const approveEl = document.getElementById('approve');
+    const denyEl = document.getElementById('deny');
+    const approveCopyEl = document.getElementById('approve-copy');
+    const denyCopyEl = document.getElementById('deny-copy');
+    const rememberEl = document.getElementById('remember');
+    const rememberOption = document.getElementById('remember-option');
+    let settling = false;
+
+    function setState(state, mark) {
+        cardEl.dataset.state = state;
+        stateMarkEl.textContent = mark;
+    }
+
+    function shellInvoke() {
+        const invoke = window.__OMT_SHELL_INVOKE__
+            || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+        return typeof invoke === 'function' ? invoke : null;
+    }
+
+    function fail() {
+        setState('error', '!');
+        titleEl.textContent = t('native_confirm_unavailable');
+        messageEl.textContent = t('native_confirm_invalid');
+        fieldsEl.hidden = true;
+        actionsEl.hidden = true;
+    }
+
+    function render(view) {
+        // issue #16 (codex round 1): a confirmation whose copy this page
+        // cannot translate must not offer an approve button. A shell newer
+        // than the active omta can hand over a kind whose keys this page's
+        // dictionary lacks; rendering the raw key names next to "Approve"
+        // would let the user accept a warning they cannot read. `t()` returns
+        // the key itself when it has no entry.
+        const required = [view.title, view.message];
+        for (const field of view.fields || []) {
+            required.push(field.label);
+            if (field.valueIsKey) required.push(field.value);
+        }
+        if (required.some((key) => t(key) === key)) {
+            const copy = t('native_confirm_missing_copy');
+            setState('error', '!');
+            titleEl.textContent = t('native_confirm_unavailable');
+            messageEl.textContent = copy === 'native_confirm_missing_copy'
+                ? t('native_confirm_invalid')
+                : copy;
+            fieldsEl.hidden = true;
+            // issue #16 (codex round 2): declining needs no copy the user
+            // must be able to read first — a valid token keeps a live Deny,
+            // only Approve is withheld.
+            actionsEl.hidden = false;
+            denyEl.hidden = false;
+            approveEl.hidden = true;
+            return false;
+        }
+        setState('ready', '!');
+        titleEl.textContent = t(view.title);
+        messageEl.textContent = t(view.message);
+        for (const field of view.fields || []) {
+            const dt = document.createElement('dt');
+            dt.textContent = t(field.label);
+            const dd = document.createElement('dd');
+            // Field values are native-supplied DATA (urls, names, hashes)
+            // and render verbatim. Translation is an explicit per-field
+            // flag (`valueIsKey`, set in Rust), never inferred from the
+            // value's content — user data that happens to look like a
+            // dictionary key is still rendered as-is.
+            dd.textContent = field.valueIsKey ? t(field.value) : (field.value || '');
+            fieldsEl.appendChild(dt);
+            fieldsEl.appendChild(dd);
+        }
+        actionsEl.hidden = false;
+        return true;
+    }
+
+    async function main() {
+        const token = new URLSearchParams(location.search).get('token') || '';
+        if (!/^[0-9a-fA-F]{32}$/.test(token)) {
+            fail();
+            return;
+        }
+        const invoke = shellInvoke();
+        if (!invoke) {
+            fail();
+            return;
+        }
+        const view = await invoke('native_confirm_lookup', { token });
+        if (!view || !view.kind) {
+            fail();
+            return;
+        }
+        // Deny is wired for every valid request; Approve only once the page
+        // could display the whole confirmation.
+        const approvable = render(view);
+        rememberOption.hidden = !(approvable && view.canRemember === true);
+        const settle = async (approve) => {
+            if (settling) return;
+            if (approve && !approvable) return;
+            settling = true;
+            actionsEl.classList.add('is-loading');
+            const button = approve ? approveEl : denyEl;
+            const copy = approve ? approveCopyEl : denyCopyEl;
+            approveEl.disabled = true;
+            denyEl.disabled = true;
+            rememberEl.disabled = true;
+            approveEl.setAttribute('aria-busy', approve ? 'true' : 'false');
+            denyEl.setAttribute('aria-busy', approve ? 'false' : 'true');
+            button.classList.add('is-pending');
+            copy.textContent = t('native_confirm_working');
+            try {
+                const decision = { token, approve };
+                if (!rememberOption.hidden && approve && rememberEl.checked) decision.remember = true;
+                await invoke('native_confirm_resolve', decision);
+                setState('success', '✓');
+                messageEl.textContent = t(approve ? 'native_confirm_done' : 'native_confirm_declined');
+                fieldsEl.hidden = true;
+            } catch (e) {
+                // Apply failed on the native side — the window stays open on
+                // purpose so the user sees the change did NOT take effect.
+                setState('error', '!');
+                titleEl.textContent = approve ? t('native_confirm_apply_error') : titleEl.textContent;
+                messageEl.textContent = t(approve ? 'native_confirm_failed_approve' : 'native_confirm_failed_deny', { message: String(e) });
+            } finally {
+                // The native token is one-shot even when applying the change
+                // fails. Keep the busy terminal state and require a fresh
+                // request from the app instead of offering a misleading retry.
+                actionsEl.hidden = true;
+                rememberOption.hidden = true;
+            }
+        };
+        approveCopyEl.textContent = t('native_confirm_approve');
+        denyCopyEl.textContent = t('native_confirm_deny');
+        if (approvable) approveEl.onclick = () => { settle(true); };
+        denyEl.onclick = () => { settle(false); };
+    }
+    main().catch(fail);
+})();
+</script>
+</body>
+</html>

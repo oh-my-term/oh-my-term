@@ -1,0 +1,28 @@
+{
+  "productName": "Oh My Term",
+
+
+
+  "version": "5.9.3",
+  "identifier": "com.ohmyterm.desktop",
+  "build": {
+    "frontendDist": "../omta-loader"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": []
+  },
+  "plugins": {},
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

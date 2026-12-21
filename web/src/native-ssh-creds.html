@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Oh My Term</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font: 14px/1.5 system-ui, -apple-system, sans-serif; background: var(--omt-bg); color: var(--omt-text); display: flex; flex-direction: column; min-height: 100vh; }
+        header { padding: 14px 22px 10px; border-bottom: 1px solid var(--omt-border); }
+        .brand-name { font-weight: 700; letter-spacing: .12em; font-size: 12px; color: var(--omt-accent); }
+        .brand-sub { color: var(--omt-muted); font-size: 11px; }
+        main { padding: 18px 22px; display: flex; flex-direction: column; gap: 12px; }
+        h1 { font-size: 16px; margin: 0; }
+        .meta { color: var(--omt-muted); font-size: 13px; }
+        .meta b { color: var(--omt-text); font-weight: 600; }
+        label { display: block; font-size: 12px; color: var(--omt-muted); margin: 8px 0 4px; }
+        input[type="password"], textarea { width: 100%; background: var(--omt-surface); color: var(--omt-text); border: 1px solid var(--omt-border); border-radius: 8px; padding: 8px 10px; font: 13px/1.4 ui-monospace, monospace; }
+        textarea { min-height: 96px; resize: vertical; white-space: pre; }
+        input:focus, textarea:focus { outline: none; border-color: var(--omt-accent); }
+        .row { display: flex; gap: 8px; }
+        .row > * { flex: 1; }
+        .kind-toggle { display: flex; gap: 8px; margin-bottom: 4px; }
+        .kind-toggle button { flex: 1; background: var(--omt-surface); border: 1px solid var(--omt-border); color: var(--omt-muted); border-radius: 8px; padding: 7px 0; font: 13px system-ui; cursor: pointer; }
+        .kind-toggle button.active { border-color: var(--omt-accent); color: var(--omt-text); background: color-mix(in srgb, var(--omt-accent) 12%, var(--omt-surface)); }
+        .actions { display: flex; gap: 10px; margin-top: 6px; }
+        .actions button { flex: 1; border-radius: 8px; padding: 10px 0; font: 14px system-ui; cursor: pointer; border: 1px solid var(--omt-border); background: var(--omt-surface); color: var(--omt-text); }
+        #submit { background: var(--omt-accent); border-color: var(--omt-accent); color: var(--omt-accent-ink); font-weight: 600; }
+        #submit:disabled { opacity: .5; cursor: default; }
+        .note { color: var(--omt-muted); font-size: 12px; }
+        .rejected { border: 1px solid var(--omt-danger); border-radius: 8px; background: color-mix(in srgb, var(--omt-danger) 12%, var(--omt-surface)); color: var(--omt-danger); font-size: 13px; padding: 8px 10px; }
+        #error { color: var(--omt-danger); font-size: 13px; min-height: 18px; }
+        .lock { color: var(--omt-accent); }
+    </style>
+</head>
+<body>
+<script data-theme-init>
+(function () {
+    try {
+        var theme = localStorage.getItem('theme');
+        var followSystem = !theme || theme === 'system';
+        var light = theme === 'light'
+            || (followSystem && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+        if (light) document.body.classList.add('theme-light');
+    } catch (e) {}
+})();
+</script>
+    <header>
+        <div class="brand-name">OH MY TERM</div>
+        <div class="brand-sub" data-i18n="ssh_creds_brand"></div>
+    </header>
+    <main>
+        <h1 data-i18n="ssh_creds_title"></h1>
+        <div class="meta" id="hop"></div>
+        <div class="kind-toggle" role="tablist">
+            <button type="button" id="kindPassword" class="active" data-i18n="ssh_creds_kind_password"></button>
+            <button type="button" id="kindKey" data-i18n="ssh_creds_kind_key"></button>
+        </div>
+        <div id="passwordPane">
+            <label for="password" data-i18n="ssh_creds_password_label"></label>
+            <input type="password" id="password" autocomplete="off">
+        </div>
+        <div id="keyPane" hidden>
+            <div class="row" style="align-items:center;margin-bottom:4px">
+                <label for="key" style="margin:0;flex:1" data-i18n="ssh_creds_key_label"></label>
+                <button type="button" id="pickKeyBtn" style="flex:none;background:var(--omt-surface);border:1px solid var(--omt-border);color:var(--omt-muted);border-radius:8px;padding:5px 10px;font:12px system-ui;cursor:pointer" data-i18n="ssh_creds_pick_file"></button>
+            </div>
+            <textarea id="key" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----"></textarea>
+            <label for="passphrase" data-i18n="ssh_creds_passphrase_label"></label>
+            <input type="password" id="passphrase" autocomplete="off">
+        </div>
+        <div class="note" data-i18n="ssh_creds_note"></div>
+        <div id="rejected" class="rejected" hidden></div>
+        <div id="error"></div>
+        <div class="actions">
+            <button type="button" id="cancel" data-i18n="ssh_creds_cancel"></button>
+            <button type="button" id="submit" data-i18n="ssh_creds_submit"></button>
+        </div>
+    </main>
+    <!-- OMT_I18N_RUNTIME -->
+    <script>
+        (function () {
+            'use strict';
+            // Local native page (app asset origin): collects SSH credentials
+            // for the install channel and hands them ONLY to the shell via
+            // ssh_creds_submit. The omta web page never sees these values.
+            var params = new URLSearchParams(location.search);
+            var requestId = params.get('id') || '';
+            var hopLabel = document.getElementById('hop');
+            hopLabel.textContent = (params.get('jump') === '1')
+                ? (window.__omtI18n ? window.__omtI18n.omtFallbackT('ssh_creds_hop_jump', { host: params.get('host') + ':' + params.get('port'), user: params.get('user') }) : ('jump: ' + params.get('user') + '@' + params.get('host') + ':' + params.get('port')))
+                : (window.__omtI18n ? window.__omtI18n.omtFallbackT('ssh_creds_hop_target', { host: params.get('host') + ':' + params.get('port'), user: params.get('user') }) : (params.get('user') + '@' + params.get('host') + ':' + params.get('port')));
+
+            var i18n = window.__omtI18n;
+            var inst = null;
+            if (i18n) {
+                inst = i18n.createOmtI18n(i18n.OMT_I18N_DICTIONARIES, localStorage.getItem('omt_lang') || 'en');
+                inst.apply(document);
+                document.title = inst.t('ssh_creds_title') + ' — Oh My Term';
+            }
+
+            // The window reopened because the SERVER refused the previous
+            // submission (gitea #9) — say so up front, in the UI language
+            // (inst.t, codex P2), instead of letting the user guess why
+            // they are being asked again.
+            if (params.get('retry') === '1') {
+                var rejectedEl = document.getElementById('rejected');
+                rejectedEl.textContent = inst
+                    ? inst.t('ssh_creds_rejected_note')
+                    : 'The server rejected the previous password / key. Check it and try again, or switch to the other sign-in method.';
+                rejectedEl.hidden = false;
+            }
+
+            function invoke(cmd, args) {
+                var fn = window.__OMT_SHELL_INVOKE__ ||
+                    (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+                if (typeof fn !== 'function') { return Promise.reject(new Error('no invoke')); }
+                return fn(cmd, args || {});
+            }
+
+            var kind = 'password';
+            var kindPassword = document.getElementById('kindPassword');
+            var kindKey = document.getElementById('kindKey');
+            function setKind(k) {
+                kind = k;
+                kindPassword.classList.toggle('active', k === 'password');
+                kindKey.classList.toggle('active', k === 'key');
+                document.getElementById('passwordPane').hidden = k !== 'password';
+                document.getElementById('keyPane').hidden = k !== 'key';
+            }
+            kindPassword.addEventListener('click', function () { setKind('password'); });
+            kindKey.addEventListener('click', function () { setKind('key'); });
+
+            // Private-key file picker (wizard v2): the SHELL opens the OS
+            // dialog and reads the file (bounded) — the page only ever
+            // sees the content it must let the user verify anyway, and
+            // only this native window sees it at all.
+            var pickKeyBtn = document.getElementById('pickKeyBtn');
+            pickKeyBtn.addEventListener('click', function () {
+                errorEl.textContent = '';
+                pickKeyBtn.disabled = true;
+                invoke('ssh_creds_pick_key', { requestId: requestId })
+                    .then(function (picked) {
+                        if (picked && picked.content) {
+                            document.getElementById('key').value = picked.content;
+                            pickKeyBtn.textContent = (window.__omtI18n && window.__omtI18n.omtFallbackT)
+                                ? window.__omtI18n.omtFallbackT('ssh_creds_picked', { name: picked.name || '?' })
+                                : ('✓ ' + (picked.name || '?'));
+                        }
+                    })
+                    .catch(function (e) { fail(String(e && e.message || e)); })
+                    .finally(function () { pickKeyBtn.disabled = false; });
+            });
+
+            var errorEl = document.getElementById('error');
+            var submitBtn = document.getElementById('submit');
+            function fail(msg) {
+                errorEl.textContent = (window.__omtI18n && window.__omtI18n.omtFallbackT) ? window.__omtI18n.omtFallbackT(msg) : msg;
+            }
+            submitBtn.addEventListener('click', function () {
+                errorEl.textContent = '';
+                var args = { requestId: requestId };
+                if (kind === 'password') {
+                    args.password = document.getElementById('password').value;
+                } else {
+                    args.privateKey = document.getElementById('key').value;
+                    args.keyPassphrase = document.getElementById('passphrase').value;
+                }
+                submitBtn.disabled = true;
+                invoke('ssh_creds_submit', args)
+                    .then(function () { window.close(); })
+                    .catch(function (e) { submitBtn.disabled = false; fail(String(e && e.message || e)); });
+            });
+            document.getElementById('cancel').addEventListener('click', function () {
+                invoke('ssh_creds_cancel', { requestId: requestId }).catch(function () {})
+                    .finally(function () { window.close(); });
+            });
+        })();
+    </script>
+</body>
+</html>

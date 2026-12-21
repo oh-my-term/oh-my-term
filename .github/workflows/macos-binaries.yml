@@ -1,0 +1,63 @@
+name: macOS omtc binaries
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/macos-binaries.yml"
+      - "Makefile"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/omtc*/**"
+      - "crates/omt-common/**"
+      - "crates/omt-p2p/**"
+      - "proto/**"
+      - "vendor/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build-darwin-arm64:
+    name: Build macOS arm64 omtc binaries
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install macOS build dependencies
+        shell: bash
+        run: brew install protobuf
+
+      - name: Install Rust target
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-darwin
+          rustup show active-toolchain
+
+      - name: Build macOS arm64 binaries
+        shell: bash
+        run: |
+          cargo build --release --locked -p omtc --target aarch64-apple-darwin
+          VERSION="$(sed -n 's/^pub const CLIENT: &str = "\([^"]*\)";.*/\1/p' crates/omt-common/src/version.rs)"
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/omtc "dist/omtc-darwin-arm64-v${VERSION}"
+
+      - name: Verify macOS artifacts
+        shell: bash
+        run: |
+          VERSION="$(grep '^pub const CLIENT' crates/omt-common/src/version.rs | grep -oE '"[^"]+"' | tr -d '"')"
+          for path in \
+            "dist/omtc-darwin-arm64-v${VERSION}"; do
+            test -s "$path" || { echo "missing or empty artifact: $path"; exit 1; }
+          done
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: omtc-darwin-arm64
+          if-no-files-found: error
+          path: |
+            dist/omtc-darwin-arm64-v*

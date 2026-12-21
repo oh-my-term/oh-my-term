@@ -1,0 +1,160 @@
+[package]
+name = "omtn-android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "omtn_android"
+crate-type = ["staticlib", "cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "omtn-android"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+tauri-plugin-dialog = "2"
+# iOS arm of open_external_url (system browser handoff): the plugin owns the
+# UIApplication.openURL plumbing (main-thread dispatch, scene handling) that
+# a hand-rolled objc2 call would have to re-derive.
+tauri-plugin-opener = "2"
+omt-common = { workspace = true }
+omt-p2p = { workspace = true }
+# omtn↔omtn E2E peer transfer (gitea #19 Phase 3): protocol engine shared with
+# the desktop shell, plus the mDNS daemon used for LAN discovery.
+omt-peer = { path = "../omt-peer" }
+mdns-sd = { version = "0.22", default-features = false }
+omta-updater = { workspace = true }
+tauri = { version = "2", features = [] }
+tauri-plugin-http = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = "0.3"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+pkcs8 = { version = "0.11", features = ["pem", "alloc"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.11"
+base64 = "0.23"
+# Passphrase key containers (gitea#5 B2-b, contract b2b §1): Argon2id KDF +
+# AES-256-GCM AEAD. Version lines match omt-common so the lock graph shares
+# them (oh-my-term crates/omt-common/Cargo.toml).
+argon2 = "0.6"
+aes-gcm = "0.11"
+# codex r3-m 顺手项: passphrase / decrypted DER / derived AES key are wiped
+# on drop instead of staying in freed heap memory (zeroize is already in the
+# dependency tree via rustls/reqwest — no new crate).
+zeroize = "1"
+# For the shared identity registry (crates/identity_registry.rs, B2-b step 1
+# hoist) — same pin shape as omtn-desktop: keyId derivation + pubkey parse.
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "pem"] }
+ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "p384", "encryption", "std"] }
+ssh-encoding = "0.2"
+url = "2"
+percent-encoding = "2"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "blocking"], default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio-socks = "0.5"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", features = ["ring"] }
+futures-util = "0.3"
+tar = "0.4"
+flate2 = "1"
+getrandom = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+
+# open_oauth_session (iOS arm): ASWebAuthenticationSession — the OAuth sheet
+# that auto-dismisses when the callback page navigates to the registered
+# scheme (SFVC via the opener plugin cannot be dismissed programmatically).
+# Versions match the objc2 family tauri/wry already pin in the lock graph.
+[target.'cfg(target_os = "ios")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+dispatch2 = "0.3"
+objc2-authentication-services = { version = "0.3", features = ["ASWebAuthenticationSession", "block2"] }
+objc2-foundation = "0.3"
+objc2-store-kit = { version = "0.3", features = ["SKPaymentQueue", "SKPayment", "SKPaymentTransaction", "SKProduct", "SKProductsRequest", "SKRequest", "block2"] }
+objc2-ui-kit = "0.3"
+# iOS secret-store backend (B2-b step 8, contract b2b §5): Keychain via
+# Security.framework SecItem* (kSecClassGenericPassword). objc2-security 0.3
+# matches the objc2 family pinned above (objc2 0.6 / foundation 0.3 series —
+# security is already in the lock graph via objc2-authentication-services).
+# objc2-core-foundation comes with default-features off so the graph does not
+# gain dispatch2; the feature list is exactly what SecItem queries need:
+# CFString (service/account), CFData (kSecValueData bytes), CFDictionary
+# (query dicts), CFNumber (CFBoolean for kSecReturnData).
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFData", "CFDictionary", "CFNumber"] }
+objc2-security = { version = "0.3", features = ["SecItem"] }
+
+[features]
+# Declared but NEVER enabled here: crates/omtn_agent.rs (shared via #[path])
+# cfg-gates its mcp section on this feature, which only omtn-desktop turns
+# on. Declaring it keeps the cfg expected; mobile keeps the symmetric
+# "not supported" stubs for the whole agent_mcp_* family (§5.0/§5.3).
+agent-mcp = []
+# Native APK download pipeline (shared omtn-installer.rs + MediaStore
+# DownloadsSink): enabled for our omtd release channel via `make
+# dist-mobile`. Google Play builds ship WITHOUT it — store policy forbids
+# self-update downloads — and keep the system-browser handoff instead.
+# TODO(play-store): switch the Play build to a store-listing update flow.
+apk-installer = []
+# Google Play Billing + the concurrent terminal-stream quota (issue #229):
+# enabled ONLY for the Play store variant via `make dist-mobile-play`
+# (which passes `--features billing` instead of `apk-installer` — the two
+# features never coexist). The omtd direct-install channel is the free
+# funnel (#203): no billing commands, no quota. The module itself
+# (`src/billing.rs`) compiles unconditionally so the pure quota
+# bookkeeping stays host-testable; without this feature every entry point
+# is inert.
+billing = []
+# The agent harness (native agent_secret/http/fs/mcp commands + state).
+# DESKTOP-ONLY for now: never enabled in this crate's builds (dist-mobile
+# and build_ios_appstore.sh both omit it), so mobile ships no agent
+# commands and shell_config::mobile_shell_info reads every agent
+# capability bit false — which is what keeps omta's agent UI hidden.
+# Re-enabling is a one-flag experiment; the whole surface compiles either
+# way (see the cfg(feature = "agent") gates in src/lib.rs).
+agent = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+sha2 = "0.11"
+tar = "0.4"
+flate2 = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+tempfile = "3"
+# activation_pin_lifecycle_np host test (codex round-2 P1-2): signs a real
+# manifest and serves it over loopback HTTP so the N/P pin-lifecycle
+# comparison runs against the genuine check_for_update/activate_now path.
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = "0.4"
+sha2 = "0.11"
+base64 = "0.23"
+tar = "0.4"
+flate2 = "1"
+serde_json = "1"
+# codex r3-m P2: the backup-exclusion test parses data_extraction_rules.xml
+# with a real XML parser (string splitting reads inside comments, so a
+# commented-out exclude still passed). quick-xml is already in the
+# dependency tree (plist → tauri), so this adds no new crate.
+quick-xml = "0.42"
+
+# omtn_device_name 的 hostname 分支只在 host 构建（cargo test --workspace
+# 的 host 编译）出现——真机 android/ios 走各自的 UIDevice/Build 分支。
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+gethostname = "1.1"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2.5.3"

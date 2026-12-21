@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Oh My Term connects directly to devices on your local network to transfer messages and files and to open terminals. 用于连接局域网设备、传输消息和文件，以及建立终端直连。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_omt-peer._tcp</string>
+    </array>
+</dict>
+</plist>

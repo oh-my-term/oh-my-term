@@ -1,0 +1,45 @@
+[package]
+name = "omt-peer"
+version = "0.1.0"
+edition = "2021"
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+# omtn↔omtn peer transfer engine (gitea #19): identity, account certificates,
+# Commit-Reveal handshake, AEAD transport framing, streaming file receive with
+# credit-based backpressure, and the direct-TCP transport used for LAN and
+# manual IP:port connections. The engine is deliberately independent from the
+# terminal relay (`ws_relay`/`file_relay`): there is no data relay path.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
+ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.23"
+getrandom = "0.4"
+if-addrs = "0.15"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+
+[dependencies.socket2]
+version = "0.6"
+
+[dev-dependencies]
+hex = "0.4"

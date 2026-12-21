@@ -1,0 +1,2847 @@
+// omt agent — tool registry + built-in session/terminal tools (P1a).
+//
+// Tools wrap the page's own existing capabilities (REST via app.api, input
+// via app._sendInput, buffer reads via the xterm entry) — the same internals
+// the UI uses; see docs/contracts/agent-harness.md §8. The registry enforces
+// definition/execution symmetry: a view decides what the model sees, and
+// execute() refuses anything outside the view (second layer of defense).
+
+export const TERMINAL_WRITE_MAX_BYTES = 4096;
+
+const DEFAULT_INPUT_SCHEMA = { type: 'object', properties: {} };
+
+function abortError(message = 'operation cancelled') {
+    const error = new Error(message);
+    error.name = 'AbortError';
+    return error;
+}
+
+function isAbortError(error) {
+    return !!(error && error.name === 'AbortError');
+}
+
+export function validateToolInput(value, schema) {
+    // Tool inputs are JSON objects. An omitted input is the empty object so
+    // zero-argument tools remain callable; null, arrays, and scalar values
+    // are never coerced into an object.
+    const input = value === undefined ? {} : value;
+    const effectiveSchema = schema && typeof schema === 'object'
+        && Object.keys(schema).length ? schema : DEFAULT_INPUT_SCHEMA;
+    return validateSchemaValue(input, effectiveSchema, 'args');
+}
+
+function validateSchemaValue(value, schema, path) {
+    if (!schema || typeof schema !== 'object') return null;
+
+    if (Array.isArray(schema.enum)
+        && !schema.enum.some((candidate) => Object.is(candidate, value))) {
+        return path + ' must be one of: ' + schema.enum.map((candidate) => JSON.stringify(candidate)).join(', ');
+    }
+
+    if (Array.isArray(schema.anyOf) && schema.anyOf.length) {
+        const matches = schema.anyOf.some((candidate) => !validateSchemaValue(value, candidate, path));
+        if (!matches) return path + ' has an invalid value';
+        return null;
+    }
+
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    const type = types.find((candidate) => matchesSchemaType(value, candidate));
+    if (schema.type && !type) {
+        return path + ' must be ' + types.map(describeSchemaType).join(' or ');
+    }
+
+    const objectLike = type === 'object' || (!schema.type && (schema.properties || schema.required));
+    if (objectLike) {
+        if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+            return path + ' must be an object';
+        }
+        for (const required of schema.required || []) {
+            if (!Object.prototype.hasOwnProperty.call(value, required)) {
+                return path + '.' + required + ' is required';
+            }
+        }
+        for (const [key, childSchema] of Object.entries(schema.properties || {})) {
+            if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+            const error = validateSchemaValue(value[key], childSchema, path + '.' + key);
+            if (error) return error;
+        }
+    } else if (type === 'array') {
+        for (let i = 0; i < value.length; i += 1) {
+            const error = validateSchemaValue(value[i], schema.items, path + '[' + i + ']');
+            if (error) return error;
+        }
+    }
+    return null;
+}
+
+function matchesSchemaType(value, type) {
+    switch (type) {
+        case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value);
+        case 'array': return Array.isArray(value);
+        case 'string': return typeof value === 'string';
+        case 'boolean': return typeof value === 'boolean';
+        case 'number': return typeof value === 'number' && Number.isFinite(value);
+        case 'integer': return typeof value === 'number' && Number.isSafeInteger(value);
+        case 'null': return value === null;
+        case undefined: return true;
+        default: return false;
+    }
+}
+
+function describeSchemaType(type) {
+    if (type === 'object') return 'an object';
+    if (type === 'array') return 'an array';
+    if (type === 'integer') return 'an integer';
+    if (type === 'null') return 'null';
+    return 'a ' + type;
+}
+
+// Named-key → byte sequences (standard xterm encoding; mirrors the
+// remote-debug key whitelist philosophy — raw bytes are never accepted).
+const KEY_SEQUENCES = {
+    enter: '\r', tab: '\t', escape: '\x1b', backspace: '\x7f', delete: '\x1b[3~',
+    up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
+    home: '\x1b[H', end: '\x1b[F', pageup: '\x1b[5~', pagedown: '\x1b[6~',
+    insert: '\x1b[2~', f1: '\x1bOP', f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS',
+    f5: '\x1b[15~', f6: '\x1b[17~', f7: '\x1b[18~', f8: '\x1b[19~',
+    f9: '\x1b[20~', f10: '\x1b[21~', f11: '\x1b[23~', f12: '\x1b[24~',
+};
+
+export function keySequenceFor(name) {
+    if (typeof name !== 'string') return null;
+    const key = name.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(KEY_SEQUENCES, key)) {
+        return { seq: KEY_SEQUENCES[key] };
+    }
+    const ctrl = /^ctrl-([a-z@_[\]^?])$/.exec(key);
+    if (ctrl) {
+        const ch = ctrl[1];
+        const code = ch === '@' ? 0 : ch === '[' ? 27 : ch === '\\' ? 28
+            : ch === ']' ? 29 : ch === '^' ? 30 : ch === '_' ? 31
+            : ch === '?' ? 127 : ch.charCodeAt(0) - 96;
+        if (code >= 0 && code <= 127) return { seq: String.fromCharCode(code) };
+    }
+    return null;
+}
+
+export class ToolRegistry {
+    constructor() {
+        this.tools = new Map();
+    }
+
+    register(tool) {
+        if (!tool || typeof tool.name !== 'string' || !/^[a-z][a-z0-9_]*$/.test(tool.name)) {
+            throw new Error('invalid tool name: ' + (tool && tool.name));
+        }
+        if (this.tools.has(tool.name)) {
+            // Hard error on collision — never silently shadow (codex
+            // ToolCollision lesson; docs/contracts/agent-harness.md §8).
+            throw new Error('tool name collision: ' + tool.name);
+        }
+        this.tools.set(tool.name, tool);
+        return this;
+    }
+
+    has(name) { return this.tools.has(name); }
+
+    get(name) { return this.tools.get(name) || null; }
+
+    defs(allowedNames) {
+        const out = [];
+        for (const [name, tool] of this.tools) {
+            if (allowedNames && !allowedNames.includes(name)) continue;
+            out.push({
+                name,
+                description: tool.description,
+                input_schema: tool.input_schema || { type: 'object', properties: {} },
+            });
+        }
+        return out;
+    }
+
+    names() { return [...this.tools.keys()]; }
+
+    // The argument check execute() applies, on its own: the error text, or
+    // null when the call may run. The harness runs it before any permission
+    // is asked for or recorded (core.js _inputErrorFor).
+    validate(name, args) {
+        if (!this.tools.has(name)) {
+            return 'unknown tool: ' + name;
+        }
+        const tool = this.tools.get(name);
+        const input = args === undefined ? {} : args;
+        const inputError = validateToolInput(input, tool.input_schema || DEFAULT_INPUT_SCHEMA);
+        return inputError ? 'invalid arguments for ' + name + ': ' + inputError : null;
+    }
+
+    // Execution refuses anything outside `allowedNames` even if registered —
+    // the model-visible set and the executable set share one source.
+    // `expected`, when given, is the definition the call was decided on: the
+    // registered one must be that very object (issue #16, review round 5). A
+    // reloaded plugin registers its tools again under the same names, and an
+    // approval must run the implementation it was given for — not whatever
+    // is registered under the name by the time the call gets here.
+    async execute(name, args, ctx, allowedNames, expected) {
+        if (!this.tools.has(name)) {
+            return { ok: false, error: 'unknown tool: ' + name };
+        }
+        if (allowedNames && !allowedNames.includes(name)) {
+            return { ok: false, error: 'tool not available in this session: ' + name };
+        }
+        const tool = this.tools.get(name);
+        if (expected !== undefined && expected !== null && tool !== expected) {
+            return { ok: false, error: 'not run: the tool behind this call was replaced before it ran — call again to be asked anew' };
+        }
+        const parentSignal = ctx && ctx.signal;
+        if (parentSignal && parentSignal.aborted) {
+            return { ok: false, error: 'tool cancelled before execution: ' + name };
+        }
+        const input = args === undefined ? {} : args;
+        const inputError = this.validate(name, args);
+        if (inputError) {
+            return { ok: false, error: inputError };
+        }
+
+        const localController = new AbortController();
+        const localSignal = localController.signal;
+        // `meta`: what a tool has to say about its own result, for the
+        // harness alone (the MCP tools name the tool set a call confirmed;
+        // core.js _rememberAfterCall) — it never is part of the result.
+        const toolContext = Object.assign({}, ctx || {}, { signal: localSignal, meta: {} });
+        const configuredTimeout = tool.timeout_ms;
+        // timeout_ms: 0 = no cap (tools that wait on the user or on
+        // terminal output for unbounded/user-specified periods).
+        const cap = configuredTimeout === 0
+            ? null
+            : (Number.isFinite(configuredTimeout) && configuredTimeout > 0
+                ? configuredTimeout : 30000);
+        let started = false;
+        let timer = null;
+        let parentAbortHandler = null;
+        try {
+            // Queue the invocation in a microtask so a stop that arrives just
+            // after execute() is called still prevents run() from starting.
+            const run = Promise.resolve().then(async () => {
+                if (localSignal.aborted || (parentSignal && parentSignal.aborted)) {
+                    throw abortError();
+                }
+                // What the call was decided on, asked once more where the
+                // call starts (issue #16, review round 7): the decision was
+                // made before this microtask was queued, and what ran in
+                // between — the answer to another call of the batch — may
+                // stand against it now. Nothing has started if it does.
+                return await runWhenStillApproved(toolContext, () => {
+                    if (localSignal.aborted || (parentSignal && parentSignal.aborted)) {
+                        throw abortError();
+                    }
+                    started = true;
+                    return tool.run(input, toolContext);
+                });
+            });
+
+            const result = await new Promise((resolve, reject) => {
+                let settled = false;
+                const finish = (fn, value) => {
+                    if (settled) return;
+                    settled = true;
+                    fn(value);
+                };
+                const onParentAbort = () => {
+                    localController.abort();
+                    finish(reject, cancellationError(name, tool, started));
+                };
+                parentAbortHandler = onParentAbort;
+                if (parentSignal && typeof parentSignal.addEventListener === 'function') {
+                    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+                }
+                if (parentSignal && parentSignal.aborted) onParentAbort();
+                if (cap !== null) {
+                    timer = setTimeout(() => {
+                        localController.abort();
+                        finish(reject, timeoutError(name, tool, started));
+                    }, cap);
+                }
+                run.then(
+                    (value) => finish(resolve, value),
+                    (error) => finish(reject, error),
+                );
+            });
+            return Object.keys(toolContext.meta).length
+                ? { ok: true, result, meta: toolContext.meta } : { ok: true, result };
+        } catch (e) {
+            if (e instanceof ApprovalLapsed) {
+                // The harness's own refusal, from its last check: marked, so
+                // that its code is taken for what it is (core.js outcomeCode).
+                // It comes as { error, code }; a bare string is a refusal of
+                // no code and is said as it is — never as "undefined" (issue
+                // #16, review round 9).
+                const refusal = typeof e.refusal === 'string' ? { error: e.refusal } : (e.refusal || {});
+                const refused = { ok: false, error: String(refusal.error), guard: true };
+                if (refusal.code) refused.code = refusal.code;
+                return refused;
+            }
+            // What a tool threw, with its code if it gave one: the harness
+            // takes that code as its own only where it is marked (core.js
+            // outcomeCode). An error from beyond the sandbox boundary is
+            // rebuilt there from its message and carries none.
+            const failed = { ok: false, error: String((e && e.message) || e) };
+            if (e && typeof e.code === 'string') failed.code = e.code;
+            return failed;
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+            if (parentSignal && parentAbortHandler
+                && typeof parentSignal.removeEventListener === 'function') {
+                parentSignal.removeEventListener('abort', parentAbortHandler);
+            }
+        }
+    }
+}
+
+function cancellationError(name, tool, started) {
+    const note = started && tool && tool.cancel_note ? '; ' + tool.cancel_note : '';
+    return new Error('tool cancelled: ' + name + note);
+}
+
+function timeoutError(name, tool, started) {
+    const note = started && tool && tool.cancel_note ? '; ' + tool.cancel_note : '';
+    return new Error('tool timeout: ' + name + note);
+}
+
+// --- built-in tools -------------------------------------------------------------
+
+// What the harness answers when what a call was decided on no longer holds
+// at the moment the call actually starts — or, for a terminal, sends
+// (issue #16, review round 7): { error, code } or null. Thrown inside the
+// registry as this type, so the refusal is known for the harness's own and
+// its code reaches the panel.
+class ApprovalLapsed {
+    constructor(refusal) { this.refusal = refusal; }
+}
+
+// Runs `act` — synchronous — only if what the call was decided on still holds
+// at that moment. ctx.stillApproved (core.js) is awaited first: the shared
+// table read under the rules lock, answered as the synchronous check itself.
+// The check and the act follow in one piece, nothing awaited in between.
+async function runWhenStillApproved(toolContext, act) {
+    if (!toolContext || typeof toolContext.stillApproved !== 'function') return act();
+    const check = await toolContext.stillApproved();
+    const lapsed = check ? check() : null;
+    if (lapsed) throw new ApprovalLapsed(lapsed);
+    return act();
+}
+
+function throwIfAborted(signal) {
+    if (signal && signal.aborted) throw abortError();
+}
+
+function awaitWithSignal(promise, signal) {
+    const pending = Promise.resolve(promise);
+    if (!signal) return pending;
+    if (signal.aborted) {
+        pending.catch(() => {});
+        return Promise.reject(abortError());
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+            if (typeof signal.removeEventListener === 'function') {
+                signal.removeEventListener('abort', onAbort);
+            }
+        };
+        const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            fn(value);
+        };
+        const onAbort = () => finish(reject, abortError());
+        if (typeof signal.addEventListener === 'function') {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (signal.aborted) {
+            onAbort();
+            return;
+        }
+        pending.then(
+            (value) => finish(resolve, value),
+            (error) => finish(reject, error),
+        );
+    });
+}
+
+function callWithSignal(fn, signal) {
+    throwIfAborted(signal);
+    let pending;
+    try {
+        pending = fn();
+    } catch (error) {
+        return Promise.reject(error);
+    }
+    return awaitWithSignal(pending, signal);
+}
+
+function sleep(ms, signal) {
+    throwIfAborted(signal);
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let timer;
+        const cleanup = () => {
+            clearTimeout(timer);
+            if (signal && typeof signal.removeEventListener === 'function') {
+                signal.removeEventListener('abort', onAbort);
+            }
+        };
+        const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            fn(value);
+        };
+        const onAbort = () => finish(reject, abortError());
+        timer = setTimeout(() => finish(resolve), ms);
+        if (signal && typeof signal.addEventListener === 'function') {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (signal && signal.aborted) onAbort();
+    });
+}
+
+// Ensure the session has a terminal entry with an open WS; wait for E2E
+// readiness when `needE2E` (input requires the session key).
+export async function ensureAttached(app, sessionId, {
+    needE2E = false, waitMs = 15000, signal = null,
+} = {}) {
+    if (!app || typeof sessionId !== 'string' || !sessionId) throw new Error('session_id required');
+    throwIfAborted(signal);
+    // PTY spawn (TYPE_CREATE in e2e.js) only fires when the LOCAL sessions
+    // cache knows the session — attaching a REST-created session before the
+    // cache is warm silently skips the spawn and the session dies as
+    // exit -1 (same pattern as e2e_browser_pty's refresh_session_until_visible).
+    if (!(app.sessions || []).some((s) => s && s.id === sessionId)) {
+        for (let i = 0; i < 10; i += 1) {
+            throwIfAborted(signal);
+            try {
+                await callWithSignal(() => app.fetchSessions(), signal);
+            } catch (e) {
+                if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
+                // retry
+            }
+            throwIfAborted(signal);
+            if ((app.sessions || []).some((s) => s && s.id === sessionId)) break;
+            await sleep(300, signal);
+        }
+    }
+    throwIfAborted(signal);
+    let entry = app.terminals && app.terminals[sessionId];
+    if (!entry || !entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
+        throwIfAborted(signal);
+        app._openSessionWS(sessionId);
+        throwIfAborted(signal);
+        entry = app.terminals && app.terminals[sessionId];
+        if (!entry) throw new Error('cannot open session ' + sessionId);
+    }
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+        throwIfAborted(signal);
+        const open = entry.ws && entry.ws.readyState === WebSocket.OPEN;
+        if (entry.e2eStatus === 'rejected') {
+            throw new Error('session E2E auth rejected — open the session once to fix trust');
+        }
+        // Play free-tier quota (issue #229): the native ws_proxy rejected the
+        // attach with close(4400); surface a structured error instead of
+        // letting the attach wait run out into a generic timeout.
+        if (app._terminalQuotaRejections && app._terminalQuotaRejections.get(sessionId)) {
+            throw new Error('plan quota: the free tier allows 1 concurrent terminal'
+                + ' stream — disconnect other terminal sessions or upgrade'
+                + ' (Settings → Plan)');
+        }
+        if (open && (!needE2E || entry.e2eReady)) {
+            throwIfAborted(signal);
+            return entry;
+        }
+        if (Date.now() >= deadline) {
+            if (open && !needE2E) return entry; // reads tolerate pending E2E
+            throw new Error(needE2E
+                ? 'session attach timed out waiting for E2E readiness'
+                : 'session attach timed out');
+        }
+        await sleep(200, signal);
+    }
+}
+
+// Read the last `lines` buffer lines (screen + scrollback tail).
+export function readTerminalTail(entry, lines = 40) {
+    const buffer = entry && entry.term && entry.term.buffer && entry.term.buffer.active;
+    if (!buffer) return { lines: [], cursor: null };
+    const total = buffer.length;
+    const count = Number.isFinite(lines) ? Math.floor(lines) : 40;
+    const start = Math.max(buffer.baseY, total - Math.max(1, count));
+    const out = [];
+    for (let i = start; i < total; i += 1) {
+        out.push((buffer.getLine(i) && buffer.getLine(i).translateToString(true)) || '');
+    }
+    return {
+        lines: out,
+        cursor: { x: buffer.cursorX, y: buffer.cursorY },
+        cols: entry.term.cols,
+        rows: entry.term.rows,
+    };
+}
+
+// Issue #210 S2: the write-allowance binding for agent-created sessions.
+//
+// createdSessions maps session id → { deviceId, pubkeyB64 }, where pubkeyB64
+// is the approved device's pinned identity key FROZEN at materialization
+// time. The omts-supplied session id alone is never authorization: the
+// binding materializes only when the session's E2E-verified device identity
+// (Ed25519 sig checked in e2e.js — a relay cannot forge it) equals the
+// known_hosts pin of the device the user approved. AgentHarness
+// (_isAgentCreatedSession) and the send sites (assertAgentSessionBinding)
+// compare the live identity against this frozen key, so later pin rotation
+// or a reconnect onto a different device can never widen it.
+
+// Freeze the binding once a verifiable creation result exists: attach done,
+// identity verified, and the identity matches the approved device's pin.
+// `createNonceB64` (#211) records the creation nonce the TYPE_CREATE_ACK
+// echoed — the binding only survives later acks that name the same instance.
+// Returns true when the binding was recorded. Any failure (no identity yet,
+// unpinned device, mismatch) leaves the map untouched — privileged calls
+// keep asking.
+export function materializeAgentBinding(app, state, sessionId, deviceId, createNonceB64) {
+    if (!state || !state.createdSessions || typeof state.createdSessions.set !== 'function') return false;
+    const sid = String(sessionId || '');
+    const dev = String(deviceId || '');
+    if (!sid || !dev) return false;
+    const e2e = app && app._e2e && app._e2e[sid];
+    const live = e2e && e2e.pubkeyRaw;
+    if (!live) return false;
+    let pin = null;
+    try {
+        pin = app._knownHostsLoad()[dev];
+    } catch (e) {
+        return false;
+    }
+    const pinnedB64 = pin && pin.pubkey_raw_b64;
+    if (!pinnedB64) return false;
+    let liveB64;
+    try {
+        liveB64 = btoa(String.fromCharCode(...live));
+    } catch (e) {
+        return false;
+    }
+    if (liveB64 !== pinnedB64) return false;
+    state.createdSessions.set(sid, {
+        deviceId: dev,
+        pubkeyB64: liveB64,
+        // #211: empty/absent = materialized without a nonce ack (legacy
+        // path in tests); any later create_ack then revokes (fail closed).
+        createNonceB64: String(createNonceB64 || ''),
+    });
+    return true;
+}
+
+// ── Issue #211: per-request creation proof ─────────────────────────────
+//
+// session_create registers a pending creation (fresh 32-byte nonce + the
+// tool's OWN create params) before attaching. e2e.js consults the pending
+// entry when it sends TYPE_CREATE (status=starting gate unchanged), so the
+// frame carries our nonce and our remembered params — a relay that rewrote
+// the omts record (cmd, or the session id another live session) cannot make
+// the device spawn or ack anything the agent did not ask for. The device
+// answers TYPE_CREATE_ACK echoing the PTY instance's registered nonce; only
+// a match materializes the write-allowance binding. Everything else — old
+// omtc (no ack), lost ack, nonce mismatch, substituted session — fails
+// closed to "ask"; there is no auto-recovery (a retry is a new sid + nonce).
+
+const PENDING_CREATE_TTL_MS = 30000;
+
+function pendingCreateMap(app) {
+    if (!app._agentPendingCreates) app._agentPendingCreates = new Map();
+    return app._agentPendingCreates;
+}
+
+// Expired = absent, even before the timer callback runs (a delayed timer
+// must not let a stale pending materialize anything — fail closed). The
+// clock is MONOTONIC (performance.now): a wall-clock step must not extend
+// a pending's life (codex round-2 P2-D).
+function livePendingEntry(app, sessionId) {
+    const map = pendingCreateMap(app);
+    const sid = String(sessionId || '');
+    const entry = map.get(sid);
+    if (!entry) return null;
+    if (performance.now() >= entry.expiresAt) {
+        clearTimeout(entry.timer);
+        map.delete(sid);
+        // Mark the abandonment HERE, synchronously: the caller (e2e.js's
+        // create branch) must never observe "expired pending" as "no agent
+        // involvement" and fall back to the relay-controlled record params
+        // before session_create's own finally would run (codex round-3).
+        markCreateAbandoned(app, sid);
+        entry.terminalReason = 'timeout';
+        entry.resolve({ materialized: false, reason: 'timeout', spawned: false });
+        return null;
+    }
+    // Live scope check: if the device was revoked from Osan's scope while the
+    // E2E handshake was in flight, refuse and abandon the pending create.
+    if (entry.state && entry.state.scope && !isDeviceInScope(entry.state.scope, entry.deviceId)) {
+        clearTimeout(entry.timer);
+        map.delete(sid);
+        markCreateAbandoned(app, sid);
+        entry.terminalReason = 'scope_revoked';
+        entry.resolve({ materialized: false, reason: 'scope_revoked', spawned: false });
+        return null;
+    }
+    return entry;
+}
+
+function u8aify(value) {
+    if (value instanceof Uint8Array) return value;
+    return new Uint8Array(value || []);
+}
+
+function nonceToB64(nonce) {
+    const bytes = u8aify(nonce);
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 1) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+}
+
+function b64ToBytes(b64) {
+    const s = atob(String(b64 || ''));
+    const out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i += 1) out[i] = s.charCodeAt(i);
+    return out;
+}
+
+function nonceEquals(a, b) {
+    const left = u8aify(a);
+    const right = u8aify(b);
+    if (!left.length || left.length !== right.length) return false;
+    let diff = 0;
+    for (let i = 0; i < left.length; i += 1) diff |= left[i] ^ right[i];
+    return diff === 0;
+}
+
+// #239 R2: the approved target's TOFU-pinned identity key (raw, base64) at
+// approval time — the binding the send gate compares against the peer key
+// the E2E handshake actually verified. Null when the device has no pin yet
+// (first-ever connection): there the gate only proceeds over a fresh,
+// user-visible TOFU ceremony (see e2e.js `tofuFresh`) — a silently
+// fast-pathed 'match' against some other device's existing pin is NOT a
+// binding (review round 2: that was a cross-device execution bypass). The
+// confirmed key is frozen back into the entry right after the gate passes.
+function approvedDevicePubkeyB64(deviceId) {
+    if (!deviceId) return null;
+    try {
+        const hosts = JSON.parse(localStorage.getItem('omt_known_hosts') || '{}');
+        const host = hosts && hosts[deviceId];
+        return (host && host.pubkey_raw_b64) || null;
+    } catch { return null; }
+}
+
+// Register a pending creation. Returns { opId, outcome, cancel }:
+//   outcome — resolves { materialized, reason, spawned } exactly once (ack,
+//             timeout, or cancel). Never rejects; never closes the session.
+//   cancel  — removes the entry iff it is still THIS op's entry.
+// ttlMs is injectable so tests exercise the production timeout path.
+export function registerPendingCreate(app, sessionId, { nonce, deviceId, state, params, ttlMs }) {
+    const sid = String(sessionId || '');
+    const map = pendingCreateMap(app);
+    const opId = 'pc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    let resolveOutcome;
+    const outcome = new Promise((resolve) => { resolveOutcome = resolve; });
+    const approvedPubkeyRawB64 = approvedDevicePubkeyB64(String(deviceId || ''));
+    const entry = {
+        opId,
+        nonce: u8aify(nonce),
+        deviceId: String(deviceId || ''),
+        // #239 R2: identity the user approved, captured NOW — compared at
+        // send time against the peer key this connection authenticated.
+        // approvedUnpinned marks "no pin at approval time"; the send gate
+        // then requires a fresh TOFU ceremony and freezeApprovedPubkey
+        // pins the confirmed key into the entry.
+        approvedPubkeyRawB64,
+        approvedUnpinned: !approvedPubkeyRawB64,
+        state,
+        params: params || null,
+        resolve: resolveOutcome,
+        timer: null,
+        expiresAt: 0,
+        // Synchronous terminal state (codex round-5 P2): the finally block
+        // must be able to tell "this op was superseded" WITHOUT awaiting
+        // the outcome first — a cancel racing an in-flight attach reads it.
+        terminalReason: null,
+    };
+    entry.timer = setTimeout(() => {
+        // Timeout = fail closed: drop the pending so a LATE ack can never
+        // materialize anything. The session itself is left alone — but the
+        // attempt IS dead, so the abandonment mark goes up right here (the
+        // read-path expiry in livePendingEntry marks too; this covers the
+        // timer firing first).
+        if (map.get(sid) === entry) map.delete(sid);
+        entry.terminalReason = 'timeout';
+        markCreateAbandoned(app, sid);
+        resolveOutcome({ materialized: false, reason: 'timeout', spawned: false });
+    }, ttlMs || PENDING_CREATE_TTL_MS);
+    entry.expiresAt = performance.now() + (ttlMs || PENDING_CREATE_TTL_MS);
+    // A newer registration for the same sid supersedes the stale op —
+    // resolve it now (fail closed) instead of leaving its awaiter hanging
+    // on a timer that can no longer observe the map.
+    const previous = map.get(sid);
+    if (previous) {
+        clearTimeout(previous.timer);
+        previous.terminalReason = 'superseded';
+        previous.resolve({ materialized: false, reason: 'superseded', spawned: false });
+    }
+    map.set(sid, entry);
+    return {
+        opId,
+        outcome,
+        // Synchronous terminal state for the op's finally (see entry doc).
+        get terminalReason() { return entry.terminalReason; },
+        cancel() {
+            // Resolve unconditionally (a Promise ignores the second
+            // resolve): even if a newer create for this sid overwrote the
+            // map entry, the stale op's awaiter must not hang until TTL.
+            // The terminal reason is recorded BEFORE the resolve so the
+            // op's finally observes it synchronously; an already-terminal
+            // entry (e.g. 'superseded') keeps its reason.
+            if (!entry.terminalReason) entry.terminalReason = 'cancelled';
+            if (map.get(sid) === entry) {
+                clearTimeout(entry.timer);
+                map.delete(sid);
+            }
+            resolveOutcome({ materialized: false, reason: entry.terminalReason, spawned: false });
+        },
+    };
+}
+
+// Peek (not consume) — e2e.js calls this right before sending TYPE_CREATE;
+// consumption happens in the ack path (a reconnect may legitimately re-send).
+// Expired pendings read as absent (fail closed).
+export function agentPendingCreateFor(app, sessionId) {
+    const entry = livePendingEntry(app, sessionId);
+    return entry
+        ? {
+            nonce: entry.nonce,
+            params: entry.params,
+            approvedPubkeyRawB64: entry.approvedPubkeyRawB64,
+            approvedUnpinned: entry.approvedUnpinned === true,
+        }
+        : null;
+}
+
+// #239 R2 round 2: pin the ceremony-confirmed identity key into the live
+// pending entry. Called by e2e.js right after the send gate accepted an
+// unpinned-at-approval target over a fresh TOFU ceremony, so a reconnect
+// retry (fast-path 'match', never fresh) compares keys like any pinned
+// target instead of being refused.
+export function freezeApprovedPubkey(app, sessionId, pubkeyB64) {
+    const entry = livePendingEntry(app, sessionId);
+    if (!entry || !pubkeyB64) return;
+    entry.approvedPubkeyRawB64 = String(pubkeyB64);
+    entry.approvedUnpinned = false;
+}
+
+// ── Abandoned agent creations (codex round-2 P1-C) ─────────────────────
+//
+// When an agent creation attempt is cancelled or times out, the background
+// attach it started can still complete and reach the TYPE_CREATE send point.
+// Falling back to the relay-controlled session record there would let the
+// relay smuggle a tampered cmd into a legitimate Class A create — the
+// attempt is DEAD, so its session must not spawn at all. The stale
+// "starting" session is recycled by the stall detector.
+
+// Abandonment marks live LONGER than the pending TTL (codex round-3): the
+// relay can stall the attach handshake, so a short mark would let a much
+// later "starting" record re-enter the record-params fallback. 120s covers
+// the E2E handshake window plus omts's 60s lost-session grace; after that
+// the sid row is exited/lost anyway and a fabricated "starting" is the
+// pre-existing human-create baseline, not agent provenance.
+const ABANDONED_CREATE_TTL_MS = 120000;
+
+function abandonedCreateMap(app) {
+    if (!app._agentAbandonedCreates) app._agentAbandonedCreates = new Map();
+    return app._agentAbandonedCreates;
+}
+
+export function markCreateAbandoned(app, sessionId) {
+    const sid = String(sessionId || '');
+    if (!sid) return;
+    abandonedCreateMap(app).set(sid, performance.now() + ABANDONED_CREATE_TTL_MS);
+}
+
+export function isCreateAbandoned(app, sessionId) {
+    const sid = String(sessionId || '');
+    const map = abandonedCreateMap(app);
+    const until = map.get(sid);
+    if (until === undefined) return false;
+    if (performance.now() >= until) {
+        map.delete(sid);
+        return false;
+    }
+    return true;
+}
+
+// TYPE_CREATE_ACK arrived (Class A — this only runs for E2E-decrypted
+// frames; see _decodeMessageBody). Resolution matrix:
+//   pending + nonce match      → materialize (pin check inside), consume.
+//   pending + mismatch/no nonce→ consume, no materialize, AND revoke any
+//                                stale binding for the sid (a new create
+//                                for a bound sid means the bound instance
+//                                is gone — fail closed).
+//   no pending + binding nonce match → keep (e.g. duplicate ack).
+//   no pending + binding nonce mismatch/absent → revoke binding → ask.
+//   neither                    → late/unknown ack: ignore.
+export function handleAgentCreateAck(app, sessionId, msg) {
+    const sid = String(sessionId || '');
+    const ackNonce = msg && msg._createAckNonce;
+    const spawned = !!(msg && msg._createSpawned);
+    const pending = livePendingEntry(app, sid);
+    if (pending) {
+        clearTimeout(pending.timer);
+        pendingCreateMap(app).delete(sid); // single-use — even on mismatch
+        if (nonceEquals(ackNonce, pending.nonce)) {
+            const materialized = materializeAgentBinding(
+                app, pending.state, sid, pending.deviceId, nonceToB64(pending.nonce));
+            pending.terminalReason = materialized ? 'ack' : 'binding_refused';
+            pending.resolve({ materialized, reason: materialized ? 'ack' : 'binding_refused', spawned });
+        } else {
+            // The instance this sid now names is NOT the one our create
+            // spawned. Any binding left over from an earlier incarnation of
+            // this sid points at a dead instance — revoke it (fail closed).
+            revokeAgentBinding(pending.state, sid);
+            // Mark the attempt abandoned HERE, synchronously: the failed
+            // create must not be re-attempted via the relay-controlled
+            // record params after a reconnect (codex round-4 P1).
+            markCreateAbandoned(app, sid);
+            pending.terminalReason = 'nonce_mismatch';
+            pending.resolve({ materialized: false, reason: 'nonce_mismatch', spawned });
+        }
+        return;
+    }
+    // No pending — this ack concerns an already-bound session (duplicate
+    // ack after reconnect). The binding only survives acks naming the
+    // instance nonce it was materialized with.
+    const created = activeCreatedSessions(app);
+    if (!created || !created.has || !created.has(sid)) return;
+    const binding = created.get(sid);
+    const boundNonce = binding && binding.createNonceB64
+        ? b64ToBytes(binding.createNonceB64)
+        : null;
+    if (boundNonce && boundNonce.length && nonceEquals(ackNonce, boundNonce)) return; // keep
+    created.delete(sid);
+    console.warn('agent: create_ack nonce mismatch for bound session', sid, '— binding revoked (re-approval required)');
+}
+
+function activeCreatedSessions(app) {
+    const harness = app._agentState && app._agentState.harness;
+    return harness && harness.state && harness.state.createdSessions;
+}
+
+function revokeAgentBinding(state, sid, expectNonceB64) {
+    const created = state && state.createdSessions;
+    if (!created || typeof created.delete !== 'function' || !created.has(sid)) return;
+    if (expectNonceB64 !== undefined) {
+        // Only revoke OUR OWN incarnation's binding — a newer create for the
+        // same sid may already have materialized a fresh one.
+        const binding = created.get(sid);
+        if (!binding || binding.createNonceB64 !== expectNonceB64) return;
+    }
+    created.delete(sid);
+    console.warn('agent: stale binding for', sid, 'revoked — creation proof did not match (re-approval required)');
+}
+
+// Send-time re-check (issue #210 S1 finding: the permission decision and the
+// actual send are separated by ensureAttached, whose reconnect could land on
+// a different device). Runs immediately before `_sendInput`: a session with
+// a binding must present the FROZEN key on its live connection, or the
+// binding is revoked (later calls ask again) and the input is not sent.
+export function assertAgentSessionBinding(app, state, sessionId) {
+    const created = state && state.createdSessions;
+    if (!created || typeof created.get !== 'function') return;
+    const sid = String(sessionId || '');
+    const binding = created.get(sid);
+    if (!binding || !binding.pubkeyB64) return; // not agent-bound — permission layer already asked
+    const e2e = app && app._e2e && app._e2e[sid];
+    const live = e2e && e2e.pubkeyRaw;
+    let captured = null;
+    try {
+        captured = live && app._u8(app._b64decode(binding.pubkeyB64));
+    } catch (e) {
+        captured = null;
+    }
+    const matches = !!(captured && app._constantTimeEqual
+        && app._constantTimeEqual(captured, live));
+    if (matches) return;
+    created.delete(sid);
+    throw new Error('agent session binding changed for ' + sid
+        + ' — write cancelled; the session must be re-approved');
+}
+
+// The last checks before a terminal input is sent, in this order and with
+// nothing awaited among them: what the call was decided on still holds
+// (issue #16, review round 7 — a session that is not agent-created has no
+// key binding below, and its target was not looked at again after the wait
+// for the connection), the agent-created session's key binding, the signal.
+// `send` is the send itself.
+async function sendWhenStillApproved(app, state, ctx, sid, signal, send) {
+    let settledOutcome = null;
+    let resolveSettled = null;
+    const settledPromise = new Promise((resolve) => { resolveSettled = resolve; });
+    const onSettled = (ok, reason) => {
+        if (settledOutcome) return;
+        settledOutcome = { ok: ok !== false, reason: reason || '' };
+        if (resolveSettled) {
+            const done = resolveSettled;
+            resolveSettled = null;
+            done(settledOutcome);
+        }
+    };
+    let syncResult;
+    await runWhenStillApproved(ctx, () => {
+        // Re-check live scope right before sending so narrowing scope while
+        // awaiting E2E/approval can never leak input to a revoked session.
+        assertSessionInScope(app, state, ctx, sid);
+        assertAgentSessionBinding(app, state, sid);
+        throwIfAborted(signal);
+        syncResult = send(onSettled);
+        if (syncResult === false) {
+            throw new Error('Input send rejected (session unfocused, frozen, or disconnected).');
+        }
+    });
+    if (syncResult && typeof syncResult.then === 'function') {
+        const awaited = await callWithSignal(() => syncResult, signal);
+        if (awaited === false) {
+            throw new Error('Input send failed.');
+        }
+    }
+    if (settledOutcome) {
+        if (!settledOutcome.ok) {
+            throw new Error('Input send failed: ' + (settledOutcome.reason || 'transport error'));
+        }
+        return;
+    }
+    const expectsAsyncSettle = typeof app?._sendInput === 'function'
+        && (app._sendInput.length >= 4 || typeof app._sendFrame === 'function');
+    if (expectsAsyncSettle) {
+        const outcome = await callWithSignal(() => settledPromise, signal);
+        if (!outcome.ok) {
+            throw new Error('Input send failed: ' + (outcome.reason || 'transport error'));
+        }
+    }
+}
+
+export function normalizeScope(raw) {
+    if (!raw || typeof raw !== 'object' || raw.mode !== 'scoped') {
+        return { mode: 'all', deviceIds: [], sessionIds: [] };
+    }
+    const dedupe = (arr) => Array.from(new Set(
+        (Array.isArray(arr) ? arr : [])
+            .map((v) => (typeof v === 'string' ? v.trim() : ''))
+            .filter(Boolean)
+    ));
+    return {
+        mode: 'scoped',
+        deviceIds: dedupe(raw.deviceIds),
+        sessionIds: dedupe(raw.sessionIds),
+    };
+}
+
+export function isDeviceInScope(scope, deviceId) {
+    const s = normalizeScope(scope);
+    if (s.mode !== 'scoped') return true;
+    const id = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!id) return false;
+    return s.deviceIds.includes(id);
+}
+
+export function isSessionInScope(scope, sessionId, deviceId, createdSessions = null, app = null) {
+    const s = normalizeScope(scope);
+    if (s.mode !== 'scoped') return true;
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return false;
+    if (s.sessionIds.includes(sid)) return true;
+    const did = typeof deviceId === 'string' ? deviceId.trim() : '';
+    const binding = createdSessions && typeof createdSessions.get === 'function'
+        ? createdSessions.get(sid)
+        : null;
+    if (did) {
+        // Never allow a stale createdSessions binding to override current device ownership.
+        if (binding && binding.deviceId && binding.deviceId !== did) return false;
+        return s.deviceIds.includes(did);
+    }
+    if (binding && binding.deviceId && s.deviceIds.includes(binding.deviceId)) {
+        if (app && binding.pubkeyB64) {
+            const e2e = app._e2e && app._e2e[sid];
+            if (!e2e || !e2e.pubkeyRaw || typeof app._b64decode !== 'function'
+                || typeof app._u8 !== 'function' || typeof app._constantTimeEqual !== 'function') {
+                return false;
+            }
+            try {
+                const captured = app._u8(app._b64decode(binding.pubkeyB64));
+                if (!app._constantTimeEqual(captured, e2e.pubkeyRaw)) return false;
+            } catch (_) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+function activeScopeOf(state, ctx) {
+    // Always prefer live harness state.scope so narrowing scope takes effect immediately.
+    if (state && state.scope) return normalizeScope(state.scope);
+    return normalizeScope(ctx && ctx.scope);
+}
+
+function findSessionRecord(app, sid) {
+    if (!app || !sid) return null;
+    const list = Array.isArray(app.sessions)
+        ? app.sessions
+        : (app.sessions instanceof Map ? [...app.sessions.values()] : []);
+    return list.find((s) => s && (s.id === sid || s.session_id === sid)) || null;
+}
+
+function assertPtySession(app, sid, entry, toolName) {
+    const rec = findSessionRecord(app, sid);
+    if ((entry && entry.isAcp) || (rec && rec.session_kind === 'acp')) {
+        throw new Error(`${toolName} targets PTY terminal sessions; use acp_session_* tools for ACP agent sessions.`);
+    }
+}
+
+function findDeviceRecord(app, deviceId) {
+    if (!app || !deviceId) return null;
+    // Merge across allDevices, devices, and clients so fields like client_key
+    // present in `clients` are never shadowed by a leaner `allDevices` record.
+    const merged = buildDeviceInventory(app, Array.isArray(app.clients) ? app.clients : []);
+    return merged.find((d) => d && d.device_id === deviceId) || null;
+}
+
+function assertDeviceInScope(state, ctx, deviceId) {
+    const scope = activeScopeOf(state, ctx);
+    if (!isDeviceInScope(scope, deviceId)) {
+        throw new Error(`Scope isolation: device "${deviceId || ''}" is not authorized in this Osan session.`);
+    }
+}
+
+function assertSessionInScope(app, state, ctx, sid) {
+    const scope = activeScopeOf(state, ctx);
+    if (scope.mode !== 'scoped') return;
+    const rec = findSessionRecord(app, sid);
+    const deviceId = (rec && rec.device_id) || '';
+    if (!isSessionInScope(scope, sid, deviceId, state && state.createdSessions, app)) {
+        throw new Error(`Scope isolation: session "${sid || ''}" is not authorized in this Osan session.`);
+    }
+}
+
+function buildDeviceInventory(app, apiClients) {
+    const byId = new Map();
+    const mapAgents = (list) => list.map((a) => ({
+        id: a.id,
+        name: a.name || a.id,
+        available: a.available !== false,
+        version: a.version || undefined,
+    }));
+    const mapProviders = (list) => list.map((p) => ({
+        id: p.id,
+        name: p.name || p.id,
+        protocol: p.protocol || undefined,
+        default_model: p.default_model || undefined,
+        source: p.source || undefined,
+    }));
+    const upsert = (raw) => {
+        if (!raw || typeof raw !== 'object') return;
+        const id = String(raw.device_id || raw.id || '').trim();
+        if (!id) return;
+        const prev = byId.get(id) || {};
+        const onlineVal = typeof raw.connected === 'boolean'
+            ? raw.connected
+            : (typeof raw.online === 'boolean' ? raw.online : prev.online);
+        const cachedAgents = app && app._deviceAcpAgents && typeof app._deviceAcpAgents.get === 'function'
+            ? app._deviceAcpAgents.get(id)
+            : null;
+        const cachedProviders = app && app._deviceLlmProviders && typeof app._deviceLlmProviders.get === 'function'
+            ? app._deviceLlmProviders.get(id)
+            : null;
+        const rawAgents = Array.isArray(cachedAgents) && cachedAgents.length
+            ? cachedAgents
+            : (Array.isArray(raw.acp_agents) && raw.acp_agents.length ? raw.acp_agents : null);
+        const rawProviders = Array.isArray(cachedProviders) && cachedProviders.length
+            ? cachedProviders
+            : (Array.isArray(raw.llm_providers) && raw.llm_providers.length ? raw.llm_providers : null);
+        byId.set(id, {
+            device_id: id,
+            client_key: raw.client_key || raw.key || prev.client_key || undefined,
+            device_name: raw.device_name || raw.name || prev.device_name || id,
+            platform: raw.client_os || raw.platform || raw.os_type || raw.os || prev.platform || undefined,
+            online: onlineVal,
+            connection_mode: raw.connection_mode || raw.mode || prev.connection_mode || undefined,
+            direct: raw.direct !== undefined ? !!raw.direct : prev.direct,
+            p2p_state: raw.p2p_state || prev.p2p_state || undefined,
+            profile_name: raw.profile_name || raw.account_alias || prev.profile_name || undefined,
+            acp_agents: rawAgents ? mapAgents(rawAgents) : prev.acp_agents,
+            llm_providers: rawProviders ? mapProviders(rawProviders) : prev.llm_providers,
+        });
+    };
+    if (Array.isArray(app && app.allDevices)) app.allDevices.forEach(upsert);
+    if (Array.isArray(app && app.devices)) app.devices.forEach(upsert);
+    if (Array.isArray(apiClients)) apiClients.forEach(upsert);
+    return Array.from(byId.values());
+}
+
+export function createBuiltinTools({ app, state }) {
+    // state: { createdSessions:Map<sid,{deviceId,pubkeyB64}>, plan:array,
+    // goal:object, scope?:{mode,deviceIds,sessionIds} } — owned by the harness;
+    // tools mutate only through these fields. See materializeAgentBinding /
+    // assertAgentSessionBinding above.
+    const registry = new ToolRegistry();
+
+    registry.register({
+        name: 'session_list',
+        description: 'List terminal and ACP agent sessions visible in this Osan session scope. Returns id, name, kind (terminal|acp), status, device, agent metadata, and whether this page is attached.',
+        risk: 'readonly',
+        input_schema: { type: 'object', properties: {} },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            let list = null;
+            if (app && typeof app.api === 'function') {
+                const sessions = await callWithSignal(
+                    () => app.api('GET', '/api/v1/terminal/sessions'), signal);
+                throwIfAborted(signal);
+                // app.api() can resolve undefined (e.g. 401 → login redirect) —
+                // that must surface as an error, never as an empty success.
+                if (!Array.isArray(sessions)) throw new Error('session_list: API call failed (auth expired?)');
+                list = sessions;
+            } else if (Array.isArray(app && app.sessions)) {
+                list = app.sessions;
+            } else {
+                throw new Error('session_list: API call failed (auth expired?)');
+            }
+            const localById = new Map();
+            if (Array.isArray(app && app.sessions)) {
+                for (const s of app.sessions) {
+                    if (s && s.id) localById.set(s.id, s);
+                }
+            }
+            const scope = activeScopeOf(state, ctx);
+            const filtered = list.filter((s) => s && isSessionInScope(
+                scope, s.id, s.device_id || (localById.get(s.id) && localById.get(s.id).device_id) || '',
+                state && state.createdSessions, app,
+            ));
+            return {
+                sessions: filtered.map((s) => {
+                    const local = localById.get(s.id) || {};
+                    const kind = s.session_kind || local.session_kind || 'terminal';
+                    const entry = app && app.terminals && app.terminals[s.id];
+                    const item = {
+                        id: s.id,
+                        name: s.name || local.name,
+                        status: s.status || local.status,
+                        device_id: s.device_id || local.device_id || undefined,
+                        group: s.group_name || local.group_name || undefined,
+                        attached: !!(entry && entry.ws && entry.ws.readyState === WebSocket.OPEN),
+                        agent_created: (state && state.createdSessions && state.createdSessions.has(s.id)) || undefined,
+                    };
+                    if (kind === 'acp' || (entry && entry.isAcp)) {
+                        item.session_kind = 'acp';
+                        item.agent_id = s.agent_id || local.agent_id || (entry && entry.acpView && entry.acpView.agentId) || undefined;
+                        item.agent_name = s.agent_name || local.agent_name || (entry && entry.acpView && entry.acpView.agentName) || undefined;
+                        item.agent_state = s.agent_state || local.agent_state || (entry && entry.acpView && entry.acpView.agentState) || undefined;
+                        item.provider_id = s.provider_id || local.provider_id || (entry && entry.acpView && entry.acpView.providerId) || undefined;
+                        item.cwd = s.cwd || local.cwd || (entry && entry.acpView && entry.acpView.cwd) || undefined;
+                    }
+                    return item;
+                }),
+            };
+        },
+    });
+
+    registry.register({
+        name: 'device_list',
+        description: 'List devices (with client keys, OS, online status, installed ACP agents, and LLM providers) authorized in this Osan session scope.',
+        risk: 'readonly',
+        input_schema: { type: 'object', properties: {} },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            let clients = null;
+            if (app && typeof app.api === 'function') {
+                const res = await callWithSignal(
+                    () => app.api('GET', '/api/v1/terminal/clients'), signal);
+                throwIfAborted(signal);
+                if (!Array.isArray(res)) throw new Error('device_list: API call failed (auth expired?)');
+                clients = res;
+            } else {
+                clients = [];
+            }
+            const scope = activeScopeOf(state, ctx);
+            const merged = buildDeviceInventory(app, clients)
+                .filter((d) => isDeviceInScope(scope, d.device_id));
+            return { devices: merged };
+        },
+    });
+
+    registry.register({
+        name: 'session_create',
+        description: 'Create a new terminal session on an authorized target device and attach it in the background. The cmd value is a shell/command supplied to that device and can execute arbitrary code; sessions you create can be written to without extra confirmation.',
+        risk: 'mutating',
+        cancel_note: 'The session creation request may still complete after cancellation; check the actual session list.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                device_id: { type: 'string', description: 'from device_list' },
+                client_key: { type: 'string', description: 'from device_list' },
+                cmd: { type: 'string', description: 'shell to run, e.g. bash / cmd.exe' },
+                name: { type: 'string', description: 'optional display name' },
+                cwd: { type: 'string' },
+            },
+            required: ['device_id', 'client_key', 'cmd'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            assertDeviceInScope(state, ctx, args.device_id);
+            // Audit #2 (2026-09-11): the HTTP create carries routing/display
+            // fields only — cmd/cwd are the tool call's LOCAL inputs and ride
+            // the encrypted TYPE_CREATE via the pending-create params below,
+            // never a plaintext HTTP copy.
+            const body = {
+                device_id: args.device_id,
+                client_key: args.client_key,
+            };
+            if (args.name) body.name = args.name;
+            const term = app.term
+                || (app.terminals && Object.values(app.terminals)[0] && Object.values(app.terminals)[0].term);
+            if (term) {
+                body.cols = term.cols;
+                body.rows = term.rows;
+            } else {
+                body.cols = 120;
+                body.rows = 32;
+            }
+            throwIfAborted(signal);
+            const session = await callWithSignal(
+                () => app.api('POST', '/api/v1/terminal/sessions', body), signal);
+            throwIfAborted(signal);
+            if (!session || !session.id) throw new Error('session_create: API call failed (auth expired?)');
+            // Issue #210 S2: a session this page ALREADY has attached is a
+            // pre-existing session, not the fresh creation the user approved —
+            // it never receives a write-allowance binding and every privileged
+            // call asks. Checked BEFORE attaching (attaching changes the state).
+            const existingEntry = app.terminals && app.terminals[session.id];
+            const alreadyAttached = !!(existingEntry && existingEntry.ws
+                && existingEntry.ws.readyState === WebSocket.OPEN);
+            // Issue #211: register the creation BEFORE attaching. The
+            // TYPE_CREATE that actually spawns the PTY then carries this
+            // nonce plus our own remembered params (NOT the relay's record —
+            // see e2e.js), and only a TYPE_CREATE_ACK echoing the nonce
+            // materializes the write-allowance binding below. A creation the
+            // relay substituted onto a different session id can never
+            // produce the nonce: those fail closed to "ask".
+            let pending = null;
+            let onAbort = null;
+            let myNonceB64 = null;
+            let materialized = false;
+            try {
+                if (!alreadyAttached) {
+                    const myNonce = crypto.getRandomValues(new Uint8Array(32));
+                    myNonceB64 = nonceToB64(myNonce);
+                    pending = registerPendingCreate(app, session.id, {
+                        nonce: myNonce,
+                        deviceId: args.device_id,
+                        state,
+                        params: {
+                            cmd: args.cmd,
+                            args: '',
+                            cwd: args.cwd || '',
+                            env: '',
+                            cols: body.cols,
+                            rows: body.rows,
+                            name: body.name || '',
+                        },
+                    });
+                    // Cancellation while waiting for the ack must leave no
+                    // allowance: aborting drops the pending (a late ack then
+                    // finds nothing), and the post-outcome abort check below
+                    // also revokes a binding the ack raced into materializing.
+                    if (signal) {
+                        onAbort = () => pending.cancel();
+                        signal.addEventListener('abort', onAbort);
+                    }
+                }
+                try {
+                    await ensureAttached(app, session.id, {
+                        needE2E: false, waitMs: 8000, signal,
+                    });
+                } catch (e) {
+                    if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
+                    // attach continues in background; reads/writes will wait
+                }
+                // The binding materializes ONLY on a verifiable result: the
+                // device's create ack (nonce match) AND the identity matching the
+                // approved device's pinned key — checked inside
+                // materializeAgentBinding, the single commit point. Old omtc (no
+                // ack), a lost ack or a nonce mismatch all time out unresolved
+                // and keep asking; the session itself is never closed on failure
+                // (issue #211 fail-closed rule).
+                let writeAllowance = 'unverified';
+                if (pending) {
+                    const ackOutcome = await pending.outcome;
+                    if (ackOutcome.materialized) {
+                        materialized = true;
+                        writeAllowance = 'granted';
+                    }
+                    // Non-materialized outcomes (cancelled / timeout /
+                    // nonce_mismatch / binding_refused) mark the attempt
+                    // abandoned — see the finally, which derives everything
+                    // from the entry's synchronous terminalReason.
+                }
+                // A cancel that raced the ack: this call is aborted, so the
+                // creation records nothing — even if the matching ack landed
+                // in the same tick window. Scoped to OUR nonce so a newer
+                // op's binding for the same sid is not clobbered.
+                if (signal && signal.aborted) {
+                    revokeAgentBinding(state, session.id, myNonceB64);
+                    throw abortError();
+                }
+                throwIfAborted(signal);
+                if (typeof app.fetchSessions === 'function') {
+                    try {
+                        await callWithSignal(() => app.fetchSessions(), signal);
+                    } catch (e) {
+                        if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
+                        // UI refresh is best-effort
+                    }
+                }
+                throwIfAborted(signal);
+                return {
+                    session_id: session.id,
+                    name: session.name || body.name,
+                    status: session.status,
+                    // granted = ack-verified creation; unverified = writes will
+                    // ask for confirmation (legacy device / lost ack / mismatch).
+                    write_allowance: writeAllowance,
+                };
+            } finally {
+                if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+                // An early exit (abort mid-attach, ensureAttached failure)
+                // never reached the outcome check: derive the terminal state
+                // from the ENTRY, not from local flags (codex round-5 P2 —
+                // a superseded op cancelling mid-attach must not mark the
+                // sid abandoned and block the newer op's spawn). Every
+                // un-materialized terminal state except 'superseded' means
+                // the attempt died → the surviving background attach must
+                // not fall back to relay-controlled record params.
+                if (pending && !materialized && pending.terminalReason !== 'superseded') {
+                    markCreateAbandoned(app, session.id);
+                }
+                // Belt-and-braces: on ANY early exit the pending dies with
+                // this call (a late ack can never materialize an allowance
+                // for a tool result nobody will see), and an aborted exit
+                // revokes a binding the ack may have raced into materializing
+                // — on every path, not just the post-outcome check (codex
+                // round-2 P1-B). Scoped to our nonce.
+                if (pending && signal && signal.aborted) {
+                    revokeAgentBinding(state, session.id, myNonceB64);
+                }
+                if (pending) pending.cancel();
+            }
+        },
+    });
+
+    registry.register({
+        name: 'session_close',
+        description: 'Close and terminate a terminal session. Closing a session the user created requires confirmation each time.',
+        risk: 'dangerous',
+        cancel_note: 'The close request may still complete after cancellation; check the actual session state.',
+        input_schema: {
+            type: 'object',
+            properties: { session_id: { type: 'string' } },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            // Verify via REST first — app.deleteSession swallows errors
+            // (console.error only), which would report a fake success.
+            await callWithSignal(
+                () => app.api('DELETE', '/api/v1/terminal/sessions/' + encodeURIComponent(sid)), signal);
+            throwIfAborted(signal);
+            state.createdSessions.delete(sid);
+            try {
+                if (typeof app.deleteSession === 'function') {
+                    // The REST DELETE above is the server-side half; a second
+                    // request from deleteSession would hit the now-pending
+                    // row and hard-delete it. Only run the local teardown.
+                    await callWithSignal(() => app.deleteSession(sid, { server: false }), signal);
+                    throwIfAborted(signal);
+                }
+            } catch (e) {
+                if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
+                // local UI cleanup is best-effort
+            }
+            throwIfAborted(signal);
+            return { closed: true, session_id: sid };
+        },
+    });
+
+    registry.register({
+        name: 'terminal_read',
+        description: 'Read a snapshot of a session\'s terminal screen or scrollback tail as plain text. mode "screen" returns the visible viewport; mode "tail" returns the last `lines` lines (default 40, includes scrollback). A snapshot is not evidence that a command has completed; prefer terminal_wait over repeated reads.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                mode: { type: 'string', enum: ['screen', 'tail'] },
+                lines: { type: 'number', description: 'tail mode: number of trailing lines (default 40, max 500)' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            assertPtySession(app, sid, null, 'terminal_read');
+            const entry = await ensureAttached(app, sid, { needE2E: false, signal });
+            throwIfAborted(signal);
+            assertSessionInScope(app, state, ctx, sid);
+            assertPtySession(app, sid, entry, 'terminal_read');
+            const mode = args.mode === 'screen' ? 'screen' : 'tail';
+            if (mode === 'screen') {
+                const snap = window.__omtTerminalDebug
+                    && window.__omtTerminalDebug.buildTerminalDebugSnapshot(app, sid);
+                const rows = snap && snap.bufferRows && snap.bufferRows.length
+                    ? snap.bufferRows.map((r) => r.text)
+                    : [];
+                return { mode, cols: snap && snap.cols, rows_count: snap && snap.rowsCount, lines: rows };
+            }
+            const lines = Math.min(Math.max(1, args.lines === undefined ? 40 : args.lines), 500);
+            const tail = readTerminalTail(entry, lines);
+            return {
+                mode,
+                cols: tail.cols,
+                rows: tail.rows,
+                cursor: tail.cursor,
+                lines: tail.lines,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'terminal_write',
+        description: 'Write text as keystrokes directly to a session PTY input; this is not an exec tool. It does NOT append Enter — send "\\r" via terminal_key enter when needed. Max 4096 bytes per call.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                text: { type: 'string' },
+            },
+            required: ['session_id', 'text'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            assertPtySession(app, sid, null, 'terminal_write');
+            const text = args.text;
+            if (new TextEncoder().encode(text).length > TERMINAL_WRITE_MAX_BYTES) {
+                throw new Error('text exceeds ' + TERMINAL_WRITE_MAX_BYTES + ' bytes — split into multiple writes');
+            }
+            const entry = await ensureAttached(app, sid, { needE2E: true, signal });
+            assertPtySession(app, sid, entry, 'terminal_write');
+            // The send itself is synchronous; these checks must be immediately
+            // before it so a stopped turn cannot inject input after waiting,
+            // and so a reconnect inside ensureAttached that re-routed the
+            // session onto a different device cannot carry this input
+            // (issue #210 S2 — and, for any session, issue #16, review
+            // round 7: what the call was approved for is looked at again).
+            await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, text, entry.ws, onSettled));
+            return { sent: true, bytes: new TextEncoder().encode(text).length };
+        },
+    });
+
+    registry.register({
+        name: 'terminal_key',
+        description: 'Send a named key to a session PTY: enter, tab, escape, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, or ctrl-<letter> (e.g. ctrl-c).',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                key: { type: 'string' },
+            },
+            required: ['session_id', 'key'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            assertPtySession(app, sid, null, 'terminal_key');
+            const mapped = keySequenceFor(args.key);
+            if (!mapped) throw new Error('unknown key: ' + args.key);
+            const entry = await ensureAttached(app, sid, { needE2E: true, signal });
+            assertPtySession(app, sid, entry, 'terminal_key');
+            await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, mapped.seq, entry.ws, onSettled));
+            return { sent: true, key: args.key.toLowerCase() };
+        },
+    });
+
+    registry.register({
+        name: 'terminal_wait',
+        description: 'Wait until a regex pattern appears in a session\'s recent terminal output (last ~40 lines), checking on every render flush. Returns matched=true with the tail text, or matched=false on timeout. Use this instead of polling terminal_read.',
+        risk: 'readonly',
+        // Schema caps the wait at 120s; the registry cap must sit above it or
+        // long waits are killed by the default 30s before their own timeout.
+        timeout_ms: 125000,
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                pattern: { type: 'string', description: 'JavaScript regex source, e.g. "\\$ $" or "FAILED|ERROR"' },
+                timeout_ms: { type: 'number', description: 'default 10000, max 120000' },
+            },
+            required: ['session_id', 'pattern'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            assertPtySession(app, sid, null, 'terminal_wait');
+            let re;
+            try {
+                re = new RegExp(args.pattern);
+            } catch (e) {
+                throw new Error('invalid pattern: ' + e.message);
+            }
+            throwIfAborted(signal);
+            const entry = await ensureAttached(app, sid, { needE2E: false, signal });
+            throwIfAborted(signal);
+            assertSessionInScope(app, state, ctx, sid);
+            assertPtySession(app, sid, entry, 'terminal_wait');
+            const timeout = Math.min(Math.max(500,
+                args.timeout_ms === undefined ? 10000 : args.timeout_ms), 120000);
+            return await new Promise((resolve, reject) => {
+                let timer = null;
+                let poll = null;
+                let dispose = null;
+                let settled = false;
+                const cleanup = () => {
+                    if (timer) clearTimeout(timer);
+                    if (poll) clearInterval(poll);
+                    if (dispose && typeof dispose.dispose === 'function') {
+                        try { dispose.dispose(); } catch (e) { /* best-effort */ }
+                    }
+                    if (signal && typeof signal.removeEventListener === 'function') {
+                        signal.removeEventListener('abort', onAbort);
+                    }
+                };
+                const finish = (matched) => {
+                    if (settled) return;
+                    if (signal && signal.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    settled = true;
+                    cleanup();
+                    try {
+                        assertSessionInScope(app, state, ctx, sid);
+                    } catch (scopeErr) {
+                        reject(scopeErr);
+                        return;
+                    }
+                    const tail = readTerminalTail(entry, 40);
+                    resolve({ matched, lines: tail.lines });
+                };
+                const onAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(abortError());
+                };
+                const check = () => {
+                    if (settled) return;
+                    if (signal && signal.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    const tail = readTerminalTail(entry, 40);
+                    if (tail.lines.some((l) => re.test(l))) finish(true);
+                };
+                if (signal && typeof signal.addEventListener === 'function') {
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }
+                if (signal && signal.aborted) {
+                    onAbort();
+                    return;
+                }
+                // Event-driven wake: xterm flushes render batches; a 1s poll
+                // backstops cases where rendering was already flushed.
+                try {
+                    dispose = entry.term.onRender(check);
+                } catch (e) { /* older xterm without onRender — poll only */ }
+                if (settled) {
+                    cleanup();
+                    return;
+                }
+                poll = setInterval(check, 1000);
+                timer = setTimeout(() => finish(false), timeout);
+                check();
+            });
+        },
+    });
+
+    registry.register({
+        name: 'plan_update',
+        description: 'Update the visible task plan. Provide steps each with a status: pending | in_progress | completed. At most one step may be in_progress.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                explanation: { type: 'string' },
+                plan: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            step: { type: 'string' },
+                            status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+                        },
+                        required: ['step', 'status'],
+                    },
+                },
+            },
+            required: ['plan'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const plan = Array.isArray(args.plan) ? args.plan : [];
+            let inProgress = 0;
+            const normalized = plan.map((p) => {
+                const status = p.status;
+                if (status === 'in_progress') inProgress += 1;
+                return { step: p.step, status };
+            });
+            if (inProgress > 1) throw new Error('at most one step can be in_progress');
+            throwIfAborted(ctx && ctx.signal);
+            state.plan = normalized;
+            ctx && ctx.onPlanUpdate && ctx.onPlanUpdate(normalized, args.explanation);
+            return { plan: normalized };
+        },
+    });
+
+    registry.register({
+        name: 'goal_complete',
+        description: 'Mark the active goal as fully achieved. Only call when the goal is completely done — partial progress belongs in plan_update. Include a concise summary of what was accomplished.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: { summary: { type: 'string' } },
+            required: ['summary'],
+        },
+        async run(args, ctx) {
+            const agent = ctx && ctx.agent;
+            if (!agent || !agent.goal || agent.goal.status !== 'active') {
+                throw new Error('no active goal (goal mode is off or already complete)');
+            }
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            await callWithSignal(() => agent.markGoalDone(args.summary), signal);
+            throwIfAborted(signal);
+            return { goal_complete: true };
+        },
+    });
+
+    registry.register({
+        name: 'ask_user',
+        description: 'Ask the user for missing information and wait for their answer. Tool permissions and confirmations are handled by the harness; this tool cannot bypass them.',
+        risk: 'readonly',
+        // Waits on the user — unbounded by design (a cap here would kill the
+        // question after 30s and orphan the pending modal).
+        timeout_ms: 0,
+        input_schema: {
+            type: 'object',
+            properties: {
+                question: { type: 'string' },
+                options: { type: 'array', items: { type: 'string' }, description: 'optional choice list' },
+            },
+            required: ['question'],
+        },
+        async run(args, ctx) {
+            if (!ctx || typeof ctx.askUser !== 'function') {
+                throw new Error('ask_user unavailable (no UI attached)');
+            }
+            const signal = ctx.signal;
+            return await callWithSignal(
+                () => ctx.askUser({
+                    question: args.question,
+                    options: args.options === undefined ? null : args.options,
+                }), signal);
+        },
+    });
+
+    // --- Core Goal 1: Self-introspection tools (Osan) ------------------------
+
+    registry.register({
+        name: 'omt_diagnose',
+        description: 'Run live self-diagnostics on oh-my-term (omta): versions, shell platform, account/profile connectivity, device mux/P2P/DERP states, and optional deep session/WebSocket/E2E/ACP diagnostics (strictly filtered to this Osan session scope).',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'optional specific session_id to inspect deeply' },
+            },
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const rd = typeof window !== 'undefined' ? window.__omtRemoteDebug : null;
+            const sid = args && typeof args.session_id === 'string' && args.session_id.trim()
+                ? args.session_id.trim()
+                : null;
+            if (sid) {
+                assertSessionInScope(app, state, ctx, sid);
+            }
+            let sessionDiagnostics;
+            if (sid) {
+                const entry = app && app.terminals && app.terminals[sid];
+                if (rd && typeof rd.remoteDebugTerminalDiagnostics === 'function') {
+                    const diag = await rd.remoteDebugTerminalDiagnostics(app, sid, entry);
+                    throwIfAborted(signal);
+                    assertSessionInScope(app, state, ctx, sid);
+                    // Only expose session-scoped fields; never include global sessionList or page URL/title/resources.
+                    if (diag && typeof diag === 'object') {
+                        delete diag.sessionList;
+                        delete diag.pageDiagnostics;
+                    }
+                    sessionDiagnostics = diag;
+                } else {
+                    const rec = findSessionRecord(app, sid);
+                    sessionDiagnostics = {
+                        session_id: sid,
+                        name: rec && rec.name || null,
+                        status: rec && rec.status || null,
+                        attached: !!(entry && entry.ws && entry.ws.readyState === WebSocket.OPEN),
+                        e2e_ready: !!(entry && entry.e2eReady),
+                        kind: (entry && entry.isAcp) || (rec && rec.session_kind === 'acp') ? 'acp' : 'terminal',
+                    };
+                }
+            }
+            // Build device & session summaries AFTER any await using live scope so
+            // revoking another device while awaiting diagnostics cannot leak it.
+            const scope = activeScopeOf(state, ctx);
+            const devices = buildDeviceInventory(app, Array.isArray(app && app.clients) ? app.clients : [])
+                .filter((d) => isDeviceInScope(scope, d.device_id));
+            const rawSessions = Array.isArray(app && app.sessions)
+                ? app.sessions
+                : (app && app.sessions instanceof Map ? [...app.sessions.values()] : []);
+            const scopedSessions = rawSessions.filter((s) => s && isSessionInScope(
+                scope, s.id, s.device_id || '', state && state.createdSessions, app,
+            ));
+            const openTerminals = [];
+            if (app && app.terminals && typeof app.terminals === 'object') {
+                for (const [tsid, entry] of Object.entries(app.terminals)) {
+                    if (!entry) continue;
+                    const rec = findSessionRecord(app, tsid);
+                    if (!isSessionInScope(scope, tsid, rec && rec.device_id || '', state && state.createdSessions, app)) {
+                        continue;
+                    }
+                    openTerminals.push({
+                        session_id: tsid,
+                        kind: entry.isAcp ? 'acp' : 'terminal',
+                        ws_state: entry.ws ? entry.ws.readyState : null,
+                        e2e_ready: entry.e2eReady === true,
+                        reconnect_attempt: entry.reconnectAttempt || 0,
+                        acp_state: entry.isAcp && entry.acpView ? entry.acpView.agentState : undefined,
+                        acp_pending_perms: entry.isAcp && entry.acpView ? entry.acpView.pendingPerms.size : undefined,
+                    });
+                }
+            }
+            const profiles = scope.mode === 'all' && Array.isArray(app && app._profiles)
+                ? app._profiles.map((p) => ({
+                    id: p.id,
+                    alias: p.alias || p.name || p.id,
+                    server: p.serverUrl || p.url || undefined,
+                    connected: p.connected !== false,
+                    auth_ok: p.authOk !== false,
+                }))
+                : undefined;
+            const out = {
+                scope: scope.mode === 'scoped'
+                    ? { mode: 'scoped', devices: scope.deviceIds.length, sessions: scope.sessionIds.length }
+                    : { mode: 'all' },
+                app: {
+                    web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
+                    shell_platform: (app && app._shellInfo && app._shellInfo.platform) || null,
+                    desktop_shell: !!(app && app._shellInfo && app._shellInfo.desktop_shell),
+                    mobile_shell: !!(app && app._shellInfo && app._shellInfo.mobile_shell),
+                    is_mobile_viewport: !!(app && app.isMobile),
+                    online_navigator: typeof navigator !== 'undefined' ? navigator.onLine : null,
+                    current_session_id: (app && app.currentSessionId
+                        && isSessionInScope(scope, app.currentSessionId,
+                            (findSessionRecord(app, app.currentSessionId) || {}).device_id || '',
+                            state && state.createdSessions, app))
+                        ? app.currentSessionId
+                        : null,
+                },
+                profiles,
+                devices_summary: {
+                    total: devices.length,
+                    online: devices.filter((d) => d.online === true).length,
+                    devices: devices.map((d) => ({
+                        device_id: d.device_id,
+                        device_name: d.device_name,
+                        online: d.online,
+                        platform: d.platform,
+                        connection_mode: d.connection_mode,
+                        p2p_state: d.p2p_state,
+                        acp_agents_count: Array.isArray(d.acp_agents) ? d.acp_agents.length : 0,
+                    })),
+                },
+                sessions_summary: {
+                    total: scopedSessions.length,
+                    open_in_page: openTerminals.length,
+                    open_terminals: openTerminals,
+                },
+            };
+            if (sessionDiagnostics !== undefined) {
+                out.session_diagnostics = sessionDiagnostics;
+            }
+            return out;
+        },
+    });
+
+    registry.register({
+        name: 'omt_console_logs',
+        description: 'Read recent console logs captured by oh-my-term (omta) debug ring buffer. Supports filtering by log level and keyword substring. Restricted when Osan session scope is narrowed.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                limit: { type: 'number', description: 'max entries to return (default 50, max 100)' },
+                level: { type: 'string', enum: ['error', 'warn', 'info', 'log', 'debug'] },
+                filter: { type: 'string', description: 'case-insensitive substring filter' },
+            },
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const scope = activeScopeOf(state, ctx);
+            const rd = typeof window !== 'undefined' ? window.__omtRemoteDebug : null;
+            const requestedLimit = Number.isFinite(args && args.limit)
+                ? Math.min(Math.max(1, Math.floor(args.limit)), 100)
+                : 50;
+            let raw;
+            if (rd && typeof rd.remoteDebugConsoleEntries === 'function') {
+                raw = rd.remoteDebugConsoleEntries(100);
+            } else {
+                const ring = typeof globalThis !== 'undefined' && globalThis.__omtDebug && Array.isArray(globalThis.__omtDebug.entries)
+                    ? globalThis.__omtDebug.entries
+                    : null;
+                raw = ring
+                    ? { available: true, totalEntries: ring.length, entries: ring.slice(-100) }
+                    : { available: false, totalEntries: 0, entries: [] };
+            }
+            const levelFilter = args && typeof args.level === 'string' ? args.level.toLowerCase() : '';
+            const textFilter = args && typeof args.filter === 'string' ? args.filter.toLowerCase() : '';
+            let entries = Array.isArray(raw.entries) ? raw.entries : [];
+            if (scope.mode === 'scoped') {
+                // Never leak untagged or out-of-scope global console logs under scoped isolation.
+                entries = entries.filter((e) => {
+                    if (!e || typeof e !== 'object') return false;
+                    const esid = String(e.sessionId || e.session_id || '').trim();
+                    if (!esid) return false;
+                    const rec = findSessionRecord(app, esid);
+                    return isSessionInScope(scope, esid, rec && rec.device_id || '', state && state.createdSessions, app);
+                });
+            }
+            if (levelFilter) {
+                entries = entries.filter((e) => String((e && e.level) || '').toLowerCase() === levelFilter);
+            }
+            if (textFilter) {
+                entries = entries.filter((e) => String((e && e.text) || '').toLowerCase().includes(textFilter));
+            }
+            const sliced = entries.slice(-requestedLimit);
+            return {
+                available: scope.mode === 'scoped' ? sliced.length > 0 : !!raw.available,
+                restricted_by_scope: scope.mode === 'scoped',
+                total_buffered: scope.mode === 'scoped' ? entries.length : (raw.totalEntries || 0),
+                matched: entries.length,
+                returned: sliced.length,
+                entries: sliced,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'omt_network_probe',
+        description: 'Probe configured oh-my-term server health (/healthz, /api/v1/version) and Tailscale DERP / stun.ohmyterm.com reachability with round-trip latency.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                target: { type: 'string', enum: ['all', 'omts', 'derp'], description: 'what to probe (default all)' },
+            },
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const target = (args && args.target) || 'all';
+            const results = { target, checks: [] };
+            const probeFetch = async (label, url) => {
+                const t0 = Date.now();
+                const ac = new AbortController();
+                const onParentAbort = () => ac.abort();
+                if (signal) signal.addEventListener('abort', onParentAbort, { once: true });
+                const timer = setTimeout(() => ac.abort(), 8000);
+                try {
+                    // Never send browser credentials, never follow redirects, and never return response body text.
+                    const resp = await fetch(url, {
+                        method: 'GET',
+                        signal: ac.signal,
+                        cache: 'no-store',
+                        credentials: 'omit',
+                        redirect: 'error',
+                    });
+                    return { label, ok: resp.ok, status: resp.status, latency_ms: Date.now() - t0 };
+                } catch (err) {
+                    return {
+                        label,
+                        ok: false,
+                        latency_ms: Date.now() - t0,
+                        error: String((err && err.message) || err),
+                    };
+                } finally {
+                    clearTimeout(timer);
+                    if (signal) signal.removeEventListener('abort', onParentAbort);
+                }
+            };
+            if (target === 'all' || target === 'omts') {
+                // Always derive origin from configured omts host (_serverUrl in omtn);
+                // never accept arbitrary model-supplied URLs.
+                let origin = '';
+                try {
+                    const configured = String((app && (app._serverUrl || app.serverUrl)) || '').trim();
+                    if (configured && /^https?:\/\//i.test(configured)) {
+                        origin = new URL(configured).origin;
+                    } else if (typeof location !== 'undefined' && /^https?:$/i.test(location.protocol)) {
+                        origin = location.origin;
+                    }
+                } catch (_) {
+                    origin = '';
+                }
+                if (origin) {
+                    results.checks.push(await probeFetch('omts_healthz', origin + '/healthz'));
+                    results.checks.push(await probeFetch('omts_version', origin + '/api/v1/version'));
+                } else if (app && typeof app._fetch === 'function') {
+                    const t0 = Date.now();
+                    try {
+                        const r = await callWithSignal(() => app._fetch('/healthz', { method: 'GET', credentials: 'omit', redirect: 'error' }), signal);
+                        results.checks.push({ label: 'omts_healthz', ok: !!(r && r.ok), status: r && r.status, latency_ms: Date.now() - t0 });
+                    } catch (err) {
+                        results.checks.push({ label: 'omts_healthz', ok: false, latency_ms: Date.now() - t0, error: String((err && err.message) || err) });
+                    }
+                }
+            }
+            if (target === 'all' || target === 'derp') {
+                const bridge = typeof window !== 'undefined' ? window.__omtShellBridge : null;
+                const invoke = bridge && typeof bridge.invokeCommand === 'function' ? bridge.invokeCommand(window) : null;
+                if (typeof invoke === 'function') {
+                    const t0 = Date.now();
+                    try {
+                        const spec = (app && typeof app._buildPrimaryDerpServerSpec === 'function')
+                            ? app._buildPrimaryDerpServerSpec('https://public.ohmyterm.cn/derp', false, '', '')
+                            : 'https://public.ohmyterm.cn/derp';
+                        const nativeRes = await callWithSignal(() => invoke('tailscale_probe_derp', { spec }), signal);
+                        results.checks.push({ label: 'native_derp_probe', ok: !!(nativeRes && nativeRes.ok !== false), latency_ms: Date.now() - t0, detail: nativeRes });
+                    } catch (err) {
+                        results.checks.push({ label: 'native_derp_probe', ok: false, latency_ms: Date.now() - t0, error: String((err && err.message) || err) });
+                    }
+                } else {
+                    results.checks.push(await probeFetch('public_derp_cn', 'https://public.ohmyterm.cn/derp/probe'));
+                    results.checks.push(await probeFetch('public_derp_us', 'https://public-us.ohmyterm.com/derp/probe'));
+                }
+            }
+            return results;
+        },
+    });
+
+    // --- Core Goal 2: Multi-Device & Multi-Session Orchestration (PTY + ACP) -
+
+    registry.register({
+        name: 'terminal_exec',
+        description: 'Execute a single shell command in an authorized terminal session, wait for completion via a unique exit-code sentinel, and return { exit_code, output, timed_out, duration_ms }. Prefer this over manual terminal_write + terminal_wait loops for non-interactive commands.',
+        risk: 'mutating',
+        timeout_ms: 125000,
+        cancel_note: 'The command may still be running in the terminal after cancellation; inspect with terminal_read.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                command: { type: 'string', description: 'shell command to execute' },
+                timeout_ms: { type: 'number', description: 'max wait ms (default 30000, max 120000)' },
+            },
+            required: ['session_id', 'command'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            assertPtySession(app, sid, null, 'terminal_exec');
+            const cmd = String(args.command || '').trim();
+            if (!cmd) throw new Error('terminal_exec: command is empty');
+            const entry = await ensureAttached(app, sid, { needE2E: true, signal });
+            assertPtySession(app, sid, entry, 'terminal_exec');
+            const randBytes = new Uint8Array(6);
+            crypto.getRandomValues(randBytes);
+            const token = Array.from(randBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+            const startTag = `__OSAN_START_${token}__`;
+            const doneTag = `__OSAN_DONE_${token}__`;
+            const rec = findSessionRecord(app, sid);
+            const dev = rec && rec.device_id ? findDeviceRecord(app, rec.device_id) : null;
+            const osStr = String((dev && (dev.client_os || dev.platform || dev.os_type || dev.os)) || '').trim();
+            const isWin = /^win(32|64|dows)?$/i.test(osStr);
+            const shellHint = String((rec && (rec.cmd || rec.shell)) || '');
+            const isPowerShell = isWin && /(?:pwsh|powershell)/i.test(shellHint);
+            const wrapped = isPowerShell
+                ? `$global:LASTEXITCODE = 0; Write-Output "${startTag}"; ${cmd}; $__omt_ec = if (-not $?) { if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 } } elseif ($LASTEXITCODE -ne $null) { $LASTEXITCODE } else { 0 }; Write-Output "${doneTag}:$__omt_ec"\r`
+                : (isWin
+                    ? `echo ${startTag} & ${cmd} & call echo ${doneTag}:%%ERRORLEVEL%%\r`
+                    : `printf '\\n${startTag}\\n'; { ${cmd}; }; printf '\\n${doneTag}:%d\\n' $?\r`);
+            if (new TextEncoder().encode(wrapped).length > TERMINAL_WRITE_MAX_BYTES) {
+                throw new Error('terminal_exec: command exceeds ' + TERMINAL_WRITE_MAX_BYTES + ' bytes');
+            }
+            const t0 = Date.now();
+            await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, wrapped, entry.ws, onSettled));
+            const timeout = Math.min(Math.max(1000,
+                args.timeout_ms === undefined ? 30000 : Number(args.timeout_ms)), 120000);
+            const doneRe = new RegExp(`${doneTag}:(-?\\d+)`);
+            return await new Promise((resolve, reject) => {
+                let timer = null;
+                let poll = null;
+                let dispose = null;
+                let settled = false;
+                const cleanup = () => {
+                    if (timer) clearTimeout(timer);
+                    if (poll) clearInterval(poll);
+                    if (dispose && typeof dispose.dispose === 'function') {
+                        try { dispose.dispose(); } catch (_) {}
+                    }
+                    if (signal && typeof signal.removeEventListener === 'function') {
+                        signal.removeEventListener('abort', onAbort);
+                    }
+                };
+                const extractOutput = (lines) => {
+                    let startIdx = -1;
+                    let endIdx = -1;
+                    let exitCode = null;
+                    for (let i = lines.length - 1; i >= 0; i--) {
+                        const m = doneRe.exec(lines[i]);
+                        if (m && endIdx === -1) {
+                            endIdx = i;
+                            exitCode = Number(m[1]);
+                        }
+                        if (endIdx !== -1 && lines[i].trim() === startTag) {
+                            startIdx = i;
+                            break;
+                        }
+                    }
+                    const slice = endIdx !== -1
+                        ? lines.slice(startIdx !== -1 ? startIdx + 1 : Math.max(0, endIdx - 200), endIdx)
+                        : lines.slice(-100);
+                    return { exitCode, output: slice.join('\n').trim() };
+                };
+                const finish = (timedOut) => {
+                    if (settled) return;
+                    if (signal && signal.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    settled = true;
+                    cleanup();
+                    try {
+                        assertSessionInScope(app, state, ctx, sid);
+                    } catch (scopeErr) {
+                        reject(scopeErr);
+                        return;
+                    }
+                    const tail = readTerminalTail(entry, 300);
+                    const { exitCode, output } = extractOutput(tail.lines || []);
+                    resolve({
+                        exit_code: timedOut ? null : exitCode,
+                        output,
+                        timed_out: timedOut,
+                        duration_ms: Date.now() - t0,
+                    });
+                };
+                const onAbort = () => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(abortError());
+                };
+                const check = () => {
+                    if (settled) return;
+                    if (signal && signal.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    const tail = readTerminalTail(entry, 300);
+                    if ((tail.lines || []).some((l) => doneRe.test(l))) {
+                        finish(false);
+                    }
+                };
+                if (signal && typeof signal.addEventListener === 'function') {
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }
+                if (signal && signal.aborted) {
+                    onAbort();
+                    return;
+                }
+                try {
+                    dispose = entry.term && typeof entry.term.onRender === 'function' ? entry.term.onRender(check) : null;
+                } catch (_) {}
+                poll = setInterval(check, 250);
+                timer = setTimeout(() => finish(true), timeout);
+                check();
+            });
+        },
+    });
+
+    registry.register({
+        name: 'acp_session_create',
+        description: 'Create a new ACP coding-agent session (e.g. claude-code, codex, antigravity, pi) on an authorized device and attach it in the background.',
+        risk: 'mutating',
+        cancel_note: 'The ACP session creation request may still complete after cancellation; check session_list.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                device_id: { type: 'string', description: 'authorized target device_id from device_list' },
+                client_key: { type: 'string', description: 'optional client_key (auto-resolved from device_list if omitted)' },
+                agent_id: { type: 'string', description: 'ACP agent ID, e.g. claude-code, codex, antigravity, pi' },
+                cwd: { type: 'string', description: 'working directory on the target device' },
+                name: { type: 'string', description: 'optional display name' },
+                permission_mode: { type: 'string', enum: ['ask', 'auto_edit', 'yolo'] },
+                provider_id: { type: 'string', description: 'optional omtc LLM provider / claude-env ID' },
+                initial_prompt: { type: 'string', description: 'optional opening prompt sent as soon as the agent starts' },
+            },
+            required: ['device_id', 'agent_id'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            assertDeviceInScope(state, ctx, args.device_id);
+            let dev = findDeviceRecord(app, args.device_id);
+            let clientKey = String(args.client_key || (dev && (dev.client_key || dev.key)) || '').trim();
+            if (!clientKey && app && typeof app.api === 'function') {
+                try {
+                    const fetchedClients = await callWithSignal(
+                        () => app.api('GET', '/api/v1/terminal/clients'), signal);
+                    if (Array.isArray(fetchedClients)) {
+                        const inv = buildDeviceInventory(app, fetchedClients);
+                        dev = inv.find((d) => d && d.device_id === args.device_id) || dev;
+                        clientKey = String((dev && dev.client_key) || '').trim();
+                    }
+                } catch (_) {}
+            }
+            if (!clientKey) {
+                throw new Error(`acp_session_create: could not resolve client_key for device "${args.device_id}". Call device_list first.`);
+            }
+            const agentId = String(args.agent_id || '').trim();
+            const cwd = String(args.cwd || '').trim();
+            const permMode = ['ask', 'auto_edit', 'yolo'].includes(args.permission_mode)
+                ? args.permission_mode
+                : 'ask';
+            const dirBase = cwd ? cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : 'home';
+            const displayName = String(args.name || '').trim() || dirBase || agentId;
+            const acpArgsJson = JSON.stringify({
+                v: 1,
+                agent_id: agentId,
+                history_page_size: globalThis.__omtAcpView?.ACP_HISTORY_PAGE_SIZE,
+                initial_prompt: String(args.initial_prompt || '').trim(),
+                permission_mode: permMode,
+                yolo: permMode === 'yolo',
+                provider_id: args.provider_id ? String(args.provider_id).trim() : undefined,
+            });
+            const body = {
+                device_id: args.device_id,
+                client_key: clientKey,
+                session_kind: 'acp',
+                agent_id: agentId,
+                agent_name: agentId,
+                name: displayName,
+                cols: 120,
+                rows: 32,
+            };
+            // Never include local cwd in the HTTP create body — cwd rides only inside
+            // the encrypted TYPE_CREATE payload via registerPendingCreate below.
+            if (typeof app._deviceViewerTarget === 'function' && !app._deviceViewerTarget(args.device_id)) {
+                throw new Error(`acp_session_create: device "${args.device_id}" is not connected on the v5 device catalog route.`);
+            }
+            throwIfAborted(signal);
+            assertDeviceInScope(state, ctx, args.device_id);
+            const session = await callWithSignal(
+                () => app.api('POST', '/api/v1/terminal/sessions', body), signal);
+            throwIfAborted(signal);
+            assertDeviceInScope(state, ctx, args.device_id);
+            if (!session || !session.id) throw new Error('acp_session_create: API call failed');
+            let pending = null;
+            let onAbort = null;
+            let myNonceB64 = null;
+            let materialized = false;
+            try {
+                const myNonce = crypto.getRandomValues(new Uint8Array(32));
+                myNonceB64 = nonceToB64(myNonce);
+                pending = registerPendingCreate(app, session.id, {
+                    nonce: myNonce,
+                    deviceId: args.device_id,
+                    state,
+                    params: {
+                        cmd: '__omt_acp__',
+                        args: acpArgsJson,
+                        cwd,
+                        env: '',
+                        cols: 120,
+                        rows: 32,
+                        name: displayName,
+                    },
+                });
+                if (signal) {
+                    onAbort = () => pending.cancel();
+                    signal.addEventListener('abort', onAbort);
+                }
+                try {
+                    await ensureAttached(app, session.id, { needE2E: false, waitMs: 8000, signal });
+                } catch (e) {
+                    if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
+                }
+                let writeAllowance = 'unverified';
+                if (pending) {
+                    const ackOutcome = await pending.outcome;
+                    if (ackOutcome.materialized) {
+                        materialized = true;
+                        writeAllowance = 'granted';
+                    }
+                }
+                if (signal && signal.aborted) {
+                    revokeAgentBinding(state, session.id, myNonceB64);
+                    throw abortError();
+                }
+                if (typeof app.fetchSessions === 'function') {
+                    try { await callWithSignal(() => app.fetchSessions(), signal); } catch (_) {}
+                }
+                return {
+                    session_id: session.id,
+                    session_kind: 'acp',
+                    agent_id: agentId,
+                    name: session.name || displayName,
+                    cwd,
+                    permission_mode: permMode,
+                    provider_id: args.provider_id || null,
+                    write_allowance: writeAllowance,
+                };
+            } finally {
+                if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+                if (pending && !materialized && pending.terminalReason !== 'superseded') {
+                    markCreateAbandoned(app, session.id);
+                }
+                if (pending && signal && signal.aborted) {
+                    revokeAgentBinding(state, session.id, myNonceB64);
+                }
+                if (pending) pending.cancel();
+            }
+        },
+    });
+
+    registry.register({
+        name: 'acp_session_read',
+        description: 'Read structured state and recent transcript items (messages, tool calls, pending permissions, active model, provider, context usage) from an authorized ACP agent session.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                limit: { type: 'number', description: 'max recent transcript items (default 25, max 100)' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            const entry = await ensureAttached(app, sid, { needE2E: false, signal });
+            throwIfAborted(signal);
+            assertSessionInScope(app, state, ctx, sid);
+            const view = entry && entry.acpView;
+            if (!entry || !entry.isAcp || !view) {
+                throw new Error(`acp_session_read: session "${sid}" is not an ACP agent session.`);
+            }
+            const limit = Math.min(Math.max(1, Number(args.limit) || 25), 100);
+            const items = (Array.isArray(view.items) ? view.items : []).slice(-limit).map((it) => {
+                if (it.kind === 'user' || it.kind === 'assistant' || it.kind === 'system') {
+                    return {
+                        kind: it.kind,
+                        text: String(it.text || '').slice(0, 2000),
+                        ts: it.ts || null,
+                        duration_ms: it.durationMs ?? null,
+                    };
+                }
+                if (it.kind === 'tool') {
+                    return {
+                        kind: 'tool',
+                        title: it.title || it.toolCallId || 'tool',
+                        tool_kind: it.toolKind || 'other',
+                        status: it.status || '',
+                    };
+                }
+                if (it.kind === 'permission') {
+                    return {
+                        kind: 'permission',
+                        request_id: it.requestId,
+                        title: it.title,
+                        resolved: !!it.resolved,
+                        option: it.optionName || null,
+                    };
+                }
+                return { kind: it.kind || 'unknown' };
+            });
+            const pendingPerms = [];
+            if (view.pendingPerms && typeof view.pendingPerms.values === 'function') {
+                for (const p of view.pendingPerms.values()) {
+                    pendingPerms.push({ request_id: p.requestId, title: p.title, kind: p.toolKind });
+                }
+            }
+            return {
+                session_id: sid,
+                agent_id: view.agentId || '',
+                agent_name: view.agentName || '',
+                state: view.agentState || 'unknown',
+                cwd: view.cwd || '',
+                permission_mode: view.permissionMode || 'ask',
+                provider_id: view.providerId || null,
+                model: view._getModelSummary ? view._getModelSummary().id : (view.selectedModelId || null),
+                usage: view.usage || null,
+                pending_permissions: pendingPerms,
+                total_items: Array.isArray(view.items) ? view.items.length : 0,
+                items,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'acp_session_prompt',
+        description: 'Send a prompt to an authorized ACP coding-agent session. By default waits until the turn finishes (or awaits permission / times out) and returns the assistant reply.',
+        risk: 'mutating',
+        timeout_ms: 305000,
+        cancel_note: 'The prompt may still be running in the ACP session; inspect with acp_session_read or cancel with acp_session_control.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                text: { type: 'string', description: 'prompt text to send to the ACP agent' },
+                wait: { type: 'boolean', description: 'wait for turn completion (default true)' },
+                timeout_ms: { type: 'number', description: 'max wait ms (default 60000, max 300000)' },
+            },
+            required: ['session_id', 'text'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            const text = String(args.text || '').trim();
+            if (!text) throw new Error('acp_session_prompt: text is empty');
+            const entry = await ensureAttached(app, sid, { needE2E: true, signal });
+            const view = entry && entry.acpView;
+            if (!entry || !entry.isAcp || !view) {
+                throw new Error(`acp_session_prompt: session "${sid}" is not an ACP agent session.`);
+            }
+            const curState = view.agentState || '';
+            const busyStates = ['thinking', 'running_tool', 'resuming', 'awaiting_permission'];
+            const hasQueued = Array.isArray(view.queuedPrompts) && view.queuedPrompts.length > 0;
+            if (args.wait !== false && (busyStates.includes(curState) || hasQueued)) {
+                throw new Error(`acp_session_prompt: session "${sid}" is busy (${curState || 'queued'}); wait for the active turn to finish or pass wait=false.`);
+            }
+            const beforeCount = Array.isArray(view.items) ? view.items.length : 0;
+            const beforeEpoch = view.historyEpoch || '';
+            const reqRand = new Uint8Array(6);
+            crypto.getRandomValues(reqRand);
+            const clientReqId = 'osan-' + Array.from(reqRand, (b) => b.toString(16).padStart(2, '0')).join('');
+            const payload = JSON.stringify({ op: 'prompt', text, client_req_id: clientReqId });
+            await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, payload, entry.ws, onSettled));
+            if (args.wait === false) {
+                return { sent: true, session_id: sid, client_req_id: clientReqId, state: view.agentState || 'thinking' };
+            }
+            const timeout = Math.min(Math.max(1000, Number(args.timeout_ms) || 60000), 300000);
+            const startedAt = Date.now();
+            let sawActive = false;
+            let targetTurnId = '';
+            while (Date.now() - startedAt < timeout) {
+                throwIfAborted(signal);
+                assertSessionInScope(app, state, ctx, sid);
+                if (beforeEpoch && view.historyEpoch && view.historyEpoch !== beforeEpoch) {
+                    throw new Error(`acp_session_prompt: session "${sid}" reconnected with a new history epoch while waiting; inspect with acp_session_read.`);
+                }
+                const st = view.agentState || '';
+                const newItems = (Array.isArray(view.items) ? view.items : []).slice(beforeCount);
+                if (!targetTurnId) {
+                    const matchedUser = newItems.find((it) => it && it.kind === 'user' && it.clientReqId === clientReqId && it.turnId);
+                    if (matchedUser) {
+                        targetTurnId = String(matchedUser.turnId);
+                    } else {
+                        // Legacy omtc fallback (no client_req_id echo): only match an exact text match without a different clientReqId.
+                        const textUser = newItems.find((it) => it && it.kind === 'user' && !it.clientReqId && it.text === text && it.turnId);
+                        if (textUser) targetTurnId = String(textUser.turnId);
+                    }
+                }
+                const otherUserSeen = !targetTurnId && newItems.some((it) => it && it.kind === 'user'
+                    && ((it.clientReqId && it.clientReqId !== clientReqId) || (!it.clientReqId && it.text !== text)));
+                if (targetTurnId && (st === 'thinking' || st === 'running_tool' || st === 'resuming')) {
+                    sawActive = true;
+                }
+                const matchesTurn = (it) => {
+                    if (it.clientReqId) return String(it.clientReqId) === clientReqId;
+                    if (targetTurnId) return String(it.turnId || '') === targetTurnId;
+                    if (otherUserSeen) return false;
+                    return !it.turnId;
+                };
+                const hasReply = newItems.some((it) => it && it.kind === 'assistant' && it.completedAt && matchesTurn(it));
+                const matchedError = newItems.find((it) => it && it.kind === 'system' && it.level === 'error' && matchesTurn(it));
+                const hasError = !!matchedError;
+                if ((targetTurnId && (st === 'awaiting_permission' || (sawActive && st === 'idle')))
+                    || st === 'exited' || st === 'error' || hasReply || hasError) {
+                    const reply = newItems
+                        .filter((it) => it && it.kind === 'assistant' && matchesTurn(it))
+                        .map((it) => it.text || '')
+                        .join('\n')
+                        .slice(0, 6000);
+                    const pendingPerms = view.pendingPerms
+                        ? Array.from(view.pendingPerms.values()).map((p) => ({ request_id: p.requestId, title: p.title }))
+                        : [];
+                    return {
+                        sent: true,
+                        session_id: sid,
+                        turn_id: targetTurnId || null,
+                        state: st,
+                        reply,
+                        error: matchedError ? String(matchedError.text || '') : undefined,
+                        pending_permissions: pendingPerms,
+                        timed_out: false,
+                        duration_ms: Date.now() - startedAt,
+                    };
+                }
+                await sleep(300, signal);
+            }
+            return {
+                sent: true,
+                session_id: sid,
+                turn_id: targetTurnId || null,
+                state: view.agentState || 'unknown',
+                reply: '',
+                timed_out: true,
+                duration_ms: Date.now() - startedAt,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'acp_session_control',
+        description: 'Control an authorized ACP agent session: switch model (set_model), switch LLM provider (set_provider), change permission mode (set_permission_mode), or cancel the active turn (cancel).',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string' },
+                action: { type: 'string', enum: ['set_model', 'set_provider', 'set_permission_mode', 'cancel'] },
+                value: { type: 'string', description: 'model_id, provider_id (empty string for default), or permission_mode (ask|auto_edit|yolo)' },
+            },
+            required: ['session_id', 'action'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const sid = args.session_id;
+            assertSessionInScope(app, state, ctx, sid);
+            const entry = await ensureAttached(app, sid, { needE2E: true, signal });
+            if (!entry || !entry.isAcp) {
+                throw new Error(`acp_session_control: session "${sid}" is not an ACP agent session.`);
+            }
+            let cmd;
+            if (args.action === 'set_model') {
+                const mid = String(args.value || '').trim();
+                if (!mid) throw new Error('acp_session_control: set_model requires value');
+                cmd = { op: 'set_model', model_id: mid };
+            } else if (args.action === 'set_provider') {
+                const pid = String(args.value || '').trim();
+                cmd = { op: 'set_provider', provider_id: pid || null };
+            } else if (args.action === 'set_permission_mode') {
+                const mode = String(args.value || '').trim();
+                if (!['ask', 'auto_edit', 'yolo'].includes(mode)) {
+                    throw new Error('acp_session_control: set_permission_mode value must be ask, auto_edit, or yolo');
+                }
+                cmd = { op: 'set_permission_mode', mode };
+            } else if (args.action === 'cancel') {
+                cmd = { op: 'cancel' };
+            } else {
+                throw new Error('acp_session_control: unsupported action ' + args.action);
+            }
+            const view = entry.acpView;
+            const beforeItemsLen = view && Array.isArray(view.items) ? view.items.length : 0;
+            const beforeSeq = view ? Number(view.lastSeq || 0) : 0;
+            const payload = JSON.stringify(cmd);
+            await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, payload, entry.ws, onSettled));
+            // On live omta (or when wait=true), wait for omtc confirmation of
+            // provider/model/permission_mode changes before returning so a
+            // follow-up acp_session_prompt cannot race ahead of an uncommitted switch.
+            const shouldWaitConfirm = view
+                && (args.action === 'set_provider' || args.action === 'set_model' || args.action === 'set_permission_mode')
+                && (args.wait === true || (args.wait !== false && typeof app?._sendFrame === 'function'));
+            if (shouldWaitConfirm) {
+                const deadline = Date.now() + Math.min(Math.max(1000, Number(args.timeout_ms) || 15000), 60000);
+                const wantPid = args.action === 'set_provider' ? String(args.value || '').trim() : null;
+                const wantModel = args.action === 'set_model' ? String(args.value || '').trim() : null;
+                const wantMode = args.action === 'set_permission_mode' ? String(args.value || '').trim() : null;
+                while (Date.now() < deadline) {
+                    throwIfAborted(signal);
+                    assertSessionInScope(app, state, ctx, sid);
+                    const newErr = (Array.isArray(view.items) ? view.items : [])
+                        .slice(beforeItemsLen)
+                        .find((it) => it && it.kind === 'system' && it.level === 'error');
+                    if (newErr) {
+                        throw new Error(`acp_session_control(${args.action}) failed: ${newErr.text || 'agent error'}`);
+                    }
+                    const seqAdvanced = Number(view.lastSeq || 0) > beforeSeq;
+                    if (seqAdvanced && args.action === 'set_provider' && String(view.providerId || '') === wantPid) {
+                        return { sent: true, confirmed: true, session_id: sid, action: args.action, value: wantPid || null };
+                    }
+                    if (seqAdvanced && args.action === 'set_model' && String(view.selectedModelId || '') === wantModel) {
+                        return { sent: true, confirmed: true, session_id: sid, action: args.action, value: wantModel };
+                    }
+                    if (seqAdvanced && args.action === 'set_permission_mode' && String(view.permissionMode || '') === wantMode) {
+                        return { sent: true, confirmed: true, session_id: sid, action: args.action, value: wantMode };
+                    }
+                    await sleep(150, signal);
+                }
+                throw new Error(`acp_session_control(${args.action}) timed out waiting for confirmation from omtc.`);
+            }
+            return { sent: true, session_id: sid, action: args.action, value: args.value ?? null };
+        },
+    });
+
+    registerWorkspaceTools(registry, { app, state });
+    registerMcpTools(registry, { app });
+    registerSandboxTool(registry, { app, state });
+
+    return registry;
+}
+
+// --- P3 js_run (sandboxed orchestration JS) -----------------------------------
+function registerSandboxTool(registry, { state }) {
+    const mods = (typeof window !== 'undefined' && window.__omtAgentSandbox) || null;
+    if (!mods || !mods.sandboxSupported()) return; // platform without blob workers
+    let sdkSeq = 0;
+
+    registry.register({
+        name: 'js_run',
+        description: 'Run JavaScript you wrote inside a hardened sandbox worker to orchestrate complex work. Inside the code you have `input` (the call\'s input object) and `sdk`: `await sdk.call(tool, args)` invokes any agent tool THROUGH THE SAME PERMISSION PROMPTS (a sandbox call is not a bypass), `await sdk.sleep(ms)`. No network, no DOM, no storage. Return a JSON-serializable value — it comes back as the tool result. Example: const s = await sdk.call(\'session_list\', {}); return s.sessions.length;',
+        risk: 'dangerous',
+        input_schema: {
+            type: 'object',
+            properties: {
+                code: { type: 'string', description: 'async function body (may use await)' },
+                input: { type: 'object', description: 'arbitrary JSON passed in as `input`' },
+                timeout_ms: { type: 'number', description: 'default 60000, max 300000' },
+            },
+            required: ['code'],
+        },
+        async run(args, ctx) {
+            const agent = ctx && ctx.agent;
+            if (!agent || typeof agent.executeSandboxCall !== 'function') {
+                throw new Error('js_run requires the agent harness');
+            }
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const timeout = Math.min(Math.max(1000,
+                args.timeout_ms === undefined ? 60000 : args.timeout_ms), 300000);
+            const sandbox = new mods.Sandbox({
+                onCall: (tool, callArgs) => {
+                    sdkSeq += 1;
+                    // Only an omitted argument is {} (issue #16, round 4 ⑦,
+                    // the same rule as the plugin bridge): a bad one must
+                    // reach the argument check as it is.
+                    return agent.executeSandboxCall({ name: String(tool), input: callArgs === undefined ? {} : callArgs });
+                },
+                timeoutMs: timeout,
+            });
+            const onAbort = () => sandbox.terminate();
+            if (signal && typeof signal.addEventListener === 'function') {
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+            try {
+                const result = await callWithSignal(
+                    () => sandbox.run(args.code, args.input === undefined ? null : args.input, timeout), signal);
+                throwIfAborted(signal);
+                return { result };
+            } finally {
+                if (signal && typeof signal.removeEventListener === 'function') {
+                    signal.removeEventListener('abort', onAbort);
+                }
+                sandbox.terminate(); // fresh worker per run: no cross-run state
+            }
+        },
+    });
+}
+
+// --- P4 MCP tools (generic pair; see agent/mcp.js header for the
+// no-dynamic-registration deviation note) ------------------------------------
+function registerMcpTools(registry, { app }) {
+    const invoke = app._hostInvoke;
+    const caps = app._shellInfo && app._shellInfo.agent;
+    if (typeof invoke !== 'function' || !(caps && caps.mcp)) return;
+
+    function manager() {
+        if (!app._agentMcp) throw new Error('MCP manager unavailable');
+        return app._agentMcp;
+    }
+
+    registry.register({
+        name: 'mcp_list_tools',
+        description: 'List the user-configured MCP registry. With no arguments, returns the registry server names (no process is started). With a server name, STARTS that MCP server as a local process if needed and lists its tools with input schemas — that asks for the user\'s confirmation just like calling the server; the server stays running for mcp_call. If the server\'s tool set changed since last use (fingerprint), the result says so — ask the user to re-confirm before calling.',
+        // Launching a server runs the registered command (npx-style servers
+        // resolve and execute whatever upstream ships now), so the named form
+        // is a process start, not a read (issue #16 W8-08). The no-argument
+        // form only reads the registry: core.js _permRiskFor downgrades that
+        // one to readonly.
+        risk: 'mutating',
+        cancel_note: 'The MCP request or server start may still complete after cancellation; check the actual MCP server state.',
+        input_schema: {
+            type: 'object',
+            properties: { server: { type: 'string', description: 'registry server name (omit to list the registry)' } },
+            required: [],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            // No-arg discovery form: the model has no other way to learn
+            // which servers exist (win-test real-device finding: the LLM
+            // guessed names like "echo-server" and every call failed).
+            if (!args.server) {
+                const entries = await callWithSignal(() => manager().listRegistry(), signal);
+                throwIfAborted(signal);
+                // Names only. Args and env can carry tokens the user typed
+                // into the registration form (issue #16 W8-08), and the
+                // command is an absolute path that may name the local user
+                // or a project directory — nothing the model needs to pick a
+                // server, so none of it enters the provider's context
+                // (issue #16, P3 review).
+                return {
+                    servers: entries.map((e) => ({ name: e.name })),
+                };
+            }
+            const info = await callWithSignal(() => manager().ensureServer(args.server), signal);
+            throwIfAborted(signal);
+            // The tool set this listing put on record and saw confirmed: what
+            // a deferred "always" is remembered against, and nothing else
+            // (core.js _rememberAfterCall). Not part of the result.
+            if (ctx && ctx.meta && info.publication) ctx.meta.publication = info.publication;
+            return {
+                server: info.server,
+                tools: info.tools,
+                fingerprint_changed: info.fingerprint_changed || undefined,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'mcp_call',
+        description: 'Call a tool on a running MCP server (start it with mcp_list_tools first).',
+        risk: 'mutating',
+        cancel_note: 'The MCP request may still complete after cancellation; check the actual server state.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                server: { type: 'string' },
+                tool: { type: 'string' },
+                args: { type: 'object', description: 'tool arguments per its input_schema' },
+            },
+            required: ['server', 'tool'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const { publication, ...result } = await callWithSignal(
+                () => manager().callTool(args.server, args.tool,
+                    args.args === undefined ? {} : args.args), signal);
+            throwIfAborted(signal);
+            // As above: for the harness, apart from the result. Not for a
+            // tool the server reports as failed: it confirms nothing (issue
+            // #16, review round 9).
+            if (ctx && ctx.meta && publication && !result.is_error) ctx.meta.publication = publication;
+            return result;
+        },
+    });
+}
+
+// --- P2 workspace tools (file_* + skill_read) --------------------------------
+//
+// Registered ONLY inside the omtn shell with the agent.fs capability: they
+// bridge to agent_fs_* over _hostInvoke and are bound to the single
+// workspace root (first read_write grant). Outside omtn they are absent from
+// defs AND execution (registry view double-guard).
+function registerWorkspaceTools(registry, { app, state }) {
+    const mods = (typeof window !== 'undefined' && window.__omtAgentWorkspace) || null;
+    const invoke = app._hostInvoke;
+    const caps = app._shellInfo && app._shellInfo.agent;
+    if (!mods || typeof invoke !== 'function' || !(caps && caps.fs)) return;
+
+    async function workspace(signal) {
+        const ws = await callWithSignal(() => mods.resolveWorkspace(invoke, state), signal);
+        throwIfAborted(signal);
+        if (!ws) throw new Error('no workspace — add a read-write directory grant in the agent settings (omtn shell required)');
+        return ws;
+    }
+
+    registry.register({
+        name: 'file_read',
+        description: 'Read a UTF-8 text file from the agent workspace (relative path). Returns {content}.',
+        risk: 'readonly',
+        cancel_note: 'The native file request may still complete after cancellation; check the actual file state.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                path: { type: 'string', description: 'workspace-relative path' },
+                max_bytes: { type: 'number', description: 'default 65536' },
+            },
+            required: ['path'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const ws = await workspace(signal);
+            const maxBytes = args.max_bytes === undefined
+                ? 65536 : Math.min(args.max_bytes, 1048576);
+            const content = await callWithSignal(
+                () => mods.fsRead(invoke, ws.root_id, args.path, maxBytes), signal);
+            throwIfAborted(signal);
+            return { content };
+        },
+    });
+
+    registry.register({
+        name: 'file_write',
+        description: 'Write (create or overwrite) a UTF-8 text file in the agent workspace.',
+        risk: 'mutating',
+        cancel_note: 'The native file write may still complete after cancellation; check the actual file state.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                path: { type: 'string' },
+                content: { type: 'string' },
+                create_parents: { type: 'boolean' },
+            },
+            required: ['path', 'content'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const ws = await workspace(signal);
+            const res = await callWithSignal(() => invoke('agent_fs_write', {
+                root_id: ws.root_id,
+                rel_path: args.path,
+                data_b64: mods.encodeText(args.content),
+                create_parents: args.create_parents !== false,
+            }), signal);
+            throwIfAborted(signal);
+            if (!res || res.error) throw new Error('agent_fs_write: ' + ((res && res.error) || 'no result'));
+            return { size: res.size, path: args.path };
+        },
+    });
+
+    registry.register({
+        name: 'file_list',
+        description: 'List a directory in the agent workspace. Returns entries [{name, is_dir, size}].',
+        risk: 'readonly',
+        cancel_note: 'The native file request may still complete after cancellation; check the actual workspace state.',
+        input_schema: {
+            type: 'object',
+            properties: { path: { type: 'string', description: 'default: workspace root' } },
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const ws = await workspace(signal);
+            const entries = await callWithSignal(
+                () => mods.fsList(invoke, ws.root_id, args.path === undefined ? '' : args.path), signal);
+            throwIfAborted(signal);
+            return { entries };
+        },
+    });
+
+    registry.register({
+        name: 'file_glob',
+        description: 'Glob-match paths in the agent workspace (* / ? / ** supported by the native side). Returns matching relative paths.',
+        risk: 'readonly',
+        cancel_note: 'The native file request may still complete after cancellation; check the actual workspace state.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                pattern: { type: 'string', description: 'e.g. "**/*.log" or "reports/*.json"' },
+                limit: { type: 'number', description: 'default 200' },
+            },
+            required: ['pattern'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const ws = await workspace(signal);
+            const res = await callWithSignal(() => invoke('agent_fs_glob', {
+                root_id: ws.root_id,
+                pattern: args.pattern,
+                limit: args.limit === undefined ? 200 : Math.min(args.limit, 1000),
+            }), signal);
+            throwIfAborted(signal);
+            if (!res || res.error) throw new Error('agent_fs_glob: ' + ((res && res.error) || 'no result'));
+            // Bare Vec<String> from both shells (same unwrap rule as
+            // grant_list / list).
+            return { paths: Array.isArray(res) ? res : (res.paths || []) };
+        },
+    });
+
+    registry.register({
+        name: 'file_delete',
+        description: 'Delete a file (or empty directory) in the agent workspace. Irreversible.',
+        risk: 'dangerous',
+        cancel_note: 'The native file delete may still complete after cancellation; check the actual file state.',
+        input_schema: {
+            type: 'object',
+            properties: { path: { type: 'string' } },
+            required: ['path'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const ws = await workspace(signal);
+            const res = await callWithSignal(() => invoke('agent_fs_delete', {
+                root_id: ws.root_id,
+                rel_path: args.path,
+            }), signal);
+            throwIfAborted(signal);
+            if (!res || res.error) throw new Error('agent_fs_delete: ' + ((res && res.error) || 'no result'));
+            return { deleted: true, path: args.path };
+        },
+    });
+
+    registry.register({
+        name: 'skill_read',
+        description: 'Open a skill\'s SKILL.md body (progressive-disclosure layer 2). Skill names come from the system prompt\'s available-skills list.',
+        risk: 'readonly',
+        cancel_note: 'The native file request may still complete after cancellation; check the actual workspace state.',
+        input_schema: {
+            type: 'object',
+            properties: { name: { type: 'string' } },
+            required: ['name'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const ws = await workspace(signal);
+            const name = args.name.replace(/[^A-Za-z0-9._-]/g, '');
+            if (!name) throw new Error('skill name required');
+            const content = await callWithSignal(() => mods.fsRead(invoke, ws.root_id,
+                '.agents/skills/' + name + '/SKILL.md', 131072), signal);
+            throwIfAborted(signal);
+            return { content };
+        },
+    });
+}

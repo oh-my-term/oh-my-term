@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Oh My Term</title>
+    <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        html { min-height: 100%; }
+        body {
+            min-height: 100vh;
+            margin: 0;
+            padding: clamp(24px, 6vw, 72px) 20px;
+            display: grid;
+            place-items: center;
+            background: var(--omt-bg);
+            color: var(--omt-text);
+            font: 14px/1.6 var(--omt-ui-font);
+            overflow-x: hidden;
+            position: relative;
+            isolation: isolate;
+        }
+        body::before {
+            content: '';
+            position: fixed;
+            inset: 0;
+            z-index: -2;
+            pointer-events: none;
+            background: radial-gradient(circle at 10% 12%, var(--omt-accent-glow), transparent 30%), radial-gradient(circle at 88% 82%, var(--omt-bg-cool-glow), transparent 34%), linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%);
+        }
+        body::after {
+            content: '';
+            position: fixed;
+            inset: 0;
+            z-index: -1;
+            pointer-events: none;
+            opacity: .42;
+            background-image: linear-gradient(#ffffff04 1px, transparent 1px), linear-gradient(90deg, #ffffff04 1px, transparent 1px);
+            background-size: 32px 32px;
+            mask-image: linear-gradient(135deg, #000, transparent 72%);
+        }
+        /* Height budget lives HERE, not on the card: the shell (brand +
+           card) never outgrows the viewport, the card takes what remains,
+           so the pinned action row stays on screen at ANY window height
+           (gitea #9, codex P2). */
+        .page-shell { width: min(100%, 520px); max-height: calc(100vh - 48px); display: flex; flex-direction: column; }
+        .brand { display: flex; align-items: center; gap: 12px; margin: 0 0 18px 4px; color: var(--omt-muted); }
+        .brand-mark { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid var(--omt-accent); border-radius: 9px; color: var(--omt-accent); font: 700 14px/1 var(--omt-ui-font); letter-spacing: -2px; box-shadow: 0 0 0 4px var(--omt-accent-softer), 0 0 22px var(--omt-accent-glow); }
+        .brand-copy { display: grid; gap: 1px; }
+        .brand-name { color: var(--omt-text); font-size: 12px; font-weight: 700; letter-spacing: .16em; }
+        .brand-sub { color: var(--omt-muted); font-size: 10px; letter-spacing: .12em; }
+        .confirm-card { position: relative; overflow: hidden; padding: clamp(24px, 5vw, 40px); border: 1px solid var(--omt-border); border-radius: var(--omt-radius); background: linear-gradient(145deg, var(--omt-table-head), transparent 60%), var(--omt-surface); box-shadow: var(--omt-shadow); display: flex; flex-direction: column; flex: 1; min-height: 0; }
+        /* The decision buttons stay on screen no matter how many fields the
+           request carries (gitea #9): the card never outgrows the viewport
+           and only the copy (message + fields) scrolls — the action row is
+           flex-pinned to the card bottom. */
+        .card-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+        .confirm-card::before { content: ''; position: absolute; top: 0; left: 32px; right: 32px; height: 2px; background: linear-gradient(90deg, transparent, var(--omt-accent), transparent); opacity: .85; }
+        .card-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 25px; color: var(--omt-muted); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+        .eyebrow { color: var(--omt-accent); font-weight: 700; }
+        .state-mark { width: 46px; height: 46px; margin-bottom: 18px; display: grid; place-items: center; border: 1px solid var(--omt-accent); border-radius: 50%; color: var(--omt-accent); font-size: 20px; box-shadow: 0 0 0 6px var(--omt-accent-softer); }
+        h1 { margin: 0 0 8px; color: var(--omt-text); font-size: clamp(20px, 4vw, 24px); font-weight: 650; letter-spacing: -.03em; line-height: 1.25; }
+        p { margin: 0; color: var(--omt-muted); font-size: 13px; line-height: 1.7; }
+        dl { margin: 24px 0 0; padding-top: 18px; display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; border-top: 1px solid var(--omt-border); }
+        dt { color: var(--omt-muted); font-size: 11px; white-space: nowrap; }
+        dd { min-width: 0; margin: 0; color: var(--omt-text); font: 12px/1.55 var(--omt-ui-font); word-break: break-all; }
+        .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 28px; }
+        button { min-height: 44px; padding: 11px 16px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid var(--omt-border); border-radius: 9px; background: var(--omt-surface-raised); color: var(--omt-text); cursor: pointer; font: 700 12px/1 var(--omt-ui-font); transition: transform .18s ease, box-shadow .18s ease, background .18s ease, border-color .18s ease, opacity .18s ease; }
+        button:hover:not(:disabled) { border-color: var(--omt-accent); background: var(--omt-accent-soft); transform: translateY(-1px); }
+        button:active:not(:disabled) { transform: translateY(0); }
+        button:focus-visible { box-shadow: var(--omt-focus); }
+        button.approve { border-color: var(--omt-accent); background: var(--omt-accent); color: var(--omt-accent-ink); }
+        button.approve:hover:not(:disabled) { background: var(--omt-accent-hover); }
+        button.is-loading { cursor: wait; }
+        .button-spinner { display: none; width: 13px; height: 13px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
+        button.is-pending .button-spinner { display: inline-block; }
+        .confirm-card[data-state="error"] { border-color: var(--omt-danger-border); }
+        .confirm-card[data-state="error"] .state-mark { border-color: var(--omt-danger); color: var(--omt-danger); box-shadow: 0 0 0 6px var(--omt-danger-bg); }
+        .confirm-card[data-state="error"] .card-meta .eyebrow { color: var(--omt-danger); }
+        .confirm-card[data-state="success"] .state-mark { color: var(--omt-accent); }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        body.theme-light { color-scheme: light; }
+        body.theme-light::before { background: radial-gradient(circle at 10% 12%, var(--omt-accent-sheen), transparent 30%), radial-gradient(circle at 88% 82%, var(--omt-bg-cool-glow), transparent 34%), linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%); }
+        body.theme-light::after { opacity: .3; background-image: linear-gradient(#4b3e1c0b 1px, transparent 1px), linear-gradient(90deg, #4b3e1c0b 1px, transparent 1px); }
+        body.theme-light .confirm-card { background: linear-gradient(145deg, var(--omt-table-head), transparent 60%), var(--omt-surface); }
+        body.theme-light .confirm-card[data-state="error"] { border-color: var(--omt-danger-border); }
+        body.theme-light button.approve:hover:not(:disabled) { background: var(--omt-accent-hover); }
+        /* omtn opens this confirmation resizable at 560 × 520 (min 420 × 320). */
+        @media (max-height: 540px) {
+            body { padding: 12px; }
+            .brand, .state-mark { display: none; }
+            .page-shell { max-height: calc(100vh - 24px); }
+            .confirm-card { padding: 20px; }
+            .card-meta { margin-bottom: 12px; }
+            h1 { font-size: 20px; }
+            dl { margin-top: 16px; padding-top: 12px; gap: 6px 12px; }
+            .actions { margin-top: 16px; }
+        }
+    </style>
+</head>
+<body>
+<script data-theme-init>
+// Sync theme before first paint (docs/mistakes.md: standalone pages need their
+// own theme hook reading localStorage 'theme').
+(function () {
+    try {
+        var theme = localStorage.getItem('theme');
+        var followSystem = !theme || theme === 'system';
+        var light = theme === 'light'
+            || (followSystem && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+        if (light) document.body.classList.add('theme-light');
+    } catch (e) { /* storage unavailable — dark default */ }
+})();
+</script>
+<main class="page-shell">
+    <header class="brand" aria-label="Oh My Term">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span>
+        <span class="brand-copy"><span class="brand-name">OH MY TERM</span><span class="brand-sub" data-i18n="native_confirm_brand"></span></span>
+    </header>
+    <section class="confirm-card" id="confirm-card" data-state="loading" aria-labelledby="title">
+        <div class="card-meta"><span class="eyebrow" id="confirm-label" data-i18n="native_confirm_label"></span></div>
+        <div class="state-mark" id="state-mark" aria-hidden="true">?</div>
+        <h1 id="title" data-i18n="native_confirm_title"></h1>
+        <div class="card-scroll">
+            <p id="message" aria-live="polite"></p>
+            <dl id="fields"></dl>
+        </div>
+    <div class="actions" id="actions" hidden>
+        <button id="deny" type="button"><span class="button-spinner" aria-hidden="true"></span><span id="deny-copy" data-i18n="native_confirm_deny"></span></button>
+        <button id="approve" class="approve" type="button"><span class="button-spinner" aria-hidden="true"></span><span id="approve-copy" data-i18n="native_confirm_approve"></span></button>
+    </div>
+    </div>
+</section>
+</main>
+<script>
+(function(){
+const OMT_LANG_STORAGE_KEY = 'omt_lang';
+const OMT_SUPPORTED_LANGS = ['en', 'zh'];
+const OMT_DEFAULT_LANG = 'en';
+
+function escapeHtml(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function normalizeLang(lang) {
+    return OMT_SUPPORTED_LANGS.includes(lang) ? lang : OMT_DEFAULT_LANG;
+}
+
+function browserPreferredLang(nav = globalThis.navigator) {
+    const langs = [];
+    if (nav && Array.isArray(nav.languages)) langs.push(...nav.languages);
+    if (nav && nav.language) langs.push(nav.language);
+
+    for (const raw of langs) {
+        const base = String(raw || '').toLowerCase().split('-')[0];
+        if (OMT_SUPPORTED_LANGS.includes(base)) return base;
+    }
+    return OMT_DEFAULT_LANG;
+}
+
+function flattenDictionaries(dictionaries) {
+    const out = {};
+    Object.values(dictionaries || {}).forEach(group => {
+        Object.assign(out, group || {});
+    });
+    return out;
+}
+
+function interpolate(text, vars = {}) {
+    return String(text == null ? '' : text).replace(/\{([A-Za-z0-9_]+)\}/g, (_, name) => {
+        return vars[name] == null ? '' : String(vars[name]);
+    });
+}
+
+function createOmtI18n(dictionaries = {}, options = {}) {
+    const storage = options.storage || globalThis.localStorage;
+    const doc = options.document || globalThis.document;
+    const nav = options.navigator || globalThis.navigator;
+    const dict = flattenDictionaries(dictionaries);
+    let lang = browserPreferredLang(nav);
+
+    try {
+        const stored = storage?.getItem(OMT_LANG_STORAGE_KEY);
+        if (OMT_SUPPORTED_LANGS.includes(stored)) lang = stored;
+    } catch (_) {
+        // Ignore inaccessible localStorage and keep the browser/default language.
+    }
+
+    function entryFor(key) {
+        return dict[key] || null;
+    }
+
+    function t(key, vars = {}) {
+        const entry = entryFor(key);
+        if (!entry) return key;
+        const text = entry[lang] ?? entry[OMT_DEFAULT_LANG] ?? key;
+        return interpolate(text, vars);
+    }
+
+    function tHtml(key, vars = {}) {
+        return escapeHtml(t(key, vars));
+    }
+
+    function setLanguage(next) {
+        lang = normalizeLang(next);
+        try {
+            storage?.setItem(OMT_LANG_STORAGE_KEY, lang);
+        } catch (_) {
+            // Ignore inaccessible localStorage.
+        }
+        return lang;
+    }
+
+    function apply(root = doc) {
+        if (!root || !root.querySelectorAll) return;
+        root.querySelectorAll('[data-i18n]').forEach(el => {
+            el.textContent = t(el.getAttribute('data-i18n'));
+        });
+
+        [
+            ['data-i18n-title', 'title'],
+            ['data-i18n-placeholder', 'placeholder'],
+            ['data-i18n-aria-label', 'aria-label'],
+            ['data-i18n-value', 'value'],
+        ].forEach(([dataAttr, attr]) => {
+            root.querySelectorAll('[' + dataAttr + ']').forEach(el => {
+                el.setAttribute(attr, t(el.getAttribute(dataAttr)));
+            });
+        });
+
+        if (root.documentElement) {
+            root.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
+        }
+    }
+
+    function searchText(parts) {
+        return (Array.isArray(parts) ? parts : [parts])
+            .filter(v => v != null)
+            .map(v => String(v).toLowerCase())
+            .join(' ');
+    }
+
+    return {
+        getLanguage: () => lang,
+        setLanguage,
+        t,
+        tHtml,
+        apply,
+        searchText,
+        dictionaries: dict,
+    };
+}
+
+const OMT_I18N_DICTIONARIES = {"common":{"native_confirm_invalid":{"en":"This confirmation request is invalid or expired. Go back to the app and try again.","zh":"确认请求无效或已过期，请回到应用重新操作。"},"native_confirm_deny":{"en":"Deny","zh":"拒绝"},"native_confirm_approve":{"en":"Approve","zh":"批准"},"native_confirm_working":{"en":"Working…","zh":"处理中……"},"native_confirm_done":{"en":"Approved. Returning to the app…","zh":"已批准，正在返回应用……"},"native_confirm_declined":{"en":"Declined. Nothing was changed.","zh":"已拒绝，未做任何更改。"},"native_confirm_failed_approve":{"en":"The change could not be applied. Return to the app and start again. Reason: {message}","zh":"变更未能生效。请回到应用并重新开始。原因：{message}"},"native_confirm_failed_deny":{"en":"The request could not be declined. Return to the app and start again. Reason: {message}","zh":"拒绝未能完成。请回到应用并重新开始。原因：{message}"},"native_confirm_label":{"en":"Review request","zh":"确认请求"},"native_confirm_title":{"en":"Confirm change","zh":"确认变更"},"native_confirm_unavailable":{"en":"Cannot confirm","zh":"无法确认"},"native_confirm_apply_error":{"en":"Could not apply","zh":"未能生效"},"native_confirm_brand":{"en":"REMOTE TERMINAL","zh":"远程终端"},"settings_identity_import_native_desc":{"en":"Replace this app's private key with the selected backup? Devices that authorized the old public key will need to authorize the new one. Verify the public-key fingerprint below before approving.","zh":"将此应用的私钥替换为所选备份中的私钥？已授权旧公钥的设备需要重新授权新公钥。批准前请核对下面的公钥指纹。"},"settings_identity_import_fingerprint":{"en":"New public-key fingerprint","zh":"新公钥指纹"},"nc_server_change_title":{"en":"Change server?","zh":"更换服务器？"},"nc_server_change_message":{"en":"A request was made to point this app at a different server. Approve only if you just changed the server address yourself.","zh":"有请求要求把本应用指向另一台服务器。只有当你本人刚刚修改了服务器地址时才应批准。"},"nc_server_current":{"en":"Current server","zh":"当前服务器"},"nc_server_new":{"en":"New server","zh":"新服务器"},"nc_identity_keypath_title":{"en":"Use a custom identity key?","zh":"使用自定义连接密钥？"},"nc_identity_keypath_message":{"en":"A request was made to change which key file this app signs connections with. The app will use exactly this file and public key — devices that authorized the old public key will need to authorize the new one. Approve only if you picked this file yourself.","zh":"有请求要求更改本应用用于连接签名的密钥文件。本应用将恰好使用该文件及其公钥——已授权旧公钥的设备需要重新授权新公钥。只有当你本人选择该文件时才应批准。"},"nc_identity_keypath_file":{"en":"Key file","zh":"密钥文件"},"nc_identity_keypath_pubkey":{"en":"Public key","zh":"公钥"},"nc_identity_keypath_change":{"en":"Change","zh":"变更"},"nc_identity_keypath_change_new":{"en":"register a custom key file","zh":"登记自定义密钥文件"},"nc_identity_keypath_change_replace":{"en":"replace the registered custom key file","zh":"更换已登记的自定义密钥文件"},"nc_identity_keypath_change_clear":{"en":"remove the custom key file and return to auto-detection","zh":"移除自定义密钥文件，恢复自动选择"},"nc_channel_change_title":{"en":"Change update channel?","zh":"更换更新通道？"},"nc_channel_change_message":{"en":"A request was made to change this app's update channel — it decides whose omta updates this app will accept and where they come from. Approve only if you just configured the update channel yourself.","zh":"有请求要求更改本应用的更新通道——它决定本应用接受谁的 omta 更新、更新来自哪里。只有当你本人刚刚配置了更新通道时才应批准。"},"nc_channel_url_current":{"en":"Current URL","zh":"当前 URL"},"nc_channel_url_manifest":{"en":"Manifest URL","zh":"清单 URL"},"nc_channel_key_current":{"en":"Current key","zh":"当前公钥"},"nc_channel_key_new":{"en":"New key","zh":"新公钥"},"nc_channel_http":{"en":"Plain HTTP","zh":"明文 HTTP"},"nc_channel_http_enabled":{"en":"enabled","zh":"已启用"},"nc_binding_title":{"en":"Change per-device key binding?","zh":"更改设备专属密钥绑定？"},"nc_binding_message":{"en":"A request was made to change which identity key THIS device uses for its connections. Other devices keep their own keys. Approve only if you started this change yourself.","zh":"有请求要求更改本设备连接所使用的身份密钥。其他设备不受影响。只有当你本人发起该变更时才应批准。"},"nc_binding_scope":{"en":"Server context","zh":"服务器上下文"},"nc_binding_device":{"en":"Device","zh":"设备"},"nc_binding_current_key":{"en":"Current public key","zh":"当前公钥"},"nc_binding_follow_key":{"en":"Will follow default key","zh":"将改跟随默认公钥"},"nc_binding_target_key":{"en":"Target public key","zh":"目标公钥"},"nc_binding_change":{"en":"Change","zh":"变更"},"nc_binding_change_new":{"en":"bind this device to the key above","zh":"将本设备绑定到上述密钥"},"nc_binding_change_replace":{"en":"re-bind this device to the key above","zh":"将本设备改绑到上述密钥"},"nc_binding_change_clear":{"en":"remove the binding; this device follows the default key again","zh":"解除绑定，本设备恢复跟随默认密钥"},"nc_binding_change_none":{"en":"no binding change","zh":"无绑定变更"},"nc_binding_change_default":{"en":"make the key above the DEFAULT for all following devices","zh":"将上述密钥设为所有跟随设备的默认密钥"},"nc_identity_sign_title":{"en":"Sign with identity key?","zh":"使用身份密钥签名？"},"nc_identity_sign_message":{"en":"This app is asked to authorize a device public key by signing it with the identity key. Approve only if you started that action yourself.","zh":"有请求要求本应用用身份密钥对设备公钥签名以完成授权。只有当你本人发起该操作时才应批准。"},"nc_identity_sign_content":{"en":"Content","zh":"内容"},"nc_identity_unrecognized":{"en":"unrecognized intent content — do not approve unless you know what requested this","zh":"无法识别的意图内容——在你不知道是什么发起该请求时，不要批准。"},"nc_identity_reset_title":{"en":"Reset identity key?","zh":"重置身份密钥？"},"nc_identity_reset_message":{"en":"Resetting generates a NEW identity key. Every device authorization that trusts the current key stops working and must be re-approved. Approve only if you started this reset yourself.","zh":"重置会生成一把全新的身份密钥。所有信任当前密钥的设备授权都会失效，需要重新授权。只有当你本人发起该重置时才应批准。"},"nc_identity_reset_current":{"en":"Current key","zh":"当前公钥"},"nc_identity_export_title":{"en":"Export identity private key?","zh":"导出身份私钥？"},"nc_identity_export_message":{"en":"A request was made to export this app's identity private key. Approve only if you started an identity backup yourself.","zh":"有请求要求导出本应用的身份私钥。只有当你本人进行身份备份时才应批准。"},"nc_identity_export_purpose":{"en":"Purpose","zh":"用途"},"nc_secret_store_title":{"en":"Store agent secret?","zh":"存储 agent 密钥？"},"nc_secret_store_message":{"en":"A request was made to store a secret the agent can spend on HTTP requests. The page can never read it back, and it can only be sent to the origins listed below. Approve only if you configured this yourself.","zh":"有请求要求为 agent 存储一个用于 HTTP 请求的密钥。页面永远无法读回它，且它只会发送到下面列出的来源。只有当你本人完成该配置时才应批准。"},"nc_secret_remove_title":{"en":"Remove agent secret?","zh":"移除 agent 密钥？"},"nc_secret_remove_message":{"en":"A request was made to remove a stored agent secret. Tools that spend it stop working. Approve only if you started this removal yourself.","zh":"有请求要求移除一个已存储的 agent 密钥。使用它的工具将随之失效。只有当你本人发起该移除时才应批准。"},"nc_secret_name":{"en":"Secret name","zh":"密钥名称"},"nc_secret_origins":{"en":"Allowed origins","zh":"允许的来源"},"nc_secret_change":{"en":"Change","zh":"变更"},"nc_secret_change_replace":{"en":"replaces an existing secret","zh":"覆盖已有密钥"},"nc_secret_change_new":{"en":"new secret","zh":"新增密钥"},"nc_fs_grant_title":{"en":"Grant the agent filesystem access?","zh":"授予 agent 文件系统访问权？"},"nc_fs_grant_message":{"en":"A request was made to let the omt agent access files under a directory. The agent will be able to access exactly this directory tree (read-only, or read and write). Approve only if you chose this directory yourself.","zh":"有请求要求允许 omt agent 访问某个目录下的文件。agent 将恰好能访问这一目录树（只读，或读写）。只有当你本人选择该目录时才应批准。"},"nc_fs_remove_title":{"en":"Remove agent filesystem access?","zh":"移除 agent 文件系统访问权？"},"nc_fs_remove_message":{"en":"A request was made to withdraw an agent filesystem grant. Agent tools using it stop working. Approve only if you started this removal yourself.","zh":"有请求要求收回一项 agent 文件系统授权。依赖它的 agent 工具会随之失效。只有当你本人发起该移除时才应批准。"},"nc_fs_dir":{"en":"Directory","zh":"目录"},"nc_fs_mode":{"en":"Mode","zh":"模式"},"nc_fs_mode_ro":{"en":"read only","zh":"只读"},"nc_fs_mode_rw":{"en":"read and write","zh":"读写"},"nc_fs_root_id":{"en":"Root id","zh":"根授权 ID"},"nc_fs_change":{"en":"Change","zh":"变更"},"nc_fs_change_replace":{"en":"replaces an existing grant for this directory","zh":"覆盖该目录的已有授权"},"nc_fs_change_new":{"en":"new grant","zh":"新增授权"},"nc_mcp_add_title":{"en":"Register an MCP server?","zh":"注册 MCP 服务器？"},"nc_mcp_add_message":{"en":"A request was made to register a command this app will run as an MCP server process whenever the agent asks. The command below runs with YOUR user permissions. Approve only if you chose this server yourself.","zh":"有请求要求注册一条命令，本应用将在 agent 请求时以 MCP 服务器进程运行它。下面的命令将以你的用户权限运行。只有当你本人选择该服务器时才应批准。"},"nc_mcp_remove_title":{"en":"Remove MCP server?","zh":"移除 MCP 服务器？"},"nc_mcp_remove_message":{"en":"A request was made to remove a registered MCP server. Live instances keep running until closed, but no new ones can spawn. Approve only if you started this removal yourself.","zh":"有请求要求移除一个已注册的 MCP 服务器。已在运行的实例会保持运行直到关闭，但不会再有新的实例启动。只有当你本人发起该移除时才应批准。"},"nc_mcp_name":{"en":"Server name","zh":"服务器名称"},"nc_mcp_command":{"en":"Command","zh":"命令"},"nc_mcp_args":{"en":"Arguments","zh":"参数"},"nc_mcp_env":{"en":"Environment","zh":"环境变量"},"nc_mcp_change":{"en":"Change","zh":"变更"},"nc_mcp_change_replace":{"en":"replaces an existing registration","zh":"覆盖已有注册"},"nc_mcp_change_new":{"en":"new registration","zh":"新增注册"},"nc_value_none":{"en":"(none)","zh":"（无）"},"loading":{"en":"Loading...","zh":"加载中..."},"settings":{"en":"Settings","zh":"设置"},"help":{"en":"Help","zh":"帮助"},"language":{"en":"Language","zh":"语言"},"back":{"en":"Back","zh":"返回"},"terminal":{"en":"Terminal","zh":"终端"},"files":{"en":"Files","zh":"文件"},"admin":{"en":"Admin","zh":"管理"},"search":{"en":"Search","zh":"搜索"},"ok":{"en":"OK","zh":"确定"},"cancel":{"en":"Cancel","zh":"取消"},"confirm":{"en":"Confirm","zh":"确认"},"clear":{"en":"Clear","zh":"清除"},"copy":{"en":"Copy","zh":"复制"},"copied":{"en":"Copied!","zh":"已复制"},"save":{"en":"Save","zh":"保存"},"apply":{"en":"Apply","zh":"应用"},"close":{"en":"Close","zh":"关闭"},"start":{"en":"Start","zh":"启动"},"stop":{"en":"Stop","zh":"停止"},"show":{"en":"Show","zh":"显示"},"hide":{"en":"Hide","zh":"隐藏"},"delete":{"en":"Delete","zh":"删除"},"cancelled":{"en":"Cancelled","zh":"已取消"},"profile":{"en":"Profile","zh":"个人资料"},"security":{"en":"Security","zh":"安全"},"application":{"en":"Application","zh":"应用"},"register":{"en":"Register","zh":"注册"},"verify":{"en":"Verify","zh":"验证"},"unlock":{"en":"Unlock","zh":"解锁"},"reset_identity":{"en":"Reset connection key","zh":"重置连接密钥"},"unlocking":{"en":"Unlocking...","zh":"正在解锁..."},"connected":{"en":"Connected","zh":"已连接"},"reconnect":{"en":"Reconnect","zh":"重连"},"collapse":{"en":"Collapse","zh":"收起"},"menu":{"en":"Menu","zh":"菜单"},"trust":{"en":"Trust","zh":"信任"},"sessions":{"en":"Sessions","zh":"会话"},"devices":{"en":"Devices","zh":"设备"},"session":{"en":"Session","zh":"会话"},"retry":{"en":"Retry","zh":"重试"},"freeze":{"en":"Freeze","zh":"冻结"},"files_save":{"en":"Save","zh":"保存"},"frozen":{"en":"FROZEN","zh":"已冻结"},"ssh_key_passphrase":{"en":"SSH Key Passphrase","zh":"SSH 密钥密码"},"ssh_key_passphrase_prompt":{"en":"Enter passphrase for SSH key:","zh":"输入 SSH 密钥密码："},"unlock_identity_action_rename":{"en":"Preparing the rename request.","zh":"正在准备重命名请求。"},"create":{"en":"Create","zh":"创建"},"ssh_known_hosts_remove":{"en":"Remove pin","zh":"移除固定"},"ssh_confirm_hostkey_title":{"en":"Trust this host key?","zh":"信任此主机密钥？"},"ssh_confirm_hostkey_message":{"en":"First contact with this SSH host. Compare the fingerprint out-of-band (e.g. ssh-keygen on the machine) before trusting it. This pin is how later installs detect interception.","zh":"首次连接此 SSH 主机。请先经带外渠道核对指纹（例如在目标机上运行 ssh-keygen）再信任。此固定记录是后续安装识别劫持的依据。"},"ssh_confirm_authorize_title":{"en":"Authorize SSH install","zh":"授权 SSH 安装"},"ssh_confirm_authorize_message":{"en":"The shell will connect to the target below and install omtc there (pushed package, no downloads from the target). Verify every field before approving.","zh":"外壳将连接以下目标机并安装 omtc（安装包由本机推送，目标机不从远端下载任何内容）。批准前请逐项核对。"},"ssh_confirm_hostkey_remove_title":{"en":"Remove pinned host key?","zh":"移除已固定的主机密钥？"},"ssh_confirm_hostkey_remove_message":{"en":"Removing the pin lets the next connection trust a NEW key without warning. Only do this if you know why the key changed.","zh":"移除后，下次连接将无告警地信任新密钥。仅在明确知道密钥为何变化时才移除。"},"ssh_field_host":{"en":"Host","zh":"主机"},"ssh_field_key_type":{"en":"Key type","zh":"密钥类型"},"ssh_field_hostkey":{"en":"Host key fingerprint","zh":"主机密钥指纹"},"ssh_field_target":{"en":"Target","zh":"目标机"},"ssh_field_user":{"en":"SSH user","zh":"SSH 用户"},"ssh_field_via":{"en":"Via","zh":"路径"},"ssh_field_server":{"en":"omts server","zh":"omts 服务器"},"ssh_field_pubkey":{"en":"Authorized key","zh":"授权公钥"},"ssh_field_package":{"en":"Package","zh":"安装包"},"ssh_field_resume":{"en":"Resume mode","zh":"续跑模式"},"ssh_creds_cancel":{"en":"Cancel","zh":"取消"},"ssh_creds_submit":{"en":"Continue","zh":"继续"},"nc_omtn_channel_change_title":{"en":"Change the omtn update channel","zh":"修改 omtn 更新通道"},"nc_omtn_channel_change_message":{"en":"The app requests to change where its own update check downloads the catalog from, and/or which key it trusts. Check both values carefully.","zh":"应用请求修改自身更新检查的目录来源和/或信任公钥。请仔细核对。"},"nc_omtn_url_current":{"en":"Current catalog URL","zh":"当前目录 URL"},"nc_omtn_url_new":{"en":"New catalog URL","zh":"新目录 URL"},"nc_omtn_key_current":{"en":"Current pinned key (empty = builtin)","zh":"当前固定公钥（空 = 内置）"},"nc_omtn_key_new":{"en":"New pinned key (empty = builtin)","zh":"新固定公钥（空 = 内置）"},"settings_identity_import_password_title":{"en":"Backup password","zh":"备份密码"},"settings_identity_import_password_hint":{"en":"This backup is password-protected. Enter its password before importing.","zh":"该备份受密码保护，导入前请输入备份密码。"},"settings_identity_import_wrong_password":{"en":"Wrong password or corrupted backup.","zh":"密码错误或备份文件已损坏。"},"settings_identity_import_confirm_title":{"en":"Import connection key","zh":"导入连接密钥"},"settings_identity_import_confirm_new":{"en":"Import key \"{name}\" (public-key fingerprint {fingerprint})?","zh":"导入密钥“{name}”（公钥指纹 {fingerprint}）？"},"settings_identity_import_confirm_replace":{"en":"Import key \"{name}\" (public-key fingerprint {fingerprint}) and replace the current key? Devices that authorized the current public key will need the new key authorized, and saved credentials will need to be entered again.","zh":"导入密钥“{name}”（公钥指纹 {fingerprint}）并替换当前密钥？已授权当前公钥的设备需要重新授权新公钥，已保存的凭据也需要重新输入。"},"settings_identity_import_reading":{"en":"Reading the key file…","zh":"正在读取密钥文件……"},"settings_identity_import_confirm_native":{"en":"Review the public-key fingerprint in the app confirmation screen. Approving it completes the import.","zh":"请在应用确认页核对公钥指纹。确认后即完成导入。"},"settings_identity_import_verified":{"en":"The current public key matches the imported file.","zh":"已确认当前公钥与导入文件一致。"},"settings_identity_import_not_applied":{"en":"The import did not change the key. If you cancelled, no action is needed. Otherwise, update the app and try again.","zh":"导入未生效，当前仍使用原密钥。如果刚才取消了导入，无需处理；否则请更新应用后重试。"},"settings_identity_import_done":{"en":"Connection key imported.","zh":"连接密钥已导入。"},"settings_identity_import_failed":{"en":"Import failed: {message}","zh":"导入失败：{message}"},"settings_identity_import_err_json":{"en":"This is not a valid backup file (invalid JSON).","zh":"这不是有效的备份文件（JSON 解析失败）。"},"settings_identity_import_err_type":{"en":"Unrecognized file. Choose an omt backup or an unencrypted Ed25519 private key in OpenSSH or PKCS#8 format.","zh":"无法识别的文件：请选择 omt 备份，或未加密的 OpenSSH/PKCS#8 格式 Ed25519 私钥。"},"settings_identity_import_err_encrypted":{"en":"This OpenSSH private key has a passphrase. Remove it with ssh-keygen -p before importing; encrypted OpenSSH files are not supported.","zh":"该 OpenSSH 私钥带有密码。导入前请用 ssh-keygen -p 移除密码；暂不支持已加密的 OpenSSH 文件。"},"settings_identity_import_err_pem":{"en":"Failed to parse the private key file.","zh":"私钥文件解析失败。"},"settings_identity_import_err_version":{"en":"Unsupported backup version.","zh":"不支持的备份版本。"},"settings_identity_import_err_comment":{"en":"The key label must be one line, with no more than 128 characters.","zh":"密钥备注不能换行，且最多为 128 个字符。"},"settings_identity_import_err_record":{"en":"The backup key data is incomplete.","zh":"备份中的密钥数据不完整。"},"settings_identity_import_err_mismatch":{"en":"Backup private key does not match its public key.","zh":"备份中的私钥与公钥不匹配。"},"error_title":{"en":"Error","zh":"错误"}}};
+
+// ── Shared module translation fallback ──────────────────────────────
+//
+// TerminalApp is assembled from class-body fragments (files.js, settings.js,
+// devices.js, ...). Each fragment used to carry its own English fallback
+// dictionary inside a `_xxxT(key, vars)` wrapper. Those tables duplicated
+// OMT_I18N_DICTIONARIES (every module key already lives here, with zh
+// translations), so the fragments now share the helpers below:
+//
+//   - omtModuleT(instance, key, vars): delegate to the instance's `t` when
+//     it resolves the key (the assembled app always resolves, in the user's
+//     language), otherwise fall back to the central English text.
+//   - omtModuleTHtml(...): same contract for `tHtml`/escaped output.
+//   - omtFallbackT(key, vars): English-only central lookup, used directly by
+//     class-level `t` implementations when the app i18n instance is missing
+//     (standalone fragment loads / unit-test harnesses).
+//
+// The helpers are exposed on window.__omtI18n by the assembler
+// (Makefile + scripts/render-i18n-html.py) and by the vitest setup file.
+
+let omtFallbackDict = null;
+
+function omtFallbackT(key, vars = {}) {
+    if (!omtFallbackDict) omtFallbackDict = flattenDictionaries(OMT_I18N_DICTIONARIES);
+    const entry = omtFallbackDict[key] || null;
+    if (!entry) return key;
+    const text = entry[OMT_DEFAULT_LANG] ?? Object.values(entry)[0];
+    return text == null ? key : interpolate(text, vars);
+}
+
+function omtModuleT(instance, key, vars = {}) {
+    if (instance && typeof instance.t === 'function') {
+        const translated = instance.t(key, vars);
+        if (translated !== key) return translated;
+    }
+    return omtFallbackT(key, vars);
+}
+
+function omtModuleTHtml(instance, key, vars = {}) {
+    if (instance && typeof instance.tHtml === 'function') {
+        const translated = instance.tHtml(key, vars);
+        if (translated !== key) return translated;
+    }
+    const text = omtModuleT(instance, key, vars);
+    return instance && typeof instance.escHtml === 'function'
+        ? instance.escHtml(text)
+        : escapeHtml(text);
+}
+
+window.__omtI18n = { createOmtI18n, escapeHtml, OMT_I18N_DICTIONARIES, omtFallbackT, omtModuleT, omtModuleTHtml };
+})();
+</script>
+<script>
+(() => {
+    'use strict';
+    // Native confirmation page (issue #128). Loaded ONLY by the omtn shells in
+    // a native-created window/desktop flow; the token arrives via ?token= and
+    // never transits the invoking page. All displayed content comes from the
+    // native `native_confirm_lookup` command — this page renders, it never
+    // decides what is being approved.
+    const i18n = window.__omtI18n.createOmtI18n(window.__omtI18n.OMT_I18N_DICTIONARIES,
+        { storage: localStorage, document, navigator });
+    const t = (key, vars) => i18n.t(key, vars);
+    i18n.apply(document);
+    document.title = t('native_confirm_title') + ' — Oh My Term';
+    document.documentElement.lang = i18n.getLanguage();
+    const titleEl = document.getElementById('title');
+    const messageEl = document.getElementById('message');
+    const fieldsEl = document.getElementById('fields');
+    const actionsEl = document.getElementById('actions');
+    const cardEl = document.getElementById('confirm-card');
+    const stateMarkEl = document.getElementById('state-mark');
+    const approveEl = document.getElementById('approve');
+    const denyEl = document.getElementById('deny');
+    const approveCopyEl = document.getElementById('approve-copy');
+    const denyCopyEl = document.getElementById('deny-copy');
+    let settling = false;
+
+    function setState(state, mark) {
+        cardEl.dataset.state = state;
+        stateMarkEl.textContent = mark;
+    }
+
+    function shellInvoke() {
+        const invoke = window.__OMT_SHELL_INVOKE__
+            || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+        return typeof invoke === 'function' ? invoke : null;
+    }
+
+    function fail() {
+        setState('error', '!');
+        titleEl.textContent = t('native_confirm_unavailable');
+        messageEl.textContent = t('native_confirm_invalid');
+        fieldsEl.hidden = true;
+        actionsEl.hidden = true;
+    }
+
+    function render(view) {
+        setState('ready', '!');
+        titleEl.textContent = t(view.title);
+        messageEl.textContent = t(view.message);
+        for (const field of view.fields || []) {
+            const dt = document.createElement('dt');
+            dt.textContent = t(field.label);
+            const dd = document.createElement('dd');
+            // Field values are native-supplied DATA (urls, names, hashes)
+            // and render verbatim. Translation is an explicit per-field
+            // flag (`valueIsKey`, set in Rust), never inferred from the
+            // value's content — user data that happens to look like a
+            // dictionary key is still rendered as-is.
+            dd.textContent = field.valueIsKey ? t(field.value) : (field.value || '');
+            fieldsEl.appendChild(dt);
+            fieldsEl.appendChild(dd);
+        }
+        actionsEl.hidden = false;
+    }
+
+    async function main() {
+        const token = new URLSearchParams(location.search).get('token') || '';
+        if (!/^[0-9a-fA-F]{32}$/.test(token)) {
+            fail();
+            return;
+        }
+        const invoke = shellInvoke();
+        if (!invoke) {
+            fail();
+            return;
+        }
+        const view = await invoke('native_confirm_lookup', { token });
+        if (!view || !view.kind) {
+            fail();
+            return;
+        }
+        render(view);
+        const settle = async (approve) => {
+            if (settling) return;
+            settling = true;
+            actionsEl.classList.add('is-loading');
+            const button = approve ? approveEl : denyEl;
+            const copy = approve ? approveCopyEl : denyCopyEl;
+            approveEl.disabled = true;
+            denyEl.disabled = true;
+            approveEl.setAttribute('aria-busy', approve ? 'true' : 'false');
+            denyEl.setAttribute('aria-busy', approve ? 'false' : 'true');
+            button.classList.add('is-pending');
+            copy.textContent = t('native_confirm_working');
+            try {
+                await invoke('native_confirm_resolve', { token, approve });
+                setState('success', '✓');
+                messageEl.textContent = t(approve ? 'native_confirm_done' : 'native_confirm_declined');
+                fieldsEl.hidden = true;
+            } catch (e) {
+                // Apply failed on the native side — the window stays open on
+                // purpose so the user sees the change did NOT take effect.
+                setState('error', '!');
+                titleEl.textContent = approve ? t('native_confirm_apply_error') : titleEl.textContent;
+                messageEl.textContent = t(approve ? 'native_confirm_failed_approve' : 'native_confirm_failed_deny', { message: String(e) });
+            } finally {
+                // The native token is one-shot even when applying the change
+                // fails. Keep the busy terminal state and require a fresh
+                // request from the app instead of offering a misleading retry.
+                actionsEl.hidden = true;
+            }
+        };
+        approveCopyEl.textContent = t('native_confirm_approve');
+        denyCopyEl.textContent = t('native_confirm_deny');
+        approveEl.onclick = () => { settle(true); };
+        denyEl.onclick = () => { settle(false); };
+    }
+    main().catch(fail);
+})();
+</script>
+</body>
+</html>

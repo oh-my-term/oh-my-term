@@ -1,0 +1,11 @@
+{
+  "identifier": "peer-transfer",
+  "description": "Peer transfer commands for business windows only. The admin, profile-switcher, confirm and OAuth windows deliberately do not carry this capability (gitea #19 §8.1).",
+  "windows": [
+    "main",
+    "terminal-*"
+  ],
+  "permissions": [
+    "allow-peer-transfer"
+  ]
+}

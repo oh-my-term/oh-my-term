@@ -1,0 +1,44 @@
+[deployment]
+role           = "testing"
+ssh_host       = "test-host.example.com"
+ssh_user       = "deploy"
+deploy_path    = "/tmp/fake/docker/oh-my-term"
+reboot_allowed = true
+topology       = "multi-node"
+
+[nginx]
+mode           = "dedicated"
+container_name = "omts-nginx-test"
+root           = "/tmp/fake/docker/oh-my-term/nginx/html/omt"
+config         = "/tmp/fake/docker/oh-my-term/nginx/nginx.conf"
+cert_dir       = "/tmp/fake/docker/oh-my-term/nginx/cert"
+tls            = "self-signed"
+url_prefix     = "/omt"
+public_url     = "https://test-host.example.com/omt"
+
+[omts]
+container_name   = "omts-test"
+listen           = "127.0.0.1:7444"
+db_path          = "/data/sessions.db"
+server_url       = "https://test-host.example.com"
+url_prefix       = "/omt"
+enable_test_auth = true
+trust_proxy      = true
+metrics_allow_cidrs = ["127.0.0.1/32", "10.0.0.0/8"]
+
+[clients.linux]
+user = "omt"
+host = "test-host.example.com"
+home = "/home/test-user/.omt"
+device_name = "test-host"
+device_id = "device-test-1"
+
+[clients.windows]
+user = "deploy"
+host = "the windows rig.example.com"
+home = "C:\\Users\\deploy\\.omt"
+auth = "password"
+
+[clients.android]
+adb_connect = "ace.example.com"
+adb_serial = "ace.example.com:5555"

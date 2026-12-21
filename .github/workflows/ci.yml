@@ -1,0 +1,46 @@
+name: Workspace checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  secrets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: go install github.com/zricethezav/gitleaks/v8@v8.24.3
+      - run: PATH="$(go env GOPATH)/bin:$PATH" make check-secrets
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUST_TEST_THREADS: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev python3-cryptography openssh-client
+          rustup update stable
+          rustup default stable
+          echo "$RUNNER_TOOL_CACHE/node/$(ls "$RUNNER_TOOL_CACHE/node" | grep '^24[.]' | sort -V | tail -1)/x64/bin" >> "$GITHUB_PATH"
+      - run: node --version && npm ci --prefix web
+      - run: make check && npm run test:run --prefix web
+      - run: make test-packaging
+      - run: bash tests/e2e_lease_helper.sh
+      - run: cargo build --locked --workspace
+      - name: Run Rust tests with disposable MySQL
+        run: |
+          settings=$(bash scripts/ensure-test-mysql.sh)
+          eval "$settings"
+          cargo test --workspace --locked

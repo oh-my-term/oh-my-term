@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Oh My Term</string>
+    <string name="main_activity_title">Oh My Term</string>
+    <string name="crash_activity_title">App startup failed</string>
+    <string name="crash_activity_summary">The Android shell hit a native error. Copy the details below for debugging.</string>
+    <string name="crash_activity_copy">Copy details</string>
+    <string name="crash_activity_restart">Try relaunch</string>
+    <string name="crash_activity_copied">Copied error details</string>
+    <string name="crash_activity_fallback_report">No native crash details were captured.</string>
+</resources>

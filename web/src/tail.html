@@ -1,0 +1,83 @@
+const app = new TerminalApp();
+// Expose live instance for headless E2E tests (mirrors window.__omtTofu).
+if (typeof window !== 'undefined') {
+    window.__omtApp = app;
+    window.app = app;
+    if (window.__omtTerminalDebug) {
+        // Installs window.__omtTermDebugSnapshot for CDP/mobile diagnostics.
+        window.__omtTerminalDebug.installTerminalDebugSnapshot({ target: window, app });
+    }
+}
+document.addEventListener('DOMContentLoaded', () => {
+    // Sources rewrite: the retired self-hosted /dist install source left a
+    // stale `omt_install_source` value behind on upgraded browsers — a dead
+    // key with no consumer, but one an old cached bundle might still read.
+    // Idempotent removal at startup, never only when Settings opens
+    // (codex review round-1 #04).
+    try { localStorage.removeItem('omt_install_source'); } catch (_) {}
+    // Mirror list (2026-09-24): omt_channel_preset was replaced by
+    // omt_default_mirror. Carry the old choice over BEFORE the removal —
+    // the reader-side fallback in settings.js only helps until this
+    // removeItem runs, i.e. never for user-time reads — then drop the key,
+    // same policy as omt_install_source. Idempotent: an existing
+    // omt_default_mirror is never overwritten.
+    try {
+        const legacyPreset = localStorage.getItem('omt_channel_preset');
+        if (legacyPreset && !localStorage.getItem('omt_default_mirror')) {
+            localStorage.setItem('omt_default_mirror', legacyPreset === 'gitee' ? 'builtin:gitee' : 'builtin:github');
+        }
+        localStorage.removeItem('omt_channel_preset');
+    } catch (_) {}
+    // Sources simplification (2026-09-26): the +Device picker follows the
+    // Sources & Updates mirror directly — the per-popup memory key is dead.
+    // Idempotent removal, same policy as the presets above. The legacy
+    // omtc-only pin (omt_omtc_pubkey) is deliberately KEPT: settings.js
+    // shows it as the unified pin's initial value and the next Apply
+    // migrates it into omt_mirror_pubkey.
+    try { localStorage.removeItem('omt_addclient_last_mirror'); } catch (_) {}
+    // OTA 健康检查语义：新 bundle 能加载并跑到 bootstrap 即视为健康。
+    // - app.init() resolve（含内部已 try/catch 兜底的失败）→ 立即报 ready。
+    // - app.init() hang（cold-start 桥竞态 / 网络不返回；app.js 的 12s
+    //   watchdog 只恢复 UI、不 resolve init 的 promise）→ 超时后也报
+    //   ready，避免一次环境问题让该版本被永久拉黑（mark_failed +
+    //   failed_version 精确黑名单 + highest_seen 反降级）。
+    // - app.init() 同步抛错（真·坏 bundle）→ 不报 ready，下次启动
+    //   initialize 的 mark_failed 自动回滚，保留真阳性保护。
+    const HEALTH_READY_TIMEOUT_MS = 15000;
+    // notifyOmtaReady 失败重试预算：reload 刚结束时 Tauri 的 IPC 通道可能
+    // 还在 custom-protocol→postMessage 探测切换中（CSP 拦 fetch），一次性
+    // 上报会把完好的 bundle 送上 30s watchdog 黑名单（2026-09-08 omtn-win
+    // 热切换 3.65.7 实测被 quarantine）。5×2s 使 15s 兜底路径（15+10=25s）
+    // 仍留在 watchdog 窗口内。
+    const READY_RETRY_ATTEMPTS = 5;
+    const READY_RETRY_DELAY_MS = 2000;
+    const bridge = window.__omtShellBridge;
+    let signalled = false;
+    const signalReady = async () => {
+        if (signalled) return;
+        signalled = true;
+        try {
+            for (let attempt = 0; attempt < READY_RETRY_ATTEMPTS; attempt++) {
+                if (await bridge?.notifyOmtaReady(window)) break;
+                await new Promise((resolve) => setTimeout(resolve, READY_RETRY_DELAY_MS));
+            }
+        } finally {
+            bridge?.runOmtaStartupUpdatePolicy(window);
+            // gitea#27：omtn 壳自身的启动检查（开关存壳侧，omtn_update_check
+            // 能力位门控）。仅提示新版本 + 指路设置页，绝不自动下载。
+            bridge?.runOmtnStartupUpdateCheckPolicy(window).then((status) => {
+                if (status && status.state === 'update_available') {
+                    app.showToast(
+                        app.t('settings_omtn_update_toast', { latest: status.latest_version || '' }),
+                        6000,
+                    );
+                }
+            }).catch(() => {});
+        }
+    };
+    const timer = setTimeout(signalReady, HEALTH_READY_TIMEOUT_MS);
+    app.init().then(
+        () => { clearTimeout(timer); signalReady(); },
+        (error) => { clearTimeout(timer); console.error('[omt] app.init rejected', error); },
+    );
+});

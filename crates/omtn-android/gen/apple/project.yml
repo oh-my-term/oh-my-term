@@ -1,0 +1,191 @@
+name: omtn-android
+options:
+  bundleIdPrefix: com.ohmyterm.mobile
+  deploymentTarget:
+    # App Store Connect rejects uploads below 15.0 since 2026 (90068:
+    # MinimumOSVersion too low; Spring 2027 is the published deadline but the
+    # gate is already enforced). Tauri v2 + WKWebView need nothing from 14.x.
+    iOS: 15.0
+fileGroups: [../../src]
+configs:
+  debug: debug
+  release: release
+settingGroups:
+  app:
+    base:
+      PRODUCT_NAME: Oh My Term
+      PRODUCT_BUNDLE_IDENTIFIER: com.ohmyterm.mobile
+targetTemplates:
+  app:
+    type: application
+    sources:
+      - path: Sources
+    scheme:
+      environmentVariables:
+        RUST_BACKTRACE: full
+        RUST_LOG: info
+    settings:
+      groups: [app]
+targets:
+  omtn-android_iOS_UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: omtn-android_iOS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        # xcodegen leaves these unset for bundle.ui-testing targets and
+        # xcodebuild then fails with "Multiple commands produce '-Runner.app/
+        # PlugIns/.xctest'" (empty PRODUCT_NAME) or "SWIFT_VERSION '' is
+        # unsupported" once the target has Swift sources.
+        SWIFT_VERSION: '5.0'
+        PRODUCT_NAME: omtn-android_iOS_UITests
+        PRODUCT_BUNDLE_IDENTIFIER: com.ohmyterm.mobile.uitests
+  omtn-android_iOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+      # Externals holds the prebuilt static lib; libapp.a is linked via
+      # LIBRARY_SEARCH_PATHS only. Without buildPhase: none xcodegen copies it
+      # into the bundle as a resource and ASC rejects the upload with
+      # ITMS-90171 "Invalid bundle structure" (first TestFlight upload,
+      # 2026-09-16).
+      - path: Externals
+        buildPhase: none
+      - path: omtn-android_iOS
+        buildPhase: none
+      - path: assets
+        buildPhase: resources
+        type: folder
+      # Privacy manifest (issue #7 item A): must reach the .app bundle ROOT.
+      # Like the Info.plist keys above, anything only referenced from an
+      # Xcode project (not project.yml) is lost on `xcodegen generate`.
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: LaunchScreen.storyboard
+    info:
+      path: omtn-android_iOS/Info.plist
+      properties:
+        LSRequiresIPhoneOS: true
+        UILaunchStoryboardName: LaunchScreen
+        # xcodegen REBUILDS the Info.plist from these properties (it does not
+        # merge keys that only exist in the plist file) — every user-facing
+        # key must live here, or a `xcodegen generate` silently drops it.
+        # This entry previously lived only in the plist and was lost on the
+        # first regenerate (issue #215 item 1).
+        NSLocalNetworkUsageDescription: >-
+          Oh My Term needs local network access for direct (P2P) terminal
+          connections and peer transfers with devices on the same network.
+          用于连接局域网设备、传输消息和文件，以及建立终端直连。
+        # iOS 14+ requires the ATS/Bonjour service types an app browses or
+        # registers to be declared here; without them the mDNS daemon is
+        # silently unrunnable (browse returns nothing, no prompt).
+        # `_omt-peer._tcp` is the gitea #19 LAN discovery service.
+        NSBonjourServices:
+          - _omt-peer._tcp
+        # Camera is reached through the WKWebView file-input "take photo"
+        # branch during device authorization (QR scan). Without this key TCC
+        # kills the app outright on first camera access — no permission prompt
+        # (4.3.31 TF crash, ips termination namespace TCC). Like every key
+        # here it must ALSO live in this file or xcodegen drops it — dd790f4
+        # first added it to the plist only and build 1794503067 shipped
+        # without it.
+        NSCameraUsageDescription: >-
+          Oh My Term uses the camera to take or scan QR codes during device
+          authorization and peer connections.
+          设备授权和连接时使用相机扫描二维码。
+        # OAuth auto-return (open_oauth_session): the sign-in page navigates
+        # to omt-oauth://done when the exchange lands and ASWebAuthentication-
+        # Session collapses itself. Registering the URL type is the documented
+        # companion of callbackURLScheme — and like every key here it MUST
+        # live in project.yml or the next xcodegen generate drops it. Pinned
+        # across the manifest + callback page by the release repo's shell
+        # platform contract test.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.ohmyterm.mobile.oauth
+            CFBundleURLSchemes: [omt-oauth]
+        # Explicit single-scene lifecycle (codex trackpad fix plan A1, field
+        # report 2026-11-13): without UIApplicationSceneManifest tao starts
+        # via the legacy lifecycle and a WKWebView that reads its orientation
+        # before the window gains a scene folds UNKNOWN into PORTRAIT —
+        # the leading suspect for trackpad wheels arriving with the vertical
+        # translation in deltaX and a clamped-to-0 negative deltaY (one-way
+        # scrolling on iPad landscape). Declaring the manifest routes startup
+        # through tao's TaoSceneDelegate so the scene exists before the web
+        # content reads geometry. MUST live here — xcodegen drops plist-only
+        # keys on regenerate.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+        UIRequiredDeviceCapabilities: [arm64, metal]
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleShortVersionString: 5.9.3
+        # Build number references CURRENT_PROJECT_VERSION instead of a hand-
+        # written literal: App Store Connect reassigns it per upload via
+        # manageAppVersionAndBuildNumber in ExportOptions-appstore.plist
+        # (issue #215 item 1), so a repeated literal can never fail the
+        # TestFlight duplicate-build check again.
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+    entitlements:
+      path: omtn-android_iOS/omtn-android_iOS.entitlements
+    scheme:
+      testTargets:
+        - omtn-android_iOS_UITests
+      environmentVariables:
+        RUST_BACKTRACE: full
+        RUST_LOG: info
+    settings:
+      base:
+        ENABLE_BITCODE: false
+        ARCHS: [arm64]
+        VALID_ARCHS: arm64 
+        LIBRARY_SEARCH_PATHS[arch=x86_64]: $(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)
+        LIBRARY_SEARCH_PATHS[arch=arm64]: $(inherited) $(PROJECT_DIR)/DebugLib $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)
+        ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: true
+        EXCLUDED_ARCHS[sdk=iphoneos*]: x86_64
+        # Local-dev fallback for the $(CURRENT_PROJECT_VERSION) reference in
+        # the Info.plist properties above; the App Store pipeline (build_ios_
+        # appstore.sh + ExportOptions-appstore.plist) lets App Store Connect
+        # assign the real build number per upload.
+        CURRENT_PROJECT_VERSION: "1"
+      groups: [app]
+    dependencies:
+      - framework: libapp.a
+        embed: false
+      - sdk: CoreGraphics.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: Security.framework
+      # StoreKit (gitea #10 launch crash): billing's objc2-store-kit binding
+      # resolves SKPaymentQueue purely at runtime — no static symbol, so the
+      # linker never adds the dylib on its own, and a Rust staticlib cannot
+      # pass framework links through. Without this LC_LOAD_DYLIB the first
+      # Class::get("SKPaymentQueue") panics ("class SKPaymentQueue could not
+      # be found" — first-panic.log, build 1793006367) and the double panic
+      # aborts the launch. The simulator never caught it: its processes
+      # transitively load StoreKit already.
+      - sdk: StoreKit.framework
+      - sdk: UIKit.framework
+      - sdk: WebKit.framework
+    preBuildScripts:
+      - script: echo prebuilt-libapp-noop
+        name: Build Rust Code
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(SRCROOT)/Externals/x86_64/${CONFIGURATION}/libapp.a
+          - $(SRCROOT)/Externals/arm64/${CONFIGURATION}/libapp.a

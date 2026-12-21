@@ -1,0 +1,138 @@
+[package]
+name = "omtn-desktop"
+version = "0.1.0"
+edition = "2021"
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+zeroize = "1"
+omt-common = { workspace = true }
+omt-p2p = { workspace = true }
+omt-peer = { path = "../omt-peer" }
+# LAN discovery for peer transfer (gitea #19 §4.1). No async runtime and no
+# logging feature: the daemon runs on its own thread and we use `tracing`.
+mdns-sd = { version = "0.22", default-features = false }
+omta-updater = { workspace = true }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2.5.5"
+tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "pem"] }
+ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "p384", "encryption", "std"] }
+# 连接密钥默认 comment 的 hostname 兜底（omtn_device_name 共享模块）
+gethostname = "1.1"
+# Direct dep for the keyId wire-blob encode (already in the tree via ssh-key).
+ssh-encoding = "0.2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+dirs = "7"
+tempfile = "3"
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "macos-system-configuration"] }
+url = "2"
+# Decode WS paths before the mount check so encoded mounts (%20/CJK) work
+# while encoded separators/dot segments stay rejected (already in the tree via url).
+percent-encoding = "2"
+base64 = "0.23"
+sha2 = "0.11"
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "net", "time"] }
+tokio-socks = "0.5"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# SSH install channel (gitea oh-my-term#5): russh >= 0.63.1 baseline covers
+# GHSA-47hw-gvq5-r2gm (client channel callback high-severity, fixed 0.63.1;
+# 0.64.x is past that line). aws-lc-rs backend already ships in the tree via
+# rustls, so this adds no new crypto build system. russh-sftp pinned to 2.x —
+# upstream 3.x close semantics are unverified against our upload contract
+# (chunked write + remote hash re-check). russh brings ssh-key 0.7.0-rc as
+# its own key type; our direct ssh-key 0.6 dep (identity keys) is a separate
+# semver track and coexists — do NOT try to share key types across the two.
+russh = "0.64.1"
+russh-sftp = "2.4.0"
+tauri-plugin-global-shortcut = "2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# getuid() for the --cdp-port data-directory ownership check (issue #178 R11)
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Clipboard image reader for omta's paste bridge: WebKitGTK cannot hand
+# clipboard image data to web content (WebKit bug 218519), so omta asks the
+# host shell to read it (clipboard_read_image). Already compiled in the tree
+# transitively via tauri/tao/wry — this only names it as a direct dep.
+gtk = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Native clipboard TEXT writer for omta's selection-copy fallback:
+# WKWebView does not reliably settle navigator.clipboard.writeText promises
+# (silent hang → the terminal selection menu never closes, no failure toast),
+# so omta invokes clipboard_write_text first on this host. Both crates are
+# already compiled in the tree transitively via tao/wry. AppKit also
+# selects the screen of a fullscreen terminal window.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSView", "block2", "NSGraphics", "NSPasteboard", "NSScreen", "NSWindow"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFUUID"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSNotification", "NSOperation", "NSString", "NSValue", "block2"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+# Aligned with wry's own webview2-com 0.39 / windows-core 0.62: the COM types
+# coming back from `webview.controller()` belong to wry's copies, and any
+# other major here splits the Interface/Param traits across windows-core
+# versions the type checker cannot unify (Windows-only, so no Linux CI gate
+# catches a mismatch — it breaks only in dist-desktop-windows).
+webview2-com = "0.39"
+windows-core = "0.62"
+# r3-g (issue #16 W5-07): file identity for the download direct-open gate —
+# GetFileInformationByHandle gives volume serial + file index, the Windows
+# equivalent of (dev, ino). The std MetadataExt accessors for those are
+# still unstable (`windows_by_handle`), so the Win32 call is the stable path.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
+[features]
+# The agent_mcp_* section of crates/omtn_agent.rs (registry validation, the
+# tokio process driver, its tests) compiles only with this feature. The
+# mobile shells share that file via #[path] but never enable it — their
+# agent_mcp_* commands are symmetric "not supported" stubs (agent-harness
+# contract §5.0/§5.3), so no process machinery links into omtn-android.
+default = ["agent-mcp"]
+agent-mcp = []
+# Mac App Store ships only the bundled omta, without the local process driver.
+app-store = []
+
+[[bin]]
+name = "omtn-desktop"
+path = "src/main.rs"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+temp-env = "0.3"
+# activation_pin_lifecycle_np host test (codex round-2 P1-2) lives in the
+# shared omtn_shell.rs, which this crate mounts via #[path].
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = "0.4"
+sha2 = "0.11"
+base64 = "0.23"
+tar = "0.4"
+flate2 = "1"
+serde_json = "1"

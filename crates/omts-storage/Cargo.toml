@@ -1,0 +1,33 @@
+[package]
+name = "omts-storage"
+version = "2.0.0"
+edition = "2024"
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+omt-common = { path = "../omt-common" }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "chrono"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# SQLite read access for the one-time `omts-sqlite-import` cutover tool only.
+# Pinned to 0.39: it must share one libsqlite3-sys with sqlx's optional
+# sqlx-sqlite backend (links-conflict otherwise — two bundled sqlite3 copies
+# cannot coexist in one lockfile).
+rusqlite = { version = "0.39", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[features]
+import-sqlite = ["dep:rusqlite"]
+
+[[bin]]
+name = "omts-sqlite-import"
+path = "src/bin/omts_sqlite_import.rs"
+required-features = ["import-sqlite"]

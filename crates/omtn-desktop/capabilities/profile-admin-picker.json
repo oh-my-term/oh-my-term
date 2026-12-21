@@ -1,0 +1,6 @@
+{
+  "identifier": "profile-admin-picker",
+  "description": "Trusted Admin profile picker. It can open an Admin window and does not perform Admin operations.",
+  "windows": ["profile-admin-picker"],
+  "permissions": ["allow-profile-admin-picker"]
+}

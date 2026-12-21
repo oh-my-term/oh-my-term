@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Haptics: the vibrate native command (crates/omtn-android/src/vibrate.rs)
+         drives the Vibrator service, which enforces this permission per UID.
+         Without it every vibrate call silently no-ops. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Peer transfer LAN discovery (gitea #19): the Wi-Fi stack drops
+         inbound multicast for apps that do not hold a MulticastLock, which
+         would make mDNS browsing silently find nothing. PeerSource.kt holds
+         the lock while discovery is running. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- Peers scanning is optional on devices without a camera. -->
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" tools:node="replace" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
+    <!-- AndroidTV support -->
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+
+    <application
+        android:name=".CrashGuardApplication"
+        android:icon="@mipmap/ic_launcher"
+        android:label="${omtAppLabel}"
+        android:theme="@style/Theme.omtn_android"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="false">
+        <activity
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:launchMode="singleTask"
+            android:label="${omtActivityLabel}"
+            android:name=".MainActivity"
+            android:windowSoftInputMode="adjustNothing"
+            android:exported="true">
+            <!-- windowSoftInputMode=adjustNothing: the shell is edge-to-edge
+                 and the PAGE manages the IME itself via the insets bridge
+                 (the omt-ime-bottom / terminalBottomGap CSS vars), so the
+                 window must never resize nor pan. Any other setting —
+                 unspecified OR adjustResize — lets Chromium's WebView run
+                 its own "resize without relayout" surface-offset heuristic
+                 when the IME appears, and the composited view ends up
+                 half-drawn (top strip + dead gap + content shifted down;
+                 field report + emulator and real-device (OPPO/Android 15)
+                 reproduced 2026-09-25; adjustResize fixed only the
+                 emulator). adjustNothing keeps the IME a pure overlay in
+                 every dimension. -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <!-- AndroidTV support -->
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+            <!-- OAuth auto-return: the sign-in browser navigates to
+                 omt-oauth://done when the exchange lands (omta
+                 oauth-callback.html), Android resolves this filter and
+                 foregrounds the app over the browser tab. iOS counterpart:
+                 CFBundleURLTypes in gen/apple/project.yml (ASWebAuthentication-
+                 Session intercepts the same scheme). Pinned by the release
+                 repo's shell platform contract test.
+                 issue #16 W1-01 step 2: the same filter also delivers
+                 omt-oauth://callback?code=…&state=… — the sign-in code
+                 handed back to the page (MainActivity.onNewIntent,
+                 OAuthReturn.kt) instead of redeemed in the browser. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="${omtOAuthScheme}" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".CrashActivity"
+            android:exported="false"
+            android:label="@string/crash_activity_title"
+            android:theme="@style/Theme.omtn_android" />
+
+        <provider
+          android:name="androidx.core.content.FileProvider"
+          android:authorities="${applicationId}.fileprovider"
+          android:exported="false"
+          android:grantUriPermissions="true">
+          <meta-data
+            android:name="android.support.FILE_PROVIDER_PATHS"
+            android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>

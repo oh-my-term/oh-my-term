@@ -1,0 +1,48 @@
+/target
+# per-worktree cargo target dir used by `.worktrees/*` checkouts
+/.cargo-target
+# the wait-lock target dir scripts use for probe builds (2026-09-21:
+# `git add -A` swept it in and secret-scan rightly refused the rlib bytes)
+/.cargo-target-wait/
+# worktree checkouts never belong to the repo itself
+/.worktrees/
+__pycache__/
+*.local.toml
+
+# --- merged from omta (web build artifacts) ---
+web/node_modules/
+web/static/*.html
+web/static/*.html.*.html
+web/src/js/proto_gen.js
+# --- merged from omtn (shell build artifacts; paths rewritten to monorepo) ---
+/target
+crates/omtn-android/target/
+crates/omtn-android/gen/android/.gradle/
+crates/omtn-android/gen/android/app/build/
+crates/omtn-android/gen/android/build/
+crates/omtn-android/gen/android/local.properties
+crates/omtn-android/web/
+crates/omta-loader/
+*.local.toml
+__pycache__/
+.worktrees/
+deploy/nginx/csp-script-hashes.conf
+tmp/
+
+/dist/
+/bin/
+.env
+.env.*
+!.env.example
+*.key
+*.p8
+*.p12
+*.pem
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+*.provisionprofile
+*.password
+*.local.env
+secrets/

@@ -1,0 +1,792 @@
+#[cfg(target_os = "macos")]
+#[path = "mac_escape.rs"]
+mod escape;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Frame {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Frame {
+    fn valid(self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .into_iter()
+            .all(f64::is_finite)
+            && (1.0..=10_000.0).contains(&self.width)
+            && (1.0..=10_000.0).contains(&self.height)
+    }
+
+    /// Keep a window on its display, or move it into the current primary
+    /// display's work area when the original display has been disconnected.
+    fn fit(self, work_areas: &[Frame]) -> Self {
+        if !self.valid() {
+            return self;
+        }
+        let overlap = |area: Frame| {
+            let width = (self.x + self.width).min(area.x + area.width) - self.x.max(area.x);
+            let height = (self.y + self.height).min(area.y + area.height) - self.y.max(area.y);
+            width.max(0.0) * height.max(0.0)
+        };
+        let valid = work_areas.iter().copied().filter(|area| area.valid());
+        let title_visible = valid.clone().any(|area| {
+            self.x + self.width.min(64.0) >= area.x
+                && self.x < area.x + area.width
+                && self.y >= area.y
+                && self.y < area.y + area.height
+        });
+        // Preserve intentional multi-display placement when the monitors are
+        // still present. Clamp only when the saved frame is mostly offscreen.
+        if title_visible
+            && valid.clone().map(overlap).sum::<f64>() >= self.width * self.height * 0.85
+        {
+            return self;
+        }
+        let Some(area) = valid.reduce(|best, area| {
+            if overlap(area) > overlap(best) {
+                area
+            } else {
+                best
+            }
+        }) else {
+            return self;
+        };
+        let width = self.width.min(area.width);
+        let height = self.height.min(area.height);
+        Self {
+            x: self
+                .x
+                .clamp(area.x, (area.x + area.width - width).max(area.x)),
+            y: self
+                .y
+                .clamp(area.y, (area.y + area.height - height).max(area.y)),
+            width,
+            height,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct SavedWindow {
+    pub(crate) label: String,
+    pub(crate) profile_id: String,
+    pub(crate) split_layout: Option<String>,
+    frame: Option<Frame>,
+    fullscreen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fullscreen_display: Option<String>,
+}
+
+fn normal_window_number(label: &str) -> Option<u64> {
+    let suffix = label.strip_prefix("terminal-")?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = suffix.parse::<u64>().ok()?;
+    (number >= 2 && number <= i32::MAX as u64 && suffix == number.to_string()).then_some(number)
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use block2::RcBlock;
+    use dispatch2::{DispatchQueue, DispatchTime};
+    use objc2::rc::Retained;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSScreen, NSWindow, NSWindowDidChangeScreenNotification,
+        NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
+        NSWindowStyleMask, NSWindowTabbingMode,
+    };
+    use objc2_core_foundation::{CFRetained, CFUUID};
+    use objc2_foundation::{
+        NSNotification, NSNotificationCenter, NSNumber, NSOperationQueue, NSString,
+    };
+    use std::collections::{HashMap, VecDeque};
+    use std::path::PathBuf;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, WebviewWindow, Window};
+
+    pub(crate) struct Placement {
+        frame: Option<Frame>,
+        fullscreen: bool,
+        fullscreen_display: Option<String>,
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> Option<NonNull<CFUUID>>;
+    }
+
+    fn display_uuid(screen: &NSScreen) -> Option<String> {
+        let number = screen
+            .deviceDescription()
+            .objectForKey(&NSString::from_str("NSScreenNumber"))?
+            .downcast::<NSNumber>()
+            .ok()?;
+        // The Create API transfers ownership of the returned CFUUID.
+        let uuid = unsafe {
+            CFRetained::from_raw(CGDisplayCreateUUIDFromDisplayID(number.unsignedIntValue())?)
+        };
+        Some(CFUUID::new_string(None, Some(&uuid))?.to_string())
+    }
+
+    fn native_window(window: &WebviewWindow, _main: MainThreadMarker) -> Option<&NSWindow> {
+        // The Tauri window handle keeps the NSWindow alive while we read its screen.
+        unsafe { window.ns_window().ok()?.cast::<NSWindow>().as_ref() }
+    }
+
+    fn current_display(window: &WebviewWindow) -> Option<String> {
+        let screen = native_window(window, MainThreadMarker::new()?)?.screen()?;
+        display_uuid(&screen)
+    }
+
+    pub(crate) fn observe_screen_transitions(app: &AppHandle) {
+        let windows = app.clone();
+        super::escape::install(move |native| {
+            windows.webview_windows().into_iter().any(|(label, window)| {
+                crate::is_terminal_window(&label)
+                    && window.ns_window().is_ok_and(|ptr| std::ptr::eq(ptr.cast(), native))
+            })
+        });
+        let app = app.clone();
+        let handler = RcBlock::new(move |notification: NonNull<NSNotification>| {
+            let Some(native) = (unsafe { notification.as_ref() }).object() else {
+                return;
+            };
+            let entered_fullscreen =
+                unsafe { &*notification.as_ref().name() == NSWindowDidEnterFullScreenNotification };
+            let native = Retained::as_ptr(&native) as usize;
+            let app = app.clone();
+            // AppKit can post this while Tauri is still creating the window.
+            DispatchQueue::main().exec_async(move || {
+                if let Some((_, window)) =
+                    app.webview_windows().into_iter().find(|(label, window)| {
+                        crate::is_terminal_window(label)
+                            && window
+                                .ns_window()
+                                .is_ok_and(|handle| handle as usize == native)
+                    })
+                {
+                    if entered_fullscreen {
+                        finish_fullscreen_restore(&app, window.label());
+                    }
+                    if let Ok(fullscreen) = window.is_fullscreen() {
+                        let _ = window.eval(format!("window.__omtMacFullscreen = {fullscreen}"));
+                    }
+                    let _ =
+                        window.eval("window.dispatchEvent(new Event('omt:mac-screen-transition'))");
+                }
+            });
+        });
+        let center = NSNotificationCenter::defaultCenter();
+        let queue = NSOperationQueue::mainQueue();
+        // These observers live for the application lifetime. AppKit retains the
+        // registrations and calls the block on the main queue.
+        unsafe {
+            for name in [
+                NSWindowDidChangeScreenNotification,
+                NSWindowDidEnterFullScreenNotification,
+                NSWindowDidExitFullScreenNotification,
+            ] {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    Some(&queue),
+                    &handler,
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct NormalFrame {
+        frame: Frame,
+        // The staging frame fills the screen before entering fullscreen.
+        restore_after_fullscreen: bool,
+    }
+
+    #[derive(Clone)]
+    struct FullscreenRestore {
+        label: String,
+        display: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct FullscreenQueue {
+        active: Option<FullscreenRestore>,
+        pending: VecDeque<FullscreenRestore>,
+    }
+
+    impl FullscreenQueue {
+        fn for_window(&self, label: &str) -> Option<&FullscreenRestore> {
+            self.active
+                .iter()
+                .chain(&self.pending)
+                .find(|restore| restore.label == label)
+        }
+    }
+
+    pub(crate) struct WindowState {
+        saved: Vec<SavedWindow>,
+        normal_frames: Mutex<HashMap<String, NormalFrame>>,
+        fullscreen_queue: Mutex<FullscreenQueue>,
+        quit_saved: AtomicBool,
+    }
+
+    fn state_path() -> Option<PathBuf> {
+        crate::config_root_dir().map(|dir| dir.join("mac-window-layout.json"))
+    }
+
+    impl WindowState {
+        pub(crate) fn load() -> Self {
+            let value = crate::read_config_at(state_path().as_deref());
+            let mut saved = serde_json::from_value::<Vec<SavedWindow>>(value["windows"].clone())
+                .unwrap_or_default();
+            saved.retain(|entry| {
+                let layout_valid = entry
+                    .split_layout
+                    .as_deref()
+                    .is_none_or(crate::valid_split_layout_id);
+                layout_valid
+                    && (entry.label == "main"
+                        || normal_window_number(&entry.label).is_some()
+                        || crate::split_window_layout(&entry.label).is_some()
+                            && entry.split_layout.is_some())
+            });
+            Self {
+                saved,
+                normal_frames: Mutex::default(),
+                fullscreen_queue: Mutex::default(),
+                quit_saved: AtomicBool::new(false),
+            }
+        }
+
+        pub(crate) fn main_for_profile(&self, profile_id: &str) -> Option<&SavedWindow> {
+            self.saved
+                .iter()
+                .find(|entry| entry.label == "main" && entry.profile_id == profile_id)
+        }
+    }
+
+    fn logical_frame(
+        position: tauri::PhysicalPosition<i32>,
+        size: tauri::PhysicalSize<u32>,
+        scale: f64,
+    ) -> Option<Frame> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let frame = Frame {
+            x: f64::from(position.x) / scale,
+            y: f64::from(position.y) / scale,
+            width: f64::from(size.width) / scale,
+            height: f64::from(size.height) / scale,
+        };
+        frame.valid().then_some(frame)
+    }
+
+    pub(crate) fn placement(
+        app: &AppHandle,
+        label: &str,
+        profile_id: &str,
+        split_layout: Option<&str>,
+    ) -> Option<Placement> {
+        let state = app.state::<WindowState>();
+        let saved = state.saved.iter().find(|entry| {
+            if label == "main" {
+                entry.label == "main"
+            } else if let Some(layout) = split_layout {
+                entry.label != "main"
+                    && entry.profile_id == profile_id
+                    && entry.split_layout.as_deref() == Some(layout)
+            } else {
+                entry.label == label
+                    && entry.profile_id == profile_id
+                    && entry.split_layout.is_none()
+            }
+        })?;
+        let monitors = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .into_iter()
+            .chain(app.available_monitors().unwrap_or_default());
+        let mut work_areas = Vec::new();
+        for area in monitors.filter_map(|monitor| {
+            let area = monitor.work_area();
+            logical_frame(area.position, area.size, monitor.scale_factor())
+        }) {
+            if !work_areas.contains(&area) {
+                work_areas.push(area);
+            }
+        }
+        Some(Placement {
+            frame: saved
+                .frame
+                .filter(|frame| frame.valid())
+                .map(|frame| frame.fit(&work_areas)),
+            fullscreen: saved.fullscreen,
+            fullscreen_display: saved.fullscreen_display.clone(),
+        })
+    }
+
+    pub(crate) fn apply_placement<'a, R: Runtime, M: Manager<R>>(
+        mut builder: tauri::WebviewWindowBuilder<'a, R, M>,
+        saved: Option<&Placement>,
+    ) -> tauri::WebviewWindowBuilder<'a, R, M> {
+        if let Some(saved) = saved {
+            if let Some(frame) = saved.frame {
+                builder = builder
+                    .position(frame.x, frame.y)
+                    .inner_size(frame.width, frame.height);
+            }
+            if saved.fullscreen {
+                // With builder fullscreen, Tao queues its toggle while the
+                // launcher is still activating the app's windows and Spaces.
+                builder = builder.visible(false).focused(false);
+            }
+        }
+        builder
+    }
+
+    pub(crate) fn track_new_window(window: &WebviewWindow, saved: Option<&Placement>) {
+        let state = window.app_handle().state::<WindowState>();
+        let normal = match saved.and_then(|saved| saved.frame) {
+            Some(frame) => {
+                let fullscreen = saved.is_some_and(|saved| saved.fullscreen);
+                if !fullscreen {
+                    let _ = window.set_position(LogicalPosition::new(frame.x, frame.y));
+                }
+                Some(NormalFrame {
+                    frame,
+                    restore_after_fullscreen: fullscreen,
+                })
+            }
+            None if window.is_fullscreen().ok() == Some(false) => window
+                .outer_position()
+                .ok()
+                .zip(window.inner_size().ok())
+                .and_then(|(position, size)| {
+                    logical_frame(position, size, window.scale_factor().ok()?)
+                })
+                .map(|frame| NormalFrame {
+                    frame,
+                    restore_after_fullscreen: false,
+                }),
+            None => None,
+        };
+        if let Some(normal) = normal {
+            state
+                .normal_frames
+                .lock()
+                .unwrap()
+                .insert(window.label().to_owned(), normal);
+        }
+        if let Some(saved) = saved.filter(|saved| saved.fullscreen) {
+            state
+                .fullscreen_queue
+                .lock()
+                .unwrap()
+                .pending
+                .push_back(FullscreenRestore {
+                    label: window.label().to_owned(),
+                    display: saved.fullscreen_display.clone(),
+                });
+            let app = window.app_handle().clone();
+            DispatchQueue::main().exec_async(move || start_next_fullscreen_restore(&app));
+        }
+    }
+
+    fn start_next_fullscreen_restore(app: &AppHandle) {
+        let state = app.state::<WindowState>();
+        let restore = {
+            let mut queue = state.fullscreen_queue.lock().unwrap();
+            if queue.active.is_some() {
+                return;
+            }
+            let Some(restore) = queue.pending.pop_front() else {
+                return;
+            };
+            queue.active = Some(restore.clone());
+            restore
+        };
+        enter_saved_fullscreen(app, restore, false);
+    }
+
+    fn enter_saved_fullscreen(app: &AppHandle, restore: FullscreenRestore, retry: bool) {
+        let Some(window) = app.get_webview_window(&restore.label) else {
+            finish_fullscreen_restore(app, &restore.label);
+            return;
+        };
+        let Some(main) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(native) = native_window(&window, main) else {
+            finish_fullscreen_restore(app, &restore.label);
+            return;
+        };
+        if native.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            finish_fullscreen_restore(app, &restore.label);
+            return;
+        }
+        let target = restore
+            .display
+            .as_deref()
+            .and_then(|uuid| {
+                NSScreen::screens(main)
+                    .iter()
+                    .find(|screen| display_uuid(screen).as_deref() == Some(uuid))
+            })
+            .or_else(|| native.screen())
+            .or_else(|| NSScreen::mainScreen(main));
+        // Ordering a window first can tab it into the application's active
+        // fullscreen Space, before we can move it to the saved display.
+        native.setTabbingMode(NSWindowTabbingMode::Disallowed);
+        if let Some(screen) = &target {
+            native.setFrame_display(screen.visibleFrame(), false);
+        }
+        native.orderFront(None);
+        if let Some(screen) = &target {
+            // AppKit can adjust the position while ordering a new window.
+            native.setFrame_display(screen.visibleFrame(), false);
+        }
+        if !native.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            native.toggleFullScreen(None);
+        }
+
+        // AppKit can reject a toggle while a different Space is animating.
+        // A successful transition advances from its notification. Bound the
+        // retry so a refused transition never holds other windows hostage.
+        let app = app.clone();
+        let deadline = DispatchTime::try_from(Duration::from_millis(1800)).unwrap();
+        let _ = DispatchQueue::main().after(deadline, move || {
+            let state = app.state::<WindowState>();
+            let pending = state
+                .fullscreen_queue
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .is_some_and(|active| active.label == restore.label);
+            if !pending {
+                return;
+            }
+            if !retry {
+                enter_saved_fullscreen(&app, restore, true);
+                return;
+            }
+            let label = &restore.label;
+            if let Some(window) = app.get_webview_window(label) {
+                let normal = state
+                    .normal_frames
+                    .lock()
+                    .unwrap()
+                    .get_mut(label)
+                    .map(|normal| {
+                        normal.restore_after_fullscreen = false;
+                        normal.frame
+                    });
+                if let Some(frame) = normal {
+                    let _ = window.set_size(LogicalSize::new(frame.width, frame.height));
+                    let _ = window.set_position(LogicalPosition::new(frame.x, frame.y));
+                }
+                tracing::warn!(%label, "could not restore native fullscreen");
+            }
+            finish_fullscreen_restore(&app, label);
+        });
+    }
+
+    fn finish_fullscreen_restore(app: &AppHandle, label: &str) {
+        let state = app.state::<WindowState>();
+        let mut queue = state.fullscreen_queue.lock().unwrap();
+        if queue
+            .active
+            .as_ref()
+            .is_some_and(|active| active.label == label)
+        {
+            queue.active = None;
+            let app = app.clone();
+            DispatchQueue::main().exec_async(move || start_next_fullscreen_restore(&app));
+        }
+    }
+
+    pub(crate) fn is_restoring(app: &AppHandle, label: &str) -> bool {
+        app.state::<WindowState>()
+            .fullscreen_queue
+            .lock()
+            .unwrap()
+            .for_window(label)
+            .is_some()
+    }
+
+    pub(crate) fn window_moved_or_resized(window: &Window) {
+        if !crate::is_terminal_window(window.label())
+            || window.is_fullscreen().ok() != Some(false)
+            || window.is_minimized().unwrap_or(true)
+        {
+            return;
+        }
+        let Some(state) = window.app_handle().try_state::<WindowState>() else {
+            return;
+        };
+        if state
+            .fullscreen_queue
+            .lock()
+            .unwrap()
+            .for_window(window.label())
+            .is_some()
+        {
+            return;
+        }
+        let restore = state
+            .normal_frames
+            .lock()
+            .unwrap()
+            .get_mut(window.label())
+            .filter(|normal| normal.restore_after_fullscreen)
+            .map(|normal| {
+                normal.restore_after_fullscreen = false;
+                normal.frame
+            });
+        if let Some(frame) = restore {
+            let _ = window.set_size(LogicalSize::new(frame.width, frame.height));
+            let _ = window.set_position(LogicalPosition::new(frame.x, frame.y));
+        } else if let Some(frame) = window
+            .outer_position()
+            .ok()
+            .zip(window.inner_size().ok())
+            .and_then(|(position, size)| logical_frame(position, size, window.scale_factor().ok()?))
+        {
+            state.normal_frames.lock().unwrap().insert(
+                window.label().to_owned(),
+                NormalFrame {
+                    frame,
+                    restore_after_fullscreen: false,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn forget(app: &AppHandle, label: &str) {
+        if let Some(state) = app.try_state::<WindowState>() {
+            state.normal_frames.lock().unwrap().remove(label);
+            state
+                .fullscreen_queue
+                .lock()
+                .unwrap()
+                .pending
+                .retain(|restore| restore.label != label);
+            finish_fullscreen_restore(app, label);
+        }
+    }
+
+    pub(crate) fn save(app: &AppHandle) {
+        let Some(state) = app.try_state::<WindowState>() else {
+            return;
+        };
+        if state.quit_saved.load(Ordering::Relaxed) {
+            return;
+        }
+        let profiles = app.state::<crate::ProfilesState>();
+        let windows = app.webview_windows();
+        // Exit can race an already-closed window. Preserve the previous
+        // snapshot when the native dispatcher no longer has any handles.
+        if windows.is_empty() {
+            return;
+        }
+        let mut saved = Vec::new();
+        for (label, window) in windows {
+            if !crate::is_terminal_window(&label) {
+                continue;
+            }
+            let Some(binding) = profiles.binding(&label) else {
+                continue;
+            };
+            let Ok(native_fullscreen) = window.is_fullscreen() else {
+                continue;
+            };
+            let restoring = state
+                .fullscreen_queue
+                .lock()
+                .unwrap()
+                .for_window(&label)
+                .cloned();
+            let fullscreen = native_fullscreen || restoring.is_some();
+            let fullscreen_display = match restoring {
+                Some(restore) => restore.display,
+                None if fullscreen => current_display(&window),
+                None => None,
+            };
+            let cached = state.normal_frames.lock().unwrap().get(&label).copied();
+            let frame = if fullscreen
+                || window.is_minimized().unwrap_or(true)
+                || cached.is_some_and(|frame| frame.restore_after_fullscreen)
+            {
+                cached.map(|entry| entry.frame)
+            } else {
+                window
+                    .outer_position()
+                    .ok()
+                    .zip(window.inner_size().ok())
+                    .and_then(|(position, size)| {
+                        logical_frame(position, size, window.scale_factor().ok()?)
+                    })
+                    .or_else(|| cached.map(|entry| entry.frame))
+            };
+            let split_layout = profiles
+                .split_windows
+                .lock()
+                .unwrap()
+                .get(&binding.profile_id)
+                .and_then(|history| history.layout(&label).map(str::to_owned));
+            saved.push(SavedWindow {
+                label,
+                profile_id: binding.profile_id,
+                split_layout,
+                frame,
+                fullscreen,
+                fullscreen_display,
+            });
+        }
+        saved.sort_by(|left, right| left.label.cmp(&right.label));
+        if let Err(error) = crate::write_config_at(
+            state_path().as_deref(),
+            &serde_json::json!({ "windows": saved }),
+        ) {
+            tracing::warn!(%error, "could not save Mac terminal windows");
+        } else {
+            state.quit_saved.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn restore_secondary_windows(app: &AppHandle) {
+        let state = app.state::<WindowState>();
+        let profiles = app.state::<crate::ProfilesState>();
+        if let Some(next) = state
+            .saved
+            .iter()
+            .filter_map(|entry| normal_window_number(&entry.label))
+            .max()
+        {
+            profiles
+                .next_terminal_seq
+                .fetch_max(next + 1, Ordering::Relaxed);
+        }
+        for entry in state.saved.iter().filter(|entry| entry.label != "main") {
+            let split = entry.split_layout.is_some();
+            let label = if split {
+                None
+            } else {
+                Some(entry.label.as_str())
+            };
+            if let Err(error) = crate::create_terminal_window(
+                app,
+                &entry.profile_id,
+                None,
+                split,
+                entry.split_layout.as_deref(),
+                label,
+                false,
+                false,
+            ) {
+                tracing::warn!(%error, label = %entry.label, "could not reopen a Mac terminal window");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use platform::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_frames_stay_on_their_display_or_move_to_the_primary() {
+        let primary = Frame {
+            x: 0.0,
+            y: 32.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let secondary = Frame {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+        let frame = Frame {
+            x: -1750.0,
+            y: 80.0,
+            width: 1300.0,
+            height: 900.0,
+        };
+        assert_eq!(frame.fit(&[primary, secondary]), frame);
+        let spanning = Frame {
+            x: -300.0,
+            y: 80.0,
+            width: 900.0,
+            height: 650.0,
+        };
+        assert_eq!(spanning.fit(&[primary, secondary]), spanning);
+        assert_eq!(
+            frame.fit(&[primary]),
+            Frame {
+                x: 0.0,
+                y: 32.0,
+                width: 1200.0,
+                height: 800.0,
+            }
+        );
+    }
+
+    #[test]
+    fn ordinary_window_labels_can_be_resumed_without_colliding_with_new_windows() {
+        assert_eq!(normal_window_number("terminal-15"), Some(15));
+        for invalid in [
+            "main",
+            "terminal-split-15",
+            "terminal-",
+            "terminal-1",
+            "terminal-+15",
+            "terminal-18446744073709551615",
+        ] {
+            assert_eq!(normal_window_number(invalid), None);
+        }
+    }
+
+    #[test]
+    fn fullscreen_keeps_a_separate_normal_frame_when_saved() {
+        let saved: SavedWindow = serde_json::from_value(serde_json::json!({
+            "label": "main", "profile_id": "default", "split_layout": null, "fullscreen": true,
+            "frame": {"x": 100.0, "y": 60.0, "width": 900.0, "height": 675.0},
+        }))
+        .unwrap();
+        assert!(saved.fullscreen);
+        assert_eq!(saved.frame.unwrap().width, 900.0);
+        assert!(saved.fullscreen_display.is_none());
+    }
+
+    #[test]
+    fn fullscreen_restores_on_its_screen_independently_of_the_normal_frame() {
+        let saved: SavedWindow = serde_json::from_value(serde_json::json!({
+            "label": "main", "profile_id": "default", "split_layout": null, "fullscreen": true,
+            "frame": {"x": 100.0, "y": 60.0, "width": 900.0, "height": 675.0},
+            "fullscreen_display": "secondary-display",
+        }))
+        .unwrap();
+        assert_eq!(
+            saved.fullscreen_display.as_deref(),
+            Some("secondary-display")
+        );
+        assert_eq!(saved.frame.unwrap().x, 100.0);
+    }
+}

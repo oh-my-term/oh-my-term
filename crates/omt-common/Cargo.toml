@@ -1,0 +1,49 @@
+[package]
+name = "omt-common"
+version = "2.0.0"
+edition = "2024"
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+semver = "1"
+serde = { workspace = true }
+# Local override (not workspace-wide): preserve_order lets `canonical_json`
+# drop a named key with `shift_remove` while keeping the map's insertion order
+# stable for downstream code that parses→round-trips manifests.
+serde_json = { version = "1", features = ["preserve_order"] }
+# proxy_tunnels（#3 三档代理，comment #622 下沉）：CONNECT/socks5 隧道与
+# 环境代理解析——omtc 与 omtn 共用。net/io-util/time 是隧道 TCP 所需。
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+tokio-socks = "0.5"
+# 显示边界（ProxyUrl::redact）用 URL 解析器决定 authority：路径/查询
+# （可能粘着令牌）必须被丢掉，而不是只遮认证后原样带走。
+url = "2"
+chrono = { workspace = true }
+thiserror = { workspace = true }
+aes-gcm = "0.11"
+# Nonce fill for aes-gcm seals: the aead facade dropped its OsRng re-export
+# in the 0.11 line; fill straight from the OS entropy source instead.
+getrandom = "0.4"
+argon2 = "0.6"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+base64 = "0.23"
+prost = "0.14"
+lz4_flex = "0.14"
+unicode-normalization = "0.1"
+ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+toml = "1.1"
+ipnet = "2"
+
+[build-dependencies]
+prost-build = "0.14"
+rustc_version = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+hex = "0.4"
+temp-env = "0.3"

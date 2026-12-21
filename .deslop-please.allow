@@ -1,0 +1,115 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+#
+# Maintenance: run `deslop-please --update-allow <candidate>` in a temp
+# directory, review every add/remove by hand, and keep the reason comments.
+# Never overwrite this file wholesale — that drops the reasons and accepts
+# whatever the working tree happens to contain. A reason must be its OWN
+# line above the entry; a trailing `# ...` becomes part of the key.
+#
+# This file is the accepted baseline for the Linux host configuration only.
+# Other targets/features index different code (see `make arch-check` notes).
+
+# 同文件握手代码通过唯一 BufReader 设置/解除 socket 读超时；改握手时让
+# AuthGate 同时管理唤醒超时与绝对期限。
+field-leak omtc_lib::holder::AuthGate::inner
+# capture 与 purge 必须串行覆盖标志检查和文件写删，避免 purge 后旧页复活。
+field-leak omtc_lib::last_page::SessionTrack::write_lock
+# 同一 SGR 解析器设置背景色，保留颜色操作数的一次解析。
+field-leak omtc_lib::snapshot_v2_tracker::PenState::bg
+# 同一 SGR 解析器设置前景色，与背景色共用扩展色解析。
+field-leak omtc_lib::snapshot_v2_tracker::PenState::fg
+# SGR 58 设置下划线颜色，恢复光标分支还需保留当前颜色；两处属于同一状态机。
+field-leak omtc_lib::snapshot_v2_tracker::PenState::underline_color
+# detach 与撤销需按同一连接读取 sender 并更新观察者状态；后续以连接操作收口。
+field-leak omts::ws_relay::HubInner::browsers
+# 撤销和重试须在同一把锁内校验连接代次并固定发送端；后续统一查询操作。
+field-leak omts::ws_relay::HubInner::clients
+# 移除会话路由时一起清除文件页目录，避免新会话继承旧缓存。
+field-leak omts::ws_relay::HubInner::files_cwd
+# 断连、恢复窗口和全局观察者计数依赖同一次状态变更。
+field-leak omts::ws_relay::HubInner::observer_channels
+# 每会话重放流随路由清理，清理后按剩余会话重算全局指标。
+field-leak omts::ws_relay::HubInner::observer_streams
+# 广播过滤、连接降级和撤销共享每会话 P2P 状态；先统一活动判断与指标，
+# 维持现有锁。
+field-leak omts::ws_relay::HubInner::p2p
+# 活动去抖记录随路由更新和删除，由 hub 在同一临界区维护。
+field-leak omts::ws_relay::HubInner::session_activity
+# 判断旧 omtc 连接是否仍有效要同时读会话路由和连接表；后续收成锁内查询。
+field-leak omts::ws_relay::HubInner::session_routes
+# 一次性 SQLite 导入器需显式事务、批量导入和行数核对；常规业务调用使用
+# Store 方法。
+field-leak omts_storage::Store::pool
+# 协议、消息和签名契约各自有明确入口，计数也包含独立命名的内嵌测试模块。
+wide-directory crates/omt-common/src/
+# 设备运行时按 PTY、认证、文件传输等职责提供入口；改动某组职责时再归组。
+wide-directory crates/omtc-lib/src/
+# cmd_* 与 CLI 子命令对应，可按命令名直接定位。
+wide-directory crates/omtc/src/
+# 壳按平台能力和 Tauri 命令分文件，计数随 target 和 feature 改变。
+wide-directory crates/omtn-android/src/
+# handler_* 可按路由领域定位，ws_relay 已独立分组；移动目录解决不了 AppState
+# 或 OAuth 互引。
+wide-directory crates/omts/src/
+# 协议分类、编码与 canonical 消息的就地契约测试推高行数。
+long-file crates/omt-common/src/proto.rs
+# 签名与密钥交换的测试覆盖大于实现。
+long-file crates/omtc-lib/src/auth.rs
+# 帧加密、重连和密钥状态的就地测试约占一半。
+long-file crates/omtc-lib/src/e2e_crypto.rs
+# 分块传输状态与对应处理测试同处。
+long-file crates/omtc-lib/src/file_transfer.rs
+# 暂留：IPC 握手、last-page 写入和 V2 事务都在 holder；下次改相应流程时
+# 按完整操作拆。
+long-file crates/omtc-lib/src/holder.rs
+# 暂留：config/api/ws 已是内联模块；优先审查过大的 ws 行为边界。把内联模块
+# 原样挪到文件只改善导航。
+long-file crates/omtc-lib/src/lib.rs
+# 暂留：协商、代次、租约和降级时序共用运行时状态；随状态机改动拆，保留
+# relay-first 时序。
+long-file crates/omtc-lib/src/p2p.rs
+# 整文件是 #[cfg(test)] mod p2p_tests 的内部测试。
+long-file crates/omtc-lib/src/p2p_tests.rs
+# Unix PTY 的采样、解析和并发回归就地验证。
+long-file crates/omtc-lib/src/pty/unix.rs
+# V2 队列、帧与协议校验的就地测试推过门槛。
+long-file crates/omtc-lib/src/snapshot_v2_emitter.rs
+# 终端模式状态机保留字节序列的回归用例。
+long-file crates/omtc-lib/src/snapshot_v2_tracker.rs
+# 暂留：前台运行编排承担启动、消息转发和会话回执；下次改动时沿转发方向切。
+long-file crates/omtc/src/cmd_terminal.rs
+# 暂留：密钥材料、绑定应用与保护流程并存；与 identity↔keystore 环一起处理。
+long-file crates/omtn-android/src/identity.rs
+# 暂留：壳启动装配和多个平台命令实现在同一入口；按正在修改的命令族收口。
+long-file crates/omtn-android/src/lib.rs
+# 暂留：密钥读取、确认和绑定写回职责可分；涉及用户确认的路径需单独验证。
+long-file crates/omtn-desktop/src/identity.rs
+# 暂留：窗口启动、OAuth 导航、内置 omta 加载和更新设置共处入口。
+long-file crates/omtn-desktop/src/main.rs
+# 暂留：schema 迁移与多个领域的 Store 方法共处；按迁移或业务操作拆，维持
+# Store API。
+long-file crates/omts-storage/src/lib.rs
+# 整文件是存储层内部数据库回归测试。
+long-file crates/omts-storage/src/tests.rs
+# 设置、provider 校验与就地测试共处。
+long-file crates/omts/src/handler_admin_settings.rs
+# 登录、撤销和回调测试穿插在实现中；首个测试模块之后仍有生产代码。
+long-file crates/omts/src/handler_auth.rs
+# 暂留：设备 CRUD、信任事件与公钥授权职责不同；公钥授权下次改动时可整体
+# 抽出。
+long-file crates/omts/src/handler_devices.rs
+# HTTP 与 exchange 测试推过门槛；账户重认证互引另按模块环处理。
+long-file crates/omts/src/handler_oauth_json.rs
+# 关闭、活动、改名等处理有多组穿插的端点测试。
+long-file crates/omts/src/handler_terminal.rs
+# 多个 provider 的契约测试推过门槛。
+long-file crates/omts/src/oauth.rs
+# 暂留：AppState、路由装配和 WS 鉴权在同文件；随相关改动分离组合入口。
+long-file crates/omts/src/server.rs
+# 消息分派确实较重，约 2800 行是测试；SIGNAL/GRANT 投递已放到消息入口。
+long-file crates/omts/src/ws_relay/client_message.rs
+# 测试推过门槛；有价值的改进是统一锁内状态操作。
+long-file crates/omts/src/ws_relay/hub.rs
+# 租约、撤销、代次的就地回归值得保留；投递边界本轮已修。
+long-file crates/omts/src/ws_relay/p2p.rs

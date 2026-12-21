@@ -1,0 +1,16 @@
+{
+  "identifier": "sensitive-confirm",
+  "description": "Native confirmation window for sensitive changes (issue #128). Local bundled content only (native-confirm.html via the omta loader); deliberately minimal permissions — the loader entry, native_confirm_lookup/native_confirm_resolve and nothing else. Do NOT add shell/fs/http permissions here.",
+  "windows": [
+    "sensitive-confirm"
+  ],
+  "permissions": [
+    "core:path:default",
+    "core:app:default",
+    "core:image:default",
+    "core:resources:default",
+    "core:menu:default",
+    "core:tray:default",
+    "allow-sensitive-confirm"
+  ]
+}

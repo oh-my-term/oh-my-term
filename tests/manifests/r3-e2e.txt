@@ -1,0 +1,21 @@
+bash tests/nginx_prefix_contract.sh "$OMT_ENV_NAME"
+bash tests/nginx_route_proxy_coverage.sh "$OMT_ENV_NAME"
+bash tests/ws_through_nginx.sh "$OMT_ENV_NAME"
+python3 tests/e2e_session_lifecycle.py "$OMT_ENV_NAME"
+python3 tests/test_new_session_browser.py "$OMT_ENV_NAME"
+python3 tests/e2e_session_metadata_undo.py "$OMT_ENV_NAME"
+python3 tests/e2e_session_activity_completion.py "$OMT_ENV_NAME"
+python3 tests/e2e_jwt_revocation.py "$OMT_ENV_NAME"
+python3 tests/e2e_offline_session_recovery.py "$OMT_ENV_NAME"
+python3 tests/test_file_chunked_transfer.py "$OMT_ENV_NAME"
+python3 tests/e2e_file_paste.py "$OMT_ENV_NAME"
+python3 tests/test_agent_sandbox_browser.py
+python3 tests/e2e_backup_restore.py "$OMT_ENV_NAME"
+python3 tests/test_android_ime_pan_layout.py
+python3 tests/test_debug_oauth.py
+python3 tests/trusted_types_browser_smoke.py
+python3 tests/test_acp_history_browser.py
+python3 tests/test_osan_connection_browser.py
+python3 tests/test_soft_keyboard_browser.py
+python3 tests/test_autostart_linux.py
+python3 tests/e2e_direct_terminal_reconnect.py

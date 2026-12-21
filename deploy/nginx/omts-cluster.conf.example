@@ -1,0 +1,86 @@
+# Include in nginx's http context. Replace domain/certificates and keep the
+# /omt prefix in sync with both omts instances.
+upstream omts_pool {
+    server 127.0.0.1:6444;
+    server 127.0.0.1:6445;
+}
+map $http_origin $omt_cors_origin {
+    default "";
+    "https://omt.example.com" $http_origin;
+    "http://omt-web.localhost" $http_origin;
+    "http://tauri.localhost" $http_origin;
+    "https://tauri.localhost" $http_origin;
+    "tauri://localhost" $http_origin;
+}
+server {
+    listen 443 ssl;
+    server_name omt.example.com;
+    ssl_certificate /etc/nginx/tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/privkey.pem;
+    add_header Access-Control-Allow-Origin $omt_cors_origin always;
+    add_header Access-Control-Allow-Credentials "true" always;
+    add_header Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS" always;
+    add_header Access-Control-Allow-Headers "Authorization, Content-Type" always;
+    add_header Vary "Origin" always;
+    if ($request_method = OPTIONS) { return 204; }
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    # omts takes the client address from X-Real-IP whenever OMT_TRUST_PROXY=true
+    # (rate limits, the /metrics allowlist, the OAuth poll network pin). nginx
+    # forwards request headers it does not know as they are, so without this
+    # line a client picks its own address. Behind a CDN or a second proxy the
+    # outer hop must restore the real address the same way.
+    proxy_set_header X-Real-IP $remote_addr;
+    # Behind a CDN or a second proxy, $remote_addr is that hop's address and
+    # every user would share one rate-limit bucket and one OAuth network pin.
+    # Trust the address only for connections from a known upstream, and take
+    # the client address from the header that upstream sets after its own
+    # restoration. With these two lines $remote_addr is the client address
+    # again, and the line above forwards it unchanged:
+    #   set_real_ip_from 203.0.113.0/24;
+    #   real_ip_header X-Real-IP;
+    proxy_read_timeout 3600s;
+
+    # The system browser receives only this fixed OAuth return page.
+    location ~ "^/omt/oauth-callback/[A-Za-z0-9_-]{1,64}$" {
+        access_log off;
+        default_type text/html;
+        alias /srv/omt/oauth-callback.html;
+    }
+
+    location /omt/n1/ {
+        access_log off;
+        rewrite ^/omt/n1/(.*)$ /$1 break;
+        proxy_pass http://127.0.0.1:6444;
+    }
+    location /omt/n2/ {
+        access_log off;
+        rewrite ^/omt/n2/(.*)$ /$1 break;
+        proxy_pass http://127.0.0.1:6445;
+    }
+    # Only while upgrading the nodes one at a time (deploy-omts-cluster.md §4):
+    # hold OAuth sign-in / account linking on EVERY entry — the pool above and
+    # the two fixed node paths — so no request reaches a node of the other
+    # version. Covers the JSON API, the legacy /auth routes, the legacy
+    # `/login` redirect as reached through the fixed node paths (the pool's
+    # own /omt/login is the exact location above and keeps working), and the
+    # callback page under every address it is opened from. Uncomment,
+    # `nginx -s reload`, upgrade, then comment it back.
+    # location ~ ^/omt/(n[12]/)?(login/?$|api/v1/auth/oauth/|api/v1/user/(oauth/|oauth-links/)|auth/oauth/|auth/callback|login/oauth/|settings/oauth/link/|oauth-callback(/|\.html)) { return 503; }
+    location /omt/api/v1/devices/setup-token/ {
+        access_log off;
+        rewrite ^/omt/(.*)$ /$1 break;
+        proxy_pass http://omts_pool;
+    }
+    location /omt/ws/remote-debug/ {
+        access_log off;
+        rewrite ^/omt/(.*)$ /$1 break;
+        proxy_pass http://omts_pool;
+    }
+    location ~ ^/omt/(?:[^/]*/)*\.(?!well-known/) { return 404; }
+    location /omt/ { rewrite ^/omt/(.*)$ /$1 break; proxy_pass http://omts_pool; }
+}

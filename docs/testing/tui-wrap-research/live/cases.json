@@ -1,0 +1,19 @@
+[
+  {
+    "id": "downloads",
+    "markdown": "CASE_A01\n\nhttp://files.example.org/share/omtd/dist/omtn-android-v4.3.15.apk\n\nCASE_A02\n\n下载地址：https://downloads.example.org/releases/mobile/android/omtn-android-v4.3.15-arm64-v8a.apk 下载完成后再安装。\n\nCASE_A03\n\nhttps://example.org/download/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/build-20261018/archive.tar.gz?platform=android&arch=arm64&channel=preview#install\n\nCASE_A04\n\nhttps://example.org/%E4%B8%AD%E6%96%87%20space/alpha-bravo-charlie-delta?file=a%2Fb%26c&mode=fast#part-2\n\nCASE_A05\n\n[Friendly download label](https://example.org/releases/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/application-v4.3.15.apk)\n\nCASE_A06\n\nhttps://example.org/first/alpha-bravo-charlie-delta/archive.zip 和 https://example.org/second/echo-foxtrot-golf-hotel/archive.zip\n\nCASE_A07\n\nhttps://example.org/中文目录/终端折行测试/很长很长的下载地址/软件安装包-v4.3.15.apk\n\nCASE_A08\n\nhttps://example.org/a-very-long-path-segment-that-needs-wrapping/download.apk then continue with ordinary English prose on the same paragraph.\n\nEND_DOWNLOADS"
+  },
+  {
+    "id": "structure",
+    "markdown": "CASE_B01\n\n- Download https://example.org/list/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/application-v4.3.15.apk for Android.\n- Next item stays separate.\n\nCASE_B02\n\n1. Open https://example.org/numbered/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/download.apk first.\n2. Keep this numbered item separate.\n\nCASE_B03\n\n- Parent item stays separate.\n  - Nested https://example.org/nested/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/archive.zip then check its checksum.\n  - Another nested item stays separate.\n\nCASE_B04\n\n> Open https://example.org/quote/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/archive.zip then read the instructions.\n\nCASE_B05\n\n| Name | Value |\n| --- | --- |\n| download | https://example.org/table/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/application.apk |\n| next | https://example.org/table-second/another-archive.zip |\n\nCASE_B06\n\n```python\ndef example():\n    message = \"Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november\"\n    return message\n```\n\nCASE_B07\n\n```diff\n- removed_line = \"alpha bravo charlie delta echo foxtrot golf hotel india juliet\"\n+ added_line = \"kilo lima mike november oscar papa quebec romeo sierra tango\"\n```\n\nCASE_B08\n\nHard break first line.  \nHard break second line.\n\nEND_STRUCTURE"
+  },
+  {
+    "id": "paths-prose",
+    "markdown": "CASE_C01\n\n/tmp/wrap-research/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/india-juliet/source-file.ts:123:45\n\nCASE_C02\n\nC:\\Users\\tester\\Documents\\alpha-bravo-charlie-delta\\echo-foxtrot-golf-hotel\\source-file.ts:123:45\n\nCASE_C03\n\n./relative/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/source-file.ts:123:45\n\nCASE_C04\n\n~/projects/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/config/settings.json\n\nCASE_C05\n\n查看 `/tmp/wrap-research/alpha-bravo-charlie-delta/echo-foxtrot-golf-hotel/source-file.ts:123:45` 后继续操作。\n\nCASE_C06\n\nEnglish paragraph: Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu. The next sentence belongs to the same paragraph.\n\nCASE_C07\n\n中文段落：这是一段用于检查终端段落折行的中文说明，包含 English words、数字 4.3.15 和括号（说明文字），也包含省略号……以及引号“原样复制”。请先确认下载地址是否完整，然后继续检查段落中的空格与标点，不能把相邻列表项目连接起来，也不能把一段话切成多个不连续的片段。\n\nCASE_C08\n\nFirst paragraph ends here.\n\nSecond paragraph starts here.\n\nEND_PATHS_PROSE"
+  },
+  {
+    "id": "standalone",
+    "start_anchor": "http://files.example.org/",
+    "markdown": "http://files.example.org/share/omtd/dist/omtn-android-v4.3.15.apk\n\nEND_STANDALONE"
+  }
+]

@@ -1,0 +1,178 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readSource } from './helpers/source.js';
+
+const appSrc = readSource('js/app.js');
+const terminalSrc = readSource('js/terminal.js');
+const bodyHtml = readSource('body.html');
+const stylesCss = readSource('styles.css');
+
+function extractMediaBlock(css, blockStart) {
+    let depth = 0;
+    for (let index = blockStart; index < css.length; index += 1) {
+        const ch = css[index];
+        if (ch === '{') depth += 1;
+        if (ch === '}') {
+            depth -= 1;
+            if (depth === 0) {
+                return css.slice(blockStart + 1, index);
+            }
+        }
+    }
+    return '';
+}
+
+const mobileLayoutCss = [...stylesCss.matchAll(/@media\s*\(max-width:\s*640px\)\s*\{/g)]
+    .map(match => extractMediaBlock(stylesCss, match.index + match[0].length - 1))
+    .join('\n');
+
+describe('startup sign-in verification', () => {
+    let app;
+    beforeEach(() => {
+        const App = new Function(`return class { ${appSrc} }`)();
+        app = Object.create(App.prototype);
+        document.body.innerHTML = new DOMParser().parseFromString(bodyHtml, 'text/html')
+            .getElementById('loadingView').outerHTML;
+        app.t = key => key;
+        app._startupAuthReady = true;
+        app._nativeIdentityBridge = true;
+        app._jwtToken = 'cached-sign-in';
+        app._clearVerifiedAccountContext = vi.fn();
+        app._setVerifiedAccountContext = vi.fn();
+        app.showLogin = vi.fn();
+        app.showTerminal = vi.fn();
+    });
+
+    afterEach(() => vi.useRealTimers());
+
+    it.each([429, 502, 503])('keeps the login state and retries after HTTP %s', async status => {
+        app._fetch = vi.fn()
+            .mockResolvedValueOnce({ ok: false, status })
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ user_id: 42 }) });
+        await app._verifyStartupAuth();
+        expect(document.getElementById('startupAuthRetryBtn').hidden).toBe(false);
+        expect(document.getElementById('startupLoadingSpinner').hidden).toBe(true);
+        expect(app.showLogin).not.toHaveBeenCalled();
+        expect(app._clearVerifiedAccountContext).not.toHaveBeenCalled();
+        expect(app._jwtToken).toBe('cached-sign-in');
+
+        await app._dataActApp().click['retry-startup-auth']();
+        expect(document.getElementById('startupAuthRetryBtn').hidden).toBe(true);
+        expect(app._setVerifiedAccountContext).toHaveBeenCalledWith(42);
+        expect(app.showTerminal).toHaveBeenCalledTimes(1);
+    });
+
+    it('prompts sign-in after the server rejects the current credentials', async () => {
+        app._fetch = vi.fn(async () => ({ ok: false, status: 401 }));
+        await app._verifyStartupAuth();
+        expect(app.showLogin).toHaveBeenCalledTimes(1);
+        expect(document.getElementById('startupAuthRetryBtn').hidden).toBe(true);
+    });
+
+    it('times out and ignores a late response after a successful retry', async () => {
+        vi.useFakeTimers();
+        let finish;
+        app._fetch = vi.fn()
+            .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ user_id: 42 }) });
+        const firstAttempt = app._verifyStartupAuth();
+        const signal = app._fetch.mock.calls[0][1].signal;
+        await vi.advanceTimersByTimeAsync(12000);
+        await firstAttempt;
+        expect(signal.aborted).toBe(true);
+        expect(document.getElementById('startupAuthRetryBtn').hidden).toBe(false);
+        expect(app.showLogin).not.toHaveBeenCalled();
+
+        await app._retryStartupAuth();
+        finish({ ok: true, json: async () => ({ user_id: 99 }) });
+        await vi.advanceTimersByTimeAsync(1);
+        expect(app._userId).toBe(42);
+        expect(app._setVerifiedAccountContext).toHaveBeenCalledTimes(1);
+        expect(app.showTerminal).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('android startup safe-area and loading contract', () => {
+    it('loadingView exposes a visible startup spinner and loading copy', () => {
+        expect(bodyHtml).toContain('id="loadingView"');
+        expect(bodyHtml).toContain('id="startupLoadingSpinner"');
+        expect(bodyHtml).toContain('id="startupLoadingCopy"');
+    });
+
+    it('showTerminal keeps a startup loading gate active until bootstrap fetches settle', () => {
+        expect(appSrc).toMatch(/_showStartupLoading\s*\(/);
+        expect(appSrc).toMatch(/const startupSessions = this\.fetchSessions\(\)/);
+        expect(appSrc).toMatch(/Promise\.all\(\[startupSessions, this\.fetchDevices\(false\), startupRestore\]\)/);
+        expect(appSrc).toMatch(/_hideStartupLoading\s*\(/);
+    });
+
+    it('shared styles consume Android safe-area and keyboard-aware bottom-gap variables', () => {
+        expect(stylesCss).toContain('--omt-safe-top');
+        expect(stylesCss).toContain('--omt-safe-bottom');
+        expect(stylesCss).toContain('--omt-safe-left');
+        expect(stylesCss).toContain('--omt-safe-right');
+        expect(stylesCss).toContain('--omt-terminal-bottom-gap');
+        expect(stylesCss).toMatch(/#header\s*\{[^}]*padding-top\s*:\s*calc\([^;]*--omt-safe-top/);
+        expect(stylesCss).toMatch(/#app\s*\{[\s\S]*padding-bottom\s*:\s*var\(--omt-terminal-bottom-gap/);
+        expect(stylesCss).toMatch(/#loadingView[^{]*\{[\s\S]*padding-top\s*:\s*var\(--omt-safe-top/);
+    });
+
+    it('landscape mobile shell consumes horizontal safe area and keeps keyboard inside terminal pane', () => {
+        expect(appSrc).toMatch(/--omt-safe-left/);
+        expect(appSrc).toMatch(/--omt-safe-right/);
+        expect(appSrc).toMatch(/--omt-terminal-area-left/);
+        expect(appSrc).toMatch(/--omt-terminal-area-width/);
+        expect(appSrc).toMatch(/headerControls/);
+        expect(appSrc).toMatch(/desktopChordShortcuts/);
+        expect(appSrc).toMatch(/window\.innerWidth\s*>\s*window\.innerHeight/);
+        expect(appSrc).toMatch(/if\s*\(\s*width\s*<=\s*0\s*\)\s*return/);
+        expect(appSrc).toMatch(/dataset\.omtLandscape/);
+        expect(appSrc).toMatch(/dataset\.omtImmersiveLandscape/);
+        expect(bodyHtml).toContain('id="headerControls"');
+        expect(bodyHtml).toContain('id="desktopChordShortcuts"');
+        expect(bodyHtml).toContain('id="viewTabTerminal"');
+        expect(bodyHtml).toContain('id="viewTabFiles"');
+        expect(stylesCss).toMatch(/#sidebar\s*\{[\s\S]*padding-left\s*:\s*var\(--omt-safe-left/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#header\s*\{[\s\S]*display\s*:\s*flex/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#header\s*\{[\s\S]*padding-left\s*:\s*calc\(8px\s*\+\s*var\(--omt-safe-left/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#app\s*\{[\s\S]*padding-bottom\s*:\s*0/);
+        expect(stylesCss).toMatch(/#headerControls\s*\{[\s\S]*display\s*:\s*flex/);
+        expect(stylesCss).toMatch(/#desktopChordShortcuts\s*\{[\s\S]*display\s*:\s*flex/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#sessionLabel\s*\{[\s\S]*display\s*:\s*none\s*!important/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#sessionLabelMobile\s*\{[\s\S]*display\s*:\s*inline-block\s*!important/);
+        expect(stylesCss).toMatch(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*#desktopChordShortcuts\s*\{[\s\S]*display\s*:\s*none\s*!important/);
+        expect(stylesCss).toMatch(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*\.header-view-tab\s+\.view-tab-label\s*\{[\s\S]*display\s*:\s*none\s*!important/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#softKeyboard\s*\{[\s\S]*position\s*:\s*fixed/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#softKeyboard\s*\{[\s\S]*left\s*:\s*var\(--omt-terminal-area-left/);
+        expect(stylesCss).toMatch(/@media\s*\(max-height:\s*400px\)\s*and\s*\(orientation:\s*landscape\)\s*\{[\s\S]*#softKeyboard\s*\{[\s\S]*width\s*:\s*var\(--omt-terminal-area-width/);
+    });
+
+    it('desktop header keeps Terminal and Files as full-text tabs in header controls', () => {
+        expect(bodyHtml).toContain('class="view-tab-label" data-i18n="terminal">Terminal</span>');
+        expect(bodyHtml).toContain('class="view-tab-label" data-i18n="files">Files</span>');
+        expect(bodyHtml).toContain('id="freezeBtn"');
+        expect(bodyHtml).toContain('id="desktopNavBtn"');
+        expect(stylesCss).toMatch(/\.header-view-tab\s*\{[\s\S]*display\s*:\s*inline-flex/);
+        expect(stylesCss).toMatch(/\.header-view-tab\s+\.view-tab-label\s*\{[\s\S]*display\s*:\s*inline-block/);
+    });
+
+    it('mobile portrait keeps term/files and nav controls visible while hiding desktop-only shortcuts and labels', () => {
+        expect(appSrc).toMatch(/headerControls\)\s*headerControls\.style\.display\s*=\s*'flex'/);
+        expect(mobileLayoutCss).not.toMatch(/#headerControls\s*\{[^}]*display\s*:\s*none/);
+        expect(mobileLayoutCss).toMatch(/#desktopChordShortcuts\s*\{[^}]*display\s*:\s*none\s*!important/);
+        expect(mobileLayoutCss).toMatch(/\.header-view-tab\s+\.view-tab-label\s*\{[^}]*display\s*:\s*none\s*!important/);
+        expect(bodyHtml).toContain('id="desktopNavBtn"');
+    });
+
+    it('removes legacy mobile tab DOM and old terminal tab row wiring', () => {
+        expect(bodyHtml).not.toContain('id="mobileViewTabs"');
+        expect(bodyHtml).not.toContain('id="mobileViewTabTerminal"');
+        expect(bodyHtml).not.toContain('id="mobileViewTabFiles"');
+        expect(bodyHtml).not.toContain('id="desktopShortcuts"');
+        expect(bodyHtml).not.toContain('id="viewTabs"');
+        expect(appSrc).not.toMatch(/filesBtn\.disabled\s*=/);
+        expect(appSrc).not.toMatch(/desktopShortcuts/);
+        expect(terminalSrc).not.toMatch(/mobileViewTabFiles/);
+        expect(stylesCss).not.toMatch(/#viewTabs/);
+    });
+});

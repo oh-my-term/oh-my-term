@@ -1,0 +1,299 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { readFileSync } from 'fs';
+import { resolve, dirname } from 'path';
+import { fileURLToPath } from 'url';
+import { JSDOM } from 'jsdom';
+import * as tofuPrompt from '../tofu_prompt.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const sessionsSrc = readFileSync(resolve(__dirname, '../sessions.js'), 'utf-8');
+const appSrc = readFileSync(resolve(__dirname, '../app.js'), 'utf-8');
+const e2eSrc = readFileSync(resolve(__dirname, '../e2e.js'), 'utf-8');
+
+function loadMethod(source, signature, replacement) {
+    const start = source.indexOf(signature);
+    if (start < 0) throw new Error(`missing method: ${signature}`);
+    let depth = 0;
+    let end = -1;
+    for (let i = source.indexOf('{', start); i < source.length; i += 1) {
+        if (source[i] === '{') depth += 1;
+        else if (source[i] === '}') {
+            depth -= 1;
+            if (depth === 0) { end = i + 1; break; }
+        }
+    }
+    return new Function(`return (${replacement.replace(/\{\s*$/, '')}${source.slice(source.indexOf('{', start), end)})`)();
+}
+
+function encodeFakeFrame(sid, type = 1) {
+    const hdr = new TextEncoder().encode(JSON.stringify({ sid, type }));
+    const out = new Uint8Array(2 + hdr.length);
+    out[0] = (hdr.length >> 8) & 0xff;
+    out[1] = hdr.length & 0xff;
+    out.set(hdr, 2);
+    return out.buffer;
+}
+
+describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () => {
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+    });
+
+    it('multiplexes multiple terminal channels over a single physical WebSocket per device', async () => {
+        const physicalSockets = [];
+        vi.stubGlobal('window', {
+            __omtNewWebSocket: (url) => {
+                const ws = {
+                    url,
+                    readyState: 0,
+                    bufferedAmount: 0,
+                    send: vi.fn(),
+                    close: vi.fn(),
+                };
+                physicalSockets.push(ws);
+                return ws;
+            },
+        });
+
+        const ctx = {
+            terminals: {},
+            _Proto: {
+                Header: {
+                    decode(bytes) {
+                        return JSON.parse(new TextDecoder().decode(bytes));
+                    },
+                },
+                MsgType: { TYPE_LIST_SESSIONS: 42 },
+            },
+            _e2e: { '@device/dev1': { currentKey: new Uint8Array(32) } },
+            _sendFrame: vi.fn((_ws, _hdr, _body, onSettled) => {
+                if (typeof onSettled === 'function') queueMicrotask(onSettled);
+                return true;
+            }),
+            t: (k) => k,
+            _deviceMuxKey: loadMethod(sessionsSrc, '_deviceMuxKey(target, url) {', 'function(target, url) {'),
+            _getOrCreateDeviceMux: loadMethod(
+                sessionsSrc,
+                '_getOrCreateDeviceMux(target, preferredUrl = null, deviceProxy = null) {',
+                'function(target, preferredUrl = null, deviceProxy = null) {',
+            ),
+            _openDeviceMuxChannel: loadMethod(
+                sessionsSrc,
+                '_openDeviceMuxChannel(target, wireSid, deviceProxy = null, preferDirected = true) {',
+                'function(target, wireSid, deviceProxy = null, preferDirected = true) {',
+            ),
+        };
+
+        const target = { deviceId: 'dev1', wsUrl: 'wss://example/ws/device/dev1', nodeUrl: 'wss://example/n1/ws/device/dev1' };
+        const ch1 = ctx._openDeviceMuxChannel(target, 'sess-1');
+        const ch2 = ctx._openDeviceMuxChannel(target, 'sess-2');
+        expect(physicalSockets).toHaveLength(1);
+
+        const ch1Open = vi.fn();
+        const ch2Open = vi.fn();
+        const ch1Msg = vi.fn();
+        const ch2Msg = vi.fn();
+        ch1.onopen = ch1Open;
+        ch2.onopen = ch2Open;
+        ch1.onmessage = ch1Msg;
+        ch2.onmessage = ch2Msg;
+
+        // Physical socket opens once -> both logical channels open.
+        physicalSockets[0].readyState = 1;
+        physicalSockets[0].onopen();
+        expect(ch1.readyState).toBe(1);
+        expect(ch2.readyState).toBe(1);
+        expect(ch1Open).toHaveBeenCalledOnce();
+        expect(ch2Open).toHaveBeenCalledOnce();
+
+        // Demux frames by header.sid.
+        physicalSockets[0].onmessage({ data: encodeFakeFrame('sess-1') });
+        physicalSockets[0].onmessage({ data: encodeFakeFrame('sess-2') });
+        expect(ch1Msg).toHaveBeenCalledOnce();
+        expect(ch2Msg).toHaveBeenCalledOnce();
+
+        // MuxChannel supports addEventListener / removeEventListener (split_view switch path).
+        const onceClose = vi.fn();
+        ch1.addEventListener('close', onceClose, { once: true });
+
+        // Closing one terminal channel must NOT close the shared physical socket,
+        // and must emit an authenticated detach op if the catalog channel is ready.
+        const mux = ctx._deviceMuxMap.get('dev1');
+        mux.catalogAuthed = true;
+        mux.catalogChannel = { readyState: 1 };
+        ch1.close();
+        await new Promise((r) => setTimeout(r, 0));
+        expect(ch1.readyState).toBe(3);
+        expect(ch2.readyState).toBe(1);
+        expect(onceClose).toHaveBeenCalledOnce();
+        expect(physicalSockets[0].close).not.toHaveBeenCalled();
+        expect(ctx._sendFrame).toHaveBeenCalledOnce();
+    });
+
+    it('uses an independent link for a duplicate sid and never detaches the other viewer', async () => {
+        const sockets = [];
+        vi.stubGlobal('window', { __omtNewWebSocket: (...args) => {
+            const ws = { send: vi.fn(), close: vi.fn(), pooled: args[6].sharedMux };
+            if (ws.pooled) ws.claimSession = async sid => sid !== 'duplicate';
+            sockets.push(ws);
+            return ws;
+        } });
+        const app = {
+            t: key => key,
+            _shellInfo: { shared_device_mux: true },
+            _deviceMuxKey: () => 'route',
+            _getOrCreateDeviceMux: loadMethod(sessionsSrc,
+                '_getOrCreateDeviceMux(target, preferredUrl = null, deviceProxy = null) {',
+                'function(target, preferredUrl = null, deviceProxy = null) {'),
+        };
+        const mux = app._getOrCreateDeviceMux({ deviceId: 'd', wsUrl: 'ws://localhost/ws/device' });
+        const a = mux.attachChannel('one');
+        const b = mux.attachChannel('duplicate');
+        mux.sendDetachFor = vi.fn();
+        sockets[0].onopen();
+        await Promise.resolve();
+        expect(sockets.map(s => s.pooled)).toEqual([true, false]);
+        sockets[1].onopen();
+        a.send('a');
+        b.send('b');
+        expect(sockets[0].send.mock.calls).toEqual([['a', 'one']]);
+        expect(sockets[1].send.mock.calls).toEqual([['b']]);
+        b.close();
+        expect(sockets[1].close).toHaveBeenCalledOnce();
+        expect(mux.sendDetachFor).not.toHaveBeenCalled();
+        expect(a.readyState).toBe(1);
+        mux.destroy();
+    });
+
+    it('preserves TOFU rejection backoff across online/visibility recovery', async () => {
+        vi.useFakeTimers();
+        const dom = new JSDOM('<!DOCTYPE html><html><body><div id="terminalView" style="display:block"></div></body></html>', { url: 'https://omts.example/' });
+        vi.stubGlobal('window', dom.window);
+        vi.stubGlobal('document', dom.window.document);
+
+        const ctx = {
+            _deviceCatalogBackoff: new Map([['dev1', { failures: 2, nextAt: Date.now() + 30000 }]]),
+            _deviceTofuRejectedUntil: new Map(),
+            _markDeviceTofuRejected: loadMethod(sessionsSrc, '_markDeviceTofuRejected(deviceId, durationMs = 60000) {', 'function(deviceId, durationMs = 60000) {'),
+            _clearDeviceTofuRejected: loadMethod(sessionsSrc, '_clearDeviceTofuRejected(deviceId) {', 'function(deviceId) {'),
+            _isDeviceTofuRejected: loadMethod(sessionsSrc, '_isDeviceTofuRejected(deviceId) {', 'function(deviceId) {'),
+            _expireAllDeviceMuxCatalogs: vi.fn(),
+            _shortenIdleDeviceMuxes: vi.fn(),
+            fetchDevices: vi.fn(async () => {}),
+            fetchSessions: vi.fn(async () => {}),
+            fetchAllDevices: vi.fn(async () => {}),
+            _installNetworkRecoveryListeners: loadMethod(appSrc, '_installNetworkRecoveryListeners() {', 'function() {'),
+        };
+        ctx._markDeviceTofuRejected('dev1', 60000);
+        ctx._installNetworkRecoveryListeners();
+        dom.window.dispatchEvent(new dom.window.Event('online'));
+        expect(ctx._deviceCatalogBackoff.size).toBe(0);
+        expect(ctx._isDeviceTofuRejected('dev1')).toBe(true);
+        ctx._clearDeviceTofuRejected('dev1');
+        expect(ctx._isDeviceTofuRejected('dev1')).toBe(false);
+    });
+
+    it('recovers primary account automatically after offline startup when network returns', async () => {
+        vi.useFakeTimers();
+        const dom = new JSDOM('<!DOCTYPE html><html><body><div id="terminalView" style="display:block"></div></body></html>', { url: 'https://omts.example/' });
+        vi.stubGlobal('window', dom.window);
+        vi.stubGlobal('document', dom.window.document);
+        vi.stubGlobal('location', dom.window.location);
+
+        let onlineNow = false;
+        const ctx = {
+            _serverUrl: 'https://omts.example',
+            _shellInfo: { workspace_first: true },
+            _workspaceProfiles: [],
+            _workspacePrimaryUnavailable: false,
+            _workspacePrimaryOffline: false,
+            _deviceCatalogBackoff: new Map([['dev1', { failures: 3, nextAt: Date.now() + 60000 }]]),
+            _showStartupLoading: vi.fn(),
+            showTerminal: vi.fn(),
+            _syncWorkspaceAuth: vi.fn(),
+            _updateWorkspaceAccountMenu: vi.fn(),
+            _syncPrefsFromServer: vi.fn(),
+            _expireAllDeviceMuxCatalogs: vi.fn(),
+            fetchDevices: vi.fn(async () => {}),
+            fetchSessions: vi.fn(async () => {}),
+            fetchAllDevices: vi.fn(async () => {}),
+            testAuth: vi.fn(async () => (onlineNow ? true : null)),
+            _clearStartupAuthRetry: loadMethod(appSrc, '_clearStartupAuthRetry() {', 'function() {'),
+            _scheduleStartupAuthRetry: loadMethod(appSrc, '_scheduleStartupAuthRetry() {', 'function() {'),
+            _clearPrimaryAccountRecovery: loadMethod(appSrc, '_clearPrimaryAccountRecovery() {', 'function() {'),
+            _schedulePrimaryAccountRecovery: loadMethod(appSrc, '_schedulePrimaryAccountRecovery() {', 'function() {'),
+            _attemptPrimaryAccountRecovery: loadMethod(appSrc, 'async _attemptPrimaryAccountRecovery() {', 'async function() {'),
+            _installNetworkRecoveryListeners: loadMethod(appSrc, '_installNetworkRecoveryListeners() {', 'function() {'),
+            _verifyStartupAuth: loadMethod(appSrc, 'async _verifyStartupAuth() {', 'async function() {'),
+        };
+
+        await ctx._verifyStartupAuth();
+        expect(ctx._workspacePrimaryUnavailable).toBe(true);
+        expect(ctx._workspacePrimaryOffline).toBe(true);
+        expect(ctx.showTerminal).toHaveBeenCalledOnce();
+
+        // Network returns -> browser fires `online` -> account auto-recovers and refreshes!
+        onlineNow = true;
+        dom.window.dispatchEvent(new dom.window.Event('online'));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(ctx._workspacePrimaryOffline).toBe(false);
+        expect(ctx._workspacePrimaryUnavailable).toBe(false);
+        expect(ctx._deviceCatalogBackoff.size).toBe(0);
+        expect(ctx.fetchDevices).not.toHaveBeenCalled();
+        expect(ctx.fetchSessions).toHaveBeenCalled();
+        expect(ctx.fetchAllDevices).toHaveBeenCalledOnce();
+    });
+
+    it('renders bootstrap TOFU modal with bottom Reject button and no reject radio option', async () => {
+        const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', { url: 'https://tofu.test/' });
+        vi.stubGlobal('window', dom.window);
+        vi.stubGlobal('document', dom.window.document);
+        dom.window.__omtTofu = tofuPrompt;
+        dom.window.__omtTrustedDevices = {
+            probeEphemeralStorage: async () => ({ persistent: true }),
+            recordAcceptance: async () => {},
+        };
+
+        const showTofuModal = loadMethod(
+            e2eSrc,
+            '_showTofuModal(model, ctx) {',
+            'function(model, ctx) {',
+        );
+        const ctx = {
+            t: (k) => k,
+            _escHtml: (s) => String(s ?? ''),
+            _placeSessionDialog: (el) => document.body.appendChild(el),
+            currentSessionId: 'sid-1',
+        };
+        const promise = showTofuModal.call(ctx, {
+            bootstrap: true,
+            deviceName: 'dedirock-122586636',
+            hostname: '',
+            newFp: 'SHA256:testfp',
+            prevFp: null,
+            skipAllowed: true,
+            acceptEnabled: () => false,
+        }, {
+            sessionId: 'sid-1',
+            onSubmitBootstrapCommit: async () => true,
+            onSubmitSkipVerification: async () => true,
+        });
+
+        await new Promise((r) => setTimeout(r, 15));
+        const overlay = document.querySelector('[data-dialog="tofu-ceremony"]');
+        expect(overlay).toBeTruthy();
+        expect(overlay.querySelector('#tofuRadioReject')).toBeNull();
+        expect(overlay.querySelector('#tofuRadioCommit')).toBeTruthy();
+        expect(overlay.querySelector('#tofuRadioSkip')).toBeTruthy();
+        const rejectBtn = overlay.querySelector('#tofuRejectBtn');
+        expect(rejectBtn).toBeTruthy();
+
+        rejectBtn.click();
+        expect(await promise).toBe(false);
+        expect(document.querySelector('[data-dialog="tofu-ceremony"]')).toBeNull();
+    });
+});

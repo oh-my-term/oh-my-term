@@ -1,0 +1,11 @@
+{
+  "identifier": "com.ohmyterm.mobile",
+  "bundle": {
+    "category": "DeveloperTool",
+    "copyright": "© 2026 Beijing Moteng Network Technology Center (Individually Owned Business)",
+    "targets": ["app"],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    }
+  }
+}

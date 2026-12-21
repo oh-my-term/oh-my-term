@@ -1,0 +1,9 @@
+{
+  "pubkey_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+  "cases": [
+    {"label":"ascii","scope":"session","scope_id":"s1","field":"name","value_hex":"70726f642d6462","rev":1,"issued_at":1700000000000,"sig_hex":"14410ce05619b865d83912cf25a7a5db2a95c20453bc4bbc36f584e6b541b2a4c5a455bc8c10be488ba88ce59b22c2acbaab5778146b79fde0334ceb13d70d03"},
+    {"label":"nfc_precomposed","scope":"session","scope_id":"s1","field":"name","value_hex":"636166c3a9","rev":2,"issued_at":1700000001000,"sig_hex":"c9e1c96b5e7ca6cafc101c05b125c5e9fc145dcba4641b592618c99663d36726ff5e15710b3cac6699eadf9331e622526b804024e4afe9a716f45968b9c5790b"},
+    {"label":"nfd_decomposed","scope":"session","scope_id":"s1","field":"name","value_hex":"63616665cc81","rev":3,"issued_at":1700000002000,"sig_hex":"7f93459855f8bc35e03b257d9d3e2ecb8c797e524d5bd39289524c5f07263b84686c08d303911e4fbd641a8009658dd0f75e408c9429d6910d41860065a9700a"},
+    {"label":"empty_value","scope":"session","scope_id":"s2","field":"name","value_hex":"","rev":1,"issued_at":0,"sig_hex":"2ea1487a91905c7923aa57341ff61f9e5761b9cb2c8f59c3a1428fbe2d00cb54535c29a0e66c0019bf614f0e6f6b156b266549b65eccd8f08f771b067e43a20f"}
+  ]
+}

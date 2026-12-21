@@ -1,0 +1,58 @@
+[workspace]
+members = [
+    "crates/omt-common",
+    "crates/omt-pake-wasm",
+    "crates/omt-p2p",
+    "crates/omt-peer",
+    "crates/omts",
+    "crates/omts-storage",
+    "crates/omtc",
+    "crates/omtc-lib",
+    "crates/omtc-launcher",
+    "crates/omtn-desktop",
+    "crates/omtn-android",
+    "crates/omta-updater",
+]
+exclude = ["vendor/vt100"]
+resolver = "2"
+
+[workspace.package]
+license-file = "LICENSE"
+repository = "https://github.com/oh-my-term/oh-my-term"
+homepage = "https://github.com/oh-my-term/oh-my-term"
+
+[workspace.dependencies]
+omt-common = { path = "crates/omt-common" }
+omt-p2p = { path = "crates/omt-p2p" }
+omta-updater = { path = "crates/omta-updater" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+# Intra-workspace path deps are declared here (workspace = true at the
+# consumer) so the split omtn repo can point the same names at a sibling
+# checkout of the public repo (docs/plans/repo-split-v2.md §2).
+
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
+
+[profile.dev]
+debug = 0
+
+# Optimize crypto primitives in dev/test builds so password hashing (Argon2id)
+# and OPAQUE/curve25519 ops don't dominate cargo test runtime at opt-level = 0.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.opaque-ke]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
+opt-level = "z"
+codegen-units = 1

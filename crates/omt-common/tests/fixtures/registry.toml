@@ -1,0 +1,17 @@
+version = 2
+
+[[environments]]
+name = "prod/prod-host"
+role = "production"
+family = "prod"
+config  = "~/.config/oh-my-term/envs/prod/prod-host.toml"
+secrets = "~/.config/oh-my-term/secrets/prod/prod-host.env"
+description = "Live production"
+
+[[environments]]
+name = "test/test-host"
+role = "testing"
+family = "test"
+config  = "~/.config/oh-my-term/envs/test/test-host.toml"
+secrets = "~/.config/oh-my-term/secrets/test/test-host.env"
+description = "test — reboot-allowed"

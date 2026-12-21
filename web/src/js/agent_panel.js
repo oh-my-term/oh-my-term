@@ -1,0 +1,6206 @@
+    // --- omt agent panel (P1a) ------------------------------------------------
+    //
+    // UI shell for the agent harness (docs/contracts/agent-harness.md §12).
+    // The loop/provider/tools live in the independent modules exported on
+    // window.__omtAgent*; this fragment only wires them into TerminalApp and
+    // renders. Rendering rule: user text and tool payloads are ALWAYS
+    // textContent; assistant text goes through the whitelisted markdown
+    // renderer (__omtAgentMarkdown — the only innerHTML path, fed solely by
+    // tags this repo generates; OWASP LLM05 browser variant).
+
+    _agentT(key, vars = {}) {
+        const mod = globalThis.__omtI18n;
+        return mod ? mod.omtModuleT(this, key, vars) : key;
+    }
+
+    // --- Experimental master switch -------------------------------------
+    // The agent is experimental: it is disabled until the user opts in from
+    // Settings → Agent. '1' = enabled; anything else (including missing) =
+    // disabled — the safe default must be "off", unlike omt_soft_kb_auto
+    // which stores the "off" value instead.
+    _agentEnabled() {
+        try { return localStorage.getItem('omt_agent_enabled') === '1'; } catch (e) { return false; }
+    }
+
+    _setAgentEnabled(on) {
+        try {
+            if (on) localStorage.setItem('omt_agent_enabled', '1');
+            else localStorage.removeItem('omt_agent_enabled');
+        } catch (e) { /* best-effort */ }
+        this._updateAgentEntryVisibility();
+    }
+
+    _updateAgentEntryVisibility() {
+        const tab = document.getElementById('viewTabAgent');
+        if (!tab) return;
+        // The harness is desktop-only while experimental: mobile shells ship
+        // no agent commands (ShellInfo agent bits read false there), so the
+        // opt-in flag alone must never surface the tab on them.
+        const mobile = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
+        const enabled = this._agentEnabled() && !mobile;
+        tab.style.display = enabled ? '' : 'none';
+        if (!enabled && document.body.classList.contains('agent-mode')) {
+            this.switchAgentView(false);
+        }
+    }
+
+    _agentMods() {
+        return {
+            provider: window.__omtAgentProvider,
+            core: window.__omtAgentCore,
+            tools: window.__omtAgentTools,
+            store: window.__omtAgentStore,
+            perm: window.__omtAgentPerm,
+            workspace: window.__omtAgentWorkspace,
+            mcp: window.__omtAgentMcp,
+            markdown: window.__omtAgentMarkdown,
+        };
+    }
+
+    // #211: pending agent creations + create-ack resolution. Both delegate to
+    // the tools module (owner of the materialization logic); called from
+    // e2e.js / terminal.js via the `?.` hooks.
+    _agentPendingCreateFor(sessionId) {
+        const tools = this._agentMods().tools;
+        return (tools && tools.agentPendingCreateFor)
+            ? tools.agentPendingCreateFor(this, sessionId) : null;
+    }
+
+    _agentCreateAbandoned(sessionId) {
+        const tools = this._agentMods().tools;
+        return (tools && tools.isCreateAbandoned)
+            ? tools.isCreateAbandoned(this, sessionId) === true : false;
+    }
+
+    // #239 R2: a refused TYPE_CREATE (approved device ≠ authenticated peer)
+    // must kill the attempt so a later attach can never materialize it.
+    _agentMarkCreateAbandoned(sessionId) {
+        const tools = this._agentMods().tools;
+        if (tools && tools.markCreateAbandoned) tools.markCreateAbandoned(this, sessionId);
+    }
+
+    // #239 R2 round 2: pin the ceremony-confirmed key into the live pending
+    // (see tools.js freezeApprovedPubkey) once the send gate accepted an
+    // unpinned-at-approval target over a fresh TOFU ceremony.
+    _agentFreezeApprovedPubkey(sessionId, pubkeyB64) {
+        const tools = this._agentMods().tools;
+        if (tools && tools.freezeApprovedPubkey) tools.freezeApprovedPubkey(this, sessionId, pubkeyB64);
+    }
+
+    _agentHandleCreateAck(sessionId, msg) {
+        const tools = this._agentMods().tools;
+        if (tools && tools.handleAgentCreateAck) tools.handleAgentCreateAck(this, sessionId, msg);
+    }
+
+    _agentCaps() {
+        const info = this._shellInfo;
+        const agent = info && info.agent;
+        return {
+            secrets: !!(agent && agent.secrets),
+            http: !!(agent && agent.http),
+            http_cancel: !!(agent && agent.http_cancel),
+            fs: !!(agent && agent.fs),
+            mcp: !!(agent && agent.mcp),
+        };
+    }
+
+    _agentListen() {
+        // Prefer the dual resolver: it also registers the per-window
+        // CustomEvent transport the native side uses for sensitive
+        // agent payloads (issue #18). Tauri `emit_to` alone would inject
+        // the payload into every WebView that registered the event name.
+        if (typeof omtResolveTauriListen === 'function') {
+            const listen = omtResolveTauriListen(window);
+            if (typeof listen === 'function') return listen;
+        }
+        const tauri = window.__TAURI__;
+        if (tauri && tauri.event && typeof tauri.event.listen === 'function') {
+            const target = typeof window.__omtEventTarget === 'function'
+                ? window.__omtEventTarget()
+                : undefined;
+            return (name, cb) => tauri.event.listen(name, cb, target ? { target } : undefined);
+        }
+        return null;
+    }
+
+    _agentEnsureInited() {
+        if (this._agentState) return true;
+        const mods = this._agentMods();
+        if (!mods.provider || !mods.core || !mods.tools || !mods.store || !mods.perm
+            || !mods.workspace || !mods.mcp) return false;
+        // MCP manager is shared across agent chats (processes are expensive).
+        if (!this._agentMcp && this._agentCaps().mcp && typeof this._hostInvoke === 'function') {
+            this._agentMcp = new mods.mcp.McpManager({
+                invoke: this._hostInvoke,
+                listen: this._agentListen(),
+                storage: localStorage,
+                // §6 rug-pull: a changed tool fingerprint withdraws remembered
+                // grants for that server — in the active chat's rules, or in
+                // storage when no chat is open. Its answer (true once the
+                // grants are gone) decides whether the client may publish the
+                // new fingerprint; otherwise the withdrawal stays owed.
+                onFingerprintChanged: (server, stillOwed, debtKey) => this._agentOnMcpFingerprintChanged(server, stillOwed, debtKey),
+            });
+            this._agentSettleMcpRevocations();
+            // M-2: processes and listeners must not outlive the page.
+            window.addEventListener('pagehide', () => {
+                if (this._agentMcp) this._agentMcp.closeAll();
+            });
+        }
+        window.addEventListener('pagehide', () => this._agentSettingsCancelProbe());
+        this._agentState = {
+            inited: true,
+            harness: null,
+            sessionId: null,
+            sessions: [],
+            sessionMeta: null,
+            draftMeta: null,
+            plan: [],
+            running: false,
+            directKey: '',
+            renderLog: [],
+            // Remembered (provider, model) selection from the last visit.
+            activeProfileId: (() => {
+                try { return localStorage.getItem('omt_agent_active_profile'); } catch (e) { return null; }
+            })(),
+        };
+        this._agentActivityTools = new Map();
+        this._agentBuildDom();
+        // Show the first-use state immediately; an empty draft is created
+        // only when the user starts typing or explicitly opens a new chat.
+        this._agentRenderTranscript([]);
+        this._agentRenderPlan([]);
+        this._agentRenderGoal(null);
+        this._agentUpdateChatTitle(null);
+        this._agentRenderProfiles();
+        this._agentRefreshSessionList();
+        this._agentUpdateStatus();
+        return true;
+    }
+
+    switchAgentView(show) {
+        if (show && !this._agentEnsureInited()) return;
+        const agentView = document.getElementById('agentView');
+        const terminalView = document.getElementById('terminalView');
+        const mainArea = document.getElementById('mainArea');
+        const termEl = document.getElementById('terminal');
+        const placeholder = document.getElementById('terminalPlaceholder');
+        const filesView = document.getElementById('filesView');
+        const loginView = document.getElementById('loginView');
+        const loadingView = document.getElementById('loadingView');
+        const helpView = document.getElementById('helpView');
+        const settingsView = document.getElementById('settingsView');
+        const softKeyboard = document.getElementById('softKeyboard');
+        const tabs = {
+            terminal: document.getElementById('viewTabTerminal'),
+            files: document.getElementById('viewTabFiles'),
+            agent: document.getElementById('viewTabAgent'),
+        };
+        for (const [name, el] of Object.entries(tabs)) {
+            if (el) el.classList.toggle('active', show ? name === 'agent' : name === 'terminal');
+        }
+        if (show) {
+            this._agentSettingsCancelProbe();
+            // Agent is a separate full-page workspace. Keep the old inline
+            // display values so returning to OMT does not lose an unconnected
+            // placeholder or the Files view the user had open.
+            if (!this._agentViewSnapshot) {
+                this._agentViewSnapshot = {
+                    terminalView: terminalView && terminalView.style.display,
+                    mainArea: mainArea && mainArea.style.display,
+                    terminal: termEl && termEl.style.display,
+                    placeholder: placeholder && placeholder.style.display,
+                    files: filesView && filesView.style.display,
+                    login: loginView && loginView.style.display,
+                    loading: loadingView && loadingView.style.display,
+                    help: helpView && helpView.style.display,
+                    settings: settingsView && settingsView.style.display,
+                    softKeyboard: softKeyboard && softKeyboard.style.display,
+                    terminalTab: tabs.terminal && tabs.terminal.classList.contains('active'),
+                    filesTab: tabs.files && tabs.files.classList.contains('active'),
+                };
+            }
+            if (terminalView && terminalView.style.display === 'none') terminalView.style.display = 'block';
+            if (mainArea && mainArea.style.display === 'none') mainArea.style.display = 'flex';
+            for (const view of [loginView, loadingView, helpView, settingsView]) {
+                if (view) view.style.display = 'none';
+            }
+            this._settingsActive = false;
+            this._helpActive = false;
+            if (softKeyboard) softKeyboard.style.display = 'none';
+            document.body.classList.add('agent-mode');
+            if (agentView) agentView.style.display = 'flex';
+            if (this._agentState) this._agentRenderSessionList();
+            this._agentScrollTranscript(true);
+        } else {
+            if (agentView) agentView.style.display = 'none';
+            document.body.classList.remove('agent-mode');
+            const snapshot = this._agentViewSnapshot;
+            this._agentViewSnapshot = null;
+            if (snapshot) {
+                if (terminalView) terminalView.style.display = snapshot.terminalView;
+                if (mainArea) mainArea.style.display = snapshot.mainArea;
+                if (termEl) termEl.style.display = snapshot.terminal;
+                if (placeholder) placeholder.style.display = snapshot.placeholder;
+                if (filesView) filesView.style.display = snapshot.files;
+                if (loginView) loginView.style.display = snapshot.login;
+                if (loadingView) loadingView.style.display = snapshot.loading;
+                if (helpView) helpView.style.display = snapshot.help;
+                if (settingsView) settingsView.style.display = snapshot.settings;
+                if (softKeyboard) softKeyboard.style.display = snapshot.softKeyboard;
+                if (tabs.terminal) tabs.terminal.classList.toggle('active', !!snapshot.terminalTab);
+                if (tabs.files) tabs.files.classList.toggle('active', !!snapshot.filesTab);
+            } else if (termEl && placeholder) {
+                termEl.style.display = '';
+                placeholder.style.display = 'flex';
+            }
+        }
+    }
+
+    _agentBuildDom() {
+        const root = document.getElementById('agentView');
+        if (!root) return;
+        root.textContent = '';
+        root.className = 'agent-view agent-shell';
+
+        const header = document.createElement('header');
+        header.className = 'agent-header';
+        const headerStart = document.createElement('div');
+        headerStart.className = 'agent-header-start';
+        const mobileMenu = document.createElement('button');
+        mobileMenu.type = 'button';
+        mobileMenu.id = 'agentSidebarToggle';
+        mobileMenu.className = 'agent-icon-btn agent-mobile-only';
+        mobileMenu.setAttribute('aria-label', this._agentT('agent_open_chats'));
+        mobileMenu.setAttribute('aria-expanded', 'false');
+        mobileMenu.textContent = '☰';
+        // No-arg toggle: on narrow screens tapping the button again must
+        // collapse the chat list instead of re-opening it.
+        mobileMenu.addEventListener('click', () => this._agentToggleSessionSidebar());
+        headerStart.appendChild(mobileMenu);
+        const brand = document.createElement('span');
+        brand.className = 'agent-brand';
+        const brandMark = document.createElement('span');
+        brandMark.className = 'brand-mark agent-brand-mark';
+        brandMark.setAttribute('aria-hidden', 'true');
+        brandMark.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 6.5l1.1 2.4 2.4 1.1-2.4 1.1L12 13.5l-1.1-2.4-2.4-1.1 2.4-1.1z"/></svg>');
+        brand.appendChild(brandMark);
+        const brandText = document.createElement('span');
+        brandText.className = 'agent-brand-copy';
+        brandText.textContent = this._agentT('agent_tab_label');
+        brand.appendChild(brandText);
+        headerStart.appendChild(brand);
+        header.appendChild(headerStart);
+
+        const headerActions = document.createElement('div');
+        headerActions.className = 'agent-header-actions';
+        const topNew = document.createElement('button');
+        topNew.type = 'button';
+        topNew.id = 'agentNewSessionBtn';
+        topNew.className = 'agent-header-btn agent-new-btn';
+        const topNewMark = document.createElement('span');
+        topNewMark.className = 'agent-new-mark';
+        topNewMark.setAttribute('aria-hidden', 'true');
+        topNewMark.textContent = '＋';
+        topNew.appendChild(topNewMark);
+        const topNewLabel = document.createElement('span');
+        topNewLabel.textContent = this._agentT('agent_new_chat');
+        topNew.appendChild(topNewLabel);
+        topNew.addEventListener('click', () => { void this._agentNewSession(); });
+        headerActions.appendChild(topNew);
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.id = 'agentBackBtn';
+        back.className = 'agent-header-btn';
+        back.textContent = this._agentT('agent_back_omt');
+        back.addEventListener('click', () => this.switchAgentView(false));
+        headerActions.appendChild(back);
+        header.appendChild(headerActions);
+        root.appendChild(header);
+
+        const layout = document.createElement('div');
+        layout.className = 'agent-layout';
+        const backdrop = document.createElement('div');
+        backdrop.id = 'agentSidebarBackdrop';
+        backdrop.className = 'agent-sidebar-backdrop';
+        backdrop.addEventListener('click', () => this._agentToggleSessionSidebar(false));
+        layout.appendChild(backdrop);
+
+        const sidebar = document.createElement('aside');
+        sidebar.id = 'agentSessionSidebar';
+        sidebar.className = 'agent-session-sidebar';
+        const sidebarHead = document.createElement('div');
+        sidebarHead.className = 'agent-session-sidebar-head';
+        const sidebarTitle = document.createElement('h2');
+        sidebarTitle.textContent = this._agentT('agent_chats');
+        sidebarHead.appendChild(sidebarTitle);
+        const search = document.createElement('input');
+        search.id = 'agentSessionSearch';
+        search.className = 'agent-session-search';
+        search.type = 'search';
+        search.autocomplete = 'off';
+        search.placeholder = this._agentT('agent_search_chats');
+        search.setAttribute('aria-label', this._agentT('agent_search_chats'));
+        search.addEventListener('input', () => this._agentRenderSessionList());
+        sidebarHead.appendChild(search);
+        sidebar.appendChild(sidebarHead);
+        const sessionList = document.createElement('div');
+        sessionList.id = 'agentSessionList';
+        sessionList.className = 'agent-session-list';
+        sessionList.setAttribute('role', 'list');
+        sidebar.appendChild(sessionList);
+        const sidebarFoot = document.createElement('div');
+        sidebarFoot.className = 'agent-session-sidebar-foot';
+        const settingsBtn = document.createElement('button');
+        settingsBtn.type = 'button';
+        settingsBtn.className = 'agent-sidebar-foot-btn';
+        settingsBtn.textContent = this._agentT('agent_settings');
+        settingsBtn.addEventListener('click', () => this.openSettingsTab('agent'));
+        sidebarFoot.appendChild(settingsBtn);
+        const footBack = document.createElement('button');
+        footBack.type = 'button';
+        footBack.className = 'agent-sidebar-foot-btn';
+        footBack.textContent = this._agentT('agent_back_omt');
+        footBack.addEventListener('click', () => this.switchAgentView(false));
+        sidebarFoot.appendChild(footBack);
+        sidebar.appendChild(sidebarFoot);
+        layout.appendChild(sidebar);
+
+        const chat = document.createElement('main');
+        chat.id = 'agentChatMain';
+        chat.className = 'agent-chat-main';
+        const chatHeader = document.createElement('div');
+        chatHeader.className = 'agent-chat-header';
+        const chatTitle = document.createElement('h1');
+        chatTitle.id = 'agentChatTitle';
+        chatHeader.appendChild(chatTitle);
+        const scopeBtn = document.createElement('button');
+        scopeBtn.type = 'button';
+        scopeBtn.id = 'agentScopeBtn';
+        scopeBtn.className = 'osan-scope-btn';
+        scopeBtn.addEventListener('click', () => { void this._agentOpenScopeDialog(); });
+        chatHeader.appendChild(scopeBtn);
+        const status = document.createElement('span');
+        status.id = 'agentStatus';
+        status.className = 'agent-status';
+        chatHeader.appendChild(status);
+        chat.appendChild(chatHeader);
+
+        const plan = document.createElement('div');
+        plan.id = 'agentPlan';
+        plan.className = 'agent-plan';
+        plan.style.display = 'none';
+        chat.appendChild(plan);
+        const goal = document.createElement('div');
+        goal.id = 'agentGoal';
+        goal.className = 'agent-goal';
+        goal.style.display = 'none';
+        chat.appendChild(goal);
+        const transcript = document.createElement('div');
+        transcript.id = 'agentTranscript';
+        transcript.className = 'agent-transcript';
+        transcript.addEventListener('scroll', () => {
+            const nearBottom = transcript.scrollTop + transcript.clientHeight
+                >= transcript.scrollHeight - 36;
+            this._agentTranscriptUserScrolledUp = !nearBottom;
+            const bottomBtn = document.getElementById('agentScrollBottom');
+            if (bottomBtn) bottomBtn.hidden = nearBottom;
+        });
+        chat.appendChild(transcript);
+        const activity = document.createElement('div');
+        activity.id = 'agentActivity';
+        activity.className = 'agent-activity';
+        activity.hidden = true;
+        activity.setAttribute('role', 'status');
+        activity.setAttribute('aria-live', 'polite');
+        const activitySpinner = document.createElement('span');
+        activitySpinner.className = 'agent-activity-spinner';
+        activitySpinner.setAttribute('aria-hidden', 'true');
+        activity.appendChild(activitySpinner);
+        const activityText = document.createElement('span');
+        activityText.className = 'agent-activity-text';
+        activity.appendChild(activityText);
+        transcript.appendChild(activity);
+        const bottomBtn = document.createElement('button');
+        bottomBtn.type = 'button';
+        bottomBtn.id = 'agentScrollBottom';
+        bottomBtn.className = 'agent-scroll-bottom';
+        bottomBtn.hidden = true;
+        bottomBtn.textContent = this._agentT('agent_scroll_bottom');
+        bottomBtn.addEventListener('click', () => this._agentScrollTranscript(true));
+        chat.appendChild(bottomBtn);
+
+        const composer = document.createElement('div');
+        composer.className = 'agent-composer';
+        const composerBox = document.createElement('div');
+        composerBox.className = 'agent-composer-box';
+        const input = document.createElement('textarea');
+        input.id = 'agentInput';
+        input.rows = 2;
+        input.placeholder = this._agentT('agent_input_placeholder');
+        input.setAttribute('aria-label', this._agentT('agent_input_placeholder'));
+        input.addEventListener('input', () => this._agentResizeInput(input));
+        input.addEventListener('keydown', (ev) => {
+            if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;
+            // Mobile keyboards use Enter for a line break; Ctrl/Meta+Enter
+            // remains an explicit send shortcut on every platform.
+            if ((ev.ctrlKey || ev.metaKey) || (!this.isMobile && !ev.shiftKey)) {
+                ev.preventDefault();
+                void this._agentSend();
+            }
+        });
+        composerBox.appendChild(input);
+        // Footer row under the input: hint on the left, model picker and the
+        // send/stop slot on the right. Send and stop share one position and
+        // swap by run state (only one is ever visible).
+        const footer = document.createElement('div');
+        footer.className = 'agent-composer-footer';
+        const inputHint = document.createElement('div');
+        inputHint.className = 'agent-input-hint';
+        inputHint.textContent = this._agentT('agent_input_hint');
+        footer.appendChild(inputHint);
+        const controls = document.createElement('div');
+        controls.className = 'agent-composer-controls';
+        const modelSelect = document.createElement('select');
+        modelSelect.id = 'agentModelSelect';
+        modelSelect.className = 'agent-composer-model agent-select omt-dd';
+        modelSelect.setAttribute('aria-label', this._agentT('agent_profile_default_model'));
+        modelSelect.addEventListener('change', () => this._agentOnModelChanged());
+        controls.appendChild(modelSelect);
+        const composerActions = document.createElement('div');
+        composerActions.className = 'agent-composer-actions';
+        const sendBtn = document.createElement('button');
+        sendBtn.id = 'agentSendBtn';
+        sendBtn.className = 'modal-btn primary';
+        sendBtn.textContent = this._agentT('agent_send');
+        sendBtn.addEventListener('click', () => { void this._agentSend(); });
+        composerActions.appendChild(sendBtn);
+        const stopBtn = document.createElement('button');
+        stopBtn.id = 'agentStopBtn';
+        stopBtn.className = 'modal-btn danger';
+        stopBtn.hidden = true;
+        stopBtn.textContent = this._agentT('agent_stop');
+        stopBtn.addEventListener('click', () => this._agentStop());
+        composerActions.appendChild(stopBtn);
+        controls.appendChild(composerActions);
+        footer.appendChild(controls);
+        composerBox.appendChild(footer);
+        composer.appendChild(composerBox);
+        const queueStatus = document.createElement('div');
+        queueStatus.id = 'agentQueueStatus';
+        queueStatus.className = 'agent-queue-status';
+        queueStatus.hidden = true;
+        composer.appendChild(queueStatus);
+        chat.appendChild(composer);
+        layout.appendChild(chat);
+        root.appendChild(layout);
+
+        const modalHost = document.createElement('div');
+        modalHost.id = 'agentModalHost';
+        modalHost.hidden = true;
+        modalHost.className = 'agent-modal-host';
+        root.appendChild(modalHost);
+        this._agentRenderScopeBadge({ mode: 'scoped', deviceIds: [], sessionIds: [] });
+        this._agentBindEscapeHandler();
+        this._agentResizeInput(input);
+        window.__omtDropdowns?.mountOmtDropdownsIn(controls);
+    }
+
+    _agentModalHost() {
+        const agentMode = typeof document !== 'undefined' && document.body
+            && document.body.classList.contains('agent-mode');
+        const settingsView = document.getElementById('settingsView');
+        const settingsVisible = !agentMode && this._settingsActive === true
+            && (!settingsView || settingsView.style.display !== 'none');
+        const settingsHost = document.getElementById('agentSettingsModalHost');
+        if (settingsHost && settingsVisible) return settingsHost;
+        let host = document.getElementById('agentModalHost');
+        if (!host) {
+            const root = document.getElementById('agentView');
+            if (root) {
+                host = document.createElement('div');
+                host.id = 'agentModalHost';
+                host.hidden = true;
+                host.className = 'agent-modal-host';
+                root.appendChild(host);
+            }
+        }
+        return host;
+    }
+
+    _agentAbortError() {
+        const error = new Error(this._agentT('agent_cancelled'));
+        error.name = 'AbortError';
+        return error;
+    }
+
+    _agentModal(title, bodyNodes, buttons, options = {}) {
+        const signal = options && options.signal;
+        if (signal && signal.aborted) return Promise.reject(this._agentAbortError());
+        // Serialize concurrent modals so a second dialog (e.g. rename/delete)
+        // never clobbers an active permission confirmation and orphans its promise.
+        const showNow = () => {
+            const host = this._agentModalHost();
+            if (!host) return Promise.reject(this._agentAbortError());
+            if (signal && signal.aborted) return Promise.reject(this._agentAbortError());
+            host.textContent = '';
+            const panel = document.createElement('div');
+            panel.className = 'agent-modal';
+            panel.setAttribute('role', 'dialog');
+            panel.setAttribute('aria-modal', 'true');
+            const h = document.createElement('h3');
+            h.textContent = title;
+            h.id = 'agentModalTitle';
+            panel.setAttribute('aria-labelledby', h.id);
+            panel.appendChild(h);
+            for (const node of bodyNodes || []) panel.appendChild(node);
+            const row = document.createElement('div');
+            row.className = 'agent-modal-row';
+            const btnList = buttons || [];
+            const cancelBtn = btnList.find((b) => b && (b.cancel === true || b.value === null || b.value === false || (b.value && b.value.cancelled)))
+                || btnList[btnList.length - 1];
+            const result = new Promise((resolve, reject) => {
+                let settled = false;
+                const cleanup = () => {
+                    if (signal) signal.removeEventListener('abort', onAbort);
+                    if (this._agentActiveModalCancel === onEscapeCancel) {
+                        this._agentActiveModalCancel = null;
+                    }
+                };
+                const finish = (fn, value) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    window.__omtDropdowns?.closeAll?.();
+                    row.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+                    host.hidden = true;
+                    host.style.display = 'none';
+                    // Drop the body now that the answer is in: a permission dialog
+                    // can carry megabytes of argument text, and a hidden node kept
+                    // in the DOM still holds it plus every listener closure
+                    // (issue #16 review).
+                    host.textContent = '';
+                    fn(value);
+                };
+                const onAbort = () => finish(reject, this._agentAbortError());
+                const onEscapeCancel = () => {
+                    if (cancelBtn) finish(resolve, cancelBtn.value);
+                    else onAbort();
+                };
+                this._agentActiveModalCancel = onEscapeCancel;
+                for (const btn of btnList) {
+                    const el = document.createElement('button');
+                    el.type = 'button';
+                    el.className = 'modal-btn ' + (btn.kind || '');
+                    el.textContent = btn.label;
+                    if (btn.id) el.id = btn.id;
+                    el.addEventListener('click', () => finish(resolve, btn.value));
+                    row.appendChild(el);
+                }
+                if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            });
+            panel.appendChild(row);
+            host.appendChild(panel);
+            host.hidden = false;
+            host.style.display = 'flex';
+            window.__omtDropdowns?.mountOmtDropdownsIn(panel);
+            const focusable = panel.querySelector('input, select:not(.omt-dd-native), textarea, button');
+            if (focusable) focusable.focus();
+            return result;
+        };
+        if (!this._agentModalBusy) {
+            this._agentModalBusy = true;
+            const p = showNow();
+            const release = () => {
+                this._agentModalBusy = false;
+                if (this._agentModalQueue && this._agentModalQueue.length) {
+                    const next = this._agentModalQueue.shift();
+                    next();
+                }
+            };
+            p.then(release, release);
+            return p;
+        }
+        if (!this._agentModalQueue) this._agentModalQueue = [];
+        return new Promise((resolve, reject) => {
+            let removed = false;
+            const onQueuedAbort = () => {
+                if (removed) return;
+                removed = true;
+                const idx = this._agentModalQueue.indexOf(start);
+                if (idx >= 0) this._agentModalQueue.splice(idx, 1);
+                reject(this._agentAbortError());
+            };
+            const start = () => {
+                if (removed) return;
+                removed = true;
+                if (signal) signal.removeEventListener('abort', onQueuedAbort);
+                this._agentModalBusy = true;
+                const p = showNow();
+                const release = () => {
+                    this._agentModalBusy = false;
+                    if (this._agentModalQueue && this._agentModalQueue.length) {
+                        const next = this._agentModalQueue.shift();
+                        next();
+                    }
+                };
+                p.then((v) => { release(); resolve(v); }, (e) => { release(); reject(e); });
+            };
+            if (signal) signal.addEventListener('abort', onQueuedAbort, { once: true });
+            this._agentModalQueue.push(start);
+        });
+    }
+
+    async _agentAskPermission(info = {}) {
+        const { toolName, risk, args, detail, signal } = info;
+        const nodes = [];
+        const p = document.createElement('p');
+        p.textContent = this._agentT('agent_perm_prompt', { tool: toolName, risk });
+        nodes.push(p);
+        if (toolName === 'session_create') {
+            // The generic line above only says "run session_create". The real
+            // grant is bigger: once the session exists, terminal_write into it
+            // is not asked again (perm.js agentCreatedSession) — i.e. any
+            // command on that device. Say so, and show the target in terms the
+            // user can recognize instead of bare ids (issue #16 W8-01).
+            const warning = document.createElement('p');
+            warning.className = 'agent-modal-status warning';
+            warning.textContent = this._agentT('agent_perm_session_create_consequence');
+            nodes.push(warning);
+            const a = args || {};
+            // this.devices is omts Device {id, name} as fetchDevices() stored
+            // it; resolve the name the way the device list does, and keep the
+            // full id next to it — the id is the authoritative selector.
+            const deviceId = String(a.device_id || '');
+            const device = (Array.isArray(this.devices) ? this.devices : [])
+                .find((d) => d && d.id === deviceId);
+            const deviceLabel = this._agentPermDeviceLabel(device);
+            // A name that did not pass signature verification is just a name
+            // the server sent: the device list marks it (devices.js
+            // _deviceSignedState), and so must the approval target. It then
+            // shows the bare id and says why (issue #16, review round 2).
+            // A name with no signature record at all is no more than that
+            // either, and gets the same treatment (review round 3 ⑤).
+            const unverifiedName = this._agentPermUnverifiedName(device);
+            const targetText = this._agentT('agent_perm_session_create_target', {
+                device: unverifiedName ? deviceId
+                    : (deviceLabel ? deviceLabel + ' (' + deviceId + ')' : (deviceId || '—')),
+                cmd: String(a.cmd || '—'),
+                cwd: String(a.cwd || '—'),
+            });
+            if (targetText.length > 2000) {
+                nodes.push(...this._agentPermTextNodes(targetText, { className: 'agent-perm-target agent-perm-args-review' }));
+            } else {
+                const target = document.createElement('p');
+                target.className = 'agent-perm-target';
+                target.textContent = targetText;
+                nodes.push(target);
+            }
+            if (unverifiedName) {
+                const unverified = document.createElement('p');
+                unverified.className = 'agent-modal-status warning';
+                unverified.textContent = unverifiedName;
+                nodes.push(unverified);
+            }
+        }
+        if (detail) {
+            if (detail.length > 2000) {
+                // js_run code: no size cap, so it may fold (see _agentPermTextNodes).
+                nodes.push(...this._agentPermTextNodes(detail));
+            } else {
+                const target = document.createElement('p');
+                target.className = 'agent-perm-target';
+                target.textContent = detail;
+                nodes.push(target);
+            }
+        }
+        const targetInfo = info.target;
+        if (targetInfo && targetInfo.unverifiedName) {
+            // The terminal's session name did not pass signature
+            // verification (sessions.js _sessionSignedNameState). core.js
+            // leaves it out of the target line — which shows the id instead —
+            // because here it would read like the real terminal; say why.
+            const unverified = document.createElement('p');
+            unverified.className = 'agent-modal-status warning';
+            unverified.textContent = this._agentT('agent_perm_session_name_unverified', {
+                name: targetInfo.unverifiedName,
+                reason: this._agentSessionUnverifiedTitle(targetInfo.reason),
+            });
+            nodes.push(unverified);
+        }
+        if (targetInfo && targetInfo.unverifiedDeviceName) {
+            // Likewise the device the terminal sits on: its part of the
+            // target line is the device id unless the device list holds a
+            // verified signed name for it (issue #16, review round 3 ⑤).
+            const unverified = document.createElement('p');
+            unverified.className = 'agent-modal-status warning';
+            unverified.textContent = this._agentT('agent_perm_device_name_unverified', {
+                name: targetInfo.unverifiedDeviceName,
+                reason: this._agentSessionUnverifiedTitle(targetInfo.deviceReason),
+            });
+            nodes.push(unverified);
+        }
+        const mcpServer = (toolName === 'mcp_call' || toolName === 'mcp_list_tools') && args && args.server
+            ? String(args.server) : '';
+        if (mcpServer) {
+            // MCP grants are per server (core.js _permNameFor): an answer
+            // remembered here covers launching the server and every tool on
+            // it. Say so, and say when the call itself launches a process
+            // (issue #16 W8-08).
+            if (toolName === 'mcp_list_tools') {
+                const start = document.createElement('p');
+                start.className = 'agent-modal-status warning';
+                start.textContent = this._agentT('agent_perm_mcp_start', { server: mcpServer });
+                nodes.push(start);
+            }
+            const scope = document.createElement('p');
+            scope.className = 'agent-perm-scope';
+            scope.textContent = this._agentT('agent_perm_mcp_server_scope', { server: mcpServer });
+            nodes.push(scope);
+        }
+        if (toolName === 'terminal_write' || toolName === 'terminal_key') {
+            const scope = document.createElement('p');
+            scope.className = 'agent-perm-scope';
+            scope.textContent = this._agentT('agent_perm_scope_target', { target: detail || '—' });
+            nodes.push(scope);
+        }
+        const argsText = String(JSON.stringify(args || {}, null, 2));
+        if (argsText.length > 2000) {
+            nodes.push(...this._agentPermTextNodes(argsText));
+        } else {
+            const pre = document.createElement('pre');
+            pre.className = 'agent-perm-args';
+            pre.textContent = argsText;
+            nodes.push(pre);
+        }
+        const buttons = [
+            { label: this._agentT('agent_perm_once'), value: { allowed: true, remember: 'once' }, kind: 'primary' },
+        ];
+        // dangerous tools get no memory in any form (perm.recordDecision
+        // enforces the same rule) — every call asks again.
+        if (risk !== 'dangerous') {
+            const targetScope = toolName === 'terminal_write' || toolName === 'terminal_key';
+            buttons.push({
+                label: this._agentT(targetScope ? 'agent_perm_session_target' : 'agent_perm_session'),
+                value: { allowed: true, remember: 'session' },
+            });
+            // Chat-scoped grants get no "always" button: one session_create
+            // approval is a shell the agent can type into unasked, so it is
+            // never pre-approved for later chats (issue #16 W8-02).
+            // perm.recordDecision degrades a stray "always" to chat memory.
+            if (!this._agentPermIsChatScoped(toolName)) {
+                buttons.push({
+                    label: this._agentT(targetScope ? 'agent_perm_always_target' : 'agent_perm_always'),
+                    value: { allowed: true, remember: 'always' },
+                });
+            }
+        }
+        buttons.push({ label: this._agentT('agent_perm_deny'), value: { allowed: false, remember: 'once' }, kind: 'danger' });
+        buttons.push({ label: this._agentT('agent_cancel'), value: { allowed: false, remember: 'once', cancelled: true } });
+        return await this._agentModal(this._agentT('agent_perm_title'), nodes, buttons, { signal });
+    }
+
+    _agentPermDeviceLabel(device) {
+        if (!device) return '';
+        // Same resolution as the sidebar device list (signed name first).
+        const name = typeof this._deviceDisplayNameOf === 'function'
+            ? this._deviceDisplayNameOf(device) : (device.name || '');
+        return String(name || '').trim();
+    }
+
+    // '' when the device's name is backed by a verified signature record, or
+    // when this page has no signed name state to read, or when the device has
+    // no name to pass off; otherwise the sentence shown next to the bare
+    // device id. Uses the device list's own state and wording, so the
+    // approval target and the sidebar never disagree about a name.
+    //
+    // The list helpers call a name with no record at all "verified" (nothing
+    // to flag in a list), but here the name is what the user is asked to
+    // approve against, and without a record it is only what the server sent
+    // (issue #16, review round 3 ⑤).
+    _agentPermUnverifiedName(device) {
+        if (!device || typeof this._deviceSignedState !== 'function'
+            || typeof this._deviceUnverifiedNameTitle !== 'function') return '';
+        const signed = this._deviceSignedState(device);
+        if (signed && signed.verified === true && typeof signed.value === 'string' && signed.value.trim() !== '') return '';
+        const name = String((signed && signed.value) || device.name || '').trim();
+        if (!name) return '';
+        const reason = signed && signed.verified !== true
+            ? this._deviceUnverifiedNameTitle(signed.reason)
+            : this._agentT('agent_perm_name_unsigned_reason');
+        return this._agentT('agent_perm_device_name_unverified', { name, reason });
+    }
+
+    // The session list's own explanation for a session name that did not pass
+    // verification — the same choice of text sessions.js shows next to it.
+    _agentSessionUnverifiedTitle(reason) {
+        if (reason === 'unsigned') return this._agentT('agent_perm_name_unsigned_reason');
+        if (reason === 'no_tofu') return this._agentT('device_name_unverified_no_tofu');
+        if (reason === 'bad_sig') return this._agentT('device_name_unverified_bad_sig');
+        if (reason === 'record_missing') return this._agentT('device_name_unverified_missing');
+        return this._agentT('device_name_unverified');
+    }
+
+    // A grant the engine refuses to honor from the persisted list is
+    // chat-scoped (perm.js: "always allow session_create" from an older build
+    // must not pre-approve it), so the dialog must not offer an "always"
+    // button the engine would not keep. Asking the engine through its
+    // exported decide() keeps one source of truth and needs no extra name on
+    // window.__omtAgentPerm — the Makefile lists those exports by hand.
+    _agentPermIsChatScoped(toolName) {
+        const decide = this._agentMods().perm && this._agentMods().perm.decide;
+        // Without the engine: offer no persisted grant (the harness never runs
+        // without it — see _agentActivate).
+        if (typeof decide !== 'function') return true;
+        return decide({
+            toolName, risk: 'mutating', rules: { allow: [toolName], deny: [], sessionAllow: [] }, ctx: {},
+        }) !== 'allow';
+    }
+
+    // Text the user is about to approve is never cut silently (issue #16
+    // W8-03): the dialog used to keep the first 2000 chars of the argument
+    // JSON, so a terminal_write whose payload sat past that point — or most
+    // of any file_write — was approved unseen. Up to FULL chars the text is
+    // rendered in full in a scrollable block with a note saying how long it
+    // is (terminal_write tops out at 4096 bytes, so its text is never
+    // hidden). Beyond FULL (file_write accepts 4 MiB) the middle is folded
+    // behind a marker that states how many chars are hidden, above a warning
+    // that this is not the complete content. "Show full content" then pages
+    // the text in — one PAGE-sized slice laid out at a time, because a 4 MiB
+    // block in a single pre-wrap element costs ~0.6 s of main thread and
+    // several hundred MB — and the note follows the page on screen, so a
+    // partial view is never presented as the whole content.
+    _agentPermTextNodes(text, { className = 'agent-perm-args agent-perm-args-review' } = {}) {
+        const FULL = 20000;
+        const EDGE = 2000;
+        const PAGE = 40000;
+        const nodes = [];
+        const pre = document.createElement('pre');
+        pre.className = className;
+        if (text.length > FULL) {
+            const total = text.length;
+            const note = document.createElement('p');
+            note.className = 'agent-modal-status warning';
+            note.textContent = this._agentT('agent_perm_args_folded', { total, n: total - 2 * EDGE });
+            pre.textContent = text.slice(0, EDGE)
+                + '\n' + this._agentT('agent_perm_args_omitted', { n: total - 2 * EDGE }) + '\n'
+                + text.slice(-EDGE);
+            const button = (key) => {
+                const el = document.createElement('button');
+                el.type = 'button';
+                el.className = 'modal-btn';
+                el.textContent = this._agentT(key);
+                return el;
+            };
+            const nav = document.createElement('div');
+            nav.className = 'agent-perm-pager';
+            const show = button('agent_perm_args_show_full');
+            const prev = button('agent_perm_args_prev');
+            const next = button('agent_perm_args_next');
+            let page = -1; // -1 = the folded head/tail preview
+            const pages = Math.ceil(total / PAGE);
+            const render = () => {
+                const start = page * PAGE;
+                const last = start + PAGE >= total;
+                pre.textContent = text.slice(start, start + PAGE);
+                // The block scrolls on its own: a new page starts at its
+                // first line, not wherever the previous one was scrolled to.
+                pre.scrollTop = 0;
+                pre.scrollLeft = 0;
+                note.className = 'agent-perm-scope';
+                note.textContent = last
+                    ? this._agentT('agent_perm_args_last_part', { total })
+                    : this._agentT('agent_perm_args_part', { page: page + 1, pages, total });
+                prev.hidden = page === 0;
+                next.hidden = last;
+            };
+            show.addEventListener('click', () => { show.hidden = true; page = 0; render(); });
+            prev.addEventListener('click', () => { if (page > 0) { page -= 1; render(); } });
+            next.addEventListener('click', () => { if ((page + 1) * PAGE < total) { page += 1; render(); } });
+            prev.hidden = true;
+            next.hidden = true;
+            nav.append(show, prev, next);
+            nodes.push(note, pre, nav);
+        } else {
+            if (text.length > 2000) {
+                const note = document.createElement('p');
+                note.className = 'agent-perm-scope';
+                note.textContent = this._agentT('agent_perm_args_long', { n: text.length });
+                nodes.push(note);
+            }
+            pre.textContent = text;
+            nodes.push(pre);
+        }
+        return nodes;
+    }
+
+    async _agentAskUser(info = {}) {
+        const { question, options, signal } = info;
+        const q = document.createElement('p');
+        q.textContent = question;
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'agent-text-input';
+        input.placeholder = this._agentT('agent_ask_input_placeholder');
+        const buttons = [];
+        for (const opt of options || []) {
+            buttons.push({ label: String(opt), value: { __opt: String(opt) } });
+        }
+        buttons.push({ label: this._agentT('agent_ask_submit'), value: '__submit__', kind: 'primary' });
+        buttons.push({
+            label: this._agentT('agent_cancel'),
+            value: { answer: null, declined: true, cancelled: true },
+            kind: 'danger',
+            id: 'agentAskCancel',
+            cancel: true,
+        });
+        const chosen = await this._agentModal(this._agentT('agent_ask_title'), [q, input], buttons, { signal });
+        if (chosen === '__submit__') return { answer: input.value };
+        if (chosen && typeof chosen === 'object' && '__opt' in chosen) return { answer: chosen.__opt };
+        return chosen || { answer: null, declined: true, cancelled: true };
+    }
+
+    _agentBindEscapeHandler() {
+        if (this._agentEscapeHandler || typeof window === 'undefined') return;
+        this._agentEscapeHandler = (ev) => {
+            if (ev.key !== 'Escape') return;
+            const modal = this._agentModalHost();
+            if (modal && !modal.hidden && modal.style.display !== 'none') {
+                if (typeof this._agentActiveModalCancel === 'function') {
+                    this._agentActiveModalCancel();
+                    return;
+                }
+                const harness = this._agentCurrentHarness();
+                if (harness && typeof harness.requestStop === 'function') harness.requestStop();
+                return;
+            }
+            const sidebar = document.getElementById('agentSessionSidebar');
+            if (sidebar && sidebar.classList.contains('is-open')) {
+                this._agentToggleSessionSidebar(false);
+            }
+        };
+        window.addEventListener('keydown', this._agentEscapeHandler);
+    }
+
+    _agentToggleSessionSidebar(open) {
+        const sidebar = document.getElementById('agentSessionSidebar');
+        const backdrop = document.getElementById('agentSidebarBackdrop');
+        const toggle = document.getElementById('agentSidebarToggle');
+        if (!sidebar) return;
+        const next = open === undefined
+            ? !sidebar.classList.contains('is-open') : !!open;
+        sidebar.classList.toggle('is-open', next);
+        if (backdrop) backdrop.classList.toggle('is-visible', next);
+        if (toggle) toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+        sidebar.setAttribute('aria-hidden', this.isNarrowViewport() && !next ? 'true' : 'false');
+    }
+
+    // Auto-grow between 2 rows (~56px) and 5 rows (~118px) at the current
+    // 13px/1.45 typography — the composer owns the exact bounds so the
+    // textarea never crowds out the transcript on short viewports.
+    _agentResizeInput(input) {
+        if (!input) return;
+        input.style.height = 'auto';
+        const min = 56;
+        const max = 118;
+        const measured = Math.max(input.scrollHeight || min, min);
+        input.style.height = Math.min(measured, max) + 'px';
+        input.style.overflowY = measured > max ? 'auto' : 'hidden';
+    }
+
+    _agentSetQueueStatus(count) {
+        const status = document.getElementById('agentQueueStatus');
+        if (!status) return;
+        const n = Number(count) || 0;
+        status.hidden = !n;
+        status.textContent = n ? this._agentT('agent_queue_status', { n }) : '';
+    }
+
+    // Keep the activity indicator driven by harness lifecycle events. The
+    // label describes the operation that is actually in progress; it is not a
+    // timer pretending to know what the provider is doing internally.
+    _agentSetActivity(key, vars = {}) {
+        const el = document.getElementById('agentActivity');
+        if (!el) return;
+        const text = el.querySelector('.agent-activity-text');
+        if (!key) {
+            el.hidden = true;
+            delete el.dataset.stage;
+            if (text) text.textContent = '';
+            return;
+        }
+        // A stop request can race with provider/tool callbacks that were
+        // already queued. Keep the visible state on "stopping" until the
+        // turn-end callback clears it, so late deltas or tool completions do
+        // not make a cancelled run look active again.
+        const harness = this._agentCurrentHarness();
+        if (harness && harness.state && harness.state.stopRequested
+            && key !== 'agent_activity_stopping') {
+            key = 'agent_activity_stopping';
+            vars = {};
+        }
+        if (text) text.textContent = this._agentT(key, vars);
+        el.dataset.stage = key;
+        el.hidden = false;
+    }
+
+    _agentTrackActivityTool(call) {
+        if (!call || call.id === undefined || call.id === null) return;
+        if (!this._agentActivityTools) this._agentActivityTools = new Map();
+        const name = call.name ? String(call.name) : this._agentT('agent_tool_unknown');
+        this._agentActivityTools.set(String(call.id), name);
+    }
+
+    _agentUntrackActivityTool(call) {
+        if (!this._agentActivityTools || !call
+            || call.id === undefined || call.id === null) return;
+        this._agentActivityTools.delete(String(call.id));
+    }
+
+    _agentShowActiveToolActivity() {
+        const tools = this._agentActivityTools;
+        if (!tools || !tools.size) return false;
+        if (tools.size === 1) {
+            this._agentSetActivity('agent_activity_tool', { tool: tools.values().next().value });
+        } else {
+            this._agentSetActivity('agent_activity_tools', { n: tools.size });
+        }
+        return true;
+    }
+
+    _agentAppendTranscriptNode(transcript, node) {
+        if (!transcript || !node) return;
+        const activity = transcript.querySelector('#agentActivity');
+        if (activity) transcript.insertBefore(node, activity);
+        else transcript.appendChild(node);
+    }
+
+    _agentCurrentTitle(meta) {
+        if (!meta) return this._agentT('agent_new_chat');
+        return String(meta.title || meta.preview || this._agentT('agent_new_chat'))
+            .replace(/\s+/g, ' ').trim() || this._agentT('agent_new_chat');
+    }
+
+    _agentSeedTitle(text) {
+        const oneLine = String(text || '').replace(/\s+/g, ' ').trim();
+        if (!oneLine) return this._agentT('agent_new_chat');
+        return oneLine.length > 56 ? oneLine.slice(0, 55) + '…' : oneLine;
+    }
+
+    _agentMetaPreview(text) {
+        const oneLine = String(text || '').replace(/\s+/g, ' ').trim();
+        return oneLine.length > 120 ? oneLine.slice(0, 119) + '…' : oneLine;
+    }
+
+    _agentUpdateChatTitle(meta) {
+        const title = document.getElementById('agentChatTitle');
+        if (title) title.textContent = this._agentCurrentTitle(meta);
+    }
+
+    _agentMakeButton(label, className, onClick, title) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = className || '';
+        button.textContent = label;
+        if (title) {
+            button.title = title;
+            button.setAttribute('aria-label', title);
+        }
+        button.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            onClick(ev);
+        });
+        return button;
+    }
+
+    _agentSettingsDraftSnapshot() {
+        const name = document.getElementById('agentProfileName');
+        if (!name) return null;
+        const read = (id) => {
+            const el = document.getElementById(id);
+            return el ? String(el.value || '').trim() : '';
+        };
+        const models = [];
+        const rows = document.querySelectorAll('#agentModelRows .agent-model-row');
+        for (const row of rows) {
+            const inputs = row.querySelectorAll('input');
+            if (inputs.length < 4) continue;
+            models.push({
+                id: String(inputs[0].value || '').trim(),
+                display_name: String(inputs[1].value || '').trim(),
+                max_context: String(inputs[2].value || '').trim(),
+                max_output: String(inputs[3].value || '').trim(),
+            });
+        }
+        return JSON.stringify({
+            provider: {
+                profile_id: this._agentSettingsNewProfile ? null : this._agentEditingId(),
+                name: read('agentProfileName'),
+                base_url: read('agentProfileBaseUrl'),
+                protocol: read('agentProfileProtocol'),
+                model: read('agentProfileModel'),
+                secret_scheme: read('agentProfileScheme'),
+                extra_headers: read('agentProfileExtraHeaders'),
+                // Keep the draft guard aware of a typed key without ever
+                // retaining the key itself in the snapshot.
+                api_key_pending: !!read('agentProfileApiKey'),
+                models,
+            },
+            // MCP fields are a local, not-yet-registered draft. Include them
+            // in the leave-settings guard so switching tabs does not silently
+            // throw away a command the user has entered.
+            mcp: ['agentMcpName', 'agentMcpCommand', 'agentMcpArgs', 'agentMcpEnv']
+                .map((id) => [id, read(id)])
+                .reduce((out, [id, value]) => { out[id] = value; return out; }, {}),
+        });
+    }
+
+    _agentSettingsHasUnsavedChanges() {
+        const current = this._agentSettingsDraftSnapshot();
+        return !!(current && this._agentSettingsSnapshot && current !== this._agentSettingsSnapshot);
+    }
+
+    _agentSettingsMarkClean(scope = 'all') {
+        // codex delta#5 P1：方法级守卫（挡住包括 _agentLoadProfileForm 在
+        // 内的一切收割路径调用）——快照读真实页面 DOM，收割期间重置会把
+        // 未保存的 agent 设置标成干净。
+        if (this._settingsHarvestMode) return;
+        const current = this._agentSettingsDraftSnapshot();
+        if (current && (scope === 'provider' || scope === 'mcp') && this._agentSettingsSnapshot) {
+            try {
+                const previous = JSON.parse(this._agentSettingsSnapshot);
+                const next = JSON.parse(current);
+                previous[scope] = next[scope];
+                this._agentSettingsSnapshot = JSON.stringify(previous);
+            } catch (e) {
+                this._agentSettingsSnapshot = current;
+            }
+        } else if (current) {
+            this._agentSettingsSnapshot = current;
+        }
+        this._agentSettingsUpdateStatus();
+    }
+
+    _agentSettingsUpdateStatus(text, kind) {
+        const status = document.getElementById('agentSettingsStatus');
+        if (!status) return;
+        if (text !== undefined) {
+            status.textContent = text || '';
+            status.className = 'agent-settings-status' + (kind ? ' ' + kind : '');
+            return;
+        }
+        if (this._agentSettingsBusy) return;
+        status.className = 'agent-settings-status';
+        status.textContent = this._agentSettingsHasUnsavedChanges()
+            ? this._agentT('agent_settings_unsaved') : '';
+    }
+
+    _agentSettingsSetBusy(busy, text, kind) {
+        if (busy) this._agentSettingsCancelProbe();
+        this._agentSettingsBusy = !!busy;
+        const root = document.querySelector('.agent-settings');
+        if (root) {
+            root.querySelectorAll('[data-agent-settings-control]').forEach((el) => {
+                el.disabled = !!busy;
+            });
+        }
+        this._agentSettingsUpdateProfileActions();
+        if (text !== undefined) this._agentSettingsUpdateStatus(text, kind);
+        else if (!busy) this._agentSettingsUpdateStatus();
+    }
+
+    _agentSettingsBindDirtyEvents(root, form) {
+        const onEdit = (ev) => {
+            this._agentSettingsCancelProbe();
+            if (ev?.target?.id === 'agentProfileBaseUrl') {
+                void this._agentRefreshKeyState();
+            }
+        };
+        // Delegate inside the form so newly added model rows are included.
+        form.addEventListener('input', onEdit);
+        form.addEventListener('change', onEdit);
+        root.querySelectorAll('input, textarea, select').forEach((el) => {
+            if (form.contains(el)) return;
+            el.addEventListener('input', onEdit);
+            el.addEventListener('change', onEdit);
+        });
+    }
+
+    _agentSettingsCancelProbe() {
+        const probe = this._agentSettingsProbe;
+        this._agentSettingsProbe = null;
+        probe?.abort();
+        this._agentSettingsUpdateStatus();
+    }
+
+    _agentSettingsSyncProfilePicker() {
+        const picker = document.getElementById('agentProfilePicker');
+        if (!picker) return;
+        picker.value = this._agentSettingsNewProfile ? '__new__' : (this._agentEditingId() || '__new__');
+        this._agentSettingsRenderProfileCards?.(this._agentProfiles());
+    }
+
+    _agentEditingId() {
+        return document.getElementById('agentProfilePicker')?.dataset.editId || this._agentState?.activeProfileId;
+    }
+
+    _agentSettingsRenderProfileCards(profiles) {
+        const host = document.getElementById('agentProfileCards');
+        if (!host) return;
+        host.textContent = '';
+        const activeId = this._agentSettingsNewProfile ? '__new__'
+            : ((this._agentState && this._agentState.activeProfileId) || '__new__');
+        const picker = document.getElementById('agentProfilePicker');
+        for (const profile of profiles || []) {
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = 'osan-provider-card' + (activeId === profile.id ? ' is-active' : '');
+            card.dataset.profileId = profile.id;
+            const head = document.createElement('div');
+            head.className = 'osan-provider-card-head';
+            const name = document.createElement('span');
+            name.className = 'osan-provider-card-name';
+            name.textContent = profile.name || profile.id;
+            const badge = document.createElement('span');
+            badge.className = 'osan-provider-proto-badge';
+            badge.textContent = profile.protocol === 'anthropic' ? 'Anthropic' : 'OpenAI';
+            head.append(name, badge);
+            const sub = document.createElement('div');
+            sub.className = 'osan-provider-card-sub';
+            const count = Array.isArray(profile.models) ? profile.models.length : 0;
+            sub.textContent = (profile.model || '—') + (count > 1 ? ` · ${count} models` : '');
+            card.append(head, sub);
+            card.addEventListener('click', () => {
+                picker?.openEditor(profile.id);
+            });
+            host.appendChild(card);
+        }
+        const addCard = document.createElement('button');
+        addCard.type = 'button';
+        addCard.className = 'osan-provider-card is-new' + (activeId === '__new__' ? ' is-active' : '');
+        addCard.textContent = '＋ ' + this._agentT('agent_profile_new');
+        addCard.addEventListener('click', () => picker?.openEditor('__new__'));
+        host.appendChild(addCard);
+    }
+
+    _agentSettingsRenderProfilePicker(profiles) {
+        const picker = document.getElementById('agentProfilePicker');
+        if (!picker) return;
+        picker.textContent = '';
+        for (const profile of profiles || []) {
+            const option = document.createElement('option');
+            option.value = profile.id;
+            option.textContent = profile.name || profile.id;
+            picker.appendChild(option);
+        }
+        const newOption = document.createElement('option');
+        newOption.value = '__new__';
+        newOption.textContent = this._agentT('agent_profile_new');
+        picker.appendChild(newOption);
+        this._agentSettingsSyncProfilePicker();
+    }
+
+    async _agentSettingsConfirmSwitch() {
+        const p = document.createElement('p');
+        p.textContent = this._agentT('agent_settings_unsaved_body');
+        return await this._agentModal(this._agentT('agent_settings_unsaved_title'), [p], [
+            { label: this._agentT('agent_settings_save_first'), value: 'save', kind: 'primary' },
+            { label: this._agentT('agent_settings_discard'), value: 'discard', kind: 'danger' },
+            { label: this._agentT('agent_settings_keep_editing'), value: 'cancel' },
+        ]);
+    }
+
+    _agentSettingsApplyProfileSelection(id) {
+        this._agentSettingsNewProfile = id === '__new__';
+        if (this._agentState) this._agentState.activeProfileId = this._agentSettingsNewProfile ? null : id;
+        if (!this._agentSettingsNewProfile) this._agentPersistSelection();
+        this._agentRenderModels();
+        this._agentLoadProfileForm();
+        this._agentRefreshKeyState();
+        this._agentUpdateStatus();
+        this._agentSettingsSyncProfilePicker();
+    }
+
+    async _agentSettingsSelectProfile(id, picker) {
+        const current = this._agentSettingsNewProfile ? '__new__'
+            : ((this._agentState && this._agentState.activeProfileId) || '__new__');
+        if (id === current) return true;
+        this._agentSettingsCancelProbe();
+        if (this._agentSettingsHasUnsavedChanges()) {
+            const choice = await this._agentSettingsConfirmSwitch();
+            if (choice === 'save') {
+                const saved = this._agentSaveProfile();
+                if (!saved || this._agentSettingsBusy) {
+                    if (picker) picker.value = current;
+                    return false;
+                }
+                // Provider saving cannot commit the separate MCP draft. Keep
+                // the current profile selected until that draft is added or
+                // cleared explicitly.
+                if (this._agentSettingsHasUnsavedChanges()) {
+                    if (picker) picker.value = current;
+                    return false;
+                }
+            } else if (choice !== 'discard') {
+                if (picker) picker.value = current;
+                return false;
+            }
+        }
+        this._agentSettingsApplyProfileSelection(id);
+        return true;
+    }
+
+    _agentSettingsStartNewProfile() {
+        const picker = document.getElementById('agentProfilePicker');
+        if (picker) picker.value = '__new__';
+        void this._agentSettingsSelectProfile('__new__', picker);
+    }
+
+    _agentRenderAgentSettingsInto(el) {
+        if (!el) return;
+        // Entering from the Settings page (agent panel never opened) must
+        // still work: the form reads _agentState.activeProfileId and the
+        // yolo/grants rows refresh harness state — ensure the runtime exists
+        // first (idempotent; caught on a real device where the tab rendered
+        // half the form and died on _agentState being undefined).
+        this._agentEnsureInited();
+        if (!this._agentState) this._agentState = { activeProfileId: null };
+        const profiles = this._agentProfiles();
+        if (this._agentSettingsNewProfile === undefined) {
+            this._agentSettingsNewProfile = !profiles.length;
+        }
+        if (!this._agentSettingsNewProfile && profiles.length
+            && !profiles.some((p) => p.id === this._agentState.activeProfileId)) {
+            this._agentState.activeProfileId = profiles[0].id;
+        }
+        el.textContent = '';
+        el.className = 'agent-settings';
+        delete el.dataset.editor;
+        const mountEditor = (kind, section, editor, list, save) => {
+            const back = document.createElement('button');
+            back.type = 'button';
+            back.className = 'modal-btn osan-back';
+            back.textContent = '← ' + this._agentT('osan_back_list');
+            const heading = document.createElement('strong');
+            const bar = document.createElement('div');
+            bar.className = 'osan-editor-head';
+            bar.append(back, heading);
+            editor.prepend(bar);
+            editor.hidden = true;
+            const changeLevel = title => {
+                editor.hidden = !title;
+                for (const node of list) node.hidden = !!title;
+                section.classList.toggle('osan-editing', !!title);
+                if (title) {
+                    el.dataset.editor = kind;
+                    heading.textContent = this._agentT(title);
+                } else delete el.dataset.editor;
+                section.scrollIntoView?.({block: 'nearest'});
+            };
+            back.onclick = async () => {
+                if (this._agentSettingsBusy) return;
+                if (this._agentSettingsHasUnsavedChanges()) {
+                    const choice = await this._agentSettingsConfirmSwitch();
+                    if (choice === 'save') { await save(); return; }
+                    if (choice !== 'discard') return;
+                }
+                editor.closeEditor();
+            };
+            return changeLevel;
+        };
+
+        const intro = document.createElement('div');
+        intro.className = 'agent-settings-intro';
+        const title = document.createElement('h3');
+        title.textContent = this._agentT('agent_settings_title');
+        intro.appendChild(title);
+        const description = document.createElement('p');
+        description.textContent = this._agentT('agent_settings_description');
+        intro.appendChild(description);
+        const status = document.createElement('div');
+        status.id = 'agentSettingsStatus';
+        status.className = 'agent-settings-status';
+        status.setAttribute('role', 'status');
+        intro.appendChild(status);
+        el.appendChild(intro);
+
+        // Master switch — experimental opt-in, applies immediately and is
+        // deliberately NOT part of the unsaved-changes draft (the rest of the
+        // form must stay reachable so the user can configure providers before
+        // flipping the entry on).
+        const switchSection = document.createElement('section');
+        switchSection.className = 'agent-settings-section agent-enable-section';
+        const switchRow = document.createElement('label');
+        switchRow.className = 'st-toggle agent-enable-toggle';
+        const switchBox = document.createElement('input');
+        switchBox.type = 'checkbox';
+        switchBox.id = 'agentEnableToggle';
+        switchBox.checked = this._agentEnabled();
+        switchBox.addEventListener('change', () => {
+            this._setAgentEnabled(switchBox.checked);
+        });
+        switchRow.appendChild(switchBox);
+        const switchText = document.createElement('span');
+        switchText.textContent = this._agentT('agent_enable_label');
+        switchRow.appendChild(switchText);
+        switchSection.appendChild(switchRow);
+        const switchHint = document.createElement('div');
+        switchHint.className = 'agent-field-hint';
+        switchHint.textContent = this._agentT('agent_enable_hint');
+        switchSection.appendChild(switchHint);
+        el.appendChild(switchSection);
+
+        const profileSection = document.createElement('section');
+        profileSection.className = 'agent-settings-section agent-provider-section';
+        const profileHeader = document.createElement('div');
+        profileHeader.className = 'agent-settings-section-header';
+        const profileTitle = document.createElement('h4');
+        profileTitle.textContent = this._agentT('agent_profiles');
+        profileHeader.appendChild(profileTitle);
+        const profileHint = document.createElement('p');
+        profileHint.textContent = this._agentT('agent_profiles_hint');
+        profileHeader.appendChild(profileHint);
+        profileSection.appendChild(profileHeader);
+
+        const cardsHost = document.createElement('div');
+        cardsHost.id = 'agentProfileCards';
+        cardsHost.className = 'osan-provider-cards';
+        profileSection.appendChild(cardsHost);
+
+        const pickerRow = document.createElement('div');
+        pickerRow.className = 'agent-profile-picker-row';
+        const pickerField = document.createElement('div');
+        pickerField.className = 'agent-field agent-profile-picker-field';
+        const pickerLabel = document.createElement('label');
+        pickerLabel.className = 'agent-field-label';
+        pickerLabel.setAttribute('for', 'agentProfilePicker');
+        pickerLabel.textContent = this._agentT('agent_profile_selected');
+        pickerField.appendChild(pickerLabel);
+        const picker = document.createElement('select');
+        picker.id = 'agentProfilePicker';
+        picker.className = 'agent-select agent-settings-select omt-dd';
+        picker.setAttribute('data-agent-settings-control', 'true');
+        for (const profile of profiles) {
+            const option = document.createElement('option');
+            option.value = profile.id;
+            option.textContent = profile.name || profile.id;
+            picker.appendChild(option);
+        }
+        const newOption = document.createElement('option');
+        newOption.value = '__new__';
+        newOption.textContent = this._agentT('agent_profile_new');
+        picker.appendChild(newOption);
+        picker.addEventListener('change', () => {
+            void this._agentSettingsSelectProfile(picker.value, picker);
+        });
+        pickerField.appendChild(picker);
+        pickerRow.appendChild(pickerField);
+        const newProfileBtn = document.createElement('button');
+        newProfileBtn.type = 'button';
+        newProfileBtn.className = 'modal-btn';
+        newProfileBtn.setAttribute('data-agent-settings-control', 'true');
+        newProfileBtn.textContent = this._agentT('agent_profile_new');
+        newProfileBtn.addEventListener('click', () => this._agentSettingsStartNewProfile());
+        pickerRow.appendChild(newProfileBtn);
+        pickerRow.hidden = true;
+        profileSection.appendChild(pickerRow);
+
+        const form = document.createElement('div');
+        form.className = 'agent-settings-form';
+
+        // Quick provider presets bar (sourced from verified endpoints; uncertain
+        // model limits default to 262144 / 65536).
+        const DEFAULT_CTX = 262144;
+        const DEFAULT_OUT = 65536;
+        const OSAN_PRESETS = [
+            { label: 'DeepSeek', name: 'DeepSeek', url: 'https://api.deepseek.com/v1', protocol: 'openai', alias: 'deepseek 深度求索', models: [
+                { id: 'deepseek-v4.1-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-v4-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-reasoner', ctx: 128000, out: 65536 },
+            ] },
+            { label: 'Anthropic Claude', name: 'Anthropic', url: 'https://api.anthropic.com', protocol: 'anthropic', alias: 'claude 克劳德', models: [
+                { id: 'claude-sonnet-5-5', ctx: 200000, out: 64000 },
+                { id: 'claude-haiku-5-5', ctx: 200000, out: 64000 },
+            ] },
+            { label: 'OpenAI', name: 'OpenAI', url: 'https://api.openai.com/v1', protocol: 'openai', alias: 'openai gpt', models: [
+                { id: 'gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'gpt-6-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Google Gemini', name: 'Google Gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai', protocol: 'openai', alias: 'gemini 谷歌', models: [
+                { id: 'gemini-3.8-flash', ctx: 1048576, out: 65536 },
+                { id: 'gemini-flash-latest', ctx: 1048576, out: 65536 },
+            ] },
+            { label: 'xAI Grok', name: 'xAI Grok', url: 'https://api.x.ai/v1', protocol: 'openai', alias: 'grok 马斯克', models: [
+                { id: 'grok-4.7', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'grok-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'OpenRouter', name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', protocol: 'openai', alias: 'openrouter 聚合', models: [
+                { id: 'openai/gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'anthropic/claude-sonnet-5-5', ctx: 200000, out: 64000 },
+            ] },
+            { label: '智谱（bigmodel.cn）', name: '智谱', url: 'https://open.bigmodel.cn/api/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 glm bigmodel', models: [
+                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '智谱 Coding Plan', name: '智谱 Coding Plan', url: 'https://open.bigmodel.cn/api/coding/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 coding glm', models: [
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'z.ai（API）', name: 'z.ai', url: 'https://api.z.ai/api/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 glm', models: [
+                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'z.ai（Coding Plan）', name: 'z.ai Coding Plan', url: 'https://api.z.ai/api/coding/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 coding glm', models: [
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Kimi（Moonshot）', name: 'Kimi', url: 'https://api.moonshot.cn/v1', protocol: 'openai', alias: 'kimi moonshot 月之暗面', models: [
+                { id: 'kimi-k3', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'kimi-k2.7-code-highspeed', ctx: 262144, out: DEFAULT_OUT },
+            ] },
+            { label: 'Kimi Coding', name: 'Kimi Coding', url: 'https://api.kimi.com/coding/v1', protocol: 'openai', alias: 'kimi coding 月之暗面', models: [
+                { id: 'kimi-for-coding', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'k3-256k', ctx: 262144, out: DEFAULT_OUT },
+            ] },
+            { label: 'MiniMax', name: 'MiniMax', url: 'https://api.minimax.cn/anthropic/v1', protocol: 'anthropic', alias: 'minimax 海螺', models: [
+                { id: 'MiniMax-M3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'MiniMax-M2.7-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阿里云百炼', name: '阿里云百炼', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', protocol: 'openai', alias: 'dashscope qwen 通义 阿里', models: [
+                { id: 'qwen3.8-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阿里云百炼（Coding）', name: '阿里云百炼 Coding', url: 'https://coding.dashscope.aliyuncs.com/v1', protocol: 'openai', alias: 'dashscope qwen 通义 coding 阿里', models: [
+                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'qwen3.6-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '腾讯云 TokenHub', name: '腾讯云 TokenHub', url: 'https://tokenhub.tencentmaas.com/v1', protocol: 'openai', alias: 'tencent 腾讯 混元 hunyuan', models: [
+                { id: 'hy4-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'hy3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '腾讯云 Coding Plan', name: '腾讯云 Coding Plan', url: 'https://api.lkeap.cloud.tencent.com/coding/v3', protocol: 'openai', alias: 'tencent 腾讯 coding 混元', models: [
+                { id: 'tc-code-latest', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'hunyuan-turbos', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '字节火山方舟', name: '火山方舟', url: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 doubao 字节', models: [
+                { id: 'doubao-seed-1-6', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'deepseek-v3-1-terminus', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: '字节火山方舟（Coding）', name: '火山方舟 Coding', url: 'https://ark.cn-beijing.volces.com/api/coding/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 coding 字节', models: [
+                { id: 'doubao-seed-code-1-6', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'klm-r-11b', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '小米 MiMo', name: '小米 MiMo', url: 'https://api.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米', models: [
+                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '小米 MiMo（Token Plan）', name: '小米 MiMo Token', url: 'https://token-plan-cn.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米 token', models: [
+                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'SiliconFlow 硅基流动', name: 'SiliconFlow', url: 'https://api.siliconflow.cn/v1', protocol: 'openai', alias: 'siliconflow 硅基 聚合', models: [
+                { id: 'zai-org/GLM-5.2', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-ai/DeepSeek-V4-Pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阶跃星辰 StepFun', name: 'StepFun', url: 'https://api.stepfun.com/v1', protocol: 'openai', alias: 'stepfun 阶跃', models: [
+                { id: 'step-5-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'step-3.7-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Mistral', name: 'Mistral', url: 'https://api.mistral.ai/v1', protocol: 'openai', alias: 'mistral 法国', models: [
+                { id: 'mistral-large-latest', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: 'Groq', name: 'Groq', url: 'https://api.groq.com/openai/v1', protocol: 'openai', alias: 'groq llama', models: [
+                { id: 'llama-3.3-70b-versatile', ctx: 131072, out: 32768 },
+            ] },
+            { label: 'Perplexity', name: 'Perplexity', url: 'https://api.perplexity.ai', protocol: 'openai', alias: 'perplexity 搜索', models: [
+                { id: 'sonar-pro', ctx: 200000, out: DEFAULT_OUT },
+            ] },
+            { label: 'Together', name: 'Together', url: 'https://api.together.xyz/v1', protocol: 'openai', alias: 'together 聚合', models: [
+                { id: 'meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Fireworks', name: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1', protocol: 'openai', alias: 'fireworks 聚合', models: [
+                { id: 'accounts/fireworks/models/kimi-k2-instruct', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: '讯飞星火 SenseNova', name: 'SenseNova', url: 'https://token.sensenova.cn/v1', protocol: 'openai', alias: '讯飞 iflytek sensenova 星火', models: [
+                { id: 'sensenova-6.8-flash-lite', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-v4-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '魔搭 ModelScope', name: 'ModelScope', url: 'https://api-inference.modelscope.cn/v1', protocol: 'openai', alias: 'modelscope 魔搭 阿里 免费', models: [
+                { id: 'ZhipuAI/GLM-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+        ];
+        const presetWrap = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = this._agentT('osan_select_template');
+        presetWrap.appendChild(summary);
+        presetWrap.className = 'osan-preset-section';
+        const presetHeader = document.createElement('div');
+        presetHeader.className = 'osan-preset-head';
+        const presetLbl = document.createElement('span');
+        presetLbl.className = 'osan-preset-label';
+        presetLbl.textContent = this._agentT('osan_preset_label');
+        const presetSearch = document.createElement('input');
+        presetSearch.type = 'search';
+        presetSearch.id = 'agentPresetSearch';
+        presetSearch.className = 'osan-preset-search';
+        presetSearch.autocomplete = 'off';
+        presetSearch.placeholder = this._agentT('osan_preset_search_placeholder');
+        presetSearch.setAttribute('aria-label', this._agentT('osan_preset_search_placeholder'));
+        presetHeader.append(presetLbl, presetSearch);
+        presetWrap.appendChild(presetHeader);
+        const presetChips = document.createElement('div');
+        presetChips.className = 'osan-preset-bar';
+        const applyPreset = (preset) => {
+            this._agentSettingsCancelProbe();
+            const nameEl = document.getElementById('agentProfileName');
+            const urlEl = document.getElementById('agentProfileBaseUrl');
+            const protoEl = document.getElementById('agentProfileProtocol');
+            const keyEl = document.getElementById('agentProfileApiKey');
+            let prevOrigin = '';
+            let nextOrigin = '';
+            try { if (urlEl && urlEl.value.trim()) prevOrigin = new URL(urlEl.value.trim()).origin; } catch (_) {}
+            try { nextOrigin = new URL(preset.url).origin; } catch (_) {}
+            // Clear typed API key when switching to a different origin so one
+            // provider's credential can never be sent to another provider.
+            if (keyEl && keyEl.value && (prevOrigin !== nextOrigin || (this._agentKeyBoundOrigin && this._agentKeyBoundOrigin !== nextOrigin))) {
+                keyEl.value = '';
+                this._agentKeyBoundOrigin = '';
+            }
+            if (nameEl) nameEl.value = preset.name;
+            if (urlEl) urlEl.value = preset.url;
+            if (protoEl) protoEl.value = preset.protocol;
+            const schemeEl = document.getElementById('agentProfileScheme');
+            if (schemeEl) schemeEl.value = '';
+            const headersEl = document.getElementById('agentProfileExtraHeaders');
+            if (headersEl) headersEl.value = '';
+            const rows = document.getElementById('agentModelRows');
+            if (rows) {
+                rows.textContent = '';
+                const modelList = Array.isArray(preset.models) ? preset.models : [];
+                for (const m of modelList) {
+                    this._agentAppendModelRow({
+                        id: m.id,
+                        display_name: m.id,
+                        max_context: m.ctx || DEFAULT_CTX,
+                        max_output: m.out || DEFAULT_OUT,
+                    });
+                }
+                if (modelList[0]) this._agentSettingsRefreshModelChoice(modelList[0].id);
+            }
+            this._agentSettingsUpdateStatus(this._agentT('agent_settings_unsaved'), 'dirty');
+        };
+        const renderPresetChips = () => {
+            const q = presetSearch.value.trim().toLowerCase();
+            presetChips.textContent = '';
+            const filtered = q
+                ? OSAN_PRESETS.filter((p) => {
+                    const hay = [p.label, p.name, p.alias || '', p.url, ...(p.models || []).map((m) => m.id)]
+                        .join(' ').toLowerCase();
+                    return hay.includes(q);
+                })
+                : OSAN_PRESETS;
+            if (!filtered.length) {
+                const empty = document.createElement('span');
+                empty.className = 'osan-preset-empty';
+                empty.textContent = this._agentT('osan_preset_no_match');
+                presetChips.appendChild(empty);
+                return;
+            }
+            for (const preset of filtered) {
+                const chip = document.createElement('button');
+                chip.type = 'button';
+                chip.className = 'osan-preset-chip';
+                chip.setAttribute('data-agent-settings-control', 'true');
+                chip.textContent = preset.label;
+                chip.title = `${preset.url} · ${(preset.models || []).map((m) => m.id).join(', ')}`;
+                chip.addEventListener('click', () => {
+                    applyPreset(preset);
+                    summary.textContent = preset.label;
+                    presetWrap.open = false;
+                });
+                presetChips.appendChild(chip);
+            }
+        };
+        presetSearch.addEventListener('input', renderPresetChips);
+        renderPresetChips();
+        presetWrap.appendChild(presetChips);
+        form.appendChild(presetWrap);
+        const addField = (id, key, options = {}) => {
+            const field = document.createElement('div');
+            field.className = 'agent-field';
+            const label = document.createElement('label');
+            label.className = 'agent-field-label';
+            label.setAttribute('for', id);
+            label.textContent = this._agentT(key);
+            field.appendChild(label);
+            const input = document.createElement(options.multiline ? 'textarea' : 'input');
+            input.id = id;
+            input.className = 'agent-text-input';
+            input.setAttribute('data-agent-settings-control', 'true');
+            if (!options.multiline) input.type = options.type || 'text';
+            if (options.placeholder) input.placeholder = this._agentT(options.placeholder, options.vars);
+            if (options.autocomplete) input.autocomplete = options.autocomplete;
+            if (options.spellcheck !== undefined) input.spellcheck = options.spellcheck;
+            if (options.inputMode) input.inputMode = options.inputMode;
+            if (options.rows) input.rows = options.rows;
+            field.appendChild(input);
+            if (options.hint) {
+                const hint = document.createElement('div');
+                hint.className = 'agent-field-hint';
+                hint.textContent = this._agentT(options.hint, options.vars);
+                field.appendChild(hint);
+            }
+            form.appendChild(field);
+            return input;
+        };
+        addField('agentProfileName', 'agent_profile_name', {
+            placeholder: 'agent_profile_name_placeholder',
+            hint: 'agent_profile_name_hint',
+        });
+        const baseUrlInput = addField('agentProfileBaseUrl', 'agent_profile_base_url', {
+            type: 'url',
+            placeholder: 'agent_profile_base_url_placeholder',
+            hint: 'agent_profile_base_url_hint',
+            spellcheck: false,
+        });
+        baseUrlInput.addEventListener('input', () => {
+            const keyEl = document.getElementById('agentProfileApiKey');
+            if (!keyEl || !keyEl.value || !this._agentKeyBoundOrigin) return;
+            try {
+                const nextOrigin = new URL(baseUrlInput.value.trim()).origin;
+                if (nextOrigin !== this._agentKeyBoundOrigin) {
+                    keyEl.value = '';
+                    this._agentKeyBoundOrigin = '';
+                }
+            } catch (_) {
+                // While the user is still typing a URL, keep checking once valid.
+            }
+        });
+
+        const protoField = document.createElement('div');
+        protoField.className = 'agent-field';
+        const protoLabel = document.createElement('label');
+        protoLabel.className = 'agent-field-label';
+        protoLabel.setAttribute('for', 'agentProfileProtocol');
+        protoLabel.textContent = this._agentT('agent_profile_protocol');
+        protoField.appendChild(protoLabel);
+        const protoSelect = document.createElement('select');
+        protoSelect.id = 'agentProfileProtocol';
+        protoSelect.className = 'agent-select agent-settings-select omt-dd';
+        protoSelect.setAttribute('data-agent-settings-control', 'true');
+        for (const [value, labelKey] of [
+            ['openai', 'agent_profile_protocol_openai'],
+            ['anthropic', 'agent_profile_protocol_anthropic'],
+        ]) {
+            const opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = this._agentT(labelKey);
+            protoSelect.appendChild(opt);
+        }
+        protoField.appendChild(protoSelect);
+        const protoHint = document.createElement('div');
+        protoHint.className = 'agent-field-hint';
+        protoHint.textContent = this._agentT('agent_profile_protocol_hint');
+        protoField.appendChild(protoHint);
+        form.appendChild(protoField);
+
+        const modelsField = document.createElement('div');
+        modelsField.className = 'agent-field agent-models-field';
+        const modelsLabel = document.createElement('div');
+        modelsLabel.className = 'agent-field-label';
+        modelsLabel.textContent = this._agentT('agent_profile_models');
+        modelsField.appendChild(modelsLabel);
+        const modelsHint = document.createElement('div');
+        modelsHint.className = 'agent-field-hint';
+        modelsHint.textContent = this._agentT('agent_profile_models_hint');
+        modelsField.appendChild(modelsHint);
+        const modelsWrap = document.createElement('div');
+        modelsWrap.className = 'agent-model-table agent-model-cards';
+        const modelsBody = document.createElement('div');
+        modelsBody.id = 'agentModelRows';
+        modelsWrap.appendChild(modelsBody);
+        const addModelBtn = document.createElement('button');
+        addModelBtn.type = 'button';
+        addModelBtn.className = 'modal-btn';
+        addModelBtn.id = 'agentModelAdd';
+        addModelBtn.setAttribute('data-agent-settings-control', 'true');
+        addModelBtn.textContent = '+ ' + this._agentT('agent_model_add');
+        addModelBtn.addEventListener('click', () => {
+            this._agentAppendModelRow();
+            this._agentSettingsCancelProbe();
+        });
+        modelsWrap.appendChild(addModelBtn);
+        modelsField.appendChild(modelsWrap);
+        form.appendChild(modelsField);
+
+        const modelField = document.createElement('div');
+        modelField.className = 'agent-field';
+        const modelLabel = document.createElement('label');
+        modelLabel.className = 'agent-field-label';
+        modelLabel.setAttribute('for', 'agentProfileModel');
+        modelLabel.textContent = this._agentT('agent_profile_default_model');
+        modelField.appendChild(modelLabel);
+        const modelSelect = document.createElement('select');
+        modelSelect.id = 'agentProfileModel';
+        modelSelect.className = 'agent-select agent-settings-select omt-dd';
+        modelSelect.setAttribute('data-agent-settings-control', 'true');
+        modelField.appendChild(modelSelect);
+        const modelHint = document.createElement('div');
+        modelHint.className = 'agent-field-hint';
+        modelHint.textContent = this._agentT('agent_profile_default_model_hint');
+        modelField.appendChild(modelHint);
+        form.appendChild(modelField);
+
+        const keyField = document.createElement('div');
+        keyField.className = 'agent-field agent-secret-field';
+        const keyLabel = document.createElement('label');
+        keyLabel.className = 'agent-field-label';
+        keyLabel.setAttribute('for', 'agentProfileApiKey');
+        keyLabel.textContent = this._agentT('agent_profile_api_key');
+        keyField.appendChild(keyLabel);
+        const keyRow = document.createElement('div');
+        keyRow.className = 'agent-input-action-row';
+        const keyInput = document.createElement('input');
+        keyInput.type = 'password';
+        keyInput.id = 'agentProfileApiKey';
+        keyInput.className = 'agent-text-input';
+        keyInput.autocomplete = 'off';
+        keyInput.setAttribute('data-agent-settings-control', 'true');
+        keyInput.placeholder = this._agentT('agent_profile_api_key_placeholder');
+        keyInput.addEventListener('input', () => {
+            const urlEl = document.getElementById('agentProfileBaseUrl');
+            try {
+                this._agentKeyBoundOrigin = urlEl && urlEl.value.trim() ? new URL(urlEl.value.trim()).origin : '';
+            } catch (_) {
+                this._agentKeyBoundOrigin = '';
+            }
+        });
+        keyRow.appendChild(keyInput);
+        const keyToggle = document.createElement('button');
+        keyToggle.type = 'button';
+        keyToggle.className = 'agent-inline-action';
+        keyToggle.setAttribute('data-agent-settings-control', 'true');
+        keyToggle.setAttribute('aria-controls', keyInput.id);
+        keyToggle.textContent = this._agentT('agent_profile_api_key_show');
+        keyToggle.addEventListener('click', () => {
+            const visible = keyInput.type === 'text';
+            keyInput.type = visible ? 'password' : 'text';
+            keyToggle.textContent = this._agentT(visible
+                ? 'agent_profile_api_key_show' : 'agent_profile_api_key_hide');
+        });
+        keyRow.appendChild(keyToggle);
+        keyField.appendChild(keyRow);
+        const keyHint = document.createElement('div');
+        keyHint.className = 'agent-field-hint';
+        keyHint.textContent = this._agentT('agent_profile_api_key_hint');
+        keyField.appendChild(keyHint);
+        const keyState = document.createElement('div');
+        keyState.id = 'agentKeyState';
+        keyState.className = 'agent-caps';
+        keyState.setAttribute('role', 'status');
+        keyField.appendChild(keyState);
+        form.appendChild(keyField);
+
+        const schemeField = document.createElement('div');
+        schemeField.className = 'agent-field';
+        const schemeLabel = document.createElement('label');
+        schemeLabel.className = 'agent-field-label';
+        schemeLabel.setAttribute('for', 'agentProfileScheme');
+        schemeLabel.textContent = this._agentT('agent_profile_scheme');
+        schemeField.appendChild(schemeLabel);
+        const schemeSelect = document.createElement('select');
+        schemeSelect.id = 'agentProfileScheme';
+        schemeSelect.className = 'agent-select agent-settings-select omt-dd';
+        schemeSelect.setAttribute('data-agent-settings-control', 'true');
+        for (const [value, labelKey] of [
+            ['', 'agent_profile_scheme_auto'],
+            ['bearer', 'agent_profile_scheme_bearer'],
+            ['x-api-key', 'agent_profile_scheme_x_api_key'],
+        ]) {
+            const opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = this._agentT(labelKey);
+            schemeSelect.appendChild(opt);
+        }
+        schemeField.appendChild(schemeSelect);
+        const schemeHint = document.createElement('div');
+        schemeHint.className = 'agent-field-hint';
+        schemeHint.textContent = this._agentT('agent_profile_scheme_hint');
+        schemeField.appendChild(schemeHint);
+        form.appendChild(schemeField);
+
+        addField('agentProfileExtraHeaders', 'agent_profile_extra_headers', {
+            multiline: true,
+            rows: 3,
+            placeholder: 'agent_profile_extra_headers_placeholder',
+            hint: 'agent_profile_extra_headers_hint',
+            vars: { template: '{{session_id}}' },
+            spellcheck: false,
+        });
+
+        const actions = document.createElement('div');
+        actions.className = 'agent-settings-actions';
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'modal-btn primary';
+        saveBtn.setAttribute('data-agent-settings-control', 'true');
+        saveBtn.textContent = this._agentT('agent_profile_save');
+        saveBtn.addEventListener('click', () => this._agentSaveProfile());
+        actions.appendChild(saveBtn);
+        const testBtn = document.createElement('button');
+        testBtn.type = 'button';
+        testBtn.id = 'agentProfileTestBtn';
+        testBtn.className = 'modal-btn';
+        testBtn.setAttribute('data-agent-settings-control', 'true');
+        testBtn.textContent = this._agentT('osan_test_connection');
+        testBtn.addEventListener('click', () => { void this._agentTestProfileConnection(); });
+        actions.appendChild(testBtn);
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'modal-btn danger';
+        delBtn.setAttribute('data-agent-settings-control', 'true');
+        delBtn.id = 'agentProfileDelete';
+        delBtn.textContent = this._agentT('agent_profile_delete');
+        delBtn.addEventListener('click', () => { void this._agentDeleteProfile(); });
+        actions.appendChild(delBtn);
+        const clearKeyBtn = document.createElement('button');
+        clearKeyBtn.type = 'button';
+        clearKeyBtn.className = 'modal-btn';
+        clearKeyBtn.setAttribute('data-agent-settings-control', 'true');
+        clearKeyBtn.id = 'agentProfileKeyClear';
+        clearKeyBtn.textContent = this._agentT('agent_profile_key_clear');
+        clearKeyBtn.addEventListener('click', () => { void this._agentClearProviderSecret(); });
+        actions.appendChild(clearKeyBtn);
+        form.appendChild(actions);
+        const providerLevel = mountEditor('provider', profileSection, form,
+            [profileHeader, cardsHost], () => this._agentSaveProfile());
+        picker.openEditor = id => {
+            if (this._agentSettingsBusy) return;
+            const fresh = id === '__new__';
+            this._agentSettingsNewProfile = fresh;
+            picker.dataset.editId = id;
+            presetWrap.hidden = !fresh;
+            presetWrap.open = false;
+            summary.textContent = this._agentT('osan_select_template');
+            presetSearch.value = '';
+            presetSearch.dispatchEvent(new window.Event('input'));
+            providerLevel(fresh ? 'agent_profile_new' : 'osan_edit_provider');
+            this._agentLoadProfileForm();
+            void this._agentRefreshKeyState();
+        };
+        form.closeEditor = () => {
+            if (form.hidden) return;
+            delete picker.dataset.editId;
+            this._agentSettingsNewProfile = !this._agentProfiles().length;
+            providerLevel(null);
+            this._agentLoadProfileForm();
+        };
+        profileSection.appendChild(form);
+        el.appendChild(profileSection);
+        this._agentLoadProfileForm();
+        this._agentSettingsRenderProfileCards(profiles);
+        this._agentRefreshKeyState();
+
+        // yolo mode (§8.0) — double-confirm on enable, instant off. The
+        // toggle lives in the settings page now, so it must read/write the
+        // persisted flag directly (a harness only exists once a chat is
+        // activated); an active harness is synced best-effort.
+        const yoloSection = document.createElement('section');
+        yoloSection.className = 'agent-settings-section agent-permission-section';
+        const yoloTitle = document.createElement('h4');
+        yoloTitle.textContent = this._agentT('agent_yolo_title');
+        yoloSection.appendChild(yoloTitle);
+        const yoloDescription = document.createElement('p');
+        yoloDescription.className = 'agent-settings-section-description';
+        yoloDescription.textContent = this._agentT('agent_yolo_desc');
+        yoloSection.appendChild(yoloDescription);
+        const yoloLabel = document.createElement('label');
+        yoloLabel.className = 'agent-yolo-row';
+        const yoloCheck = document.createElement('input');
+        yoloCheck.type = 'checkbox';
+        yoloCheck.id = 'agentYoloCheck';
+        yoloCheck.setAttribute('data-agent-settings-control', 'true');
+        const permMods = window.__omtAgentPerm;
+        yoloCheck.checked = !!(permMods && permMods.loadYolo && permMods.loadYolo(localStorage));
+        yoloCheck.addEventListener('change', async () => {
+            const perm = window.__omtAgentPerm;
+            if (!perm || !perm.saveYolo) { yoloCheck.checked = false; return; }
+            yoloCheck.disabled = true;
+            if (yoloCheck.checked) {
+                const okYolo = await this._agentModal(
+                    this._agentT('agent_yolo_confirm_title'),
+                    [Object.assign(document.createElement('p'), {
+                        textContent: this._agentT('agent_yolo_confirm_body'),
+                    })],
+                    [
+                        { label: this._agentT('agent_yolo_confirm_yes'), value: true, kind: 'danger' },
+                        { label: this._agentT('agent_yolo_confirm_no'), value: false, kind: 'primary' },
+                    ],
+                );
+                if (!okYolo) {
+                    yoloCheck.checked = false;
+                    yoloCheck.disabled = false;
+                    return;
+                }
+            }
+            perm.saveYolo(localStorage, yoloCheck.checked);
+            const harness = this._agentCurrentHarness();
+            if (harness) harness.setYolo(yoloCheck.checked);
+            yoloCheck.disabled = false;
+            this._agentSettingsUpdateStatus(this._agentT('agent_settings_saved'), 'success');
+            this._agentUpdateStatus();
+        });
+        yoloLabel.appendChild(yoloCheck);
+        const yoloText = document.createElement('span');
+        yoloText.textContent = this._agentT('agent_yolo_label');
+        yoloLabel.appendChild(yoloText);
+        yoloSection.appendChild(yoloLabel);
+        el.appendChild(yoloSection);
+
+        // workspace grants (P2): desktop shells expose list + add + remove,
+        // while mobile shells expose only their built-in app-private grant.
+        // Custom grants and removal are not supported on mobile.
+        const caps = this._agentCaps();
+        const mobileShell = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
+        const wsSection = document.createElement('section');
+        wsSection.className = 'agent-settings-section';
+        const wsTitle = document.createElement('h4');
+        wsTitle.textContent = this._agentT('agent_ws_title');
+        wsSection.appendChild(wsTitle);
+        const wsDescription = document.createElement('p');
+        wsDescription.className = 'agent-settings-section-description';
+        wsDescription.textContent = this._agentT('agent_ws_desc');
+        wsSection.appendChild(wsDescription);
+        if (mobileShell && caps.fs) {
+            const builtinDescription = document.createElement('p');
+            builtinDescription.className = 'agent-settings-section-description';
+            builtinDescription.textContent = this._agentT('agent_ws_mobile_builtin_desc');
+            wsSection.appendChild(builtinDescription);
+        }
+        const wsBox = document.createElement('div');
+        wsBox.id = 'agentWsBox';
+        wsBox.className = 'agent-caps agent-settings-list';
+        wsBox.setAttribute('role', 'status');
+        wsSection.appendChild(wsBox);
+        const wsStatus = document.createElement('div');
+        wsStatus.id = 'agentWsStatus';
+        wsStatus.className = 'agent-settings-status';
+        wsStatus.setAttribute('role', 'status');
+        wsSection.appendChild(wsStatus);
+        if (caps.fs && !mobileShell) {
+            const wsRow = document.createElement('div');
+            wsRow.className = 'agent-settings-actions';
+            const wsAddBtn = document.createElement('button');
+            wsAddBtn.type = 'button';
+            wsAddBtn.className = 'modal-btn primary';
+            wsAddBtn.id = 'agentWsAdd';
+            wsAddBtn.setAttribute('data-agent-settings-control', 'true');
+            wsAddBtn.textContent = this._agentT('agent_ws_add');
+            wsAddBtn.addEventListener('click', () => { void this._agentAddGrant(); });
+            wsRow.appendChild(wsAddBtn);
+            wsSection.appendChild(wsRow);
+        }
+        el.appendChild(wsSection);
+        void this._agentRenderGrants();
+
+        // MCP servers (P4): registry entries the NATIVE side confirms before
+        // storing (agent-mcp-server sensitive-confirm kind).
+        const mcpSection = document.createElement('section');
+        mcpSection.className = 'agent-settings-section';
+        const mcpTitle = document.createElement('h4');
+        mcpTitle.textContent = this._agentT('agent_mcp_title');
+        mcpSection.appendChild(mcpTitle);
+        const mcpDescription = document.createElement('p');
+        mcpDescription.className = 'agent-settings-section-description';
+        mcpDescription.textContent = this._agentT('agent_mcp_desc');
+        mcpSection.appendChild(mcpDescription);
+        const mcpBox = document.createElement('div');
+        mcpBox.id = 'agentMcpBox';
+        mcpBox.className = 'agent-caps agent-settings-list';
+        mcpBox.setAttribute('role', 'status');
+        mcpSection.appendChild(mcpBox);
+        const mcpForm = document.createElement('div');
+        mcpForm.className = 'agent-settings-form agent-mcp-form';
+        const createServer = document.createElement('button');
+        createServer.type = 'button';
+        createServer.className = 'modal-btn osan-add-server';
+        createServer.textContent = '＋ ' + this._agentT('agent_mcp_add');
+        if (caps.mcp) mcpSection.appendChild(createServer);
+        const addMcpField = (id, labelKey, options = {}) => {
+            const field = document.createElement('div');
+            field.className = 'agent-field';
+            const label = document.createElement('label');
+            label.className = 'agent-field-label';
+            label.setAttribute('for', id);
+            label.textContent = this._agentT(labelKey);
+            field.appendChild(label);
+            const input = document.createElement(options.multiline ? 'textarea' : 'input');
+            input.id = id;
+            input.className = 'agent-text-input';
+            input.setAttribute('data-agent-settings-control', 'true');
+            if (!options.multiline) input.type = 'text';
+            if (options.placeholder) input.placeholder = this._agentT(options.placeholder);
+            if (options.spellcheck !== undefined) input.spellcheck = options.spellcheck;
+            if (options.rows) input.rows = options.rows;
+            field.appendChild(input);
+            if (options.hint) {
+                const hint = document.createElement('div');
+                hint.className = 'agent-field-hint';
+                hint.textContent = this._agentT(options.hint);
+                field.appendChild(hint);
+            }
+            mcpForm.appendChild(field);
+        };
+        addMcpField('agentMcpName', 'agent_mcp_name', {
+            placeholder: 'agent_mcp_name_placeholder',
+        });
+        addMcpField('agentMcpCommand', 'agent_mcp_command', {
+            placeholder: 'agent_mcp_command_placeholder',
+            hint: 'agent_mcp_command_hint',
+            spellcheck: false,
+        });
+        addMcpField('agentMcpArgs', 'agent_mcp_args', {
+            placeholder: 'agent_mcp_args_placeholder',
+            hint: 'osan_mcp_json_args',
+            spellcheck: false,
+        });
+        addMcpField('agentMcpEnv', 'agent_mcp_env', {
+            multiline: true,
+            rows: 3,
+            placeholder: 'agent_mcp_env_placeholder',
+            hint: 'agent_mcp_env_hint',
+            spellcheck: false,
+        });
+        const mcpStatus = document.createElement('div');
+        mcpStatus.id = 'agentMcpStatus';
+        mcpStatus.className = 'agent-settings-status';
+        mcpStatus.setAttribute('role', 'status');
+        mcpSection.appendChild(mcpStatus);
+        const mcpRow = document.createElement('div');
+        mcpRow.className = 'agent-settings-actions';
+        const mcpAddBtn = document.createElement('button');
+        mcpAddBtn.type = 'button';
+        mcpAddBtn.className = 'modal-btn primary';
+        mcpAddBtn.setAttribute('data-agent-settings-control', 'true');
+        mcpAddBtn.textContent = this._agentT('agent_mcp_add');
+        mcpAddBtn.addEventListener('click', () => { void this._agentAddMcpServer(); });
+        mcpRow.appendChild(mcpAddBtn);
+        mcpForm.appendChild(mcpRow);
+        const mcpLevel = mountEditor('mcp', mcpSection, mcpForm,
+            [mcpTitle, mcpDescription, mcpBox, createServer], () => this._agentAddMcpServer());
+        const fillServer = server => {
+            const name = mcpForm.querySelector('#agentMcpName');
+            name.value = server?.name || '';
+            name.readOnly = !!server;
+            mcpForm.querySelector('#agentMcpCommand').value = server?.command || '';
+            mcpForm.querySelector('#agentMcpArgs').value = server ? JSON.stringify(server.args || []) : '';
+            mcpForm.querySelector('#agentMcpEnv').value = server ? JSON.stringify(server.env || {}, null, 2) : '';
+            mcpForm.cwd = server?.cwd;
+            this._agentSettingsMarkClean('mcp');
+        };
+        mcpBox.openEditor = server => {
+            if (this._agentSettingsBusy) return;
+            mcpStatus.textContent = '';
+            fillServer(server);
+            mcpAddBtn.textContent = this._agentT(server ? 'save' : 'agent_mcp_add');
+            mcpLevel(server ? 'osan_edit_mcp' : 'agent_mcp_add');
+        };
+        createServer.onclick = () => mcpBox.openEditor(null);
+        mcpForm.closeEditor = () => { fillServer(null); mcpLevel(null); };
+        mcpSection.appendChild(mcpForm);
+        el.appendChild(mcpSection);
+        void this._agentRenderMcpServers();
+
+        // Plugins (P3 §10.3): enable/disable per name; source viewing before
+        // trusting. Enablement takes effect on the NEXT chat activation.
+        const pluginSection = document.createElement('section');
+        pluginSection.className = 'agent-settings-section';
+        const pluginTitle = document.createElement('h4');
+        pluginTitle.textContent = this._agentT('agent_plugins_title');
+        pluginSection.appendChild(pluginTitle);
+        const pluginBox = document.createElement('div');
+        pluginBox.id = 'agentPluginBox';
+        pluginBox.className = 'agent-caps agent-settings-list';
+        pluginSection.appendChild(pluginBox);
+        el.appendChild(pluginSection);
+        void this._agentRenderPlugins(pluginBox);
+
+        // Settings is layered above the hidden agent view, so confirmations
+        // opened from this page need a host inside the visible settings tree.
+        const settingsModalHost = document.createElement('div');
+        settingsModalHost.id = 'agentSettingsModalHost';
+        settingsModalHost.className = 'agent-modal-host agent-settings-modal-host';
+        settingsModalHost.style.display = 'none';
+        el.appendChild(settingsModalHost);
+
+        this._agentSettingsSyncProfilePicker();
+        this._agentSettingsBindDirtyEvents(el, form);
+        // codex delta#4 P1：收割（搜索索引离屏渲染）时不得 MarkClean——
+        // 快照读的是真实页面 DOM，重置会把用户未保存的 agent 设置标成
+        // 干净（离开确认失效 + 收割后误判触发重放）。
+        if (!this._settingsHarvestMode) this._agentSettingsMarkClean();
+        this._agentSettingsUpdateProfileActions();
+        window.__omtDropdowns?.mountOmtDropdownsIn(el);
+    }
+
+    _agentProfiles() {
+        const mods = this._agentMods();
+        return mods.store && typeof mods.store.loadProfiles === 'function'
+            ? mods.store.loadProfiles(localStorage) : [];
+    }
+
+    _agentRenderProfiles() {
+        const select = document.getElementById('agentProviderSelect');
+        const profiles = this._agentProfiles();
+        // Settings can be opened before the agent toolbar has been built.
+        // Keep its provider picker and form in sync after a save/delete too.
+        if (!select) {
+            if (this._agentState && profiles.length && !this._agentState.activeProfileId) {
+                this._agentState.activeProfileId = profiles[0].id;
+            }
+            this._agentRenderModels();
+            if (document.getElementById('agentProfilePicker')) {
+                this._agentSettingsRenderProfilePicker(profiles);
+                this._agentLoadProfileForm();
+            }
+            return;
+        }
+        if (!this._agentSettingsNewProfile && profiles.length
+            && (!this._agentState.activeProfileId
+                || !profiles.some((p) => p.id === this._agentState.activeProfileId))) {
+            this._agentState.activeProfileId = profiles[0].id;
+        }
+        const currentId = this._agentState.activeProfileId
+            || (profiles[0] && profiles[0].id) || '';
+        select.textContent = '';
+        if (!profiles.length) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = this._agentT('agent_no_profile');
+            select.appendChild(opt);
+            if (document.getElementById('agentProfilePicker')) {
+                this._agentSettingsNewProfile = true;
+                this._agentSettingsRenderProfilePicker(profiles);
+                this._agentLoadProfileForm();
+            }
+            return;
+        }
+        for (const p of profiles) {
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = p.name;
+            select.appendChild(opt);
+        }
+        select.value = currentId;
+        this._agentRenderModels();
+        if (document.getElementById('agentProfilePicker')) {
+            this._agentSettingsRenderProfilePicker(profiles);
+            this._agentLoadProfileForm();
+        }
+    }
+
+    // The (provider, model) pair in the toolbar. The model list comes from
+    // the active profile; the selection is remembered on the profile and
+    // restored across restarts (localStorage round-trips via the profiles
+    // array + the remembered active profile id).
+    _agentRenderModels() {
+        const select = document.getElementById('agentModelSelect');
+        if (!select) return;
+        const profile = this._agentActiveProfile();
+        select.textContent = '';
+        if (!profile) return;
+        const models = profile.models && profile.models.length ? profile.models : [profile.model];
+        const providerName = (profile.name || profile.id || '').trim();
+        for (const m of models) {
+            const opt = document.createElement('option');
+            const id = typeof m === 'string' ? m : m.id;
+            // Toolbar picker shows $provider/$model so the choice is
+            // unambiguous when several profiles expose the same model id.
+            opt.value = id;
+            opt.textContent = providerName ? (providerName + '/' + id) : id;
+            select.appendChild(opt);
+        }
+        select.value = profile.model || models[0] || '';
+    }
+
+    _agentSelectedModel() {
+        const select = document.getElementById('agentModelSelect');
+        if (select && select.value) return select.value;
+        const profile = this._agentActiveProfile();
+        return profile ? profile.model : '';
+    }
+
+    _agentOnModelChanged() {
+        const model = this._agentSelectedModel();
+        const profile = this._agentActiveProfile();
+        if (!model || !profile || profile.model === model) return;
+        const mods = this._agentMods();
+        const profiles = this._agentProfiles();
+        const entry = profiles.find((p) => p.id === profile.id);
+        if (entry) {
+            entry.model = model;
+            mods.store.saveProfiles(localStorage, profiles);
+        }
+        this._agentPersistSelection();
+        this._agentUpdateStatus();
+    }
+
+    // Remember (provider, model) across restarts.
+    _agentPersistSelection() {
+        const profile = this._agentActiveProfile();
+        if (!profile) return;
+        try {
+            localStorage.setItem('omt_agent_active_profile', profile.id);
+        } catch (e) { /* best-effort */ }
+    }
+
+    _agentOnProviderChanged() {
+        const select = document.getElementById('agentProviderSelect');
+        if (!select || !this._agentState) return;
+        const requested = select.value;
+        const current = this._agentSettingsNewProfile ? '__new__' : this._agentState.activeProfileId;
+        if (document.getElementById('agentProfilePicker')
+            && this._agentSettingsHasUnsavedChanges() && requested !== current) {
+            void this._agentSettingsSelectProfile(requested, select).then((changed) => {
+                if (!changed) select.value = current || requested;
+            });
+            return;
+        }
+        this._agentSettingsNewProfile = false;
+        this._agentState.activeProfileId = requested;
+        this._agentPersistSelection();
+        this._agentRenderModels();
+        this._agentLoadProfileForm();
+        this._agentRefreshKeyState();
+        this._agentUpdateStatus();
+    }
+
+    _agentSettingsUpdateProfileActions() {
+        const profile = this._agentState ? this._agentActiveProfile() : null;
+        const canUseProfile = !!profile && !this._agentSettingsNewProfile;
+        const deleteEl = document.getElementById('agentProfileDelete');
+        if (deleteEl) deleteEl.disabled = !canUseProfile || !!this._agentSettingsBusy;
+        const caps = this._agentCaps();
+        const clearEl = document.getElementById('agentProfileKeyClear');
+        if (clearEl) {
+            clearEl.disabled = !canUseProfile || !caps.secrets
+                || typeof this._hostInvoke !== 'function' || !!this._agentSettingsBusy;
+        }
+    }
+
+    _agentSettingsRefreshModelChoice(preferred) {
+        const select = document.getElementById('agentProfileModel');
+        if (!select) return;
+        const current = preferred !== undefined ? String(preferred || '') : select.value;
+        const ids = [];
+        for (const row of document.querySelectorAll('#agentModelRows .agent-model-row')) {
+            const input = row.querySelector('input');
+            const id = input && input.value.trim();
+            if (id) ids.push(id);
+        }
+        select.textContent = '';
+        if (!ids.length) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = this._agentT('agent_profile_no_models');
+            select.appendChild(opt);
+            return;
+        }
+        for (const id of ids) {
+            const opt = document.createElement('option');
+            opt.value = id;
+            opt.textContent = id;
+            select.appendChild(opt);
+        }
+        select.value = ids.includes(current) ? current : ids[0];
+    }
+
+    // One structured model card in the settings form. `entry` may be null
+    // (the "add model" case) — the inputs start empty.
+    _agentAppendModelRow(entry) {
+        const body = document.getElementById('agentModelRows');
+        if (!body) return;
+        const row = document.createElement('div');
+        row.className = 'agent-model-row agent-model-card';
+        const cardHead = document.createElement('div');
+        cardHead.className = 'agent-model-card-head';
+        const cardTitle = document.createElement('strong');
+        cardTitle.className = 'agent-model-card-title';
+        cardTitle.textContent = this._agentT('agent_model_card_title');
+        cardHead.appendChild(cardTitle);
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'modal-btn danger agent-model-rm';
+        rm.setAttribute('data-agent-settings-control', 'true');
+        rm.setAttribute('aria-label', this._agentT('agent_model_remove'));
+        rm.textContent = this._agentT('agent_model_remove');
+        rm.addEventListener('click', () => {
+            row.remove();
+            this._agentSettingsRefreshModelChoice();
+            this._agentSettingsCancelProbe();
+        });
+        cardHead.appendChild(rm);
+        row.appendChild(cardHead);
+        const fields = [
+            ['agent_model_id', 'text', entry && entry.id, ''],
+            ['agent_model_display', 'text', entry && entry.display_name, ''],
+            ['agent_model_ctx', 'number', entry && entry.max_context, '262144'],
+            ['agent_model_out', 'number', entry && entry.max_output, '65536'],
+        ];
+        const cardFields = document.createElement('div');
+        cardFields.className = 'agent-model-card-fields';
+        for (const [labelKey, kind, value, placeholder] of fields) {
+            const field = document.createElement('label');
+            field.className = 'agent-model-field';
+            const label = document.createElement('span');
+            label.className = 'agent-model-field-label';
+            label.textContent = this._agentT(labelKey);
+            field.appendChild(label);
+            const input = document.createElement('input');
+            input.type = kind;
+            input.className = kind === 'number' ? 'agent-model-num' : 'agent-model-input';
+            input.value = value === undefined || value === null ? '' : String(value);
+            if (placeholder) input.placeholder = placeholder;
+            input.setAttribute('data-agent-settings-control', 'true');
+            if (kind === 'number') {
+                input.min = '0';
+                input.step = '1';
+                input.inputMode = 'numeric';
+            }
+            input.addEventListener('input', () => {
+                this._agentSettingsRefreshModelChoice();
+                this._agentSettingsUpdateStatus();
+            });
+            field.appendChild(input);
+            cardFields.appendChild(field);
+        }
+        row.appendChild(cardFields);
+        body.appendChild(row);
+        this._agentSettingsRefreshModelChoice();
+    }
+
+    // Read the model cards back into model entries. Returns null + reports the
+    // first problem (missing/duplicate id) — normalizeProfile would silently
+    // dedupe, which hides typos from the user (R4: the id IS the unique key).
+    _agentReadModelRows(report = true) {
+        const body = document.getElementById('agentModelRows');
+        if (!body) return [];
+        const out = [];
+        const seen = new Set();
+        for (const row of body.querySelectorAll('.agent-model-row')) {
+            const inputs = row.querySelectorAll('input');
+            if (inputs.length < 4) continue;
+            const id = inputs[0].value.trim();
+            if (!id) {
+                if (report) this.showMessageGuard(this._agentT('agent_model_need_id'));
+                return null;
+            }
+            if (seen.has(id)) {
+                if (report) this.showMessageGuard(this._agentT('agent_model_dup_id', { id }));
+                return null;
+            }
+            seen.add(id);
+            out.push({
+                id,
+                display_name: inputs[1].value.trim() || id,
+                max_context: Math.max(0, Number(inputs[2].value) || 0),
+                max_output: Math.max(0, Number(inputs[3].value) || 0),
+            });
+        }
+        return out;
+    }
+
+    _agentLoadProfileForm() {
+        // codex delta#5 P1：收割（搜索索引离屏渲染）时短路——本函数经全
+        // 局 DOM ID 重填的是**真实页面**的表单（收割渲染的 el 是离屏容
+        // 器，getElementById 找到的是真身），会把用户未保存的 profile 输
+        // 入覆盖回已存值，末尾的 MarkClean('provider') 再把它标干净。
+        if (this._settingsHarvestMode) return;
+        this._agentSettingsCancelProbe();
+        const profiles = this._agentProfiles();
+        const id = this._agentSettingsNewProfile
+            ? null : (this._agentEditingId() || (profiles[0] && profiles[0].id));
+        const profile = profiles.find((p) => p.id === id) || null;
+        const set = (fieldId, value) => {
+            const el = document.getElementById(fieldId);
+            if (el) el.value = value || '';
+        };
+        set('agentProfileName', profile && profile.name);
+        set('agentProfileBaseUrl', profile && profile.base_url);
+        const mods = this._agentMods();
+        const rows = document.getElementById('agentModelRows');
+        if (rows) {
+            rows.textContent = '';
+            const models = profile ? (profile.models || [profile.model]) : [];
+            const normalized = models
+                .map((m) => mods.store.normalizeModelEntry(typeof m === 'string' ? m : m))
+                .filter(Boolean);
+            for (const entry of normalized) this._agentAppendModelRow(entry);
+            if (!normalized.length) this._agentAppendModelRow();
+        }
+        this._agentSettingsRefreshModelChoice(profile && profile.model);
+        const keyEl = document.getElementById('agentProfileApiKey');
+        if (keyEl) keyEl.value = '';
+        this._agentKeyBoundOrigin = '';
+        const proto = document.getElementById('agentProfileProtocol');
+        if (proto) proto.value = (profile && profile.protocol) || 'openai';
+        const scheme = document.getElementById('agentProfileScheme');
+        if (scheme) {
+            const value = profile?.secret_scheme || '';
+            scheme.querySelector('[data-agent-custom-scheme]')?.remove();
+            if (value && !Array.from(scheme.options).some(option => option.value === value)) {
+                const option = document.createElement('option');
+                option.dataset.agentCustomScheme = '';
+                option.value = value;
+                option.textContent = value;
+                scheme.appendChild(option);
+            }
+            scheme.value = value;
+        }
+        set('agentProfileExtraHeaders', mods.store.formatExtraHeaders(profile?.extra_headers));
+        if (profile && !document.getElementById('agentProfilePicker')?.dataset.editId) this._agentState.activeProfileId = profile.id;
+        this._agentSettingsSyncProfilePicker();
+        this._agentSettingsUpdateProfileActions();
+        this._agentSettingsMarkClean('provider');
+    }
+
+    _agentHeaderErrorMessage(error) {
+        return error.headerError
+            ? this._agentT('agent_header_' + error.headerError, { line: error.line, max: error.max })
+            : String(error.message);
+    }
+
+    _agentReportProfileError(error) {
+        const message = this._agentHeaderErrorMessage(error);
+        this._agentSettingsUpdateStatus(message, 'error');
+        if (!error.headerError) return this.showMessageGuard(message);
+        if (error.headerError === 'scheme') document.getElementById('agentProfileScheme')?.focus();
+        if (error.headerError === 'api_key_value') document.getElementById('agentProfileApiKey')?.focus();
+        const field = document.getElementById('agentProfileExtraHeaders');
+        if (!field || !error.line) return;
+        const lines = field.value.split('\n');
+        const start = lines.slice(0, error.line - 1).join('\n').length + (error.line > 1 ? 1 : 0);
+        field.focus();
+        field.setSelectionRange(start, start + (lines[error.line - 1] || '').length);
+    }
+
+    _agentSaveProfile() {
+        if (this._agentSettingsBusy) return false;
+        this._agentSettingsCancelProbe();
+        const mods = this._agentMods();
+        const models = this._agentReadModelRows();
+        if (models === null) { // reported (missing/duplicate id)
+            this._agentSettingsUpdateStatus(this._agentT('agent_settings_fix_errors'), 'error');
+            return false;
+        }
+        if (!models.length) {
+            this.showMessageGuard(this._agentT('agent_model_need_one'));
+            this._agentSettingsUpdateStatus(this._agentT('agent_model_need_one'), 'error');
+            return false;
+        }
+        const nameEl = document.getElementById('agentProfileName');
+        const baseUrlEl = document.getElementById('agentProfileBaseUrl');
+        const protocolEl = document.getElementById('agentProfileProtocol');
+        if (!nameEl || !baseUrlEl || !protocolEl || !mods.store) return false;
+        const baseUrlValue = baseUrlEl.value.trim();
+        let parsedBaseUrl;
+        let normalizedBaseUrl;
+        try {
+            normalizedBaseUrl = mods.store.normalizeProviderBaseUrl(baseUrlValue);
+            parsedBaseUrl = new URL(normalizedBaseUrl);
+        } catch (e) {
+            this.showMessageGuard(this._agentT('agent_profile_bad_url'));
+            this._agentSettingsUpdateStatus(this._agentT('agent_profile_bad_url'), 'error');
+            return false;
+        }
+        const modelEl = document.getElementById('agentProfileModel');
+        let profile;
+        try {
+            profile = mods.store.normalizeProfile({
+                id: this._agentSettingsNewProfile ? undefined : this._agentEditingId() || undefined,
+                name: nameEl.value.trim(),
+                protocol: protocolEl.value,
+                base_url: normalizedBaseUrl,
+                models,
+                model: (modelEl && modelEl.value) || undefined,
+                secret_scheme: (document.getElementById('agentProfileScheme') || {}).value || null,
+                extra_headers: (document.getElementById('agentProfileExtraHeaders') || {}).value || '',
+            }, { transportKind: this._agentCanUseNativeProvider() ? 'omtn' : 'direct' });
+        } catch (e) {
+            this._agentReportProfileError(e);
+            return false;
+        }
+        // Read the typed key BEFORE any re-render: _agentRenderProfiles
+        // reloads the form and clears the input (caught on a real device —
+        // the secret step silently never ran).
+        const keyEl = document.getElementById('agentProfileApiKey');
+        let keyValue = keyEl ? keyEl.value : '';
+        // Refuse to re-bind a typed API key if the user changed Base URL to a
+        // different origin (even after an earlier failed/cancelled native save).
+        if (keyValue && this._agentKeyBoundOrigin && this._agentKeyBoundOrigin !== parsedBaseUrl.origin) {
+            keyValue = '';
+            if (keyEl) keyEl.value = '';
+            this._agentKeyBoundOrigin = '';
+            this.showMessageGuard('Provider origin changed; please re-enter the API key for the new endpoint.');
+            this._agentSettingsUpdateStatus(
+                this._agentT('osan_test_failed', { error: 'Provider origin changed; re-enter API key.' }),
+                'error',
+            );
+            return false;
+        }
+        // 1) Persist the provider definition FIRST — pure localStorage, no
+        //    confirmation, survives the android confirm navigation below.
+        const profiles = this._agentProfiles().filter((p) => p.id !== profile.id);
+        profiles.push(profile);
+        mods.store.saveProfiles(localStorage, profiles);
+        this._agentState.activeProfileId = profile.id;
+        const editing = document.getElementById('agentProfilePicker');
+        if (editing?.dataset.editId) editing.dataset.editId = profile.id;
+        this._agentSettingsNewProfile = false;
+        this._agentPersistSelection();
+        this._agentRenderProfiles();
+        this._agentUpdateStatus();
+
+        // 2) If the user typed an API key, store it natively. The allowed
+        //    origin is DERIVED from the base url — the secret can only ever
+        //    be spent on this provider's endpoint.
+        const editor = document.getElementById('agentProfileName')?.closest('.agent-settings-form');
+        if (!keyValue) {
+            editor?.closeEditor?.();
+            this._agentSettingsSetBusy(false);
+            this._agentSettingsUpdateStatus(this._agentT('agent_settings_saved'), 'success');
+            void this._agentRefreshKeyState();
+            return true;
+        }
+        let origin = null;
+        try {
+            origin = new URL(profile.base_url).origin;
+        } catch (e) {
+            this.showMessageGuard(this._agentT('agent_profile_bad_url'));
+            this._agentSettingsUpdateStatus(this._agentT('agent_profile_bad_url'), 'error');
+            return false;
+        }
+        // Keep the one-time key in this form while the native confirmation is
+        // pending. Only its presence is recorded in the dirty snapshot; the
+        // actual key is cleared only after the native write succeeds.
+        const keyValueForRetry = keyValue;
+        const restoredKeyEl = document.getElementById('agentProfileApiKey');
+        if (restoredKeyEl) {
+            restoredKeyEl.value = keyValueForRetry;
+            this._agentKeyBoundOrigin = origin;
+        }
+        this._agentSettingsSetBusy(true, this._agentT('agent_profile_key_saving'), 'pending');
+        this._agentSaveProviderSecret(profile, keyValue, origin).then((stored) => {
+            this._agentSettingsSetBusy(false);
+            if (stored && restoredKeyEl) {
+                restoredKeyEl.value = '';
+                if (editor?.isConnected) editor.closeEditor?.();
+                this._agentKeyBoundOrigin = '';
+                this._agentSettingsUpdateStatus(this._agentT('agent_settings_saved'), 'success');
+            } else if (this._agentSettingsSecretPending) {
+                this._agentSettingsUpdateStatus(this._agentT('agent_profile_key_confirmation_pending'), 'pending');
+            } else {
+                this._agentSettingsUpdateStatus(this._agentT('agent_profile_key_save_failed'), 'error');
+            }
+            this._agentRefreshKeyState();
+        });
+        return true;
+    }
+
+    // Store a provider's API key natively. Returns true when applied. Current
+    // omtn-android keeps this page alive while its system dialog confirms the
+    // write. Older omtn builds may navigate to a confirmation page; save the
+    // provider definition first so that configuration survives that navigation.
+    async _agentSaveProviderSecret(profile, value, origin) {
+        const invoke = this._hostInvoke;
+        const caps = this._agentCaps();
+        if (typeof invoke !== 'function' || !caps.secrets) {
+            if (typeof this.showMessage === 'function') {
+                this.showMessage(this._agentT('agent_error'),
+                    this._agentT('agent_secrets_need_omtn'), 'error');
+            }
+            this._agentSettingsSecretPending = false;
+            return false;
+        }
+        try {
+            this._agentSettingsSecretPending = false;
+            await invoke('agent_secret_set', {
+                name: profile.secret_name,
+                value,
+                allowed_origins: [origin],
+            });
+            if (typeof this.showMessage === 'function') {
+                this.showMessage(this._agentT('agent_secret_stored'), profile.name, 'info');
+            }
+            return true;
+        } catch (e) {
+            const msg = String((e && e.message) || e);
+            if (msg.includes('confirmation required')) {
+                // Native confirmation is a one-shot arm/retry flow. Do not
+                // retry here; the user approves it and explicitly saves once
+                // more, which keeps the sensitive operation user-initiated.
+                this._agentSettingsSecretPending = true;
+                return false;
+            }
+            this._agentSettingsSecretPending = false;
+            this.showMessageGuard(msg);
+            return false;
+        }
+    }
+
+    async _agentClearProviderSecret() {
+        const profile = this._agentProfiles().find(p => p.id === this._agentEditingId());
+        const invoke = this._hostInvoke;
+        if (!profile || typeof invoke !== 'function' || this._agentSettingsBusy) return false;
+        this._agentSettingsCancelProbe();
+        this._agentSettingsSetBusy(true);
+        this._agentSettingsUpdateStatus(this._agentT('agent_profile_key_removing'), 'pending');
+        try {
+            await invoke('agent_secret_remove', { name: profile.secret_name }); // native confirm
+        } catch (e) {
+            const msg = String((e && e.message) || e);
+            this._agentSettingsSetBusy(false);
+            if (msg.includes('confirmation required')) {
+                this._agentSettingsUpdateStatus(this._agentT('agent_settings_confirmation_pending'), 'pending');
+                return false;
+            }
+            this.showMessageGuard(msg);
+            this._agentSettingsUpdateStatus(msg, 'error');
+            return false;
+        }
+        this._agentSettingsSetBusy(false);
+        this._agentSettingsUpdateStatus(this._agentT('agent_profile_key_removed'), 'success');
+        this._agentRefreshKeyState();
+        return true;
+    }
+
+    async _agentNativeSecretNames({ signal, timeoutMs = 5000 } = {}) {
+        const call = Promise.resolve(this._hostInvoke('agent_secret_list', {})).then(
+            result => (Array.isArray(result) ? result : (result?.names || [])),
+        );
+        return this._agentAwaitBounded(call, { signal, timeoutMs, timeoutMessage: 'agent_secret_list timeout' });
+    }
+
+    async _agentNativeSecretStatus(secretName, origin, { signal, timeoutMs = 5000, savedBaseUrl = '' } = {}) {
+        try {
+            const call = Promise.resolve(this._hostInvoke('agent_secret_status', {
+                name: secretName,
+                origin,
+            }));
+            const status = await this._agentAwaitBounded(call, {
+                signal,
+                timeoutMs,
+                timeoutMessage: 'agent_secret_status timeout',
+            });
+            if (status === 'allowed' || status === 'origin_mismatch' || status === 'absent') {
+                return status;
+            }
+        } catch (err) {
+            if (err?.name === 'AbortError' || err?.code === 'timeout') throw err;
+            // Older omtn builds lack `agent_secret_status`: fall back to `agent_secret_list` + saved URL origin check.
+        }
+        const names = await this._agentNativeSecretNames({ signal, timeoutMs });
+        if (!names.includes(secretName)) return 'absent';
+        if (savedBaseUrl) {
+            try {
+                if (new URL(savedBaseUrl).origin !== origin) return 'origin_mismatch';
+            } catch (_) {
+                return 'origin_mismatch';
+            }
+        }
+        return 'allowed';
+    }
+
+    _agentAwaitBounded(promise, { signal, timeoutMs = 5000, timeoutMessage = 'timeout' } = {}) {
+        return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(this._agentAbortError());
+                return;
+            }
+            let settled = false;
+            const finish = (fn, val) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (signal) signal.removeEventListener('abort', onAbort);
+                fn(val);
+            };
+            const onAbort = () => finish(reject, this._agentAbortError());
+            const timer = setTimeout(() => {
+                const err = new Error(timeoutMessage);
+                err.code = 'timeout';
+                finish(reject, err);
+            }, timeoutMs);
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            Promise.resolve(promise).then(
+                (v) => finish(resolve, v),
+                (e) => finish(reject, e),
+            );
+        });
+    }
+
+    async _agentRefreshKeyState() {
+        const stateEl = document.getElementById('agentKeyState');
+        if (!stateEl) return;
+        const profileId = this._agentSettingsNewProfile ? null : this._agentEditingId();
+        const profile = profileId && this._agentProfiles().find(item => item.id === profileId);
+        const invoke = this._hostInvoke;
+        const caps = this._agentCaps();
+        const urlEl = document.getElementById('agentProfileBaseUrl');
+        const rawUrl = String((urlEl ? urlEl.value : profile?.base_url) || '').trim();
+        let currentOrigin = '';
+        try {
+            const parsed = new URL(rawUrl);
+            if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password) {
+                currentOrigin = parsed.origin;
+            }
+        } catch (_) { /* invalid or incomplete URL while typing */ }
+        const lookup = profile?.secret_name && typeof invoke === 'function' && caps.secrets
+            ? (currentOrigin
+                ? this._agentNativeSecretStatus(profile.secret_name, currentOrigin, { savedBaseUrl: profile.base_url })
+                : this._agentNativeSecretNames().then(names => (names.includes(profile.secret_name) ? 'origin_mismatch' : 'absent')))
+            : null;
+        this._agentKeyStateLookup = lookup;
+        stateEl.textContent = '';
+        if (!lookup) return;
+        try {
+            const status = await lookup;
+            if (this._agentKeyStateLookup !== lookup || this._agentSettingsNewProfile
+                || this._agentEditingId() !== profileId
+                || this._settingsActive === false || document.getElementById('agentKeyState') !== stateEl) return;
+            if (status === 'allowed') {
+                stateEl.textContent = this._agentT('agent_profile_key_stored');
+            } else if (status === 'origin_mismatch') {
+                stateEl.textContent = this._agentT('agent_profile_key_origin_mismatch');
+            } else {
+                stateEl.textContent = this._agentT('agent_profile_key_absent');
+            }
+        } catch (_) { /* No verified key status. */ }
+    }
+
+    async _agentDeleteProfile() {
+        if (this._agentSettingsBusy) return false;
+        const current = this._agentProfiles().find(p => p.id === this._agentEditingId());
+        if (!current || this._agentSettingsNewProfile) return false;
+        this._agentSettingsCancelProbe();
+        const p = document.createElement('p');
+        p.textContent = this._agentT('agent_profile_delete_confirm', { name: current.name || current.id });
+        const confirmed = await this._agentModal(this._agentT('agent_profile_delete_title'), [p], [
+            { label: this._agentT('agent_profile_delete_confirm_button'), value: true, kind: 'danger' },
+            { label: this._agentT('agent_settings_keep_editing'), value: false, kind: 'primary' },
+        ]);
+        if (confirmed !== true) return false;
+        const mods = this._agentMods();
+        const profiles = this._agentProfiles().filter((p) => p.id !== current.id);
+        mods.store.saveProfiles(localStorage, profiles);
+        if (this._agentState.activeProfileId === current.id) this._agentState.activeProfileId = profiles[0]?.id;
+        delete document.getElementById('agentProfilePicker')?.dataset.editId;
+        this._agentSettingsNewProfile = !profiles.length;
+        if (!this._agentState.activeProfileId) {
+            try { localStorage.removeItem('omt_agent_active_profile'); } catch (e) { /* best-effort */ }
+        }
+        this._agentRenderProfiles();
+        this._agentUpdateStatus();
+        document.getElementById('agentProfileName')?.closest('.agent-settings-form')?.closeEditor?.();
+        this._agentSettingsUpdateStatus(this._agentT('agent_profile_deleted'), 'success');
+        void this._agentRefreshKeyState();
+        return true;
+    }
+
+    showMessageGuard(msg) {
+        if (typeof this.showMessage === 'function') {
+            this.showMessage(this._agentT('agent_error'), msg, 'error');
+        }
+    }
+
+    _agentCanUseNativeProvider(caps = this._agentCaps(), listen = this._agentListen()) {
+        return caps.http && caps.secrets && typeof this._hostInvoke === 'function' && !!listen;
+    }
+
+    _agentTransportFor(profile) {
+        const mods = this._agentMods();
+        const caps = this._agentCaps();
+        const invoke = this._hostInvoke || null;
+        const listen = this._agentListen();
+        if (!this._agentOmtnTransport) {
+            this._agentOmtnTransport = (invoke && listen)
+                ? mods.provider.createOmtnTransport(invoke, listen, {
+                    canCancel: caps.http_cancel === true,
+                }) : null;
+            this._agentDirectTransport = mods.provider.createDirectTransport();
+        }
+        const transport = profile.secret_name && this._agentCanUseNativeProvider(caps, listen)
+            ? this._agentOmtnTransport : this._agentDirectTransport;
+        return {
+            kind: transport.kind,
+            headerErrorMessage: error => this._agentHeaderErrorMessage(error),
+            get: transport.get,
+            postStream: this._shellInfo?.app_store_managed ? async (request) => {
+                await this._agentConfirmProviderSend(profile, request);
+                return transport.postStream({ ...request, rejectRedirects: true });
+            } : transport.postStream,
+        };
+    }
+
+    async _agentConfirmProviderSend(profile, { url, signal, probe }) {
+        if (signal?.aborted) throw this._agentAbortError();
+        const endpoint = new URL(url);
+        const approvals = this._agentProviderApprovals ||= new Set();
+        const approvalKey = JSON.stringify([profile.id, endpoint.href]);
+        if (approvals.has(approvalKey)) return;
+        const host = this._agentModalHost();
+        if (this._agentProviderConsentPending || !host || (!host.hidden && host.style.display !== 'none')) {
+            const busyErr = new Error('consent_busy');
+            busyErr.code = 'consent_busy';
+            throw busyErr;
+        }
+        const notice = document.createElement('p');
+        notice.textContent = this._agentT(
+            probe ? 'osan_test_consent_notice' : 'agent_provider_consent_notice',
+            { origin: endpoint.origin },
+        );
+        const duration = document.createElement('p');
+        duration.textContent = this._agentT('agent_provider_consent_duration');
+        this._agentProviderConsentPending = true;
+        try {
+            const allowed = await this._agentModal(this._agentT('agent_provider_consent_title'), [notice, duration], [
+                { label: this._agentT('agent_cancel'), value: false },
+                { label: this._agentT('agent_provider_consent_allow'), value: true, kind: 'primary' },
+            ], { signal });
+            if (signal?.aborted || this._agentProviderApprovals !== approvals) {
+                throw this._agentAbortError();
+            }
+            if (allowed !== true) {
+                const cancelErr = new Error('consent_cancelled');
+                cancelErr.code = 'consent_cancelled';
+                throw cancelErr;
+            }
+            approvals.add(approvalKey);
+        } finally {
+            this._agentProviderConsentPending = false;
+        }
+    }
+
+    async _agentTestProfileConnection() {
+        if (this._agentSettingsBusy) return;
+        this._agentSettingsCancelProbe();
+        const urlInput = document.getElementById('agentProfileBaseUrl');
+        const protoInput = document.getElementById('agentProfileProtocol');
+        const keyInput = document.getElementById('agentProfileApiKey');
+        const rawUrl = String(urlInput?.value || '').trim();
+        const { store, provider } = this._agentMods();
+        let normalizedBase;
+        let endpoint;
+        let url;
+        try {
+            normalizedBase = store.normalizeProviderBaseUrl(rawUrl);
+            if (normalizedBase) {
+                endpoint = new URL(normalizedBase);
+                url = provider.joinEndpoint(normalizedBase, '/v1/models');
+            }
+        } catch (_) { /* reported below */ }
+        if (!endpoint || !url) {
+            this._agentSettingsUpdateStatus(this._agentT('osan_test_need_url'), 'error');
+            return;
+        }
+        const key = String(keyInput?.value || '').trim();
+        if (key && this._agentKeyBoundOrigin && this._agentKeyBoundOrigin !== endpoint.origin) {
+            keyInput.value = '';
+            this._agentKeyBoundOrigin = '';
+            this._agentSettingsUpdateStatus(this._agentT('agent_profile_origin_changed'), 'error');
+            return;
+        }
+        const nativeAvailable = this._agentCanUseNativeProvider();
+        const profileId = this._agentSettingsNewProfile ? null : this._agentEditingId();
+        const saved = !key && nativeAvailable && profileId
+            ? this._agentProfiles().find(profile => profile.id === profileId) : null;
+        const protocol = protoInput?.value === 'anthropic' ? 'anthropic' : 'openai';
+        const secretScheme = document.getElementById('agentProfileScheme').value;
+        const extra = document.getElementById('agentProfileExtraHeaders').value;
+        let headers;
+        try {
+            if (nativeAvailable && !saved) {
+                store.parseExtraHeaders(extra, { protocol, secretScheme, transportKind: 'omtn' });
+            }
+            headers = provider.providerHeaders({
+                protocol, secret_scheme: secretScheme, extra_headers: extra,
+            }, { directApiKey: key, sessionId: 'osan', transportKind: saved ? 'omtn' : 'direct' });
+        } catch (error) {
+            this._agentReportProfileError(error);
+            return;
+        }
+        const controller = new AbortController();
+        this._agentSettingsProbe = controller;
+        const { signal } = controller;
+        let timer;
+        let timedOut = false;
+        this._agentSettingsUpdateStatus(this._agentT('osan_test_running'), 'info');
+        try {
+            if (saved) {
+                if (!saved.secret_name) {
+                    this._agentSettingsUpdateStatus(this._agentT('osan_test_need_key'), 'error');
+                    return;
+                }
+                const keyStatus = await this._agentNativeSecretStatus(saved.secret_name, endpoint.origin, {
+                    signal,
+                    timeoutMs: 5000,
+                    savedBaseUrl: saved.base_url,
+                });
+                if (this._agentSettingsProbe !== controller) return;
+                if (keyStatus === 'origin_mismatch') {
+                    this._agentSettingsUpdateStatus(this._agentT('agent_profile_origin_changed'), 'error');
+                    return;
+                }
+                if (keyStatus !== 'allowed') {
+                    this._agentSettingsUpdateStatus(this._agentT('osan_test_need_key'), 'error');
+                    return;
+                }
+            }
+            if (this._shellInfo?.app_store_managed) {
+                await this._agentConfirmProviderSend({ id: profileId }, { url, signal, probe: true });
+            }
+            if (this._agentSettingsProbe !== controller) return;
+            const startedAt = Date.now();
+            timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, 8000);
+            let status;
+            if (saved) {
+                const response = await this._agentTransportFor(saved).get({
+                    url,
+                    headers,
+                    signal,
+                    headersOnly: true,
+                    secretName: saved.secret_name,
+                    secretScheme: secretScheme || (protocol === 'anthropic' ? 'x-api-key' : 'bearer'),
+                });
+                status = response.status;
+            } else {
+                const response = await fetch(url, {
+                    method: 'GET', headers, signal, credentials: 'omit', redirect: 'error',
+                });
+                status = response.status;
+                void response.body?.cancel().catch(() => {});
+            }
+            if (this._agentSettingsProbe !== controller) return;
+            const ms = Date.now() - startedAt;
+            if (status >= 200 && status < 300) {
+                this._agentSettingsUpdateStatus(this._agentT('osan_test_ok', { status, ms }), 'saved');
+            } else if (status === 404 || status === 405) {
+                this._agentSettingsUpdateStatus(this._agentT('osan_test_endpoint_unsupported', { status, ms }), 'info');
+            } else {
+                this._agentSettingsUpdateStatus(
+                    this._agentT('osan_test_failed', { error: `HTTP ${status} (${ms} ms)` }),
+                    'error',
+                );
+            }
+        } catch (error) {
+            if (this._agentSettingsProbe === controller) {
+                if (error?.code === 'consent_cancelled') {
+                    this._agentSettingsUpdateStatus(this._agentT('osan_test_consent_cancelled'), 'info');
+                } else if (error?.code === 'consent_busy') {
+                    this._agentSettingsUpdateStatus(this._agentT('osan_test_consent_busy'), 'info');
+                } else if (timedOut || error?.code === 'timeout') {
+                    this._agentSettingsUpdateStatus(this._agentT('osan_test_timeout'), 'error');
+                } else {
+                    this._agentSettingsUpdateStatus(
+                        this._agentT('osan_test_failed', { error: String(error?.message || error) }),
+                        'error',
+                    );
+                }
+            }
+        } finally {
+            clearTimeout(timer);
+            if (this._agentSettingsProbe === controller) this._agentSettingsProbe = null;
+        }
+    }
+
+    _agentActiveProfile() {
+        const profiles = this._agentProfiles();
+        return profiles.find((p) => p.id === this._agentState.activeProfileId) || profiles[0] || null;
+    }
+
+    async _agentRefreshSessionList() {
+        const mods = this._agentMods();
+        const list = document.getElementById('agentSessionList');
+        if (!list) return;
+        let metas = [];
+        try {
+            if (!this._agentDb) this._agentDb = await mods.store.openAgentDb();
+            const store = new mods.store.AgentStore(this._agentDb);
+            this._agentStore = store;
+            metas = await store.listMetas();
+        } catch (e) {
+            this._agentUpdateStatus('storage-error');
+            return;
+        }
+        this._agentState.sessions = metas.slice();
+        this._agentRenderSessionList();
+    }
+
+    _agentRenderSessionList() {
+        const list = document.getElementById('agentSessionList');
+        if (!list) return;
+        const state = this._agentState || {};
+        const search = String((document.getElementById('agentSessionSearch') || {}).value || '')
+            .trim().toLocaleLowerCase();
+        const metas = (state.sessions || []).slice();
+        if (state.draftMeta && !metas.some((m) => m.id === state.draftMeta.id)) {
+            metas.unshift(state.draftMeta);
+        }
+        metas.sort((a, b) => {
+            if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+            return (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
+        });
+        const visible = metas.filter((meta) => {
+            if (!search) return true;
+            const hay = [meta.title, meta.preview, meta.model, meta.provider]
+                .filter(Boolean).join(' ').toLocaleLowerCase();
+            return hay.includes(search);
+        }).slice(0, 50);
+        list.textContent = '';
+        if (!visible.length) {
+            const empty = document.createElement('div');
+            empty.className = 'agent-session-list-empty';
+            empty.textContent = search ? this._agentT('agent_no_matching_chats') : this._agentT('agent_no_saved_chats');
+            list.appendChild(empty);
+            return;
+        }
+        const nowDate = new Date();
+        const todayStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime();
+        const yesterdayStart = todayStart - 86400000;
+        const bucketFor = (meta) => {
+            if (meta.pinned) return 'pinned';
+            const ts = meta.updated_at || meta.created_at || 0;
+            if (ts >= todayStart) return 'today';
+            if (ts >= yesterdayStart) return 'yesterday';
+            return 'earlier';
+        };
+        const bucketLabels = {
+            pinned: 'osan_group_pinned',
+            today: 'osan_group_today',
+            yesterday: 'osan_group_yesterday',
+            earlier: 'osan_group_earlier',
+        };
+        let lastBucket = '';
+        for (const meta of visible) {
+            const bucket = bucketFor(meta);
+            if (bucket !== lastBucket) {
+                lastBucket = bucket;
+                const grpHead = document.createElement('div');
+                grpHead.className = 'osan-session-group-head';
+                grpHead.textContent = this._agentT(bucketLabels[bucket]);
+                list.appendChild(grpHead);
+            }
+            const row = document.createElement('div');
+            row.className = 'agent-session-row';
+            row.setAttribute('role', 'listitem');
+            row.dataset.sessionId = meta.id;
+            if (state.sessionId === meta.id) row.classList.add('is-active');
+            const open = document.createElement('button');
+            open.type = 'button';
+            open.className = 'agent-session-open';
+            open.setAttribute('aria-label', this._agentCurrentTitle(meta));
+            const title = document.createElement('strong');
+            title.className = 'agent-session-title';
+            title.textContent = this._agentCurrentTitle(meta);
+            open.appendChild(title);
+            const preview = document.createElement('span');
+            preview.className = 'agent-session-preview';
+            preview.textContent = meta.preview && meta.title ? String(meta.preview) : '';
+            open.appendChild(preview);
+            const metaLine = document.createElement('div');
+            metaLine.className = 'osan-session-meta-line';
+            const when = document.createElement('time');
+            when.className = 'agent-session-time';
+            const stamp = meta.updated_at || meta.created_at;
+            if (stamp) {
+                when.dateTime = new Date(stamp).toISOString();
+                when.textContent = this._agentRelativeSessionTime(stamp);
+            }
+            metaLine.appendChild(when);
+            if (meta.model) {
+                const mChip = document.createElement('span');
+                mChip.className = 'osan-session-chip';
+                mChip.textContent = String(meta.model);
+                metaLine.appendChild(mChip);
+            }
+            if (meta.scope && meta.scope.mode === 'scoped') {
+                const sChip = document.createElement('span');
+                sChip.className = 'osan-session-chip is-scoped';
+                const dc = (meta.scope.deviceIds || []).length;
+                const sc = (meta.scope.sessionIds || []).length;
+                sChip.textContent = `🔒 ${dc}/${sc}`;
+                metaLine.appendChild(sChip);
+            }
+            open.appendChild(metaLine);
+            open.addEventListener('click', () => { void this._agentSwitchSession(meta.id); });
+            row.appendChild(open);
+            const actions = document.createElement('div');
+            actions.className = 'agent-session-actions';
+            // Pin: filled accent pin when pinned, muted outline pin when not —
+            // distinguishable at a glance. (The old star/favorite pair was
+            // replaced by the single pin per product decision.)
+            const pin = this._agentMakeButton('', 'agent-session-action'
+                + (meta.pinned ? ' is-pinned' : ''),
+                () => { void this._agentToggleMetaFlag(meta, 'pinned'); },
+                this._agentT(meta.pinned ? 'agent_unpin_chat' : 'agent_pin_chat'));
+            pin.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="' + (meta.pinned ? 'currentColor' : 'none')
+                + '" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+                + '<path d="M12 17v5"/>'
+                + '<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1z"/>'
+                + '</svg>');
+            pin.setAttribute('aria-pressed', meta.pinned ? 'true' : 'false');
+            actions.appendChild(pin);
+            actions.appendChild(this._agentMakeButton('⋯', 'agent-session-action',
+                () => { void this._agentRenameSession(meta.id); }, this._agentT('agent_rename_chat')));
+            actions.appendChild(this._agentMakeButton('×', 'agent-session-action danger',
+                () => { void this._agentDeleteSession(meta.id); }, this._agentT('agent_delete_chat')));
+            row.appendChild(actions);
+            list.appendChild(row);
+        }
+    }
+
+    _agentRelativeSessionTime(ts) {
+        const d = new Date(ts);
+        if (isNaN(d.getTime())) return '';
+        const now = Date.now();
+        const delta = Math.max(0, now - d.getTime());
+        if (delta < 60000) return this._agentT('agent_time_just_now');
+        if (delta < 3600000) return this._agentT('agent_time_minutes', { n: Math.floor(delta / 60000) });
+        if (delta < 86400000) return this._agentT('agent_time_hours', { n: Math.floor(delta / 3600000) });
+        return d.toLocaleDateString();
+    }
+
+    async _agentUpdateMeta(id, patch) {
+        if (!this._agentStore || !id) return null;
+        if (typeof this._agentStore.updateMeta === 'function') {
+            const updated = await this._agentStore.updateMeta(id, patch || {});
+            if (!updated) return null;
+            const index = (this._agentState.sessions || []).findIndex((m) => m.id === id);
+            if (index >= 0) this._agentState.sessions[index] = updated;
+            if (this._agentState.sessionMeta && this._agentState.sessionMeta.id === id) {
+                this._agentState.sessionMeta = updated;
+            }
+            if (this._agentState.draftMeta && this._agentState.draftMeta.id === id) {
+                this._agentState.draftMeta = updated;
+            }
+            return updated;
+        }
+        const current = await this._agentStore.getMeta(id);
+        if (!current) return null;
+        const updated = Object.assign({}, current, patch || {});
+        await this._agentStore.putMeta(updated);
+        return updated;
+    }
+
+    async _agentToggleMetaFlag(meta, key) {
+        if (!meta || !meta.id) return;
+        try {
+            const isDraft = this._agentState && this._agentState.draftMeta && this._agentState.draftMeta.id === meta.id;
+            if (isDraft) {
+                this._agentState.draftMeta = Object.assign({}, this._agentState.draftMeta, {
+                    [key]: !meta[key],
+                    updated_at: Date.now(),
+                });
+                if (this._agentState.sessionMeta && this._agentState.sessionMeta.id === meta.id) {
+                    this._agentState.sessionMeta = Object.assign({}, this._agentState.draftMeta);
+                }
+                this._agentRenderSessionList();
+                return;
+            }
+            if (!this._agentStore) return;
+            const updated = await this._agentUpdateMeta(meta.id, {
+                [key]: !meta[key],
+                updated_at: Date.now(),
+            });
+            if (updated) this._agentRenderSessionList();
+        } catch (e) {
+            this.showMessageGuard?.(String((e && e.message) || e));
+        }
+    }
+
+    _agentTextModal(title, initial, confirmKey = 'agent_save') {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'agent-text-input';
+        input.value = initial || '';
+        input.maxLength = 120;
+        input.setAttribute('aria-label', title);
+        return this._agentModal(title, [input], [
+            { label: this._agentT(confirmKey), value: '__submit__', kind: 'primary' },
+            { label: this._agentT('agent_cancel'), value: null, cancel: true },
+        ]).then((value) => value === '__submit__' ? input.value.trim() : null);
+    }
+
+    async _agentRenameSession(id) {
+        const meta = (this._agentState.sessions || []).find((m) => m.id === id)
+            || (this._agentState.draftMeta && this._agentState.draftMeta.id === id && this._agentState.draftMeta);
+        if (!meta) return false;
+        try {
+            const title = await this._agentTextModal(this._agentT('agent_rename_chat_title'), meta.title || meta.preview || '');
+            if (title === null || !title) return false;
+            const isDraft = this._agentState && this._agentState.draftMeta && this._agentState.draftMeta.id === id;
+            let updated;
+            if (isDraft) {
+                updated = Object.assign({}, this._agentState.draftMeta, {
+                    title,
+                    title_source: 'manual',
+                    updated_at: Date.now(),
+                });
+                this._agentState.draftMeta = updated;
+                if (this._agentState.sessionMeta && this._agentState.sessionMeta.id === id) {
+                    this._agentState.sessionMeta = Object.assign({}, updated);
+                }
+            } else {
+                updated = await this._agentUpdateMeta(id, {
+                    title,
+                    title_source: 'manual',
+                    updated_at: Date.now(),
+                });
+            }
+            if (!updated) return false;
+            if (this._agentState && this._agentState.sessionId === id) {
+                this._agentUpdateChatTitle(updated);
+            }
+            this._agentRenderSessionList();
+            return true;
+        } catch (e) {
+            if (e && e.name === 'AbortError') return false;
+            this.showMessageGuard?.(String((e && e.message) || e));
+            return false;
+        }
+    }
+
+    _agentWithSessionOperation(operation) {
+        const previous = this._agentSessionOperation || Promise.resolve();
+        const current = previous.catch(() => {}).then(operation);
+        // Keep a resolved tail so a rejected operation cannot block the next
+        // UI action. The returned promise still preserves the original error
+        // for the caller that owns the operation.
+        this._agentSessionOperation = current.catch(() => {});
+        return current;
+    }
+
+    async _agentNewSession() {
+        return await this._agentWithSessionOperation(() => this._agentNewSessionUnlocked());
+    }
+
+    async _agentDeleteSession(id) {
+        return await this._agentWithSessionOperation(() => this._agentDeleteSessionUnlocked(id));
+    }
+
+    async _agentDeleteSessionUnlocked(id) {
+        const meta = (this._agentState.sessions || []).find((m) => m.id === id)
+            || (this._agentState.draftMeta && this._agentState.draftMeta.id === id && this._agentState.draftMeta);
+        if (!meta) return false;
+        const p = document.createElement('p');
+        p.textContent = this._agentT('agent_delete_chat_body', { name: this._agentCurrentTitle(meta) });
+        const confirmed = await this._agentModal(this._agentT('agent_delete_chat_title'), [p], [
+            { label: this._agentT('agent_delete_chat_confirm'), value: true, kind: 'danger' },
+            { label: this._agentT('agent_cancel'), value: false },
+        ]);
+        if (confirmed !== true) return false;
+        if (id === this._agentState.sessionId) await this._agentStopCurrentHarness();
+        const isDraft = this._agentState.draftMeta && this._agentState.draftMeta.id === id;
+        if (!isDraft && this._agentStore) {
+            const deleted = await this._agentDeletePersistedSession(id);
+            if (!deleted) {
+                // Re-activate the existing session so a failed delete never leaves
+                // a scoped chat without a harness (which would otherwise open a new
+                // unrestricted `all`-scope session on the next send).
+                if (id === this._agentState.sessionId && this._agentState.sessionMeta) {
+                    await this._agentActivate(id, this._agentState.sessionMeta);
+                }
+                return false;
+            }
+        }
+        this._agentState.sessions = (this._agentState.sessions || []).filter((m) => m.id !== id);
+        if (isDraft) this._agentState.draftMeta = null;
+        if (id === this._agentState.sessionId) {
+            this._agentState.harness = null;
+            this._agentState.sessionId = null;
+            this._agentState.sessionMeta = null;
+            this._agentRenderTranscript([]);
+            this._agentRenderPlan([]);
+            this._agentRenderGoal(null);
+            this._agentUpdateChatTitle(null);
+            this._agentRenderScopeBadge({ mode: 'scoped', deviceIds: [], sessionIds: [] });
+        }
+        this._agentRenderSessionList();
+        return true;
+    }
+
+    // Deleting an inactive chat still mutates its shared transcript. Probe
+    // the same per-chat Web Lock used by harness activation immediately
+    // before the delete, and refuse the mutation when another tab owns it.
+    async _agentDeletePersistedSession(id) {
+        const locks = typeof navigator !== 'undefined' && navigator.locks;
+        if (!locks || typeof locks.request !== 'function') {
+            this._agentLockUnsupported = true;
+            this._agentUpdateStatus('lock-unsupported');
+            this.showMessageGuard(this._agentT('agent_lock_unsupported'));
+            return false;
+        }
+        this._agentLockUnsupported = false;
+        let callbackInvoked = false;
+        try {
+            const result = await locks.request(
+                'omt-agent-session-' + id,
+                { mode: 'exclusive', ifAvailable: true },
+                async (lock) => {
+                    callbackInvoked = true;
+                    if (!lock) return { available: false };
+                    return {
+                        available: true,
+                        value: await this._agentStore.deleteSession(id),
+                    };
+                },
+            );
+            if (!result || !result.available) {
+                this._agentUpdateStatus('lock-unavailable');
+                this.showMessageGuard(this._agentT('agent_lock_unavailable'));
+                return false;
+            }
+            return true;
+        } catch (error) {
+            // Preserve storage errors for the existing caller/UI handling.
+            // Only an API failure before the callback ran is a lock probe
+            // failure; refusing the delete keeps the transcript safe.
+            if (callbackInvoked) throw error;
+            this._agentUpdateStatus('lock-unavailable');
+            this.showMessageGuard(this._agentT('agent_lock_unavailable'));
+            return false;
+        }
+    }
+
+    _agentResolveHarnessTurn(harness, outcome) {
+        if (!harness || !harness._agentPanelTurnWaiters) return;
+        const waiters = harness._agentPanelTurnWaiters.splice(0);
+        for (const resolve of waiters) {
+            try { resolve(outcome); } catch (e) { /* waiter cleanup only */ }
+        }
+    }
+
+    _agentWaitForHarnessTurn(harness) {
+        if (!harness) return Promise.resolve();
+        if (harness._agentPanelTurnPromise) return harness._agentPanelTurnPromise;
+        if (!harness.state || !harness.state.running) return Promise.resolve();
+        if (!harness._agentPanelTurnWaiters) harness._agentPanelTurnWaiters = [];
+        return new Promise((resolve) => harness._agentPanelTurnWaiters.push(resolve));
+    }
+
+    _agentReleaseSessionLock() {
+        if (this._agentLockRelease) {
+            try { this._agentLockRelease(); } catch (e) { /* release is best effort */ }
+            this._agentLockRelease = null;
+        }
+        this._agentLockName = null;
+        this._agentLockHeld = false;
+    }
+
+    // Stop an in-flight run and wait for its turn to end. Switching the shared
+    // transcript before this promise resolves would let the old loop append
+    // into the newly selected chat.
+    async _agentStopCurrentHarness() {
+        const harness = this._agentCurrentHarness();
+        if (!harness) {
+            if (this._agentActivityTools) this._agentActivityTools.clear();
+            this._agentSetActivity(null);
+            return;
+        }
+        const done = this._agentWaitForHarnessTurn(harness);
+        if ((harness._agentPanelTurnPromise || (harness.state && harness.state.running))
+            && typeof harness.requestStop === 'function') {
+            harness.requestStop();
+        }
+        await done.catch(() => {});
+        if (this._agentActivityTools) this._agentActivityTools.clear();
+        this._agentSetActivity(null);
+        // The identity guard on every callback makes this explicit before a
+        // new harness is installed, including late provider/tool events.
+        harness._agentUiDetached = true;
+        if (this._agentState && this._agentState.harness === harness) {
+            this._agentState.harness = null;
+            this._agentState.running = false;
+        }
+        this._agentReleaseSessionLock();
+    }
+
+    async _agentNewSessionUnlocked() {
+        await this._agentStopCurrentHarness();
+        const profile = this._agentActiveProfile();
+        if (!profile) {
+            this.showMessageGuard(this._agentT('agent_need_profile'));
+            this.openSettingsTab('agent');
+            return;
+        }
+        const mods = this._agentMods();
+        if (!this._agentStore) {
+            if (!this._agentDb) this._agentDb = await mods.store.openAgentDb();
+            this._agentStore = new mods.store.AgentStore(this._agentDb);
+        }
+        const id = 'agent-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+        const now = Date.now();
+        const meta = {
+            id, provider: profile.id, model: profile.model, created_at: now,
+            updated_at: now, title: '', title_source: '', preview: '',
+            scope: { mode: 'scoped', deviceIds: [], sessionIds: [] },
+        };
+        // Keep a new chat ephemeral. Its first user message creates the
+        // metadata row, so opening the Agent view never leaves empty records.
+        this._agentState.draftMeta = meta;
+        const activated = await this._agentActivate(id, meta, { draft: true });
+        if (activated) this._agentRenderSessionList();
+        return activated;
+    }
+
+    async _agentSwitchSession(id) {
+        return await this._agentWithSessionOperation(() => this._agentSwitchSessionUnlocked(id));
+    }
+
+    async _agentSwitchSessionUnlocked(id) {
+        if (!id) {
+            return await this._agentNewSessionUnlocked();
+        }
+        await this._agentStopCurrentHarness();
+        if (!this._agentStore) {
+            const mods = this._agentMods();
+            if (!this._agentDb) this._agentDb = await mods.store.openAgentDb();
+            this._agentStore = new mods.store.AgentStore(this._agentDb);
+        }
+        const meta = await this._agentStore.getMeta(id);
+        if (!meta) return false;
+        return await this._agentActivate(id, meta);
+    }
+
+    // One harness per chat across tabs. `ifAvailable` is essential: a queued
+    // request would make the second tab appear active while it is only waiting
+    // to acquire the lock. The lock remains held until activation switches or
+    // the current harness is stopped.
+    async _agentAcquireSessionLock(id, options = {}) {
+        const name = 'omt-agent-session-' + id;
+        // A direct reactivation of the already-held chat does not need to
+        // release and reacquire its lock.
+        if (this._agentLockHeld && this._agentLockName === name) return true;
+        const locks = typeof navigator !== 'undefined' && navigator.locks;
+        if (!locks || typeof locks.request !== 'function') {
+            this._agentLockUnsupported = true;
+            this._agentUpdateStatus('lock-unsupported');
+            // A fresh random draft is private to this tab until its first
+            // message is saved. Existing chats remain read-only when this
+            // browser cannot provide cross-tab Web Locks.
+            return !!options.draft;
+        }
+        this._agentLockUnsupported = false;
+        // Keep any current lock while probing the target. If acquisition
+        // fails, the caller can safely leave the current harness untouched.
+        const previousRelease = this._agentLockRelease;
+        let resolved = false;
+        let acquiredResolve;
+        const acquired = new Promise((resolve) => { acquiredResolve = resolve; });
+        try {
+            const request = locks.request(name, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+                if (!lock) {
+                    if (!resolved) { resolved = true; acquiredResolve(false); }
+                    return undefined;
+                }
+                this._agentLockName = name;
+                this._agentLockHeld = true;
+                this._agentLockRelease = null;
+                const held = new Promise((release) => {
+                    this._agentLockRelease = release;
+                });
+                if (previousRelease) {
+                    try { previousRelease(); } catch (e) { /* release is best effort */ }
+                }
+                if (!resolved) { resolved = true; acquiredResolve(true); }
+                return held;
+            });
+            Promise.resolve(request).catch(() => {
+                if (!resolved) { resolved = true; acquiredResolve(false); }
+            });
+        } catch (e) {
+            if (!resolved) { resolved = true; acquiredResolve(false); }
+        }
+        return await acquired;
+    }
+
+    async _agentActivate(id, meta, options = {}) {
+        const lock = await this._agentAcquireSessionLock(id, options);
+        if (!lock) {
+            const unsupported = !!this._agentLockUnsupported;
+            this._agentUpdateStatus(unsupported ? 'lock-unsupported' : 'lock-unavailable');
+            this.showMessageGuard(this._agentT(unsupported
+                ? 'agent_lock_existing_unsupported' : 'agent_lock_unavailable'));
+            return false;
+        }
+        if (this._agentActivityTools) this._agentActivityTools.clear();
+        this._agentSetActivity(null);
+        const mods = this._agentMods();
+        try {
+            const profile = this._agentProfiles().find((p) => p.id === meta.provider) || this._agentActiveProfile();
+            this._agentState.activeProfileId = profile ? profile.id : null;
+            const events = options.draft ? [] : await this._agentStore.listEvents(id);
+            const restored = mods.store.rebuildTranscript(events);
+            const defaultScope = { mode: 'scoped', deviceIds: [], sessionIds: [] };
+            const sessionScope = (meta && meta.scope && mods.store && typeof mods.store.normalizeScope === 'function')
+                ? mods.store.normalizeScope(meta.scope)
+                : defaultScope;
+            const sharedState = {
+                // sid → approved device_id (issue #210 S2 binding) — see
+                // AgentHarness._isAgentCreatedSession.
+                createdSessions: new Map(),
+                plan: restored.plan || [],
+                scope: sessionScope,
+                running: false,
+                stopRequested: false,
+                workspaceCtx: null,
+            };
+            // m-7: awaited — the first sampling must see the workspace context
+            // (AGENTS.md / skills), not a race with it.
+            await this._agentLoadWorkspaceContext(sharedState);
+            const registry = mods.tools.createBuiltinTools({
+                app: this,
+                state: sharedState,
+            });
+            await this._agentLoadPlugins(registry, sharedState);
+            let harnessRef = null;
+            const current = () => harnessRef && !harnessRef._agentUiDetached
+                && this._agentState && this._agentState.harness === harnessRef;
+            const ui = {
+                onDelta: (detail) => {
+                    if (!current()) return;
+                    this._agentSetActivity('agent_activity_generating');
+                    this._agentAppendDelta(detail && detail.text);
+                },
+                onUserMessage: (detail) => { if (current()) this._agentAppendUserLive(detail && detail.text); },
+                onAssistant: (detail) => {
+                    if (!current()) return;
+                    const blocks = detail && detail.blocks;
+                    this._agentAppendAssistant(blocks);
+                    if ((blocks || []).some((block) => block.type === 'tool_use')) {
+                        this._agentSetActivity('agent_activity_tool_prepare');
+                    }
+                },
+                onToolStart: (detail) => {
+                    if (!current()) return;
+                    const call = detail && detail.call;
+                    this._agentTrackActivityTool(call);
+                    const name = call && call.name ? String(call.name) : this._agentT('agent_tool_unknown');
+                    const decision = detail && detail.decision;
+                    if (decision === 'ask') {
+                        this._agentSetActivity('agent_activity_tool_confirm', { tool: name });
+                    } else if (decision === 'deny') {
+                        this._agentSetActivity('agent_activity_tool_denied', { tool: name });
+                    } else {
+                        this._agentSetActivity('agent_activity_tool_prepare', { tool: name });
+                    }
+                    this._agentAppendToolStart(call);
+                },
+                onToolExecute: (detail) => {
+                    if (!current()) return;
+                    this._agentTrackActivityTool(detail && detail.call);
+                    this._agentShowActiveToolActivity();
+                },
+                onToolEnd: (detail) => {
+                    if (!current()) return;
+                    this._agentUpdateToolEnd(detail && detail.call, detail && detail.block, detail && detail.code, detail);
+                    this._agentUntrackActivityTool(detail && detail.call);
+                    if (!this._agentShowActiveToolActivity()) {
+                        this._agentSetActivity('agent_activity_tool_done');
+                    }
+                },
+                onTurnEnd: (outcome) => {
+                    this._agentResolveHarnessTurn(harnessRef, outcome);
+                    if (current()) this._agentOnTurnEnd(outcome);
+                },
+                onModelRequest: (detail) => {
+                    if (!current()) return;
+                    const purpose = detail && detail.purpose;
+                    this._agentSetActivity(purpose === 'compaction'
+                        ? 'agent_activity_compacting'
+                        : purpose === 'summary'
+                            ? 'agent_activity_summary'
+                            : 'agent_activity_waiting');
+                },
+                onRetryWait: (detail) => {
+                    if (!current()) return;
+                    const delayMs = Number(detail && detail.delay_ms) || 0;
+                    this._agentSetActivity('agent_activity_retry', {
+                        seconds: Math.max(1, Math.ceil(delayMs / 1000)),
+                    });
+                },
+                onCompactionStart: () => {
+                    if (current()) this._agentSetActivity('agent_activity_compacting');
+                },
+                onToolResults: () => {
+                    if (!current()) return;
+                    if (this._agentActivityTools) this._agentActivityTools.clear();
+                    this._agentSetActivity('agent_activity_waiting');
+                },
+                onCompacted: () => {
+                    if (current()) this._agentSetActivity('agent_activity_waiting');
+                },
+                onTurnStart: () => {
+                    if (!current()) return;
+                    if (this._agentActivityTools) this._agentActivityTools.clear();
+                    this._agentSetRunning(true);
+                    this._agentSetActivity('agent_activity_preparing');
+                },
+                onSteer: (detail) => {
+                    if (!current()) return;
+                    this._agentFlashInput();
+                    this._agentSetQueueStatus(detail && detail.queued);
+                },
+                onPlan: (detail) => { if (current()) this._agentRenderPlan(detail && detail.plan); },
+                onGoal: (detail) => { if (current()) this._agentRenderGoal(detail && detail.goal); },
+                askPermission: (info) => current()
+                    ? this._agentAskPermission(info)
+                    : Promise.reject(this._agentAbortError()),
+                askScopeGrant: (info) => current()
+                    ? this._agentAskScopeGrant(info)
+                    : Promise.reject(this._agentAbortError()),
+                onScopeChanged: (detail) => {
+                    if (!current() || !detail || !detail.scope) return;
+                    const nextScope = detail.scope;
+                    if (this._agentState.sessionMeta) this._agentState.sessionMeta.scope = nextScope;
+                    if (this._agentState.draftMeta && this._agentState.draftMeta.id === this._agentState.sessionId) {
+                        this._agentState.draftMeta.scope = nextScope;
+                    } else if (this._agentState.sessionId) {
+                        void this._agentUpdateMeta(this._agentState.sessionId, { scope: nextScope }).catch(() => {});
+                    }
+                    this._agentRenderScopeBadge(nextScope);
+                    this._agentRenderSessionList();
+                },
+                askUser: (info) => current()
+                    ? this._agentAskUser(info)
+                    : Promise.reject(this._agentAbortError()),
+                onPermSaveError: (detail) => {
+                    if (current()) this._agentNoticePermAnswerNotSaved(detail);
+                },
+            };
+            const harness = new mods.core.AgentHarness({
+                app: this,
+                registry,
+                store: this._agentStore,
+                transportFor: (p) => this._agentTransportFor(p),
+                profile,
+                storage: localStorage,
+                config: {
+                    sessionId: id,
+                    scope: sessionScope,
+                    state: sharedState,
+                    directApiKey: this._agentState.directKey || null,
+                },
+                ui,
+                // What a remembered grant for an MCP server is bound to
+                // (issue #16, round 4 ①): the count of tool-set changes on
+                // record — raised by whichever page notices a change.
+                mcpRevision: (server) => (this._agentMcp && typeof this._agentMcp.serverRevision === 'function'
+                    ? this._agentMcp.serverRevision(server) : undefined),
+            });
+            harnessRef = harness;
+            harness._agentPanelTurnWaiters = [];
+            this._agentRestoreTranscript(harness, restored);
+            harness.sessionId = id;
+            if (restored.goal) harness.goal = restored.goal;
+            this._agentState.harness = harness;
+            this._agentState.sessionId = id;
+            this._agentState.sessionMeta = Object.assign({}, meta);
+            // A withdrawal another page load could not complete is retried
+            // now that there is a harness to do it (issue #16, round 3 ①).
+            this._agentSettleMcpRevocations();
+            if (this._agentState.draftMeta && this._agentState.draftMeta.id !== id) {
+                this._agentState.draftMeta = null;
+            }
+            this._agentUpdateChatTitle(meta);
+            this._agentRenderScopeBadge(sessionScope);
+            this._agentRenderTranscript(harness.messages);
+            this._agentRenderPlan(harness.state ? harness.state.plan : restored.plan);
+            this._agentRenderGoal(harness.goal);
+            this._agentUpdateStatus();
+            const input = document.getElementById('agentInput');
+            if (input) input.focus();
+            if (this.isNarrowViewport()) this._agentToggleSessionSidebar(false);
+            return true;
+        } catch (e) {
+            if (this._agentActivityTools) this._agentActivityTools.clear();
+            this._agentSetActivity(null);
+            this._agentReleaseSessionLock();
+            this._agentUpdateStatus('storage-error');
+            this.showMessageGuard(String((e && e.message) || e));
+            return false;
+        }
+    }
+
+    // The transcript a reopened chat starts from. Replay brings results
+    // written by older builds; the harness puts them into today's untrusted
+    // form (issue #16 W8-05, review). One step of its own, so what a reopen
+    // hands the model can be driven without a stored chat.
+    _agentRestoreTranscript(harness, restored) {
+        harness.messages = harness.adoptRestoredMessages(restored.messages);
+        harness._messageSeqs = Array.isArray(restored.message_seqs)
+            ? restored.message_seqs.slice() : harness.messages.map(() => null);
+    }
+
+    _agentCurrentHarness() {
+        return this._agentState && this._agentState.harness;
+    }
+
+    // An MCP server's tool set changed. With a chat open its harness
+    // withdraws the server's remembered grants and tells the UI. The process
+    // outlives chats, though: with no chat open the grants sit in storage and
+    // used to stay there for the next chat to load (issue #16, P3 review ⑥)
+    // — so they are withdrawn where they live.
+    //
+    // Answers whether the grant is really gone. The client publishes the new
+    // fingerprint only on true; on false (a piece missing, storage refusing
+    // the write) the withdrawal stays on record as owed and is retried —
+    // here, when a chat is activated, before a turn starts, and the next time
+    // the server is used — while nothing runs on that server (issue #16,
+    // round 3 ①). Answers once the withdrawal has had its result: it is
+    // written under the lock every page shares for the rule table (round 4 ②).
+    // `stillOwed` (issue #16, review round 5) comes from the client: whether
+    // the withdrawal is still on record as owed. Both paths ask it before
+    // anything is dropped and once more under the rules lock, so a debt
+    // another page completed meanwhile is not collected a second time.
+    // `debtKey` (issue #16, review round 21) names the debt; a note that it
+    // was withdrawn already ends the matter (core.js resetServerPermissions,
+    // _agentWithdrawServerGrants).
+    async _agentOnMcpFingerprintChanged(server, stillOwed = null, debtKey = null) {
+        const harness = this._agentCurrentHarness();
+        if (harness) {
+            try { return (await harness.resetServerPermissions(server, stillOwed, debtKey)) === true; } catch (e) { return false; }
+        }
+        return this._agentWithdrawServerGrants(server, stillOwed, debtKey);
+    }
+
+    // Completes the withdrawals the MCP client still owes (see mcp.js
+    // settlePendingRevocations). Safe at any time: with nothing owed it only
+    // reads the fingerprint table. Answers the servers still owed.
+    async _agentSettleMcpRevocations() {
+        if (!this._agentMcp || typeof this._agentMcp.settlePendingRevocations !== 'function') return [];
+        try { return await this._agentMcp.settlePendingRevocations(); } catch (e) { return []; }
+    }
+
+    // Withdraw one server's persisted grants without an active harness.
+    // Through the engine's own step (read, change, write, read back — the
+    // one no other page comes between; issue #16, round 4 ②) and the harness
+    // class (static — nothing on window.__omtAgent* beyond what the Makefile
+    // lists). Read back: a save that did not land, or a table that cannot be
+    // read at all, must not read as done. `debtKey` as in the harness
+    // (issue #16, review round 21): a note of that very debt, read under the
+    // lock, ends the matter; else the grants are dropped and the note taken
+    // once the table has read back. Only on the step that has a lock.
+    async _agentWithdrawServerGrants(server, stillOwed = null, debtKey = null) {
+        const mods = this._agentMods();
+        const perm = mods.perm;
+        const Harness = mods.core && mods.core.AgentHarness;
+        if (!perm || typeof perm.loadRules !== 'function' || typeof perm.saveRules !== 'function'
+            || !Harness || typeof Harness.withdrawServerGrants !== 'function'
+            || typeof Harness.serverGrantsWithdrawn !== 'function') return false;
+        if (stillOwed && !stillOwed()) return true;
+        const notes = !!(debtKey && typeof perm.readWithdrawn === 'function' && typeof perm.noteWithdrawn === 'function');
+        let kept = false;
+        let inEffect = false;
+        const drop = (rules) => {
+            if (stillOwed && !stillOwed()) {
+                kept = true;
+                return null;
+            }
+            if (notes && perm.readWithdrawn(localStorage)[server] === debtKey) {
+                inEffect = true;
+                return null;
+            }
+            return Harness.withdrawServerGrants(rules, server);
+        };
+        try {
+            if (typeof perm.updateRules === 'function') {
+                const out = await perm.updateRules(localStorage, drop,
+                    // The note is taken only once the table read back shows the
+                    // grants gone (issue #16, review round 22): it vouched for
+                    // the write before, and a grant still on record left it.
+                    notes ? (rules) => {
+                        if (Harness.serverGrantsWithdrawn(rules, server) !== true) {
+                            throw new Error("the server's grant is still on record after its withdrawal");
+                        }
+                        perm.noteWithdrawn(localStorage, server, debtKey);
+                    } : null);
+                return kept || inEffect
+                    || (out.ok === true && Harness.serverGrantsWithdrawn(out.rules, server) === true);
+            }
+            perm.saveRules(localStorage, drop(perm.loadRules(localStorage)));
+            return Harness.serverGrantsWithdrawn(perm.loadRules(localStorage), server) === true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // Load the user-ENABLED workspace plugins (§10.3) into one sandbox — one
+    // worker of its own for each enabled plugin — and register their tools
+    // (plugin_<name>_<tool>, risk mutating → ask).
+    // Plugin prompts land in state.pluginPrompts for the system prompt.
+    // Best-effort: a broken plugin skips with a console warning.
+    //
+    // Every load is numbered, and a newer load — another chat activation, a
+    // root change, an unload — makes the earlier ones stale: what they are
+    // fetching is for a chat or root that is no longer current, so a stale
+    // load registers nothing, and the sandbox it started is ended at once
+    // (issue #16, round 4 ⑤: it used to install its sandbox over the current
+    // one when its loadPlugins returned last).
+    // `via` (issue #16, review round 7): the load a workspace reload claimed
+    // before it came here — { ticket, holds }. The reload and the loading are
+    // then one load under one number (the loading used to claim a second of
+    // its own). `holds` says whether the reload is still the current load of
+    // the current chat: a chat closed while its sources are read stops the
+    // loading with it.
+    async _agentLoadPlugins(registry, sharedState, via = null) {
+        const ticket = via ? via.ticket : (this._agentPluginLoadSeq = (this._agentPluginLoadSeq || 0) + 1);
+        const stale = () => this._agentPluginLoadSeq !== ticket || !!(via && via.holds && !via.holds());
+        sharedState.pluginPrompts = [];
+        const wsMods = window.__omtAgentWorkspace;
+        const sbMods = window.__omtAgentSandbox;
+        const invoke = this._hostInvoke;
+        const caps = this._agentCaps();
+        if (!wsMods || !sbMods || typeof invoke !== 'function' || !caps.fs) return;
+        if (!sbMods.sandboxSupported()) return;
+        let workspace = null;
+        // Resolved into a holder of this load's own (issue #16, review round
+        // 9): resolveWorkspace writes the cache of the state it is given,
+        // and this load may be stale by the time it answers — it used to
+        // refresh the chat's cache, the file tools' root, from a load that
+        // was already stale. The chat's cache gets the answer below, once
+        // the load is still current and nothing refreshed the cache meanwhile.
+        const seeded = { workspace: sharedState.workspace, resolvedAt: sharedState.workspaceResolvedAt, seq: sharedState.workspaceResolvedSeq };
+        const holder = { workspace: seeded.workspace, workspaceResolvedAt: seeded.resolvedAt, workspaceResolvedSeq: seeded.seq };
+        try {
+            workspace = await wsMods.resolveWorkspace(invoke, holder);
+        } catch (e) {
+            // This load's own lookup failed (issue #16, review round 11). It
+            // used to be back at once from here — past the look at the cache
+            // the load takes just below: a file tool may have refreshed it to
+            // the root the chat is on now while the lookup waited, and the
+            // plugins of that root were never loaded (the chat was left with
+            // none). That the cache was written meanwhile is told by the
+            // write number (review round 12); whether the chat is on another
+            // root, by the root itself (review round 12: every resolution of
+            // the same root used to look like a move — a fresh answer object
+            // each time — and a revalidation of the very root this load had
+            // asked about sent the loading on against its own failure). The
+            // root where it was: the failure stands, and nothing is asked
+            // again of the shell that just refused. A load a newer one
+            // superseded stops at the next look, as every load does.
+            if ((sharedState.workspaceResolvedSeq || 0) === (seeded.seq || 0)) return;
+            const startRoot = seeded.workspace ? seeded.workspace.root_id : null;
+            const nowRoot = sharedState.workspace ? sharedState.workspace.root_id : null;
+            if (nowRoot === startRoot) return;
+            workspace = sharedState.workspace;
+        }
+        if (stale()) return;
+        // The load's own answer, and the cache as others left it, are told
+        // apart by the write number (issue #16, review round 12): object and
+        // time missed a second confirmation of the same root — or of an empty
+        // one, in the same clock tick — and it counted as no refresh at all.
+        const refreshed = (holder.workspaceResolvedSeq || 0) !== (seeded.seq || 0);
+        const cacheMoved = (sharedState.workspaceResolvedSeq || 0) !== (seeded.seq || 0);
+        if (refreshed && !cacheMoved) {
+            sharedState.workspace = holder.workspace;
+            sharedState.workspaceResolvedAt = holder.workspaceResolvedAt;
+            sharedState.workspaceResolvedSeq = holder.workspaceResolvedSeq;
+        }
+        // The root the chat's files are on is the one its cache holds now
+        // (issue #16, review round 10). A file tool may have refreshed the
+        // cache while this load waited for an answer it had asked for
+        // earlier — about grants that were gone by then. The cache keeps
+        // that newer root (above), and the load follows it. It used to go on
+        // with its own answer: the plugins of a root the chat's files had
+        // left were listed, loaded and committed.
+        if (cacheMoved) workspace = sharedState.workspace;
+        // The root this chat's plugins correspond to once the load for it is
+        // complete: those enabled for it, or none. _agentWorkspaceReloaded
+        // judges a grant change against this, not against the workspace
+        // cache — which a file tool may have refreshed to the new root
+        // before it looks (issue #16, round 4 ⑤).
+        // Committed with the tools, the prompts and the sandbox (issue #16,
+        // review round 9). It used to be written here, before anything was
+        // read or loaded: a second reload to the same root then found
+        // "nothing moved" and left early — retiring the first load, as every
+        // newer load does (round 7) — and the chat was left with no plugins
+        // at all.
+        const rootId = workspace ? workspace.root_id : null;
+        const commit = () => { if (!stale()) sharedState.pluginsRoot = rootId; };
+        // Reading and loading takes time, and the chat's root may move on in
+        // it — by a file tool's lookup, as above (issue #16, review round
+        // 10). Nothing is committed for a root the chat has left by then:
+        // such a load is dropped, nothing of it installed or registered, and
+        // the loading starts over for the root the chat is on now — under
+        // the same number, as it is still the current load. It used to
+        // commit what it had read: the plugins, prompts and tools of one
+        // root in a chat whose file tools worked on another. "Left" is a
+        // change of the cache since this load settled it, to another root:
+        // the same root read again is no move.
+        const settled = { workspace: sharedState.workspace, resolvedAt: sharedState.workspaceResolvedAt, seq: sharedState.workspaceResolvedSeq };
+        const left = () => (sharedState.workspaceResolvedSeq || 0) !== (settled.seq || 0)
+            && (sharedState.workspace ? sharedState.workspace.root_id : null) !== rootId;
+        const again = (sandbox) => {
+            if (sandbox) sandbox.terminate();
+            return this._agentLoadPlugins(registry, sharedState, via || { ticket, holds: null });
+        };
+        const enabled = this._agentPluginTable();
+        if (!Object.keys(enabled).length) { commit(); return; }
+        if (!workspace) { commit(); return; }
+        try {
+            const found = await wsMods.listPlugins(invoke, workspace.root_id);
+            if (stale()) return;
+            if (left()) return again(null);
+            const candidates = found.filter((p) => Object.prototype.hasOwnProperty.call(
+                enabled, this._agentPluginKey(rootId, p.dir)));
+            if (!candidates.length) { commit(); return; }
+            // Enabled means "this exact plugin.js": code edited or replaced
+            // since (a git pull, a sync) is not what the user enabled, so it
+            // stays off until it is enabled again (issue #16 W8-06).
+            const sources = [];
+            const wanted = [];
+            for (const p of candidates) {
+                const want = enabled[this._agentPluginKey(rootId, p.dir)];
+                // The entry has to be the digest itself (review round 3): a
+                // damaged table that holds `null` enables nothing, wherever
+                // no hash can be computed included.
+                if (!this._agentPluginDigest(want)) continue;
+                // One plugin whose plugin.js cannot be read now skips itself;
+                // the other enabled plugins still load (review round 3).
+                let source;
+                try {
+                    source = await wsMods.readPluginSource(invoke, rootId, p.dir);
+                } catch (e) {
+                    console.warn('[agent] plugin source unreadable:', p.dir, e);
+                    continue;
+                }
+                if (await this._agentPluginHash(source) !== want) continue;
+                sources.push(source);
+                // What a remembered grant for this plugin's tools is bound to
+                // (issue #16, round 4 ③): this plugin.js, in this workspace.
+                // A tool of the same name in another root, or of edited code,
+                // is another implementation and answers to its own grant.
+                wanted.push({ manifest: p, grantId: this._agentPluginKey(rootId, p.dir) + '@' + want });
+            }
+            if (stale()) return;
+            if (left()) return again(null);
+            if (!wanted.length) { commit(); return; }
+            // One sandbox (one isolated frame) for all plugins, with a worker
+            // of its own for each: loaded under its grant id, and called by it
+            // — a call reaches the code of the plugin the user enabled, and
+            // no other's (issue #16, review round 7: every plugin shared one
+            // worker and its table on `self`, so any of them could answer for
+            // another). sdk.call routes through the CURRENT harness so
+            // permissions stay per-chat.
+            if (this._agentPluginSandbox) this._agentPluginSandbox.terminate();
+            const sandbox = new sbMods.Sandbox({
+                onCall: (tool, args) => {
+                    const harness = this._agentCurrentHarness();
+                    if (!harness) throw new Error('no active agent chat');
+                    // Only an omitted argument is {} (review round 3 ⑥): a bad one must reach the argument check as is.
+                    return harness.executeSandboxCall({ name: String(tool), input: args === undefined ? {} : args });
+                },
+                timeoutMs: 120000,
+            });
+            // Each enabled plugin loads into a worker of its own, under its
+            // grant id. One that fails to load — a file that does not parse,
+            // a worker that does not start — skips itself; the others load.
+            // Not so one that runs out of time: that ends the whole frame,
+            // every worker of it (Sandbox._post), and what the others had
+            // loaded died with it. Nothing of a load whose frame ended is
+            // installed or registered (issue #16, review round 9: the ones
+            // that had loaded were registered on their metadata alone, with
+            // no worker left to answer for them). The root is not committed
+            // either: the next reload loads again.
+            const frame = sandbox.frame();
+            const loaded = await Promise.all(wanted.map(async (entry, index) => {
+                try {
+                    return { entry, defined: await sandbox.loadPlugins([sources[index]], 30000, entry.grantId) };
+                } catch (e) {
+                    console.warn('[agent] plugin load failed:', entry.manifest.name, e);
+                    return { entry, defined: [] };
+                }
+            }));
+            if (stale()) {
+                sandbox.terminate();
+                return;
+            }
+            if (left()) return again(sandbox);
+            if (sandbox.ended(frame)) {
+                console.warn('[agent] plugin load ran out of time: the sandbox ended, nothing of this load is registered');
+                this._agentPluginSandbox = null;
+                return;
+            }
+            this._agentPluginSandbox = sandbox;
+            commit();
+            // Register under the MANIFEST name the user enabled — and only
+            // if the file defined exactly that name (M-1: a plugin must not
+            // be able to hijack another plugin's remembered allow rules by
+            // choosing a colliding definePlugin name). The worker hands over
+            // no name two of the plugin's files both defined. A file that
+            // defined nothing, another name, or more than its own registers
+            // nothing: matching by name alone let the file of one enabled
+            // plugin run under the name — and the grant id — of another
+            // (issue #16, review round 5).
+            for (const { entry, defined } of loaded) {
+                const plugin = defined.length === 1 ? defined[0] : null;
+                if (!plugin || plugin.name !== entry.manifest.name) {
+                    console.warn('[agent] plugin.js does not define exactly the plugin it is enabled as — refusing:',
+                        entry.manifest.name);
+                    continue;
+                }
+                const manifest = entry.manifest;
+                if (plugin.prompt) {
+                    sharedState.pluginPrompts.push(String(plugin.prompt).slice(0, 4000));
+                }
+                for (const tool of plugin.tools || []) {
+                    const safeTool = String(tool.name).replace(/[^a-z0-9_]/gi, '');
+                    if (!safeTool) continue;
+                    const full = 'plugin_' + manifest.name + '_' + safeTool;
+                    try {
+                        registry.register({
+                            name: full,
+                            grantId: entry.grantId,
+                            description: '[plugin ' + manifest.name + '] ' + String(tool.description || ''),
+                            risk: 'mutating', // plugin code is untrusted-by-default
+                            timeout_ms: 125000,
+                            input_schema: tool.input_schema,
+                            // The sandbox that loaded this tool, held on to
+                            // (issue #16, review round 5): a tool runs in the
+                            // sandbox that registered it, and in no other —
+                            // looked up by name at call time it reached
+                            // whichever sandbox was installed by then.
+                            // Routed by the grant id: to this plugin's worker.
+                            run: async (args) => {
+                                if (this._agentPluginSandbox !== sandbox) throw new Error('plugin sandbox gone');
+                                return await sandbox.callPlugin(manifest.name, safeTool, args || {}, 120000, entry.grantId);
+                            },
+                        });
+                    } catch (e) {
+                        console.warn('[agent] plugin tool collision:', full);
+                    }
+                }
+            }
+        } catch (e) {
+            // The listing of the root's plugin directory refused, as a rule
+            // (issue #16, review round 11) — the root may be gone. The load
+            // is not simply off: a file tool may have moved the chat on to
+            // another root while it waited, and the plugins of that root are
+            // loaded then, as at the other looks above. The root where it
+            // was: reported, and nothing more — not asked again. A load a
+            // newer one superseded reports nothing (issue #16, review round
+            // 12): its directory was refused for a root that is no longer
+            // the chat's, and the load that replaced it answers for itself.
+            if (!stale() && left()) return again(null);
+            if (stale()) return;
+            console.warn('[agent] plugin load failed:', e);
+        }
+    }
+
+    // Plugin enablement is a decision about one source (issue #16 W8-06).
+    // localStorage `omt_agent_plugins` maps "<root_id>/<dir>" to the sha256
+    // of the plugin.js the user enabled: a plugin of the same name in another
+    // workspace has another key, and changed code does not match its own
+    // entry. Older builds stored {name: true} with no source at all, which
+    // let any workspace's same-named plugin load unasked — such a table
+    // names nothing that can be kept, so it reads as empty and the first
+    // write replaces it (each plugin is enabled once more by hand).
+    _agentPluginTable() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem('omt_agent_plugins') || 'null');
+            if (parsed && parsed.v === 2 && parsed.enabled && typeof parsed.enabled === 'object'
+                && !Array.isArray(parsed.enabled)) {
+                return parsed.enabled;
+            }
+        } catch (e) { /* unreadable: start over */ }
+        return {};
+    }
+
+    // Whether something is on record that _agentPluginTable() cannot use:
+    // what an older build wrote ({name: true}) or a damaged record. It
+    // enables nothing, and after an update every plugin would be off with no
+    // word why — so the settings page says so (review round 3). An empty
+    // record, or a readable v2 table even with nothing enabled, is not stale.
+    _agentPluginTableIsStale() {
+        const raw = localStorage.getItem('omt_agent_plugins');
+        if (!raw) return false;
+        let parsed = null;
+        try {
+            parsed = JSON.parse(raw);
+        } catch (e) {
+            return true;
+        }
+        if (!parsed || typeof parsed !== 'object' || !Object.keys(parsed).length) return false;
+        return !(parsed.v === 2 && parsed.enabled && typeof parsed.enabled === 'object'
+            && !Array.isArray(parsed.enabled));
+    }
+
+    _agentPluginKey(rootId, dir) {
+        return String(rootId) + '/' + String(dir);
+    }
+
+    // What an enabled entry is: the sha256 hex of the plugin.js the user
+    // enabled. Nothing else counts, so a damaged table enables nothing.
+    _agentPluginDigest(value) {
+        return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+    }
+
+    async _agentPluginHash(text) {
+        const subtle = (typeof crypto !== 'undefined' && crypto && crypto.subtle) || null;
+        if (!subtle) return null; // cannot vouch for the content → nothing is enabled
+        const digest = await subtle.digest('SHA-256', new TextEncoder().encode(String(text)));
+        return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    _agentPluginSetEnabled(rootId, dir, hash) {
+        const enabled = this._agentPluginTable();
+        const key = this._agentPluginKey(rootId, dir);
+        if (hash) enabled[key] = hash;
+        else delete enabled[key];
+        localStorage.setItem('omt_agent_plugins', JSON.stringify({ v: 2, enabled }));
+    }
+
+    // The note about a table an older build left (see _agentPluginTableIsStale)
+    // goes with the first write — which is a v2 table — right away: it used
+    // to stay until the list was drawn again (issue #16, round 4 ⑥).
+    _agentPluginsStaleNoteGone(box) {
+        const note = box.querySelector('.agent-plugins-stale-note');
+        if (note) note.remove();
+    }
+
+    async _agentRenderGrants() {
+        const box = document.getElementById('agentWsBox');
+        const invoke = this._hostInvoke;
+        const caps = this._agentCaps();
+        const mobileShell = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
+        if (!box) return;
+        if (typeof invoke !== 'function' || !caps.fs) {
+            box.textContent = this._agentT('agent_ws_need_omtn');
+            return;
+        }
+        box.textContent = this._agentT('agent_settings_loading');
+        try {
+            const res = await invoke('agent_fs_grant_list', {});
+            const grants = Array.isArray(res) ? res : ((res && res.grants) || []);
+            box.textContent = '';
+            if (!grants.length) {
+                box.textContent = this._agentT('agent_ws_none');
+                return;
+            }
+            for (const g of grants) {
+                const row = document.createElement('div');
+                row.className = 'agent-resource-card';
+                const info = document.createElement('div');
+                info.className = 'agent-resource-card-main';
+                const path = document.createElement('strong');
+                path.className = 'agent-resource-card-name';
+                path.textContent = g.path || g.root_id || '';
+                info.appendChild(path);
+                const mode = document.createElement('span');
+                mode.className = 'agent-resource-card-detail';
+                mode.textContent = g.mode === 'read_write'
+                    ? this._agentT('agent_ws_mode_read_write')
+                    : this._agentT('agent_ws_mode_read');
+                info.appendChild(mode);
+                row.appendChild(info);
+                if (!mobileShell) {
+                    const actions = document.createElement('div');
+                    actions.className = 'agent-resource-card-actions';
+                    const rm = document.createElement('button');
+                    rm.type = 'button';
+                    rm.className = 'modal-btn danger';
+                    rm.setAttribute('data-agent-settings-control', 'true');
+                    rm.setAttribute('aria-label', this._agentT('agent_ws_remove') + ': ' + (g.path || g.root_id));
+                    rm.textContent = this._agentT('agent_ws_remove');
+                    rm.addEventListener('click', async () => {
+                        if (this._agentSettingsBusy) return;
+                        const confirmed = await this._agentSettingsConfirmResourceRemoval(
+                            g.path || g.root_id, 'agent_ws');
+                        if (!confirmed) return;
+                        this._agentSettingsSetBusy(true);
+                        this._agentSettingsSetSectionStatus('agentWsStatus',
+                            this._agentT('agent_settings_waiting_native'), 'pending');
+                        try {
+                            await invoke('agent_fs_grant_remove', { root_id: g.root_id });
+                        } catch (e) {
+                            const msg = String((e && e.message) || e);
+                            this._agentSettingsSetBusy(false);
+                            if (msg.includes('confirmation required')) {
+                                this._agentSettingsSetSectionStatus('agentWsStatus',
+                                    this._agentT('agent_settings_confirmation_pending'), 'pending');
+                                return;
+                            }
+                            this.showMessageGuard(msg);
+                            this._agentSettingsSetSectionStatus('agentWsStatus', msg, 'error');
+                            return;
+                        }
+                        this._agentSettingsSetBusy(false);
+                        this._agentSettingsSetSectionStatus('agentWsStatus',
+                            this._agentT('agent_settings_saved'), 'success');
+                        await this._agentRenderGrants();
+                        await this._agentPluginsAfterGrantChange();
+                    });
+                    actions.appendChild(rm);
+                    row.appendChild(actions);
+                }
+                box.appendChild(row);
+            }
+        } catch (e) {
+            box.textContent = this._agentT('agent_ws_load_failed');
+            this._agentSettingsSetSectionStatus('agentWsStatus',
+                this._agentT('agent_ws_load_failed'), 'error');
+        }
+    }
+
+    _agentSettingsSetSectionStatus(id, text, kind) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = text || '';
+        el.className = 'agent-settings-status' + (kind ? ' ' + kind : '');
+    }
+
+    async _agentSettingsConfirmResourceRemoval(name, kind) {
+        const p = document.createElement('p');
+        p.textContent = this._agentT('agent_resource_remove_body', { name });
+        const result = await this._agentModal(this._agentT(kind === 'agent_mcp'
+            ? 'agent_mcp_remove_title' : 'agent_ws_remove_title'), [p], [
+            { label: this._agentT('agent_resource_remove_confirm'), value: true, kind: 'danger' },
+            { label: this._agentT('agent_settings_keep_editing'), value: false, kind: 'primary' },
+        ]);
+        return result === true;
+    }
+
+    async _agentRenderMcpServers() {
+        const box = document.getElementById('agentMcpBox');
+        const invoke = this._hostInvoke;
+        const caps = this._agentCaps();
+        if (!box) return;
+        if (typeof invoke !== 'function' || !caps.mcp) {
+            box.textContent = this._agentT('agent_mcp_need_omtn');
+            return;
+        }
+        box.textContent = this._agentT('agent_settings_loading');
+        const mods = this._agentMods();
+        let servers = [];
+        try {
+            servers = await this._agentMcpList(mods, invoke);
+        } catch (e) {
+            box.textContent = this._agentT('agent_mcp_load_failed');
+            this._agentSettingsSetSectionStatus('agentMcpStatus',
+                this._agentT('agent_mcp_load_failed'), 'error');
+            return;
+        }
+        box.textContent = '';
+        if (!servers.length) {
+            box.textContent = this._agentT('agent_mcp_none');
+            return;
+        }
+        for (const s of servers) {
+            const row = document.createElement('div');
+            row.className = 'agent-resource-card';
+            const info = document.createElement('div');
+            info.className = 'agent-resource-card-main';
+            const name = document.createElement('strong');
+            name.className = 'agent-resource-card-name';
+            name.textContent = s.name || '';
+            info.appendChild(name);
+            const command = document.createElement('code');
+            command.className = 'agent-resource-card-detail';
+            command.textContent = s.command || '';
+            info.appendChild(command);
+            row.appendChild(info);
+            const actions = document.createElement('div');
+            actions.className = 'agent-resource-card-actions';
+            const rm = document.createElement('button');
+            rm.type = 'button';
+            rm.className = 'modal-btn danger';
+            rm.setAttribute('data-agent-settings-control', 'true');
+            rm.setAttribute('aria-label', this._agentT('agent_ws_remove') + ': ' + (s.name || ''));
+            rm.textContent = this._agentT('agent_mcp_remove');
+            rm.addEventListener('click', async () => {
+                if (this._agentSettingsBusy) return;
+                const confirmed = await this._agentSettingsConfirmResourceRemoval(s.name, 'agent_mcp');
+                if (!confirmed) return;
+                this._agentSettingsSetBusy(true);
+                this._agentSettingsSetSectionStatus('agentMcpStatus',
+                    this._agentT('agent_settings_waiting_native'), 'pending');
+                try {
+                    await invoke('agent_mcp_registry_remove', { name: s.name });
+                } catch (e) {
+                    const msg = String((e && e.message) || e);
+                    this._agentSettingsSetBusy(false);
+                    if (msg.includes('confirmation required')) {
+                        this._agentSettingsSetSectionStatus('agentMcpStatus',
+                            this._agentT('agent_settings_confirmation_pending'), 'pending');
+                        return;
+                    }
+                    this.showMessageGuard(msg);
+                    this._agentSettingsSetSectionStatus('agentMcpStatus', msg, 'error');
+                    return;
+                }
+                this._agentSettingsSetBusy(false);
+                this._agentSettingsSetSectionStatus('agentMcpStatus',
+                    this._agentT('agent_settings_saved'), 'success');
+                await this._agentRenderMcpServers();
+            });
+            const edit = document.createElement('button');
+            edit.type = 'button';
+            edit.className = 'modal-btn osan-edit-server';
+            edit.textContent = this._agentT('osan_edit_mcp');
+            edit.onclick = () => box.openEditor(s);
+            actions.append(edit, rm);
+            row.appendChild(actions);
+            box.appendChild(row);
+        }
+    }
+
+    async _agentMcpList(mods, invoke) {
+        // Lightweight path that works before any manager exists.
+        if (this._agentMcp) return await this._agentMcp.listRegistry();
+        const res = await invoke('agent_mcp_registry_list', {});
+        return Array.isArray(res) ? res : ((res && res.servers) || []);
+    }
+
+    async _agentAddMcpServer() {
+        const invoke = this._hostInvoke;
+        if (typeof invoke !== 'function') {
+            this._agentSettingsSetSectionStatus('agentMcpStatus',
+                this._agentT('agent_mcp_need_omtn'), 'error');
+            return false;
+        }
+        if (this._agentSettingsBusy) return false;
+        const name = (document.getElementById('agentMcpName').value || '').trim();
+        const command = (document.getElementById('agentMcpCommand').value || '').trim();
+        const argsRaw = (document.getElementById('agentMcpArgs').value || '').trim();
+        const envRaw = (document.getElementById('agentMcpEnv').value || '').trim();
+        if (!name || !command) {
+            this.showMessageGuard(this._agentT('agent_mcp_need_name_cmd'));
+            this._agentSettingsSetSectionStatus('agentMcpStatus',
+                this._agentT('agent_mcp_need_name_cmd'), 'error');
+            return false;
+        }
+        const editor = document.getElementById('agentMcpName').closest('.agent-mcp-form');
+        let args = argsRaw ? argsRaw.split(/\s+/) : [];
+        if (argsRaw.startsWith('[')) {
+            try { args = JSON.parse(argsRaw); } catch { args = null; }
+            if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string')) {
+                this._agentSettingsSetSectionStatus('agentMcpStatus', this._agentT('osan_bad_args'), 'error');
+                return false;
+            }
+        }
+        let env = null;
+        if (envRaw) {
+            try { env = JSON.parse(envRaw); } catch (e) {
+                this.showMessageGuard(this._agentT('agent_mcp_bad_env'));
+                this._agentSettingsSetSectionStatus('agentMcpStatus',
+                    this._agentT('agent_mcp_bad_env'), 'error');
+                return false;
+            }
+            if (!env || typeof env !== 'object' || Array.isArray(env)) {
+                this.showMessageGuard(this._agentT('agent_mcp_bad_env'));
+                this._agentSettingsSetSectionStatus('agentMcpStatus',
+                    this._agentT('agent_mcp_bad_env'), 'error');
+                return false;
+            }
+        }
+        this._agentSettingsSetBusy(true);
+        this._agentSettingsSetSectionStatus('agentMcpStatus',
+            this._agentT('agent_settings_waiting_native'), 'pending');
+        try {
+            const result = await invoke('agent_mcp_registry_add', { // native confirm
+                name,
+                command,
+                args,
+                ...(editor?.cwd != null ? {cwd: editor.cwd} : {}),
+                env: env || {},
+            });
+            if (result && result.error) throw new Error(String(result.error));
+        } catch (e) {
+            const msg = String((e && e.message) || e);
+            this._agentSettingsSetBusy(false);
+            if (msg.includes('confirmation required')) {
+                // Keep every field intact. Native confirmation is deliberately
+                // one-shot; after approval the user presses Add again.
+                this._agentSettingsSetSectionStatus('agentMcpStatus',
+                    this._agentT('agent_settings_confirmation_pending'), 'pending');
+                return false;
+            }
+            this.showMessageGuard(msg);
+            this._agentSettingsSetSectionStatus('agentMcpStatus', msg, 'error');
+            return false;
+        }
+        this._agentSettingsSetBusy(false);
+        editor?.closeEditor();
+        this._agentSettingsSetSectionStatus('agentMcpStatus',
+            this._agentT('agent_settings_saved'), 'success');
+        await this._agentRenderMcpServers();
+        return true;
+    }
+
+    // Whether the list this row was drawn into is gone from the page
+    // (issue #16, review round 5). The settings page is drawn again as a
+    // whole (see _agentRenderAgentSettingsInto): that leaves the old box out
+    // of the document with its checkboxes still in it — "the row is still in
+    // the box" then says nothing. Known by the id that page gives the box: a
+    // box of that id in the document that is not this one, or none at all
+    // any more. A box without that id says nothing.
+    _agentPluginBoxGone(box) {
+        const live = typeof document !== 'undefined' ? document.getElementById('agentPluginBox') : null;
+        if (live) return live !== box;
+        return !!(box && box.id === 'agentPluginBox' && !box.isConnected);
+    }
+
+    async _agentRenderPlugins(box) {
+        const wsMods = window.__omtAgentWorkspace;
+        const invoke = this._hostInvoke;
+        if (!box) return;
+        if (!wsMods || typeof invoke !== 'function' || !this._agentCaps().fs) {
+            box.textContent = this._agentT('agent_ws_need_omtn');
+            return;
+        }
+        // Each drawing of this box is numbered (issue #16, review round 5).
+        // Two can be under way at once — the workspace moved, the page was
+        // drawn again — and each waits for reads and digests; the earlier one
+        // used to append its rows, drawn for the root that was current when
+        // it started, to the list the later one had just drawn. A drawing a
+        // newer one superseded stops where it is, and rows go into the box
+        // only once they are all there.
+        const ticket = box._agentPluginRender = (box._agentPluginRender || 0) + 1;
+        const stale = () => box._agentPluginRender !== ticket;
+        let plugins = [];
+        let rootId = null;
+        try {
+            const ws = await wsMods.resolveWorkspace(invoke, null);
+            if (ws) {
+                rootId = ws.root_id;
+                plugins = await wsMods.listPlugins(invoke, rootId);
+            }
+        } catch (e) { /* fall through to empty list */ }
+        if (stale()) return;
+        // A record that enables nothing (see _agentPluginTableIsStale) is
+        // said here, above the rows; the note goes with the first write.
+        const staleTable = this._agentPluginTableIsStale();
+        const nodes = [];
+        if (staleTable) {
+            const note = document.createElement('div');
+            note.className = 'agent-field-hint agent-plugins-stale-note';
+            note.textContent = this._agentT('agent_plugins_stale');
+            nodes.push(note);
+        }
+        if (!plugins.length) {
+            nodes.push(document.createTextNode(this._agentT('agent_plugins_none')));
+            box.replaceChildren(...nodes);
+            return;
+        }
+        // Enabled = an entry for THIS workspace and directory whose hash is
+        // the plugin.js on disk now (issue #16 W8-06) — so each source is
+        // read here to hash it, the same way _agentLoadPlugins decides.
+        //
+        // One reading per row (issue #16, review round 3 ④): the hash the
+        // checkbox stands for and the text "View source" shows are the same
+        // content, of the same root and directory the row was drawn for. The
+        // view used to resolve the workspace and read the file again, so it
+        // could show another file than the one being enabled, and cut long
+        // sources without saying so. Enabling re-reads the file and vouches
+        // for what is on disk now — only if that is still what the row shows.
+        const enabled = this._agentPluginTable();
+        for (const p of plugins) {
+            const key = this._agentPluginKey(rootId, p.dir);
+            const listed = Object.prototype.hasOwnProperty.call(enabled, key);
+            let source = null;
+            try {
+                source = await wsMods.readPluginSource(invoke, rootId, p.dir);
+            } catch (e) { source = null; }
+            const hash = source === null ? null : await this._agentPluginHash(source);
+            if (stale()) return;
+            const row = document.createElement('div');
+            row.className = 'agent-modal-row';
+            const check = document.createElement('input');
+            check.type = 'checkbox';
+            const current = !!(hash && listed && enabled[key] === hash);
+            check.checked = current;
+            // What has to still hold when the handler gets round to writing
+            // (issue #16, round 4 ⑥ and review round 5): the user has not
+            // unchecked again, the row is still in a list that is still on
+            // the page and has not been drawn again, and — looked up at that
+            // time — the workspace is still the root the row was drawn for.
+            const holds = () => !!check.checked && box.contains(check) && !stale() && !this._agentPluginBoxGone(box);
+            check.addEventListener('change', async () => {
+                if (!check.checked) {
+                    this._agentPluginSetEnabled(rootId, p.dir, null);
+                    this._agentPluginsStaleNoteGone(box);
+                    this._agentFlashNotice(box, this._agentT('agent_plugins_reload_hint'));
+                    return;
+                }
+                if (hash === null || source === null) {
+                    // No readable plugin.js to vouch for: nothing can be stored.
+                    check.checked = false;
+                    this._agentFlashNotice(box, this._agentT('agent_plugins_unreadable'));
+                    return;
+                }
+                let now = null;
+                try {
+                    now = await wsMods.readPluginSource(invoke, rootId, p.dir);
+                } catch (e) { now = null; }
+                const nowHash = now === null ? null : await this._agentPluginHash(now);
+                // The click was a while ago (issue #16, round 4 ⑥): the user
+                // may have unchecked again meanwhile — that later decision
+                // stands — or the list was drawn again and this row is gone.
+                if (!holds()) return;
+                // A grant change may have moved the workspace to another root
+                // meanwhile (round 5): the row shows a plugin that is no
+                // longer the workspace's. Nothing is written for it; the list
+                // is drawn again for the root that is current.
+                let nowRoot = null;
+                try {
+                    nowRoot = (await wsMods.resolveWorkspace(invoke, null) || {}).root_id || null;
+                } catch (e) { nowRoot = null; }
+                if (!holds()) return;
+                if (nowRoot !== rootId) {
+                    check.checked = false;
+                    await this._agentRenderPlugins(box);
+                    return;
+                }
+                if (nowHash !== hash) {
+                    // Changed since this row was drawn: not enabled. The row
+                    // is drawn again for the current file, to view and enable.
+                    check.checked = false;
+                    await this._agentRenderPlugins(box);
+                    this._agentFlashNotice(box, this._agentT('agent_plugins_changed'));
+                    return;
+                }
+                this._agentPluginSetEnabled(rootId, p.dir, hash);
+                this._agentPluginsStaleNoteGone(box);
+                this._agentFlashNotice(box, this._agentT('agent_plugins_reload_hint'));
+            });
+            // Say why a plugin is off when that needs saying: its code changed
+            // since it was enabled, or its plugin.js cannot be checked.
+            const note = listed && hash && !current ? 'agent_plugins_changed' : (!hash ? 'agent_plugins_unreadable' : '');
+            if (note) {
+                const hint = document.createElement('span');
+                hint.className = 'agent-field-hint';
+                hint.textContent = this._agentT(note);
+                row.appendChild(hint);
+            }
+            row.appendChild(check);
+            const label = document.createElement('span');
+            label.textContent = p.name + ' — ' + (p.description || '');
+            row.appendChild(label);
+            const view = document.createElement('button');
+            view.className = 'modal-btn';
+            view.textContent = this._agentT('agent_plugins_view');
+            view.addEventListener('click', () => {
+                if (source === null) {
+                    this._agentFlashNotice(box, this._agentT('agent_plugins_unreadable'));
+                    return;
+                }
+                // The content this row's checkbox stands for, complete: long
+                // sources page through the same review block the permission
+                // dialog uses instead of being cut.
+                this._agentModal(p.name + ' · plugin.js',
+                    this._agentPermTextNodes(source, { className: 'agent-perm-args' }),
+                    [{ label: 'OK', value: true, kind: 'primary' }])
+                    .catch(() => { /* dismissed with the chat */ });
+            });
+            row.appendChild(view);
+            nodes.push(row);
+        }
+        if (stale()) return;
+        box.replaceChildren(...nodes);
+    }
+
+    _agentFlashNotice(box, text) {
+        const notice = document.createElement('div');
+        notice.className = 'agent-notice';
+        notice.textContent = text;
+        box.appendChild(notice);
+        setTimeout(() => notice.remove(), 4000);
+    }
+
+    async _agentAddGrant() {
+        const invoke = this._hostInvoke;
+        if (typeof invoke !== 'function') {
+            this._agentSettingsSetSectionStatus('agentWsStatus',
+                this._agentT('agent_ws_need_omtn'), 'error');
+            return false;
+        }
+        if (this._agentSettingsBusy) return false;
+        const pathInput = document.createElement('input');
+        pathInput.type = 'text';
+        pathInput.id = 'agentGrantPathInput';
+        pathInput.className = 'agent-text-input';
+        pathInput.placeholder = this._agentT('agent_ws_path_placeholder');
+        pathInput.autocomplete = 'off';
+        pathInput.spellcheck = false;
+        if (this._agentGrantDraft) pathInput.value = this._agentGrantDraft.path || '';
+        const pathLabel = document.createElement('label');
+        pathLabel.className = 'agent-modal-label';
+        pathLabel.setAttribute('for', pathInput.id);
+        pathLabel.textContent = this._agentT('agent_ws_path_label');
+        const pathHint = document.createElement('div');
+        pathHint.className = 'agent-field-hint';
+        pathHint.textContent = this._agentT('agent_ws_path_hint');
+        const modeSelect = document.createElement('select');
+        modeSelect.id = 'agentGrantModeInput';
+        modeSelect.className = 'agent-select agent-settings-select omt-dd';
+        for (const [value, labelKey] of [
+            ['read_write', 'agent_ws_mode_read_write'],
+            ['read', 'agent_ws_mode_read'],
+        ]) {
+            const opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = this._agentT(labelKey);
+            modeSelect.appendChild(opt);
+        }
+        if (this._agentGrantDraft && this._agentGrantDraft.mode) {
+            modeSelect.value = this._agentGrantDraft.mode;
+        }
+        const modeLabel = document.createElement('label');
+        modeLabel.className = 'agent-modal-label';
+        modeLabel.setAttribute('for', modeSelect.id);
+        modeLabel.textContent = this._agentT('agent_ws_mode_label');
+        const answer = await this._agentModal(
+            this._agentT('agent_ws_add_title'),
+            [pathLabel, pathInput, pathHint, modeLabel, modeSelect],
+            [
+                { label: this._agentT('agent_ws_add'), value: true, kind: 'primary' },
+                { label: this._agentT('agent_settings_keep_editing'), value: false },
+            ],
+        );
+        const path = pathInput.value.trim();
+        if (answer !== true || !path) {
+            if (answer === true && !path) {
+                this._agentGrantDraft = null;
+                this._agentSettingsSetSectionStatus('agentWsStatus',
+                    this._agentT('agent_ws_path_required'), 'error');
+            } else if (answer !== true) {
+                this._agentGrantDraft = null;
+            }
+            return false;
+        }
+        const mode = modeSelect.value === 'read' ? 'read' : 'read_write';
+        this._agentGrantDraft = { path, mode };
+        this._agentSettingsSetBusy(true);
+        this._agentSettingsSetSectionStatus('agentWsStatus',
+            this._agentT('agent_settings_waiting_native'), 'pending');
+        try {
+            await invoke('agent_fs_grant_add', { path, mode }); // native confirm
+        } catch (e) {
+            const msg = String((e && e.message) || e);
+            this._agentSettingsSetBusy(false);
+            if (msg.includes('confirmation required')) {
+                this._agentSettingsSetSectionStatus('agentWsStatus',
+                    this._agentT('agent_settings_confirmation_pending'), 'pending');
+                return false;
+            }
+            this.showMessageGuard(msg);
+            this._agentSettingsSetSectionStatus('agentWsStatus', msg, 'error');
+            return false;
+        }
+        this._agentSettingsSetBusy(false);
+        this._agentGrantDraft = null;
+        this._agentSettingsSetSectionStatus('agentWsStatus',
+            this._agentT('agent_settings_saved'), 'success');
+        await this._agentRenderGrants();
+        await this._agentPluginsAfterGrantChange();
+        return true;
+    }
+
+    // After a directory was granted or removed: a chat that is open reloads
+    // its plugins if the workspace moved (below). The settings page lists the
+    // plugins of the current workspace whoever is open — it used to follow a
+    // grant change only with a chat open, while it can be used without one
+    // (issue #16, review round 5).
+    async _agentPluginsAfterGrantChange() {
+        const harness = this._agentCurrentHarness();
+        if (harness && harness.state) {
+            await this._agentWorkspaceReloaded(harness);
+            return;
+        }
+        const box = typeof document !== 'undefined' ? document.getElementById('agentPluginBox') : null;
+        if (box) await this._agentRenderPlugins(box);
+    }
+
+    // A grant change can move the workspace to another root (the first
+    // read-write grant in path order wins). The active chat's plugins belong
+    // to the root it was opened with (§10.3), and the workspace context is
+    // cached in its state: reloaded on a grant change used to cover AGENTS.md
+    // and skills only, while the old root's plugin tools, prompts and sandbox
+    // stayed in the chat (issue #16, review round 3 ③). Now a chat that
+    // moved to another root drops them and loads what is enabled for the new
+    // one. An in-flight turn is not interrupted: its next model request sees
+    // the new tool list, and a call to a dropped tool fails as unknown.
+    //
+    // "Where it was" is the root the plugins were loaded for, as the load
+    // recorded it (pluginsRoot) — not the workspace cache, which a file tool
+    // may already have refreshed to the new root, making the move invisible
+    // here (issue #16, round 4 ⑤).
+    async _agentWorkspaceReloaded(harness) {
+        const state = harness.state;
+        // This reload claims the load sequence at its entry (issue #16,
+        // review round 7): every reload is a load of its own — two reloads
+        // of one chat used to read the same number and neither retired the
+        // other — and one that began earlier stops being current the moment
+        // a later one begins, also when that one leaves early because the
+        // root did not move. The chat is known by its shared state (one per
+        // activation): the reload acts only while a harness with that state
+        // is the current one — another chat activated in the meantime, or
+        // the chat closed and none at all in between, stops it (it used to
+        // go on with no chat open, and to unload and load for a chat that
+        // was left).
+        const ticket = this._agentPluginLoadSeq = (this._agentPluginLoadSeq || 0) + 1;
+        const holds = () => {
+            const current = this._agentCurrentHarness();
+            return this._agentPluginLoadSeq === ticket && !!current && current.state === state;
+        };
+        if (!holds()) return false;
+        const before = state.pluginsRoot === undefined ? null : state.pluginsRoot;
+        // Read first, commit after. The context is awaited, and a read that
+        // returned late used to write the chat's file-tool root and prompt
+        // context back to what it had seen — over a newer reload's result —
+        // before anyone looked whether it was still current.
+        //
+        // The cache is noted when the read begins (issue #16, review round
+        // 11). The read asks for the root, then reads that root's files; a
+        // file tool's lookup in that wait may refresh the cache — to the root
+        // the chat's files are on now — and nothing in that makes this load
+        // stale. The read came back with the root it had asked for earlier
+        // and was written over it, with a fresh time: the plugins were then
+        // loaded for a root the chat's files had left. What the wait
+        // refreshed is kept, and the plugins are loaded for that root. The
+        // prompt context (AGENTS.md, skills) is what was read, as before.
+        const atRead = { workspace: state.workspace, resolvedAt: state.workspaceResolvedAt, seq: state.workspaceResolvedSeq };
+        const context = await this._agentReadWorkspaceContext();
+        if (!holds()) return false;
+        const refreshed = { workspace: state.workspace, resolvedAt: state.workspaceResolvedAt, seq: state.workspaceResolvedSeq };
+        // A write of the cache during the wait is told by its number (issue
+        // #16, review round 12): object and time said nothing of a second
+        // confirmation of the same root — nor of an empty one answered twice
+        // within one clock tick — and the answer the read had asked for was
+        // written over a newer one all the same.
+        const moved = (refreshed.seq || 0) !== (atRead.seq || 0);
+        state.workspace = null; // the resolveWorkspace cache, replaced by what was read
+        this._agentKeepWorkspaceContext(state, context);
+        if (moved) {
+            state.workspace = refreshed.workspace;
+            state.workspaceResolvedAt = refreshed.resolvedAt;
+            state.workspaceResolvedSeq = refreshed.seq;
+        }
+        const after = state.workspace ? state.workspace.root_id : null;
+        if (before === after) return false;
+        this._agentUnloadPlugins(harness);
+        await this._agentLoadPlugins(harness.registry, state, { ticket, holds });
+        // The settings page lists the plugins of the current workspace; it
+        // just moved, so the list is redrawn (issue #16, round 4 ⑤).
+        const pluginBox = typeof document !== 'undefined' ? document.getElementById('agentPluginBox') : null;
+        if (pluginBox) void this._agentRenderPlugins(pluginBox);
+        return true;
+    }
+
+    _agentUnloadPlugins(harness) {
+        for (const name of [...harness.registry.tools.keys()]) {
+            if (name.indexOf('plugin_') === 0) harness.registry.tools.delete(name);
+        }
+        harness.state.pluginPrompts = [];
+        harness.state.pluginsRoot = null;
+        if (this._agentPluginSandbox) this._agentPluginSandbox.terminate();
+        this._agentPluginSandbox = null;
+    }
+
+    // Prefetch the workspace context (AGENTS.md + skills layer 1) into the
+    // shared state so _systemPrompt can read it synchronously. Best-effort:
+    // without omtn/fs the tools are absent and this stays null.
+    async _agentLoadWorkspaceContext(sharedState) {
+        this._agentKeepWorkspaceContext(sharedState, await this._agentReadWorkspaceContext());
+    }
+
+    // The context, read and nothing else: null when there is nothing to read
+    // it with (no omtn/fs), so that a caller may commit it only once it is
+    // still entitled to (issue #16, review round 7).
+    async _agentReadWorkspaceContext() {
+        const mods = window.__omtAgentWorkspace;
+        const invoke = this._hostInvoke;
+        const caps = this._agentCaps();
+        if (!mods || typeof invoke !== 'function' || !caps.fs) return null;
+        try {
+            return await mods.loadWorkspaceContext(invoke);
+        } catch (e) {
+            return { workspace: null, skills: [], agents_md: null, error: String((e && e.message) || e) };
+        }
+    }
+
+    _agentKeepWorkspaceContext(sharedState, ctx) {
+        if (!ctx) return;
+        sharedState.workspaceCtx = ctx;
+        sharedState.workspace = ctx.workspace; // tools resolveWorkspace cache
+        sharedState.workspaceResolvedAt = Date.now();
+        // One numbered write, as every other (issue #16, review round 12):
+        // a commit of this answer is seen even where it lands in the same
+        // clock tick as the write it follows — the number, not the time,
+        // tells the writes apart.
+        sharedState.workspaceResolvedSeq = (sharedState.workspaceResolvedSeq || 0) + 1;
+    }
+
+    async _agentEnsureSessionPersisted(harness, initialText) {
+        const state = this._agentState;
+        const id = harness && harness.sessionId;
+        if (!state || !harness || !id || !this._agentStore) return false;
+        if (harness._agentSessionPersisted) return true;
+        const draft = state.draftMeta && state.draftMeta.id === id;
+        const now = Date.now();
+        if (draft) {
+            const meta = Object.assign({}, state.draftMeta, {
+                title: state.draftMeta.title || this._agentSeedTitle(initialText),
+                title_source: state.draftMeta.title_source || 'seed',
+                preview: this._agentMetaPreview(initialText),
+                updated_at: now,
+            });
+            await this._agentStore.putMeta(meta);
+            // session_meta is intentionally written with the first message,
+            // alongside the first metadata row, so an abandoned draft leaves
+            // no persistent chat behind.
+            if (typeof harness.startSession === 'function') await harness.startSession(id);
+            state.sessionMeta = meta;
+            state.draftMeta = null;
+            state.sessions = (state.sessions || []).filter((m) => m.id !== id).concat([meta]);
+        } else {
+            const updated = await this._agentUpdateMeta(id, {
+                preview: this._agentMetaPreview(initialText),
+                updated_at: now,
+            });
+            if (!updated) return false;
+            state.sessionMeta = updated;
+        }
+        harness._agentSessionPersisted = true;
+        this._agentUpdateChatTitle(state.sessionMeta || state.draftMeta);
+        this._agentRenderSessionList();
+        return true;
+    }
+
+    // Generate a title after the first completed turn without blocking send.
+    async _agentMaybeGenerateTitle(harness, initialText) {
+        if (!harness || typeof harness.generateTitle !== 'function' || !this._agentStore) return false;
+        const id = harness.sessionId;
+        if (!id) return false;
+        let meta = await this._agentStore.getMeta(id);
+        if (!meta || meta.title_source === 'manual' || meta.title_source === 'auto') return false;
+        try {
+            const title = await harness.generateTitle({});
+            if (!title) return false;
+            // Re-read after the independent request: a rename or delete may
+            // have happened while the title request was in flight.
+            meta = await this._agentStore.getMeta(id);
+            if (!meta || meta.title_source === 'manual' || meta.title_source === 'auto') return false;
+            const updated = await this._agentUpdateMeta(id, {
+                title: String(title).trim().slice(0, 120),
+                title_source: 'auto',
+                updated_at: Date.now(),
+            });
+            if (!updated) return false;
+            if (this._agentState && this._agentState.sessionId === id) {
+                this._agentState.sessionMeta = updated;
+                this._agentUpdateChatTitle(updated);
+                this._agentRenderSessionList();
+            }
+            return true;
+        } catch (e) {
+            // The seed title remains usable when title generation fails or is
+            // cancelled. This is a secondary UX improvement, never a turn
+            // failure.
+            return false;
+        }
+    }
+
+    async _agentSend() {
+        const input = document.getElementById('agentInput');
+        if (!input) return;
+        const text = input.value.trim();
+        if (!text || this._agentSendBusy) return;
+        this._agentSendBusy = true;
+        try {
+            return await this._agentWithSessionOperation(() => this._agentSendUnlocked(input, text));
+        } catch (e) {
+            // Keep the prompt available when activation or another async
+            // preflight fails. Do not overwrite text the user typed while
+            // the operation was waiting.
+            if (this._agentCurrentHarness() && !this._agentCurrentHarness().state?.running) {
+                if (this._agentActivityTools) this._agentActivityTools.clear();
+                this._agentSetActivity(null);
+            }
+            if (!input.value.trim()) {
+                input.value = text;
+                this._agentResizeInput(input);
+            }
+            this.showMessageGuard(String((e && e.message) || e));
+        } finally {
+            this._agentSendBusy = false;
+        }
+    }
+
+    async _agentSendUnlocked(input, text) {
+        let harness = this._agentCurrentHarness();
+        if (!harness) {
+            const activated = await this._agentNewSessionUnlocked();
+            if (!activated) return;
+            harness = this._agentCurrentHarness();
+            if (!harness) return;
+        }
+        // Before the model's first tool call: complete what another page
+        // load left owed, so no tool of a changed server runs on an old
+        // grant (issue #16, round 3 ①).
+        this._agentSettleMcpRevocations();
+        const clearInput = () => {
+            if (input.value.trim() === text) {
+                input.value = '';
+                this._agentResizeInput(input);
+            }
+        };
+        const restoreInput = () => {
+            if (!input.value.trim()) {
+                input.value = text;
+                this._agentResizeInput(input);
+            }
+        };
+        // /goal slash commands (P1b): set + run, pause, or inspect.
+        if (text === '/goal stop') {
+            clearInput();
+            if (harness.state.running) harness.requestStop(); // abort in-flight turn
+            try { await harness.pauseGoal(); } catch (e) { restoreInput(); throw e; }
+            this._agentRenderGoal(harness.goal);
+            return;
+        }
+        if (text === '/goal pause') {
+            clearInput();
+            try { await harness.pauseGoal(); } catch (e) { restoreInput(); throw e; }
+            this._agentRenderGoal(harness.goal);
+            return;
+        }
+        let goalResume = false;
+        if (text === '/goal resume') {
+            clearInput();
+            if (harness.state && harness.state.running) {
+                this._agentRenderGoal(harness.goal, true);
+                this.showMessageGuard(this._agentT('agent_goal_resume_unavailable'));
+                return;
+            }
+            let resumed = false;
+            try {
+                resumed = typeof harness.resumeGoal === 'function' && await harness.resumeGoal();
+            } catch (e) {
+                restoreInput();
+                throw e;
+            }
+            if (!resumed || !harness.goal || !harness.goal.text) {
+                this._agentRenderGoal(harness.goal, true);
+                this.showMessageGuard(this._agentT('agent_goal_resume_unavailable'));
+                return;
+            }
+            // Resume sends the persisted goal text as the next user turn. It
+            // must never fall through to setGoal('resume').
+            goalResume = true;
+        }
+        if (text === '/goal status') {
+            clearInput();
+            this._agentRenderGoal(harness.goal, true);
+            return;
+        }
+        let goalStart = null;
+        if (!goalResume && text.startsWith('/goal ')) {
+            goalStart = text.slice('/goal '.length).trim();
+            if (!goalStart) return;
+        }
+        if (harness.state.running) {
+            clearInput();
+            harness.steer(text);
+            this._agentSetQueueStatus((harness._steerQueue || []).length);
+            return;
+        }
+        const firstMessage = !(harness.messages || []).some((message) => {
+            return message && message.role === 'user'
+                && (message.blocks || []).some((block) => block.type === 'text'
+                    && !this._agentSystemStripKind(block.text));
+        });
+        try {
+            const persisted = await this._agentEnsureSessionPersisted(harness, goalStart || text);
+            if (!persisted) {
+                restoreInput();
+                this.showMessageGuard(this._agentT('agent_session_deleted'));
+                return;
+            }
+        } catch (e) {
+            restoreInput();
+            this.showMessageGuard(String((e && e.message) || e));
+            return;
+        }
+        // Clear only after the transcript metadata is safely persisted. This
+        // leaves the original prompt recoverable on storage failure.
+        clearInput();
+        // direct key applies to new turns (kept in page memory only)
+        harness._directApiKey = this._agentState.directKey || null;
+        harness.profile = this._agentActiveProfile() || harness.profile;
+        if (goalStart && !goalResume) {
+            await harness.setGoal(goalStart);
+            this._agentRenderGoal(harness.goal);
+        }
+        const turnText = goalResume ? harness.goal.text : (goalStart || text);
+        if (goalResume) this._agentRenderGoal(harness.goal);
+        let turn;
+        try {
+            turn = harness.sendUserMessage(turnText);
+        } catch (e) {
+            restoreInput();
+            throw e;
+        }
+        harness._agentPanelTurnPromise = turn;
+        Promise.resolve(turn).then((outcome) => {
+            if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            if (firstMessage && outcome && outcome.status === 'done') {
+                void this._agentMaybeGenerateTitle(harness, goalStart || text);
+            }
+        }, (e) => {
+            if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            if (this._agentCurrentHarness() === harness) {
+                if (this._agentActivityTools) this._agentActivityTools.clear();
+                this._agentSetActivity(null);
+            }
+            restoreInput();
+            this.showMessageGuard(String((e && e.message) || e));
+        });
+    }
+
+    _retireAgentLocalData() {
+        this._agentProviderApprovals = null;
+        const harness = this._agentCurrentHarness();
+        if (harness) {
+            harness._agentUiDetached = true;
+            harness.requestStop();
+        }
+        this._agentReleaseSessionLock();
+        this._agentDb?.close();
+        this._agentDb = null;
+        this._agentStore = null;
+        if (!this._agentState) return;
+        Object.assign(this._agentState, {
+            harness: null,
+            sessionId: null,
+            sessions: [],
+            sessionMeta: null,
+            draftMeta: null,
+            plan: [],
+            running: false,
+            directKey: '',
+            renderLog: [],
+            activeProfileId: null,
+        });
+        this._agentRenderTranscript([]);
+        this._agentRenderPlan([]);
+        this._agentRenderGoal(null);
+        this._agentUpdateChatTitle(null);
+        this._agentRenderSessionList();
+    }
+
+    _agentStop() {
+        const harness = this._agentCurrentHarness();
+        if (harness) {
+            this._agentSetActivity('agent_activity_stopping');
+            harness.requestStop();
+        }
+    }
+
+    _agentSetRunning(running) {
+        if (!this._agentState) return;
+        this._agentState.running = running;
+        const stopBtn = document.getElementById('agentStopBtn');
+        if (stopBtn) stopBtn.hidden = !running;
+        // Send and Stop share one slot: while running only Stop shows.
+        // Desktop keeps steering via Enter. Mobile keyboards can't send
+        // Ctrl/Meta+Enter mid-run, so there the Send button stays visible
+        // next to Stop (both render in .agent-composer-actions).
+        const sendBtn = document.getElementById('agentSendBtn');
+        if (sendBtn) sendBtn.hidden = !!running && !this.isMobile;
+        const queue = this._agentCurrentHarness() && this._agentCurrentHarness()._steerQueue;
+        this._agentSetQueueStatus(running ? ((queue && queue.length) || 0) : 0);
+        this._agentUpdateStatus(running ? 'running' : null);
+    }
+
+    _agentOnTurnEnd(outcome) {
+        this._agentSetRunning(false);
+        if (this._agentActivityTools) this._agentActivityTools.clear();
+        this._agentSetActivity(null);
+        // A turn that dies mid-stream (error/stop) never reaches
+        // onAssistant — finalize whatever the streaming node holds so it
+        // keeps its text, gets a meta line, and survives reload symmetric.
+        this._agentFinalizeDelta(Date.now());
+        // Collapse the finished turn's tool run (R3b) — replay applies the
+        // same fold via its own batching in _agentRenderTranscript.
+        this._agentFoldToolGroup(this._agentTurnTools);
+        this._agentTurnTools = [];
+        if (outcome && (outcome.status === 'persistence_error'
+            || outcome.error_class === 'persistence_error' || outcome.class === 'persistence_error')) {
+            this._agentAppendNotice('⚠ ' + this._agentT('agent_persistence_error_notice'));
+        } else if (outcome && outcome.status === 'iteration_limit') {
+            this._agentAppendNotice('⚠ ' + this._agentT('agent_iteration_limit_notice'));
+        } else if (outcome && outcome.status === 'error') {
+            this._agentAppendNotice('⚠ ' + outcome.error);
+        } else if (outcome && outcome.status === 'stopped') {
+            this._agentAppendNotice('⏹ ' + this._agentT('agent_stopped_notice'));
+        }
+        this._agentSetQueueStatus(0);
+        this._agentUpdateStatus();
+    }
+
+    // Complete a still-open streaming node in place (meta line + buffer
+    // reset). No-op when nothing is streaming.
+    _agentFinalizeDelta(ts) {
+        const ui = this._agentUi;
+        const delta = ui && ui.deltaNode;
+        if (!delta || !delta.isConnected) return;
+        if (ui.deltaTimer) { clearTimeout(ui.deltaTimer); ui.deltaTimer = null; }
+        const durMs = this._agentTurnUserTs ? ts - this._agentTurnUserTs : 0;
+        const node = ui.deltaMsg || delta.closest('.agent-msg');
+        if (node) {
+            node.dataset.ts = String(ts);
+            const meta = this._agentMessageMeta(ts, durMs);
+            if (meta) node.appendChild(meta);
+        }
+        ui.deltaNode = null;
+        ui.deltaRaw = '';
+    }
+
+    // A live user message stamps the turn's duration base (steering input
+    // during a run restarts the base — it IS a new interaction).
+    _agentAppendUserLive(text) {
+        const transcript = document.getElementById('agentTranscript');
+        const empty = transcript && transcript.firstElementChild;
+        if (empty && (empty.classList.contains('agent-welcome')
+            || empty.classList.contains('agent-empty'))) {
+            empty.remove();
+        }
+        const ts = Date.now();
+        this._agentTurnUserTs = ts;
+        this._agentAppendMessage('user', text, { ts });
+    }
+
+    _agentFlashInput() {
+        const input = document.getElementById('agentInput');
+        if (input) {
+            input.value = '';
+            input.placeholder = this._agentT('agent_input_placeholder');
+        }
+    }
+
+    _agentUpdateStatus(modeOverride) {
+        const el = document.getElementById('agentStatus');
+        if (!el) return;
+        const profile = this._agentActiveProfile();
+        const caps = this._agentCaps();
+        const transport = (caps.http && caps.secrets && profile && profile.secret_name)
+            ? 'omtn' : 'direct';
+        const running = this._agentState && this._agentState.running;
+        // The transport implementation is useful in Settings but adds noise
+        // to an idle chat header. Keep the status line for actionable state.
+        let text = profile ? (running ? this._agentT('agent_running') : '')
+            : this._agentT('agent_no_profile');
+        if (this._agentCurrentHarness() && this._agentCurrentHarness().yolo) {
+            text += (text ? ' · ' : '') + 'YOLO';
+        }
+        // §12 degradation notice: an omtn-managed secret cannot be used from
+        // a plain browser tab — surface it instead of failing opaquely.
+        if (profile && profile.secret_name && transport === 'direct') {
+            text += (text ? ' · ' : '') + this._agentT('agent_need_omtn');
+        }
+        if (this._agentLockUnsupported) {
+            text += (text ? ' · ' : '') + this._agentT('agent_lock_unsupported');
+        }
+        if (modeOverride === 'storage-error') text = this._agentT('agent_storage_error');
+        if (modeOverride === 'lock-unavailable') text = this._agentT('agent_lock_unavailable');
+        if (modeOverride === 'lock-unsupported') text = this._agentT('agent_lock_unsupported');
+        el.textContent = text;
+    }
+
+    // --- transcript rendering ---------------------------------------------------
+    //
+    // Layout (R3a): user messages are right-aligned bubbles, assistant
+    // output runs left at full width. Assistant text renders through the
+    // whitelisted markdown renderer (__omtAgentMarkdown — the ONLY innerHTML
+    // path, fed exclusively by tags this repo generates); user text and
+    // tool payloads stay textContent. System-injected texts (compaction
+    // summaries, goal drivers, interrupted markers) render as centered
+    // neutral strips instead of user bubbles.
+
+    // Timestamps: full Y-M-D H:M:S (user request; AgentBase shows minute
+    // precision, we go to seconds).
+    _agentFmtTs(ts) {
+        const d = new Date(ts);
+        if (!ts || isNaN(d.getTime())) return '';
+        const pad = (n) => String(n).padStart(2, '0');
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+            + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+
+    // Self-adaptive duration (AgentBase rules): <100ms suppressed (looks
+    // broken), <60s in tenths of a second, <1h in m+s, hours in tenths.
+    _agentFmtDuration(ms) {
+        if (!ms || ms < 100 || ms > 24 * 3600 * 1000) return '';
+        if (ms < 60000) return (ms / 1000).toFixed(1) + 's';
+        if (ms < 3600000) return Math.floor(ms / 60000) + 'm' + Math.floor((ms % 60000) / 1000) + 's';
+        return (ms / 3600000).toFixed(1) + 'h';
+    }
+
+    _agentMarkdownRender(target, raw) {
+        const mods = this._agentMods();
+        if (target && mods.markdown && typeof mods.markdown.renderMarkdownToHtml === 'function') {
+            target.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(mods.markdown.renderMarkdownToHtml(raw));
+        } else if (target) {
+            target.textContent = raw;
+        }
+    }
+
+    _agentClearTranscript() {
+        const el = document.getElementById('agentTranscript');
+        const activity = el && el.querySelector('#agentActivity');
+        if (activity) activity.remove();
+        if (el) el.textContent = '';
+        if (activity && el) el.appendChild(activity);
+        this._agentUi = { deltaNode: null, deltaRaw: '' };
+        this._agentTurnTools = [];
+        this._agentReplayToolBaseTs = 0;
+        this._agentTranscriptUserScrolledUp = false;
+    }
+
+    _agentRenderTranscript(messages) {
+        this._agentClearTranscript();
+        if (!(messages || []).length) {
+            const empty = document.createElement('div');
+            empty.className = 'agent-empty agent-welcome';
+            const mark = document.createElement('span');
+            mark.className = 'brand-mark agent-welcome-mark';
+            mark.setAttribute('aria-hidden', 'true');
+            mark.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 6.5l1.1 2.4 2.4 1.1-2.4 1.1L12 13.5l-1.1-2.4-2.4-1.1 2.4-1.1z"/></svg>');
+            empty.appendChild(mark);
+            const title = document.createElement('h2');
+            title.textContent = this._agentT('agent_welcome_title');
+            empty.appendChild(title);
+            const hint = document.createElement('span');
+            hint.className = 'agent-welcome-hint';
+            hint.textContent = this._agentT('agent_welcome_body');
+            empty.appendChild(hint);
+            const tasks = document.createElement('div');
+            tasks.className = 'agent-welcome-tasks';
+            for (const [key, promptKey] of [
+                ['agent_welcome_devices', 'agent_welcome_devices_prompt'],
+                ['agent_welcome_terminal', 'agent_welcome_terminal_prompt'],
+                ['agent_welcome_coordinate', 'agent_welcome_coordinate_prompt'],
+            ]) {
+                const task = document.createElement('button');
+                task.type = 'button';
+                task.className = 'agent-welcome-task';
+                task.textContent = this._agentT(key);
+                task.addEventListener('click', () => {
+                    const input = document.getElementById('agentInput');
+                    if (!input) return;
+                    input.value = this._agentT(promptKey);
+                    this._agentResizeInput(input);
+                    input.focus();
+                });
+                tasks.appendChild(task);
+            }
+            empty.appendChild(tasks);
+            const transcript = document.getElementById('agentTranscript');
+            this._agentAppendTranscriptNode(transcript, empty);
+            this._agentScrollTranscript(true);
+            return;
+        }
+        // Replay: durations come from persisted row timestamps — an
+        // assistant's duration is its _ts minus the LAST REAL user message
+        // before it (system strips and tool-result rows do not reset the
+        // base; missing _ts simply omits the meta line — better absent
+        // than wrong). Replay also suppresses _agentTurnTools collection —
+        // those ids belong to the replay's own fold batches and must not
+        // leak into the next live turnEnd (nested folds; review P1-B).
+        this._agentReplaying = true;
+        let lastUserTs = 0;
+        let toolBatch = [];
+        const flushTools = () => {
+            if (toolBatch.length) {
+                this._agentFoldToolGroup(toolBatch);
+                toolBatch = [];
+            }
+        };
+        try {
+            for (const m of messages || []) {
+                // Aggregate an assistant message's text blocks into ONE
+                // bubble (block-per-bubble duplicated the meta line; review).
+                if (m.role === 'assistant') {
+                    const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+                    if (text) {
+                        flushTools();
+                        const durMs = (m._ts && lastUserTs && m._ts > lastUserTs) ? m._ts - lastUserTs : 0;
+                        this._agentAppendMessage('assistant', text, { ts: m._ts, durationMs: durMs });
+                    }
+                    if (m._ts) this._agentReplayToolBaseTs = m._ts;
+                }
+                for (const b of m.blocks || []) {
+                    if (b.type === 'text' && m.role === 'user') {
+                        flushTools();
+                        const sysKind = this._agentSystemStripKind(b.text);
+                        if (sysKind) {
+                            this._agentAppendSystemStrip(sysKind, b.text, m._ts);
+                        } else {
+                            this._agentAppendMessage('user', b.text, { ts: m._ts });
+                            if (m._ts) lastUserTs = m._ts;
+                        }
+                    } else if (b.type === 'tool_use') {
+                        this._agentAppendToolStart(b);
+                        toolBatch.push(this._agentToolCardId(b.id));
+                    } else if (b.type === 'tool_result') {
+                        // replayed tool duration ≈ the tool_result row's _ts
+                        // minus the owning assistant's _ts (second-precision
+                        // approximation, per the finalized plan)
+                        this._agentAppendToolResult(b, this._agentReplayToolDur(m));
+                    }
+                }
+            }
+            flushTools();
+        } finally {
+            this._agentReplaying = false;
+        }
+        this._agentScrollTranscript(true);
+    }
+
+    // Duration approximation for replayed tool cards: m is the tool_result
+    // message; the owning assistant's ts was stashed when its tool_use cards
+    // were rendered.
+    _agentReplayToolDur(resultMsg) {
+        const base = this._agentReplayToolBaseTs;
+        if (base && resultMsg && resultMsg._ts && resultMsg._ts > base) {
+            return resultMsg._ts - base;
+        }
+        return 0;
+    }
+
+    _agentMessageNode(kind, text, opts) {
+        opts = opts || {};
+        const el = document.createElement('div');
+        el.className = 'agent-msg agent-msg-' + kind;
+        if (opts.ts) el.dataset.ts = String(opts.ts);
+        const label = document.createElement('span');
+        label.className = 'agent-msg-label';
+        label.textContent = kind === 'user' ? 'you' : 'agent';
+        el.appendChild(label);
+        const body = document.createElement('div');
+        body.className = 'agent-msg-body';
+        if (kind === 'assistant') this._agentMarkdownRender(body, text || '');
+        else body.textContent = text;
+        el.appendChild(body);
+        const meta = this._agentMessageMeta(opts.ts, opts.durationMs);
+        if (meta) el.appendChild(meta);
+        return el;
+    }
+
+    _agentMessageMeta(ts, durationMs) {
+        const timeText = this._agentFmtTs(ts);
+        const durText = this._agentFmtDuration(durationMs);
+        if (!timeText && !durText) return null;
+        const meta = document.createElement('div');
+        meta.className = 'agent-msg-meta';
+        meta.textContent = durText
+            ? (timeText + ' · ' + this._agentT('agent_duration', { t: durText }))
+            : timeText;
+        return meta;
+    }
+
+    // System-injected texts are persisted as user messages but are not the
+    // user speaking — classify them so replay can render neutral strips.
+    _agentSystemStripKind(text) {
+        const t = String(text || '');
+        if (t.indexOf('[session history summary]') === 0) return 'compaction';
+        if (t.indexOf('[interrupted]') === 0) return 'interrupted';
+        if (t.indexOf('[goal continue') === 0) return 'goal';
+        if (t.indexOf('[system]') === 0) return 'system';
+        return null;
+    }
+
+    _agentAppendSystemStrip(kind, text, ts) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        const strip = document.createElement('div');
+        strip.className = 'agent-comp';
+        if (ts) strip.dataset.ts = String(ts);
+        const head = document.createElement('span');
+        head.textContent = this._agentT('agent_strip_' + kind);
+        strip.appendChild(head);
+        const detail = document.createElement('details');
+        detail.className = 'agent-comp-detail';
+        const sum = document.createElement('summary');
+        sum.textContent = this._agentT('agent_strip_detail');
+        detail.appendChild(sum);
+        const pre = document.createElement('pre');
+        pre.className = 'agent-tool-args';
+        pre.textContent = kind === 'compaction' ? this._agentSummaryBody(text) : text;
+        detail.appendChild(pre);
+        strip.appendChild(detail);
+        this._agentAppendTranscriptNode(transcript, strip);
+        this._agentScrollTranscript();
+    }
+
+    // The compaction strip shows the summary itself. The wrapper that tells
+    // the model what the text is — model-written notes that grant nothing
+    // (core.js summaryText) — is for the model, not for the reader.
+    _agentSummaryBody(text) {
+        const t = String(text || '');
+        const m = /<session_summary>\n([\s\S]*)\n<\/session_summary>$/.exec(t);
+        if (!m) return t;
+        return m[1].replace(/<\\(\/?session_summary)/gi, '<$1');
+    }
+
+    _agentAppendMessage(kind, text, opts) {
+        opts = opts || {};
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        if (this._agentUi && this._agentUi.deltaNode) {
+            this._agentUi.deltaNode = null;
+            this._agentUi.deltaRaw = '';
+        }
+        this._agentAppendTranscriptNode(transcript, this._agentMessageNode(kind, text, opts));
+        this._agentScrollTranscript();
+    }
+
+    _agentAppendNotice(text) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        const el = document.createElement('div');
+        el.className = 'agent-notice';
+        el.textContent = text;
+        this._agentAppendTranscriptNode(transcript, el);
+        this._agentScrollTranscript();
+    }
+
+    // A permission answer that could not be remembered — the shared table
+    // refused the write, or could not be read back after it (issue #16,
+    // review round 5). The harness applied it to that call only; the user is
+    // told so, in the page language, instead of the engine's English error.
+    _agentNoticePermAnswerNotSaved(detail) {
+        const call = detail && detail.call;
+        const tool = call && call.name ? String(call.name) : this._agentT('agent_tool_unknown');
+        const reason = String((detail && detail.error) || '');
+        // Written, but not read back: it may well be on record (issue #16,
+        // review round 7) — said apart from an answer that never landed.
+        const key = detail && detail.written === true
+            ? 'agent_perm_answer_unconfirmed' : 'agent_perm_answer_not_saved';
+        this._agentAppendNotice('⚠ ' + this._agentT(key, { tool, reason }));
+    }
+
+    // Streaming deltas accumulate a RAW buffer; the DOM node is only a
+    // render target (re-rendering from raw, never appending to rendered
+    // HTML — that was the O(n²) trap AgentBase hit). 150ms throttle during
+    // the stream, one precise full render on completion.
+    _agentAppendDelta(text) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        if (!this._agentUi) this._agentUi = { deltaNode: null, deltaRaw: '' };
+        this._agentUi.deltaRaw = (this._agentUi.deltaRaw || '') + text;
+        if (!this._agentUi.deltaNode || !this._agentUi.deltaNode.isConnected) {
+            const node = this._agentMessageNode('assistant', '', {});
+            this._agentUi.deltaNode = node.querySelector('.agent-msg-body');
+            this._agentUi.deltaMsg = node;
+            this._agentAppendTranscriptNode(transcript, node);
+        }
+        const ui = this._agentUi;
+        const renderNow = () => {
+            ui.deltaLastRender = Date.now();
+            if (ui.deltaNode && ui.deltaRaw != null) this._agentMarkdownRender(ui.deltaNode, ui.deltaRaw);
+        };
+        const now = Date.now();
+        if (!ui.deltaLastRender || now - ui.deltaLastRender >= 150) {
+            renderNow();
+        } else if (!ui.deltaTimer) {
+            ui.deltaTimer = setTimeout(() => {
+                ui.deltaTimer = null;
+                renderNow();
+            }, 150);
+        }
+        this._agentScrollTranscript();
+    }
+
+    _agentAppendAssistant(blocks) {
+        const text = (blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+        const ui = this._agentUi;
+        const delta = ui && ui.deltaNode;
+        const ts = Date.now();
+        if (delta && delta.isConnected) {
+            // The streaming node already holds the text — finalize it (meta
+            // line + buffer reset), then normalize the body to the final
+            // blocks with one precise render.
+            this._agentFinalizeDelta(ts);
+            if (text) {
+                this._agentMarkdownRender(delta, text);
+            } else {
+                const node = delta.closest('.agent-msg');
+                if (node && node.parentNode) node.remove();
+            }
+            this._agentScrollTranscript();
+            return;
+        }
+        const durMs = this._agentTurnUserTs ? ts - this._agentTurnUserTs : 0;
+        if (text) this._agentAppendMessage('assistant', text, { ts, durationMs: durMs });
+    }
+
+    _agentToolCardId(callId) {
+        return 'agent-tool-' + String(callId).replace(/[^a-zA-Z0-9_-]/g, '');
+    }
+
+    // Tool cards are collapsed <details> by default (R3b): the summary
+    // shows status icon + name + duration, args/result live in the body.
+    // The running spinner in the summary is the activity signal.
+    _agentAppendToolStart(call) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        if (document.getElementById(this._agentToolCardId(call.id))) {
+            // restored from history — already rendered below its result
+            return;
+        }
+        const card = document.createElement('details');
+        card.className = 'agent-tool';
+        card.id = this._agentToolCardId(call.id);
+        card.dataset.t0 = String(Date.now());
+        const head = document.createElement('summary');
+        head.className = 'agent-tool-head';
+        const icon = document.createElement('span');
+        icon.className = 'agent-tool-icon agent-tool-running';
+        icon.textContent = '◐';
+        head.appendChild(icon);
+        const name = document.createElement('span');
+        name.className = 'agent-tool-name';
+        name.textContent = call.name;
+        head.appendChild(name);
+        const meta = document.createElement('span');
+        meta.className = 'agent-tool-meta';
+        meta.textContent = '…';
+        head.appendChild(meta);
+        card.appendChild(head);
+        const body = document.createElement('div');
+        body.className = 'agent-tool-body';
+        const args = document.createElement('pre');
+        args.className = 'agent-tool-args';
+        args.textContent = JSON.stringify(call.input ?? {}, null, 2);
+        body.appendChild(args);
+        card.appendChild(body);
+        this._agentAppendTranscriptNode(transcript, card);
+        // Replay batches are folded by _agentRenderTranscript itself — only
+        // live turns collect here for the turnEnd fold (leaking replay ids
+        // made the next turnEnd re-fold history into nested strips).
+        if (!this._agentReplaying && this._agentTurnTools) this._agentTurnTools.push(card.id);
+        this._agentScrollTranscript();
+    }
+
+    // What a tool card shows as a call's result. Errors the harness writes
+    // itself — a call refused for its arguments, one not run because the
+    // permission rules could not be read, an MCP server or plugin that
+    // changed while the call waited or since its instance started, a server
+    // whose remembered grants could not be withdrawn — are English for the
+    // model, and shown as they were, reached the user in English too (issue
+    // #16, review round 4 ⑨). The agent modules carry no translations; the
+    // panel is where the user's language comes in. Such an error is
+    // recognised by its exact text — as the system strips are by their
+    // marker (_agentSystemStripKind) — and shown from the dictionary;
+    // anything else is tool output and is shown as it is. Each entry repeats
+    // the English text as core.js / mcp.js write it: the transcript tests
+    // drive those modules and read what this shows, so a rewording there
+    // turns them red instead of quietly showing English again.
+    //
+    // Who wrote the error decides, not its text alone (issue #16, review
+    // round 5): a plugin, or a script the model wrote, can throw the very
+    // same words for a call that did run — a card then said of a call that
+    // ran that it was not run. Each entry starts with the harness's code for
+    // it (core.js HARNESS_ERROR_CODES). Shown live ('live'), the harness's
+    // toolEnd event carries that code for a refusal it wrote, and only the
+    // entries under that code are looked at — whatever the text; without a
+    // code, nothing is. A code may have two sentences: one for a debt known
+    // before anything was started, one for a change the listing that started
+    // the server found only then (issue #16, review round 10).
+    // Replayed ('replay'), the event is long gone: the text is read only for
+    // a result that no plugin and no sandboxed script can have written — a
+    // bare one (the harness's own tools) or one from an MCP server (a
+    // server's own error is its result, not an error block). A result from a
+    // plugin or from js_run is shown as it is.
+    _agentToolResultText(block, shown = 'replay', code = null) {
+        const content = String((block && block.content) || '');
+        if (!block || !block.is_error) return content;
+        // Results of MCP servers (and of files, terminals, the relay) travel
+        // inside the untrusted block of W8-05; a harness error written for
+        // such a tool sits in it.
+        const wrapped = /^<tool_output source="([A-Za-z0-9_-]+)" untrusted="true">\n([\s\S]*)\n<\/tool_output>$/.exec(content);
+        const text = (wrapped ? wrapped[2] : content).replace(/^ERROR: /, '');
+        const harnessErrors = [
+            ['invalid_json_args',
+                'the arguments of this call are not valid JSON, so it was not run — send them as a JSON object',
+                'agent_tool_error_invalid_json_args'],
+            ['rules_unreadable', /^not run: the permission rules could not be read \((.*)\)$/,
+                'agent_tool_error_rules_unreadable', (m) => ({ reason: m[1] })],
+            ['stale_call', 'not run: the MCP server or the plugin behind this call changed while the call was waiting'
+                + ' — call again to be asked anew', 'agent_tool_error_stale_call'],
+            ['stale_target', /^not run: the terminal session this call was approved for is not the same target now \(.*\) — call again to be asked anew$/,
+                'agent_tool_error_stale_target'],
+            ['allow_withdrawn',
+                'not run: the permission that allowed this call was withdrawn while the call was waiting — call again to be asked anew',
+                'agent_tool_error_allow_withdrawn'],
+            ['mcp_revocation_pending',
+                /^MCP server (.+) changed its tools; its remembered grants are not withdrawn yet, so nothing runs on it — it is tried again on the next request$/,
+                'agent_tool_error_mcp_revocation_pending', (m) => ({ server: m[1] })],
+            // Found by the listing that started the server (issue #16,
+            // review round 10): the same code, and the sentence says what did
+            // happen on it — started, tools listed, nothing called.
+            ['mcp_revocation_pending',
+                /^MCP server (.+) changed its tools; its remembered grants are not withdrawn yet\. The server was started and its tools listed for this request, but no tool was called on it and the listing returns nothing — it is tried again on the next request$/,
+                'agent_tool_error_mcp_revocation_pending_started', (m) => ({ server: m[1] })],
+            // The same two situations of a debt with no change of the tools
+            // known — a server seen for the first time (issue #16, review
+            // round 11): the sentence does not say the tools changed.
+            ['mcp_revocation_pending',
+                /^MCP server (.+)'s remembered grants are not withdrawn yet, so nothing runs on it — it is tried again on the next request$/,
+                'agent_tool_error_mcp_revocation_pending_no_change_known', (m) => ({ server: m[1] })],
+            ['mcp_revocation_pending',
+                /^MCP server (.+)'s remembered grants are not withdrawn yet\. The server was started and its tools listed for this request, but no tool was called on it and the listing returns nothing — it is tried again on the next request$/,
+                'agent_tool_error_mcp_revocation_pending_no_change_known_started', (m) => ({ server: m[1] })],
+            ['mcp_instance_stale', /^MCP server (.+) changed its tools since this instance started — call mcp_list_tools again$/,
+                'agent_tool_error_mcp_instance_stale', (m) => ({ server: m[1] })],
+            ['mcp_fingerprints_unreadable',
+                /^MCP server (.+)'s record of tool sets cannot be read, so nothing runs on it — it is tried again on the next request$/,
+                'agent_tool_error_mcp_fingerprints_unreadable', (m) => ({ server: m[1] })],
+            // As above (issue #16, review round 10).
+            ['mcp_fingerprints_unreadable',
+                /^MCP server (.+)'s record of tool sets cannot be read\. The server was started and its tools listed for this request, but no tool was called on it and the listing returns nothing — it is tried again on the next request$/,
+                'agent_tool_error_mcp_fingerprints_unreadable_started', (m) => ({ server: m[1] })],
+            // A listing of the instance under way and nothing owed (issue
+            // #16, review round 21): nothing runs until it has ended.
+            ['mcp_relisting', /^MCP server (.+) is having its tools listed right now, so nothing runs on it — it is tried again on the next request$/,
+                'agent_tool_error_mcp_relisting', (m) => ({ server: m[1] })],
+        ];
+        // What earlier builds wrote (issue #16, review round 11), read on
+        // replay only — no event of the harness says these to-day. Up to
+        // review round 9 the two situations of a code were one sentence; a
+        // result stored by such a build does not say whether the server had
+        // been started for that request, so neither of the two texts above is
+        // put on it: one that gives the reason, and no more. Round 10 had
+        // replaced these two matchers by its new sentences, and a replayed
+        // card showed the English and the wrapping tag.
+        const storedByEarlierBuilds = [
+            ['mcp_revocation_pending',
+                /^MCP server (.+) changed its tools; its remembered grants are not withdrawn yet, so nothing runs on it$/,
+                'agent_tool_error_mcp_revocation_pending_recorded', (m) => ({ server: m[1] })],
+            ['mcp_fingerprints_unreadable',
+                /^MCP server (.+)'s record of tool sets cannot be read, so nothing runs on it — it is tried again once the record can be read$/,
+                'agent_tool_error_mcp_fingerprints_unreadable_recorded', (m) => ({ server: m[1] })],
+        ];
+        const candidates = shown === 'live'
+            ? harnessErrors.filter(([kind]) => kind === code)
+            : (!wrapped || wrapped[1] === 'mcp' ? harnessErrors.concat(storedByEarlierBuilds) : []);
+        for (const [, match, key, vars] of candidates) {
+            const hit = typeof match === 'string' ? text === match : match.exec(text);
+            if (hit) return this._agentT(key, vars ? vars(hit) : {});
+        }
+        return content;
+    }
+
+    // durationMs: replay path passes the persisted-timestamp approximation;
+    // live calls omit it and the card's own data-t0 clock is used. `shown`
+    // and `code` say how an error is read (_agentToolResultText): a replay
+    // by default; the live path goes through _agentUpdateToolEnd.
+    _agentAppendToolResult(block, durationMs, shown = 'replay', code = null) {
+        const card = document.getElementById(this._agentToolCardId(block.tool_use_id));
+        if (!card) {
+            // History render order: result without a preceding card (compacted
+            // history) — render a bare card.
+            const transcript = document.getElementById('agentTranscript');
+            if (!transcript) return;
+            const bare = document.createElement('details');
+            bare.className = 'agent-tool';
+            bare.id = this._agentToolCardId(block.tool_use_id);
+            const head = document.createElement('summary');
+            head.className = 'agent-tool-head';
+            const icon = document.createElement('span');
+            icon.className = 'agent-tool-icon ' + (block.is_error ? 'agent-tool-err' : 'agent-tool-ok');
+            icon.textContent = block.is_error ? '✗' : '✓';
+            head.appendChild(icon);
+            const name = document.createElement('span');
+            name.className = 'agent-tool-name';
+            name.textContent = 'tool';
+            head.appendChild(name);
+            bare.appendChild(head);
+            const out = document.createElement('pre');
+            out.className = 'agent-tool-result';
+            out.textContent = this._agentToolResultText(block, shown, code);
+            bare.appendChild(out);
+            this._agentAppendTranscriptNode(transcript, bare);
+            return;
+        }
+        const head = card.querySelector('.agent-tool-head');
+        if (head) {
+            const icon = head.querySelector('.agent-tool-icon');
+            if (icon) {
+                icon.className = 'agent-tool-icon ' + (block.is_error ? 'agent-tool-err' : 'agent-tool-ok');
+                icon.textContent = block.is_error ? '✗' : '✓';
+            }
+            const meta = head.querySelector('.agent-tool-meta');
+            if (meta) {
+                const t0 = Number(card.dataset.t0) || 0;
+                const durMs = (durationMs > 0) ? durationMs : (t0 ? Date.now() - t0 : 0);
+                const durText = this._agentFmtDuration(durMs);
+                meta.textContent = block.is_error
+                    ? (durText ? durText + ' · ' + this._agentT('agent_tool_error') : this._agentT('agent_tool_error'))
+                    : durText;
+            }
+        }
+        const out = document.createElement('pre');
+        out.className = 'agent-tool-result';
+        out.textContent = this._agentToolResultText(block, shown, code);
+        const body = card.querySelector('.agent-tool-body');
+        (body || card).appendChild(out);
+        this._agentScrollTranscript();
+    }
+
+    // The live path (ui.onToolEnd): `code` is what the harness gave with the
+    // event — its own mark on a refusal it wrote, absent for anything a tool
+    // reported.
+    _agentUpdateToolEnd(call, block, code, timing = null) {
+        const durMs = timing && typeof timing.durationMs === 'number' ? timing.durationMs : undefined;
+        this._agentAppendToolResult(block, durMs, 'live', code);
+    }
+
+    _agentRenderScopeBadge(scope) {
+        const btn = document.getElementById('agentScopeBtn');
+        if (!btn) return;
+        const norm = (scope && window.__omtAgentStore && window.__omtAgentStore.normalizeScope)
+            ? window.__omtAgentStore.normalizeScope(scope)
+            : { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        btn.classList.toggle('is-scoped', norm.mode === 'scoped');
+        if (norm.mode === 'scoped') {
+            const dc = norm.deviceIds.length;
+            const sc = norm.sessionIds.length;
+            btn.textContent = (dc === 0 && sc === 0)
+                ? '🔒 ' + this._agentT('osan_scope_empty')
+                : '🔒 ' + this._agentT('osan_scope_scoped', { devices: dc, sessions: sc });
+        } else {
+            btn.textContent = '🌐 ' + this._agentT('osan_scope_all');
+        }
+    }
+
+    _agentBuildScopePickers(selectedDevices, selectedSessions) {
+        const pickerWrap = document.createElement('div');
+        pickerWrap.className = 'osan-scope-picker-wrap';
+
+        const devHeading = document.createElement('div');
+        devHeading.className = 'osan-scope-section-title';
+        devHeading.textContent = this._agentT('osan_scope_devices_heading');
+        pickerWrap.appendChild(devHeading);
+        const devList = document.createElement('div');
+        devList.className = 'osan-scope-check-list';
+        const rawDevices = Array.isArray(this.allDevices) && this.allDevices.length
+            ? this.allDevices
+            : (Array.isArray(this.devices) && this.devices.length ? this.devices : (this.clients || []));
+        const seenDevs = new Set();
+        for (const d of rawDevices) {
+            const did = String((d && (d.device_id || d.id)) || '').trim();
+            if (!did || seenDevs.has(did)) continue;
+            seenDevs.add(did);
+            const row = document.createElement('label');
+            row.className = 'osan-scope-check-row';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = selectedDevices.has(did);
+            cb.addEventListener('change', () => {
+                if (cb.checked) selectedDevices.add(did);
+                else selectedDevices.delete(did);
+            });
+            const lbl = document.createElement('span');
+            lbl.className = 'osan-scope-check-label';
+            lbl.textContent = String(d.device_name || d.name || did);
+            const meta = document.createElement('span');
+            meta.className = 'osan-scope-check-meta';
+            const devOnline = typeof d.connected === 'boolean' ? d.connected : d.online !== false;
+            const devOs = d.client_os || d.platform || d.os_type || '';
+            meta.textContent = (devOnline ? 'online' : 'offline') + (devOs ? ` · ${devOs}` : '');
+            row.append(cb, lbl, meta);
+            devList.appendChild(row);
+        }
+        if (!seenDevs.size) {
+            const none = document.createElement('div');
+            none.className = 'osan-scope-empty';
+            none.textContent = this._agentT('osan_scope_no_devices');
+            devList.appendChild(none);
+        }
+        pickerWrap.appendChild(devList);
+
+        const sessHeading = document.createElement('div');
+        sessHeading.className = 'osan-scope-section-title';
+        sessHeading.textContent = this._agentT('osan_scope_sessions_heading');
+        pickerWrap.appendChild(sessHeading);
+        const sessList = document.createElement('div');
+        sessList.className = 'osan-scope-check-list';
+        const rawSessions = Array.isArray(this.sessions) ? this.sessions : [];
+        for (const s of rawSessions) {
+            if (!s || !s.id) continue;
+            const row = document.createElement('label');
+            row.className = 'osan-scope-check-row';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = selectedSessions.has(s.id);
+            cb.addEventListener('change', () => {
+                if (cb.checked) selectedSessions.add(s.id);
+                else selectedSessions.delete(s.id);
+            });
+            const lbl = document.createElement('span');
+            lbl.className = 'osan-scope-check-label';
+            lbl.textContent = String(s.name || s.id);
+            const meta = document.createElement('span');
+            meta.className = 'osan-scope-check-meta';
+            meta.textContent = (s.session_kind === 'acp' ? `ACP · ${s.agent_id || 'agent'}` : 'PTY')
+                + (s.device_name ? ` · ${s.device_name}` : '');
+            row.append(cb, lbl, meta);
+            sessList.appendChild(row);
+        }
+        if (!rawSessions.length) {
+            const none = document.createElement('div');
+            none.className = 'osan-scope-empty';
+            none.textContent = this._agentT('osan_scope_no_sessions');
+            sessList.appendChild(none);
+        }
+        pickerWrap.appendChild(sessList);
+        return pickerWrap;
+    }
+
+    async _agentAskScopeGrant(info = {}) {
+        const { kind, toolName, deviceId, sessionId, signal } = info;
+        const nodes = [];
+        if (kind === 'device') {
+            const rawDevices = Array.isArray(this.allDevices) && this.allDevices.length
+                ? this.allDevices
+                : (Array.isArray(this.devices) ? this.devices : []);
+            const dev = rawDevices.find((d) => d && (d.device_id === deviceId || d.id === deviceId));
+            const label = dev && (dev.device_name || dev.name)
+                ? `${dev.device_name || dev.name} (${deviceId})` : String(deviceId || '—');
+            const p = document.createElement('p');
+            p.textContent = this._agentT('osan_scope_ask_device', { tool: toolName || '', device: label });
+            nodes.push(p);
+            return await this._agentModal(this._agentT('osan_scope_ask_title'), nodes, [
+                { label: this._agentT('osan_scope_grant_device'), value: { action: 'grant_device', deviceId }, kind: 'primary' },
+                { label: this._agentT('osan_scope_grant_all'), value: { action: 'grant_all' } },
+                { label: this._agentT('osan_scope_deny'), value: { action: 'deny' }, kind: 'danger', cancel: true },
+            ], { signal });
+        }
+        if (kind === 'session') {
+            const sess = (Array.isArray(this.sessions) ? this.sessions : [])
+                .find((s) => s && s.id === sessionId);
+            const label = sess && sess.name ? `${sess.name} (${sessionId})` : String(sessionId || '—');
+            const p = document.createElement('p');
+            p.textContent = this._agentT('osan_scope_ask_session', { tool: toolName || '', session: label });
+            nodes.push(p);
+            const buttons = [
+                { label: this._agentT('osan_scope_grant_session'), value: { action: 'grant_session', sessionId }, kind: 'primary' },
+            ];
+            if (deviceId) {
+                buttons.push({ label: this._agentT('osan_scope_grant_device'), value: { action: 'grant_device', deviceId } });
+            }
+            buttons.push({ label: this._agentT('osan_scope_grant_all'), value: { action: 'grant_all' } });
+            buttons.push({ label: this._agentT('osan_scope_deny'), value: { action: 'deny' }, kind: 'danger', cancel: true });
+            return await this._agentModal(this._agentT('osan_scope_ask_title'), nodes, buttons, { signal });
+        }
+        // kind === 'pick': no devices/sessions authorized yet — let user pick inline or grant all
+        const p = document.createElement('p');
+        p.textContent = this._agentT('osan_scope_ask_pick', { tool: toolName || '' });
+        nodes.push(p);
+        const selectedDevices = new Set();
+        const selectedSessions = new Set();
+        const body = document.createElement('div');
+        body.className = 'osan-scope-modal-body';
+        body.appendChild(this._agentBuildScopePickers(selectedDevices, selectedSessions));
+        nodes.push(body);
+        const choice = await this._agentModal(this._agentT('osan_scope_ask_title'), nodes, [
+            { label: this._agentT('osan_scope_grant_selected'), value: 'selected', kind: 'primary' },
+            { label: this._agentT('osan_scope_grant_all'), value: 'all' },
+            { label: this._agentT('osan_scope_deny'), value: 'deny', kind: 'danger', cancel: true },
+        ], { signal });
+        if (choice === 'all') return { action: 'grant_all' };
+        if (choice === 'selected') {
+            return {
+                action: 'grant_selected',
+                deviceIds: Array.from(selectedDevices),
+                sessionIds: Array.from(selectedSessions),
+            };
+        }
+        return { action: 'deny' };
+    }
+
+    async _agentOpenScopeDialog() {
+        const state = this._agentState;
+        const harness = state && state.harness;
+        if (!state || !harness) return;
+        const normalize = (window.__omtAgentStore && window.__omtAgentStore.normalizeScope)
+            || ((s) => s || { mode: 'scoped', deviceIds: [], sessionIds: [] });
+        const rawCur = (state.sessionMeta && state.sessionMeta.scope) || harness.scope;
+        const cur = rawCur ? normalize(rawCur) : { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        let mode = cur.mode;
+        const selectedDevices = new Set(cur.deviceIds);
+        const selectedSessions = new Set(cur.sessionIds);
+
+        const body = document.createElement('div');
+        body.className = 'osan-scope-modal-body';
+
+        const modeRow = document.createElement('div');
+        modeRow.className = 'osan-scope-mode-row';
+        const makeModeOpt = (val, labelKey) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'osan-scope-mode-btn' + (mode === val ? ' is-active' : '');
+            btn.textContent = this._agentT(labelKey);
+            btn.dataset.mode = val;
+            btn.addEventListener('click', () => {
+                mode = val;
+                modeRow.querySelectorAll('.osan-scope-mode-btn').forEach((b) => {
+                    b.classList.toggle('is-active', b.dataset.mode === mode);
+                });
+                pickerWrap.hidden = mode !== 'scoped';
+            });
+            return btn;
+        };
+        modeRow.append(
+            makeModeOpt('scoped', 'osan_scope_mode_scoped'),
+            makeModeOpt('all', 'osan_scope_mode_all'),
+        );
+        body.appendChild(modeRow);
+
+        const notice = document.createElement('p');
+        notice.className = 'osan-scope-notice';
+        notice.textContent = this._agentT('osan_scope_notice');
+        body.appendChild(notice);
+
+        const pickerWrap = this._agentBuildScopePickers(selectedDevices, selectedSessions);
+        pickerWrap.hidden = mode !== 'scoped';
+        body.appendChild(pickerWrap);
+
+        const ok = await this._agentModal(this._agentT('osan_scope_title'), [body], [
+            { label: this._agentT('agent_cancel'), value: false, cancel: true },
+            { label: this._agentT('agent_save'), value: true, kind: 'primary' },
+        ]);
+        if (!ok) return;
+        const nextScope = normalize(mode === 'scoped'
+            ? { mode: 'scoped', deviceIds: Array.from(selectedDevices), sessionIds: Array.from(selectedSessions) }
+            : { mode: 'all', deviceIds: [], sessionIds: [] });
+        harness.setScope(nextScope);
+        if (state.sessionMeta) state.sessionMeta.scope = nextScope;
+        if (state.draftMeta && state.draftMeta.id === state.sessionId) {
+            state.draftMeta.scope = nextScope;
+        } else if (state.sessionId) {
+            await this._agentUpdateMeta(state.sessionId, { scope: nextScope });
+        }
+        this._agentRenderScopeBadge(nextScope);
+        this._agentRenderSessionList();
+    }
+
+    // Fold a finished run of tool cards (R3b): with more than a handful,
+    // everything but the last few collapses behind a "show N more" strip.
+    // Reparenting <details> preserves their open attribute, and
+    // getElementById keeps resolving across the move.
+    _agentFoldToolGroup(cardIds) {
+        const KEEP = 3;
+        const THRESHOLD = 6;
+        const cards = (cardIds || []).map((id) => document.getElementById(id)).filter(Boolean);
+        if (cards.length < THRESHOLD) return;
+        const hidden = cards.slice(0, cards.length - KEEP);
+        const first = hidden[0];
+        const parent = first && first.parentNode;
+        if (!parent) return;
+        const fold = document.createElement('div');
+        fold.className = 'agent-tool-fold';
+        fold.setAttribute('role', 'button');
+        fold.tabIndex = 0;
+        fold.dataset.folded = '1';
+        fold.textContent = '⋯ ' + this._agentT('agent_tool_fold', { n: hidden.length });
+        const expand = () => {
+            if (!fold.parentNode) return; // double-tap guard (second click fires after removal)
+            for (const card of hidden) {
+                if (card.parentNode) card.parentNode.removeChild(card);
+                fold.parentNode.insertBefore(card, fold);
+            }
+            fold.remove();
+        };
+        fold.addEventListener('click', expand);
+        fold.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); expand(); }
+        });
+        parent.insertBefore(fold, first);
+        for (const card of hidden) fold.appendChild(card);
+    }
+
+    _agentRenderPlan(plan) {
+        const el = document.getElementById('agentPlan');
+        if (!el) return;
+        const steps = Array.isArray(plan) ? plan : [];
+        if (!steps.length) {
+            el.style.display = 'none';
+            return;
+        }
+        el.textContent = '';
+        for (const step of steps) {
+            const row = document.createElement('div');
+            row.className = 'agent-plan-step';
+            const mark = step.status === 'completed' ? '☑' : step.status === 'in_progress' ? '◐' : '☐';
+            row.textContent = mark + ' ' + step.step;
+            if (step.status === 'completed') row.classList.add('agent-plan-done');
+            el.appendChild(row);
+        }
+        el.style.display = 'block';
+    }
+
+    _agentRenderGoal(goal, forceShow) {
+        const el = document.getElementById('agentGoal');
+        if (!el) return;
+        if (!goal) {
+            el.style.display = 'none';
+            return;
+        }
+        const labels = {
+            active: '● ' + this._agentT('agent_goal_active'),
+            paused: '⏸ ' + this._agentT('agent_goal_paused'),
+            done: '✓ ' + this._agentT('agent_goal_done'),
+            limit_reached: '⚠ ' + this._agentT('agent_goal_limit'),
+        };
+        let text = labels[goal.status] || goal.status;
+        if (goal.status === 'active') text += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
+        if (goal.status === 'done' && goal.summary) text += ' — ' + goal.summary;
+        if (goal.status === 'limit_reached') text += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
+        el.textContent = text;
+        el.title = goal.text || '';
+        el.classList.toggle('agent-goal-active', goal.status === 'active');
+        el.classList.toggle('agent-goal-done', goal.status === 'done');
+        el.style.display = (goal.status !== 'done' || forceShow) ? 'block' : 'none';
+    }
+
+    _agentScrollTranscript(force = false) {
+        const el = document.getElementById('agentTranscript');
+        if (!el) return;
+        const nearBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 36;
+        if (force || !this._agentTranscriptUserScrolledUp) {
+            el.scrollTop = el.scrollHeight;
+            this._agentTranscriptUserScrolledUp = false;
+            const bottomBtn = document.getElementById('agentScrollBottom');
+            if (bottomBtn) bottomBtn.hidden = true;
+        } else if (this._agentTranscriptUserScrolledUp || !nearBottom) {
+            const bottomBtn = document.getElementById('agentScrollBottom');
+            if (bottomBtn) bottomBtn.hidden = false;
+        }
+    }
+
+    _dataActAgent() {
+        // Agent panel actions register here. The body.html agent tab routes
+        // through the shared `switch-view` action; the panel's inner controls
+        // are built dynamically and bind their own listeners (remote-debug
+        // modal precedent), so this table is empty for now.
+        return { click: {} };
+    }

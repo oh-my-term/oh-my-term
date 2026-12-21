@@ -1,0 +1,683 @@
+use crate::term::BufWrite as _;
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Hyperlink {
+    pub params: String,
+    pub uri: String,
+}
+
+impl Hyperlink {
+    pub fn write(&self, contents: &mut Vec<u8>) {
+        contents.extend_from_slice(b"\x1b]8;");
+        contents.extend_from_slice(self.params.as_bytes());
+        contents.push(b';');
+        contents.extend_from_slice(self.uri.as_bytes());
+        contents.extend_from_slice(b"\x1b\\");
+    }
+}
+
+const CLOSE_LINK: &[u8] = b"\x1b]8;;\x1b\\";
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    cells: Vec<crate::Cell>,
+    wrapped: bool,
+    // Sparse metadata keeps the upstream 32-byte Cell layout unchanged.
+    hyperlinks: BTreeMap<u16, Arc<Hyperlink>>,
+}
+
+impl Row {
+    pub fn new(cols: u16) -> Self {
+        Self {
+            cells: vec![crate::Cell::new(); usize::from(cols)],
+            wrapped: false,
+            hyperlinks: BTreeMap::new(),
+        }
+    }
+
+    fn cols(&self) -> u16 {
+        self.cells
+            .len()
+            .try_into()
+            // we limit the number of cols to a u16 (see Size)
+            .unwrap()
+    }
+
+    pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
+        for cell in &mut self.cells {
+            cell.clear(attrs);
+        }
+        self.wrapped = false;
+        self.hyperlinks.clear();
+    }
+
+    fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
+        self.cells.iter()
+    }
+
+    pub fn get(&self, col: u16) -> Option<&crate::Cell> {
+        self.cells.get(usize::from(col))
+    }
+
+    pub fn get_mut(&mut self, col: u16) -> Option<&mut crate::Cell> {
+        if let Some(cell) = self.get(col) {
+            let other = if cell.is_wide() {
+                Some(col + 1)
+            } else if cell.is_wide_continuation() {
+                Some(col - 1)
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                self.hyperlinks.remove(&other);
+            }
+        }
+        self.hyperlinks.remove(&col);
+        self.cells.get_mut(usize::from(col))
+    }
+
+    pub fn get_mut_preserving_hyperlink(
+        &mut self,
+        col: u16,
+    ) -> Option<&mut crate::Cell> {
+        self.cells.get_mut(usize::from(col))
+    }
+
+    pub fn hyperlink(&self, col: u16) -> Option<&Hyperlink> {
+        self.hyperlinks.get(&col).map(AsRef::as_ref)
+    }
+
+    pub fn set_hyperlink(
+        &mut self,
+        col: u16,
+        width: u16,
+        link: Option<Arc<Hyperlink>>,
+    ) {
+        for c in col..col.saturating_add(width).min(self.cols()) {
+            if let Some(link) = &link {
+                self.hyperlinks.insert(c, Arc::clone(link));
+            } else {
+                self.hyperlinks.remove(&c);
+            }
+        }
+    }
+
+    pub fn insert(&mut self, i: u16, cell: crate::Cell) {
+        self.hyperlinks = std::mem::take(&mut self.hyperlinks)
+            .into_iter()
+            .map(|(col, link)| (if col >= i { col + 1 } else { col }, link))
+            .collect();
+        self.cells.insert(usize::from(i), cell);
+        self.wrapped = false;
+    }
+
+    pub fn remove(&mut self, i: u16) {
+        self.clear_wide(i);
+        self.cells.remove(usize::from(i));
+        self.hyperlinks = std::mem::take(&mut self.hyperlinks)
+            .into_iter()
+            .filter(|(col, _)| *col != i)
+            .map(|(col, link)| (if col > i { col - 1 } else { col }, link))
+            .collect();
+        self.wrapped = false;
+    }
+
+    pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
+        let wide = self.cells[usize::from(i)].is_wide();
+        self.clear_wide(i);
+        self.cells[usize::from(i)].clear(attrs);
+        self.hyperlinks.remove(&i);
+        // Upstream eb7deba: an orphaned wide cell in a one-column row made
+        // cols() - 2 underflow; saturating_sub keeps behaviour identical
+        // for every row with two or more columns.
+        if i == self.cols().saturating_sub(if wide { 2 } else { 1 }) {
+            self.wrapped = false;
+        }
+    }
+
+    pub fn truncate(&mut self, len: u16) {
+        self.cells.truncate(usize::from(len));
+        self.hyperlinks.retain(|col, _| *col < len);
+        self.wrapped = false;
+        let last_cell = &mut self.cells[usize::from(len) - 1];
+        if last_cell.is_wide() {
+            last_cell.clear(*last_cell.attrs());
+            self.hyperlinks.remove(&(len - 1));
+        }
+    }
+
+    pub fn resize(&mut self, len: u16, cell: crate::Cell) {
+        let old_len = self.cells.len();
+        self.cells.resize(usize::from(len), cell);
+        self.hyperlinks.retain(|col, _| *col < len);
+        self.wrapped = false;
+        // Upstream 28f67b3: when shrinking, a wide char at the new last
+        // position may have lost its continuation cell — clear it (and its
+        // hyperlink) to avoid dangling is_wide state that later panics
+        // clear_wide. Mirrors what truncate above already does.
+        let new_len = usize::from(len);
+        if new_len > 0 && new_len < old_len {
+            let last_cell = &mut self.cells[new_len - 1];
+            if last_cell.is_wide() {
+                last_cell.clear(*last_cell.attrs());
+                self.hyperlinks.remove(&(len - 1));
+            }
+        }
+    }
+
+    pub fn wrap(&mut self, wrap: bool) {
+        self.wrapped = wrap;
+    }
+
+    pub fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    pub fn clear_wide(&mut self, col: u16) {
+        let cell = &self.cells[usize::from(col)];
+        let other_col = if cell.is_wide() {
+            Some(col + 1)
+        } else if cell.is_wide_continuation() {
+            Some(col - 1)
+        } else {
+            None
+        };
+        if let Some(other) = other_col {
+            self.hyperlinks.remove(&other);
+        }
+        let col_idx = usize::from(col);
+        let other = if cell.is_wide() {
+            // Upstream 28f67b3: a shrinking resize can leave a wide cell
+            // at the last column with no continuation — clear it in place
+            // instead of indexing past the end.
+            let next = col_idx + 1;
+            if next >= self.cells.len() {
+                let attrs = *self.cells[col_idx].attrs();
+                self.cells[col_idx].clear(attrs);
+                self.hyperlinks.remove(&col);
+                return;
+            }
+            &mut self.cells[next]
+        } else if cell.is_wide_continuation() {
+            &mut self.cells[usize::from(col - 1)]
+        } else {
+            return;
+        };
+        other.clear(*other.attrs());
+    }
+
+    pub fn write_contents(
+        &self,
+        contents: &mut String,
+        start: u16,
+        width: u16,
+        wrapping: bool,
+    ) {
+        let mut prev_was_wide = false;
+
+        let mut prev_col = start;
+        for (col, cell) in self
+            .cells()
+            .enumerate()
+            .skip(usize::from(start))
+            .take(usize::from(width))
+        {
+            if prev_was_wide {
+                prev_was_wide = false;
+                continue;
+            }
+            prev_was_wide = cell.is_wide();
+
+            // we limit the number of cols to a u16 (see Size)
+            let col: u16 = col.try_into().unwrap();
+            if cell.has_contents() {
+                for _ in 0..(col - prev_col) {
+                    contents.push(' ');
+                }
+                prev_col += col - prev_col;
+
+                contents.push_str(cell.contents());
+                prev_col += if cell.is_wide() { 2 } else { 1 };
+            }
+        }
+        if prev_col == start && wrapping {
+            contents.push('\n');
+        }
+    }
+
+    pub fn write_contents_with_hyperlinks(
+        &self,
+        contents: &mut Vec<u8>,
+        start: u16,
+        width: u16,
+    ) {
+        let mut active = None;
+        let mut prev_col = start;
+        for col in start..start.saturating_add(width).min(self.cols()) {
+            let cell = &self.cells[usize::from(col)];
+            if !cell.has_contents() || cell.is_wide_continuation() {
+                continue;
+            }
+            if col > prev_col {
+                if active.take().is_some() {
+                    contents.extend_from_slice(CLOSE_LINK);
+                }
+                contents.extend(
+                    std::iter::repeat(b' ').take(usize::from(col - prev_col)),
+                );
+            }
+            let link = self.hyperlink(col);
+            if link != active {
+                if let Some(link) = link {
+                    link.write(contents);
+                } else {
+                    contents.extend_from_slice(CLOSE_LINK);
+                }
+                active = link;
+            }
+            contents.extend_from_slice(cell.contents().as_bytes());
+            prev_col = col + if cell.is_wide() { 2 } else { 1 };
+        }
+        if active.is_some() {
+            contents.extend_from_slice(CLOSE_LINK);
+        }
+    }
+
+    pub fn write_contents_formatted(
+        &self,
+        contents: &mut Vec<u8>,
+        start: u16,
+        width: u16,
+        row: u16,
+        wrapping: bool,
+        prev_pos: Option<crate::grid::Pos>,
+        prev_attrs: Option<crate::attrs::Attrs>,
+        include_hyperlinks: bool,
+    ) -> (crate::grid::Pos, crate::attrs::Attrs) {
+        let mut prev_was_wide = false;
+        let default_cell = crate::Cell::new();
+
+        let mut prev_pos = prev_pos.unwrap_or_else(|| {
+            if wrapping {
+                crate::grid::Pos {
+                    row: row - 1,
+                    col: self.cols(),
+                }
+            } else {
+                crate::grid::Pos { row, col: start }
+            }
+        });
+        let mut prev_attrs = prev_attrs.unwrap_or_default();
+
+        let first_cell = &self.cells[usize::from(start)];
+        if wrapping && first_cell == &default_cell {
+            let default_attrs = default_cell.attrs();
+            if &prev_attrs != default_attrs {
+                default_attrs.write_escape_code_diff(contents, &prev_attrs);
+                prev_attrs = *default_attrs;
+            }
+            contents.push(b' ');
+            crate::term::Backspace.write_buf(contents);
+            crate::term::EraseChar::new(1).write_buf(contents);
+            prev_pos = crate::grid::Pos { row, col: 0 };
+        }
+
+        let mut erase: Option<(u16, &crate::attrs::Attrs)> = None;
+        let mut active_link: Option<&Hyperlink> = None;
+        for (col, cell) in self
+            .cells()
+            .enumerate()
+            .skip(usize::from(start))
+            .take(usize::from(width))
+        {
+            if prev_was_wide {
+                prev_was_wide = false;
+                continue;
+            }
+            prev_was_wide = cell.is_wide();
+
+            // we limit the number of cols to a u16 (see Size)
+            let col: u16 = col.try_into().unwrap();
+            let pos = crate::grid::Pos { row, col };
+            if !cell.has_contents() && active_link.take().is_some() {
+                contents.extend_from_slice(CLOSE_LINK);
+            }
+
+            if let Some((prev_col, attrs)) = erase {
+                if cell.has_contents() || cell.attrs() != attrs {
+                    let new_pos = crate::grid::Pos { row, col: prev_col };
+                    if wrapping
+                        && prev_pos.row + 1 == new_pos.row
+                        && prev_pos.col >= self.cols()
+                    {
+                        if new_pos.col > 0 {
+                            contents.extend(
+                                " ".repeat(usize::from(new_pos.col))
+                                    .as_bytes(),
+                            );
+                        } else {
+                            contents.extend(b" ");
+                            crate::term::Backspace.write_buf(contents);
+                        }
+                    } else {
+                        crate::term::MoveFromTo::new(prev_pos, new_pos)
+                            .write_buf(contents);
+                    }
+                    prev_pos = new_pos;
+                    if &prev_attrs != attrs {
+                        attrs.write_escape_code_diff(contents, &prev_attrs);
+                        prev_attrs = *attrs;
+                    }
+                    crate::term::EraseChar::new(pos.col - prev_col)
+                        .write_buf(contents);
+                    erase = None;
+                }
+            }
+
+            if cell != &default_cell {
+                let attrs = cell.attrs();
+                if cell.has_contents() {
+                    if pos != prev_pos {
+                        if !wrapping
+                            || prev_pos.row + 1 != pos.row
+                            || prev_pos.col
+                                < self.cols() - u16::from(cell.is_wide())
+                            || pos.col != 0
+                        {
+                            crate::term::MoveFromTo::new(prev_pos, pos)
+                                .write_buf(contents);
+                        }
+                        prev_pos = pos;
+                    }
+
+                    if &prev_attrs != attrs {
+                        attrs.write_escape_code_diff(contents, &prev_attrs);
+                        prev_attrs = *attrs;
+                    }
+
+                    prev_pos.col += if cell.is_wide() { 2 } else { 1 };
+                    let cell_contents = cell.contents();
+                    if include_hyperlinks {
+                        let link = self.hyperlink(col);
+                        if link != active_link {
+                            if let Some(link) = link {
+                                link.write(contents);
+                            } else {
+                                contents.extend_from_slice(CLOSE_LINK);
+                            }
+                            active_link = link;
+                        }
+                    }
+                    contents.extend(cell_contents.as_bytes());
+                } else if erase.is_none() {
+                    erase = Some((pos.col, attrs));
+                }
+            }
+        }
+        if active_link.is_some() {
+            contents.extend_from_slice(CLOSE_LINK);
+        }
+        if let Some((prev_col, attrs)) = erase {
+            let new_pos = crate::grid::Pos { row, col: prev_col };
+            if wrapping
+                && prev_pos.row + 1 == new_pos.row
+                && prev_pos.col >= self.cols()
+            {
+                if new_pos.col > 0 {
+                    contents.extend(
+                        " ".repeat(usize::from(new_pos.col)).as_bytes(),
+                    );
+                } else {
+                    contents.extend(b" ");
+                    crate::term::Backspace.write_buf(contents);
+                }
+            } else {
+                crate::term::MoveFromTo::new(prev_pos, new_pos)
+                    .write_buf(contents);
+            }
+            prev_pos = new_pos;
+            if &prev_attrs != attrs {
+                attrs.write_escape_code_diff(contents, &prev_attrs);
+                prev_attrs = *attrs;
+            }
+            crate::term::ClearRowForward.write_buf(contents);
+        }
+
+        (prev_pos, prev_attrs)
+    }
+
+    // while it's true that most of the logic in this is identical to
+    // write_contents_formatted, i can't figure out how to break out the
+    // common parts without making things noticeably slower.
+    pub fn write_contents_diff(
+        &self,
+        contents: &mut Vec<u8>,
+        prev: &Self,
+        start: u16,
+        width: u16,
+        row: u16,
+        wrapping: bool,
+        prev_wrapping: bool,
+        mut prev_pos: crate::grid::Pos,
+        mut prev_attrs: crate::attrs::Attrs,
+    ) -> (crate::grid::Pos, crate::attrs::Attrs) {
+        let mut prev_was_wide = false;
+
+        let first_cell = &self.cells[usize::from(start)];
+        let prev_first_cell = &prev.cells[usize::from(start)];
+        if wrapping
+            && !prev_wrapping
+            && first_cell == prev_first_cell
+            && prev_pos.row + 1 == row
+            && prev_pos.col
+                >= self.cols() - u16::from(prev_first_cell.is_wide())
+        {
+            let first_cell_attrs = first_cell.attrs();
+            if &prev_attrs != first_cell_attrs {
+                first_cell_attrs
+                    .write_escape_code_diff(contents, &prev_attrs);
+                prev_attrs = *first_cell_attrs;
+            }
+            let mut cell_contents = prev_first_cell.contents();
+            let need_erase = if cell_contents.is_empty() {
+                cell_contents = " ";
+                true
+            } else {
+                false
+            };
+            contents.extend(cell_contents.as_bytes());
+            crate::term::Backspace.write_buf(contents);
+            if prev_first_cell.is_wide() {
+                crate::term::Backspace.write_buf(contents);
+            }
+            if need_erase {
+                crate::term::EraseChar::new(1).write_buf(contents);
+            }
+            prev_pos = crate::grid::Pos { row, col: 0 };
+        }
+
+        let mut erase: Option<(u16, &crate::attrs::Attrs)> = None;
+        for (col, (cell, prev_cell)) in self
+            .cells()
+            .zip(prev.cells())
+            .enumerate()
+            .skip(usize::from(start))
+            .take(usize::from(width))
+        {
+            if prev_was_wide {
+                prev_was_wide = false;
+                continue;
+            }
+            prev_was_wide = cell.is_wide();
+
+            // we limit the number of cols to a u16 (see Size)
+            let col: u16 = col.try_into().unwrap();
+            let pos = crate::grid::Pos { row, col };
+
+            if let Some((prev_col, attrs)) = erase {
+                if cell.has_contents() || cell.attrs() != attrs {
+                    let new_pos = crate::grid::Pos { row, col: prev_col };
+                    if wrapping
+                        && prev_pos.row + 1 == new_pos.row
+                        && prev_pos.col >= self.cols()
+                    {
+                        if new_pos.col > 0 {
+                            contents.extend(
+                                " ".repeat(usize::from(new_pos.col))
+                                    .as_bytes(),
+                            );
+                        } else {
+                            contents.extend(b" ");
+                            crate::term::Backspace.write_buf(contents);
+                        }
+                    } else {
+                        crate::term::MoveFromTo::new(prev_pos, new_pos)
+                            .write_buf(contents);
+                    }
+                    prev_pos = new_pos;
+                    if &prev_attrs != attrs {
+                        attrs.write_escape_code_diff(contents, &prev_attrs);
+                        prev_attrs = *attrs;
+                    }
+                    crate::term::EraseChar::new(pos.col - prev_col)
+                        .write_buf(contents);
+                    erase = None;
+                }
+            }
+
+            if cell != prev_cell {
+                let attrs = cell.attrs();
+                if cell.has_contents() {
+                    if pos != prev_pos {
+                        if !wrapping
+                            || prev_pos.row + 1 != pos.row
+                            || prev_pos.col
+                                < self.cols() - u16::from(cell.is_wide())
+                            || pos.col != 0
+                        {
+                            crate::term::MoveFromTo::new(prev_pos, pos)
+                                .write_buf(contents);
+                        }
+                        prev_pos = pos;
+                    }
+
+                    if &prev_attrs != attrs {
+                        attrs.write_escape_code_diff(contents, &prev_attrs);
+                        prev_attrs = *attrs;
+                    }
+
+                    prev_pos.col += if cell.is_wide() { 2 } else { 1 };
+                    contents.extend(cell.contents().as_bytes());
+                } else if erase.is_none() {
+                    erase = Some((pos.col, attrs));
+                }
+            }
+        }
+        if let Some((prev_col, attrs)) = erase {
+            let new_pos = crate::grid::Pos { row, col: prev_col };
+            if wrapping
+                && prev_pos.row + 1 == new_pos.row
+                && prev_pos.col >= self.cols()
+            {
+                if new_pos.col > 0 {
+                    contents.extend(
+                        " ".repeat(usize::from(new_pos.col)).as_bytes(),
+                    );
+                } else {
+                    contents.extend(b" ");
+                    crate::term::Backspace.write_buf(contents);
+                }
+            } else {
+                crate::term::MoveFromTo::new(prev_pos, new_pos)
+                    .write_buf(contents);
+            }
+            prev_pos = new_pos;
+            if &prev_attrs != attrs {
+                attrs.write_escape_code_diff(contents, &prev_attrs);
+                prev_attrs = *attrs;
+            }
+            crate::term::ClearRowForward.write_buf(contents);
+        }
+
+        // if this row is going from wrapped to not wrapped, we need to erase
+        // and redraw the last character to break wrapping. if this row is
+        // wrapped, we need to redraw the last character without erasing it to
+        // position the cursor after the end of the line correctly so that
+        // drawing the next line can just start writing and be wrapped.
+        if (!self.wrapped && prev.wrapped) || (!prev.wrapped && self.wrapped)
+        {
+            let end_pos = if self.cells[usize::from(self.cols() - 1)]
+                .is_wide_continuation()
+            {
+                crate::grid::Pos {
+                    row,
+                    col: self.cols() - 2,
+                }
+            } else {
+                crate::grid::Pos {
+                    row,
+                    col: self.cols() - 1,
+                }
+            };
+            crate::term::MoveFromTo::new(prev_pos, end_pos)
+                .write_buf(contents);
+            prev_pos = end_pos;
+            if !self.wrapped {
+                crate::term::EraseChar::new(1).write_buf(contents);
+            }
+            let end_cell = &self.cells[usize::from(end_pos.col)];
+            if end_cell.has_contents() {
+                let attrs = end_cell.attrs();
+                if &prev_attrs != attrs {
+                    attrs.write_escape_code_diff(contents, &prev_attrs);
+                    prev_attrs = *attrs;
+                }
+                contents.extend(end_cell.contents().as_bytes());
+                prev_pos.col += if end_cell.is_wide() { 2 } else { 1 };
+            }
+        }
+
+        (prev_pos, prev_attrs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Upstream eb7deba: an orphaned wide cell (wide flag set, no
+    // continuation) in a one-column row must not make Row::erase underflow
+    // when it derives the logical last column as cols() - 2. Reaches the
+    // branch directly — the Parser-level repro is pre-empted by the resize
+    // orphan cleanup, so the lib.rs test alone cannot pin this.
+    #[test]
+    fn erase_wide_cell_in_one_column_row_does_not_underflow() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = Row::new(1);
+        // A 2-wide char in the only column: a wide cell with no room for
+        // a continuation cell.
+        row.get_mut(0).unwrap().set('中', attrs);
+        assert!(row.get(0).unwrap().is_wide());
+
+        row.erase(0, attrs);
+
+        let cell = row.get(0).unwrap();
+        assert!(!cell.is_wide(), "erased cell must no longer be wide");
+        assert!(!cell.has_contents(), "erased cell must be empty");
+    }
+
+    // Upstream 28f67b3 (defensive half): clear_wide on the LAST column
+    // holding an orphaned wide cell must clear in place, never index past
+    // the end.
+    #[test]
+    fn clear_wide_on_last_column_orphan_clears_in_place() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = Row::new(4);
+        row.get_mut(3).unwrap().set('中', attrs);
+        assert!(row.get(3).unwrap().is_wide());
+        row.clear_wide(3);
+        assert!(!row.get(3).unwrap().is_wide());
+        assert!(!row.get(3).unwrap().has_contents());
+    }
+}

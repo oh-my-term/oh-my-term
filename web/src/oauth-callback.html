@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Completing sign-in — Oh My Term</title>
+    <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        html { min-height: 100%; }
+        body { min-height: 100vh; margin: 0; padding: clamp(24px, 6vw, 72px) 20px; display: grid; place-items: center; background: var(--omt-bg); color: var(--omt-text); font: 14px/1.6 var(--omt-ui-font); overflow-x: hidden; position: relative; isolation: isolate; }
+        body::before { content: ''; position: fixed; inset: 0; z-index: -2; pointer-events: none; background: radial-gradient(circle at 10% 12%, var(--omt-accent-glow), transparent 30%), radial-gradient(circle at 88% 82%, var(--omt-bg-cool-glow), transparent 34%), linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%); }
+        body::after { content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: .42; background-image: linear-gradient(#ffffff04 1px, transparent 1px), linear-gradient(90deg, #ffffff04 1px, transparent 1px); background-size: 32px 32px; mask-image: linear-gradient(135deg, #000, transparent 72%); }
+        .page-shell { width: min(100%, 520px); }
+        .brand { display: flex; align-items: center; gap: 12px; margin: 0 0 18px 4px; color: var(--omt-muted); }
+        .brand-mark { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid var(--omt-accent); border-radius: 9px; color: var(--omt-accent); font: 700 14px/1 var(--omt-ui-font); letter-spacing: -2px; box-shadow: 0 0 0 4px var(--omt-accent-softer), 0 0 22px var(--omt-accent-glow); }
+        .brand-copy { display: grid; gap: 1px; }
+        .brand-name { color: var(--omt-text); font-size: 12px; font-weight: 700; letter-spacing: .16em; }
+        .brand-sub { color: var(--omt-muted); font-size: 10px; letter-spacing: .12em; }
+        .callback-card { position: relative; overflow: hidden; padding: clamp(24px, 5vw, 40px); border: 1px solid var(--omt-border); border-radius: var(--omt-radius); background: linear-gradient(145deg, var(--omt-table-head), transparent 60%), var(--omt-surface); box-shadow: var(--omt-shadow); }
+        .callback-card::before { content: ''; position: absolute; top: 0; left: 32px; right: 32px; height: 2px; background: linear-gradient(90deg, transparent, var(--omt-accent), transparent); opacity: .85; }
+        .card-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 25px; color: var(--omt-muted); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
+        .eyebrow { color: var(--omt-accent); font-weight: 700; }
+        .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--omt-accent); box-shadow: 0 0 10px var(--omt-accent-glow); animation: pulse 1.4s ease-in-out infinite; }
+        .state-mark { width: 46px; height: 46px; margin-bottom: 18px; display: grid; place-items: center; border: 1px solid var(--omt-accent); border-radius: 50%; color: var(--omt-accent); font-size: 19px; box-shadow: 0 0 0 6px var(--omt-accent-softer); }
+        h1 { margin: 0 0 8px; color: var(--omt-text); font-size: clamp(20px, 4vw, 24px); font-weight: 650; letter-spacing: -.03em; line-height: 1.25; }
+        p { margin: 0; color: var(--omt-muted); font-size: 13px; line-height: 1.7; }
+        .callback-link { margin-top: 16px; }
+        .callback-link a { color: var(--omt-accent); font-weight: 600; text-underline-offset: 3px; }
+        .callback-note { margin-top: 8px; font-size: 12px; }
+        .progress { height: 3px; margin-top: 26px; overflow: hidden; border-radius: 99px; background: var(--omt-surface-raised); }
+        .progress-bar { display: block; width: 42%; height: 100%; border-radius: inherit; background: var(--omt-accent); box-shadow: 0 0 12px var(--omt-accent-glow); animation: progress 1.5s ease-in-out infinite; }
+        .callback-card[data-state="error"] { border-color: var(--omt-danger-border); }
+        .callback-card[data-state="error"] .eyebrow, .callback-card[data-state="error"] .state-mark { color: var(--omt-danger); }
+        .callback-card[data-state="error"] .state-mark { border-color: var(--omt-danger); box-shadow: 0 0 0 6px var(--omt-danger-bg); }
+        .callback-card[data-state="error"] .pulse { display: none; }
+        .callback-card[data-state="error"] .progress { display: none; }
+        @keyframes pulse { 0%, 100% { opacity: .4; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
+        @keyframes progress { 0% { transform: translateX(-130%); } 60%, 100% { transform: translateX(250%); } }
+        body.theme-light { color-scheme: light; }
+        body.theme-light::before { background: radial-gradient(circle at 10% 12%, var(--omt-accent-sheen), transparent 30%), radial-gradient(circle at 88% 82%, var(--omt-bg-cool-glow), transparent 34%), linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%); }
+        body.theme-light::after { opacity: .3; background-image: linear-gradient(#4b3e1c0b 1px, transparent 1px), linear-gradient(90deg, #4b3e1c0b 1px, transparent 1px); }
+        body.theme-light .callback-card { background: linear-gradient(145deg, var(--omt-table-head), transparent 60%), var(--omt-surface); }
+        body.theme-light .callback-card[data-state="error"] { border-color: var(--omt-danger-border); }
+    </style>
+</head>
+<body>
+<script data-theme-init>
+(function () {
+    try {
+        var theme = localStorage.getItem('theme');
+        var followSystem = !theme || theme === 'system';
+        var light = theme === 'light'
+            || (followSystem && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+        if (light) document.body.classList.add('theme-light');
+    } catch (_) {}
+}());
+</script>
+<main class="page-shell">
+    <header class="brand" aria-label="Oh My Term">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span>
+        <span class="brand-copy"><span class="brand-name">OH MY TERM</span><span class="brand-sub">REMOTE TERMINAL</span></span>
+    </header>
+    <section class="callback-card" id="callback-card" data-state="loading" aria-labelledby="title">
+        <div class="card-meta"><span class="eyebrow callback-label">Signing in</span><span class="pulse" aria-hidden="true"></span></div>
+        <div class="state-mark" id="state-mark" aria-hidden="true">↗</div>
+        <h1 id="title">Completing sign-in…</h1>
+        <p id="message" aria-live="polite">You can close this page if it does not finish automatically.</p>
+        <div class="progress" aria-hidden="true"><span class="progress-bar"></span></div>
+    </section>
+</main>
+<script>
+(() => {
+    'use strict';
+    const ZH = (navigator.language || '').toLowerCase().indexOf('zh') === 0;
+    const callbackLabel = document.querySelector('.callback-label');
+    if (callbackLabel) callbackLabel.textContent = ZH ? '正在登录' : 'Signing in';
+    const title = document.getElementById('title');
+    const message = document.getElementById('message');
+    const card = document.getElementById('callback-card');
+    const stateMark = document.getElementById('state-mark');
+    const marker = '/oauth-callback/';
+    const markerIndex = location.pathname.indexOf(marker);
+
+    function fail(detailText) {
+        card.dataset.state = 'error';
+        stateMark.textContent = '!';
+        title.textContent = 'Sign-in failed';
+        message.textContent = detailText
+            || 'The authorization response was invalid or expired. Return to Oh My Term and try again.';
+    }
+
+    // Render a result ON THE CARD instead of navigating to the SPA root.
+    // Used when no SPA exists behind this deployment (API-only instances:
+    // `/` 302s to the marketing site, which would swallow the notice and
+    // strand the user on the homepage). Discriminator: the per-flow nonce
+    // an SPA-initiated browser flow leaves in sessionStorage — a
+    // system-browser callback (or any foreign browser) has none, so there
+    // is nothing to navigate back to. Mirrors the mobile auto-return hop
+    // of the poll branch so the consent surface closes on its own.
+    function finishOnCard(kind, titleText, messageText) {
+        // Auto-return hop ONLY for successful outcomes: an error card must
+        // stay readable (the shell receives no parked failure result, so an
+        // auto-closed error leaves the app polling into its 30-minute
+        // deadline — codex review 2026-11-14). The user returns manually.
+        if (kind !== 'error' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+            try { location.replace('omt-oauth://done?state=' + encodeURIComponent(state)); } catch (_) {}
+        }
+        card.dataset.state = kind === 'error' ? 'error' : 'success';
+        stateMark.textContent = kind === 'error' ? '!' : '✓';
+        const progress = card.querySelector('.progress');
+        if (progress) progress.style.display = 'none';
+        title.textContent = titleText;
+        message.textContent = messageText;
+    }
+
+    // issue #16 W1-01 step 2 (shell-exchange flows). omts recorded the mode
+    // on the state when the app started the flow and refuses to exchange it
+    // here — `403 handoff required` means the code is of no use in THIS
+    // browser: the initiating app redeems the state with its own poll
+    // token. The refused request spent nothing (omts keeps the state for
+    // its app), so hand the code + state to the app through the callback
+    // scheme and stop. Any page can fire that scheme, which is why the app
+    // only acts on a handback whose state matches the flow it is waiting
+    // for, and omts only answers the app's own poll-token exchange.
+    function handOffToShell(androidDev) {
+        // Same shape the app accepts in the link (OAuthReturn.kt /
+        // oauth_session.rs): 1..4096 chars from the URL path/query
+        // character set, no percent sign. Anything else cannot travel.
+        if (!/^[\w.~:!$&'()*+,;=@/?-]{1,4096}$/.test(code)) { fail(); return; }
+        const scheme = androidDev ? 'omt-oauth-dev' : 'omt-oauth';
+        const link = scheme + '://callback?code=' + encodeURIComponent(code) + '&state=' + state;
+        card.dataset.state = 'success';
+        stateMark.textContent = '✓';
+        const progress = card.querySelector('.progress');
+        if (progress) progress.style.display = 'none';
+        title.textContent = ZH ? '登录已确认，请返回应用' : 'Sign-in confirmed — return to the app';
+        message.textContent = ZH
+            ? '请回到 Oh My Term 应用完成登录。如果没有自动跳转，点下面的链接返回。'
+            : 'Go back to the Oh My Term app to finish signing in. If nothing happened, tap the link below to return.';
+        const row = document.createElement('p');
+        row.className = 'callback-link';
+        const anchor = document.createElement('a');
+        anchor.href = link;
+        anchor.textContent = ZH ? '没有反应？点这里返回应用' : 'Nothing happened? Tap here to return to the app';
+        row.appendChild(anchor);
+        const note = document.createElement('p');
+        note.className = 'callback-note';
+        note.textContent = ZH ? '没有安装 Oh My Term？这个页面可以直接关闭。' : 'Don\'t have Oh My Term installed? You can close this page.';
+        message.after(row);
+        row.after(note);
+        // Same auto-return gate as every other hop on this page: mobile
+        // consent surfaces (iOS collapses the authentication session,
+        // Android foregrounds the app); desktop browsers keep the card.
+        if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+            try { location.replace(link); } catch (_) {}
+        }
+    }
+
+    if (markerIndex < 0) {
+        fail();
+        return;
+    }
+    const basePath = location.pathname.slice(0, markerIndex);
+    const suffix = location.pathname.slice(markerIndex + marker.length).split('/');
+    const providerId = suffix.length === 2 && suffix[0] === 'browser'
+        ? suffix[1]
+        : suffix[0] || '';
+    const validShape = suffix.length === 1
+        || (suffix.length === 2 && suffix[0] === 'browser');
+    if (!validShape || !/^[A-Za-z0-9_-]{1,64}$/.test(providerId)) {
+        fail();
+        return;
+    }
+
+    const params = new URLSearchParams(location.search);
+    // DingTalk redirects with `authCode` instead of `code`.
+    const code = params.get('code') || params.get('authCode') || '';
+    const state = params.get('state') || '';
+    if (!code || !/^[0-9a-fA-F]{64}$/.test(state) || params.get('error')) {
+        fail();
+        return;
+    }
+
+    history.replaceState(null, '', location.pathname);
+    // A single-use code belongs only to the server that issued this redirect.
+    let remoteBase = '';
+    try { remoteBase = (localStorage.getItem('omt_server_url') || '').trim().replace(/\/+$/, ''); } catch (_) {}
+    let remoteOrigin = '';
+    try { remoteOrigin = remoteBase ? new URL(remoteBase).origin : ''; } catch (_) { remoteOrigin = ''; }
+    // Per-flow browser nonce (gitea#24 S1 + residual R): the initiating page
+    // minted it before the redirect and stored it under a STATE-keyed
+    // entry. Keying by the state in THIS url means the page can only ever
+    // pick up a nonce this tab stored for THIS flow — a stale nonce from an
+    // abandoned flow can no longer attach itself to an attacker-initiated
+    // callback (the site-keyed form let exactly that through).
+    // Preserve the prefix for same-origin nonce storage.
+    const flowServerBase = () => {
+        return remoteBase && remoteOrigin === location.origin ? remoteBase : location.origin;
+    };
+    const flowNonceKey = (base) => 'omt_oauth_flow_nonce:' + (base || '').replace(/\/+$/, '') + ':' + state;
+    const readFlowNonce = (base) => {
+        try {
+            const raw = sessionStorage.getItem(flowNonceKey(base));
+            if (!raw) return '';
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed.nonce !== 'string') return '';
+            // Same lifetime as the initiating page's _readOAuthFlowNonce
+            // (35min >= omts's 1800s init state + init round-trip; issue #16
+            // codex r2 — a 15min nonce cut the completable window short).
+            if (typeof parsed.saved_at === 'number' && Date.now() - parsed.saved_at > 35 * 60 * 1000) return '';
+            return parsed.nonce;
+        } catch (_) { return ''; }
+    };
+    const clearFlowNonce = (base) => {
+        try { sessionStorage.removeItem(flowNonceKey(base)); } catch (_) {}
+    };
+    // The nonce each exchange request actually presented. The not-linked
+    // ticket blob below must carry THIS value — re-reading storage after
+    // the response could straddle the nonce TTL and mint a ticket whose
+    // blob nonce no longer matches what the server sealed (codex r2 P2-2).
+    let lastExchangeNonce = '';
+    function postExchange() {
+        const nonce = readFlowNonce(flowServerBase());
+        lastExchangeNonce = nonce;
+        return fetch(basePath + '/api/v1/auth/oauth/exchange', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider_id: providerId, code, state, ...(nonce ? { flow_nonce: nonce } : {}) }),
+        });
+    }
+    const responsePromise = postExchange().catch(() => null);
+    responsePromise.then(response => {
+        // Classify the failure BEFORE rejecting: a verified-but-unlinked
+        // identity carries a one-shot link ticket the sign-in page claims
+        // after the user authenticates. Reading the body here requires the
+        // CORS headers to cover error responses (they do on our nginx).
+        if (!response) { fail(); return; }
+        if (!response.ok) {
+            return response.json().catch(() => null).then(body => {
+                const err = new Error('exchange rejected');
+                if (body && typeof body === 'object') { err.omtBody = body; }
+                throw err;
+            });
+        }
+        return response.json();
+    }).then(result => {
+        if (result && result.linked === true) {
+            const provider = /^[A-Za-z0-9_-]{1,64}$/.test(result.provider_id || '')
+                ? result.provider_id
+                : providerId;
+            clearFlowNonce(flowServerBase());
+            if (!lastExchangeNonce) {
+                finishOnCard('ok', ZH ? '绑定完成' : 'Account linked',
+                    ZH ? '关联账号已完成，请返回 Oh My Term 应用。'
+                       : 'The account link is complete. Please return to the Oh My Term app.');
+                return;
+            }
+            location.replace(basePath + '/?oauth_notice=oauth_linked&settings=linked');
+            return;
+        }
+        if (result && result.delivered_via === 'poll') {
+            // System-browser flow: the initiating shell polls omts for the
+            // parked result. No credential copy may land in THIS browser and
+            // the full omta must not load here — tell the user to go back
+            // (codex r1 P2-6).
+            // Auto-return (2026-09-17): hop to the shell's callback scheme so
+            // the consent surface closes by itself — iOS ASWebAuthentication-
+            // Session collapses on this navigation, Android resolves the
+            // manifest intent-filter and foregrounds the app. Unknown-scheme
+            // navigation no-ops, leaving this page as the fallback UI (the
+            // scheme is pinned across omtn by the release repo's shell
+            // platform contract test). Mobile UA gate keeps desktop browsers
+            // from popping "open app?" handlers.
+            if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+                try { location.replace('omt-oauth://done?state=' + encodeURIComponent(state)); } catch (_) {}
+            }
+            card.dataset.state = 'success';
+            stateMark.textContent = '✓';
+            const progress = card.querySelector('.progress');
+            if (progress) progress.style.display = 'none';
+            title.textContent = ZH ? '登录完成' : 'Sign-in complete';
+            message.textContent = ZH
+                ? '请返回 Oh My Term 应用继续。'
+                : 'Please return to the Oh My Term app.';
+            return;
+        }
+        if (!result || typeof result.jwt_token !== 'string' || !result.jwt_token) {
+            throw new Error('missing token');
+        }
+        // Pre-cookie omta versions stored OAuth JWTs per tab. Clear any stale
+        // bearer so it cannot take precedence over the fresh HttpOnly cookie.
+        try { sessionStorage.removeItem('omt_oauth_jwt_token'); } catch (_) {}
+        clearFlowNonce(flowServerBase());
+        card.dataset.state = 'success';
+        stateMark.textContent = '✓';
+        location.replace(basePath + '/');
+    }).catch(error => {
+        const body = error && error.omtBody;
+        if (body && (body.error === 'handoff required' || body.error === 'android dev handoff required')) {
+            handOffToShell(body.error === 'android dev handoff required');
+            return;
+        }
+        if (body && body.error === 'account disabled') {
+            clearFlowNonce(flowServerBase());
+            finishOnCard('error',
+                ZH ? '账号已禁用' : 'Account disabled',
+                ZH ? '请联系管理员启用账号。' : 'Contact an administrator to enable your account.');
+            return;
+        }
+        if (body && body.error === 'account not linked'
+            && (body.link_hint === 'authenticated_use_settings_link' || body.link_hint === 'manual_link')) {
+            // gitea#24 S1: omts withheld the claimable ticket — either this
+            // browser is ALREADY logged in (auto-claim on the main page is
+            // exactly the takeover path) or this is the system-browser flow
+            // whose callback page can never hold the flow nonce. Either way
+            // no ticket is stored; the settings-page link flow takes over.
+            // With no SPA behind this deployment (no flow nonce = nothing to
+            // navigate back to; API-only instances 302 `/` to the marketing
+            // site) the notice must render HERE or it is lost entirely
+            // (2026-11-14 sg field report).
+            clearFlowNonce(flowServerBase());
+            if (!lastExchangeNonce) {
+                // Notice, not an error: omts parked the not-linked outcome
+                // (claimable link ticket) for the initiating shell, so the
+                // hop lets the shell pick it up through its poll and show
+                // the sign-in-and-claim notice there. A plain browser that
+                // ends up here has no shell polling — the card stays.
+                finishOnCard('notice', ZH ? '尚未绑定账号' : 'No linked account',
+                    ZH ? '该登录方式还没有绑定到任何账号：请返回应用，用账号密码登录后，在「设置 → 关联账号」里完成绑定。'
+                       : 'This sign-in method is not linked to an account yet: return to the app, sign in with your password, then link it under Settings → Linked accounts.');
+                return;
+            }
+            location.replace(basePath + '/?oauth_notice=oauth_link_via_settings&settings=linked');
+            return;
+        }
+        if (body && body.error === 'account not linked' && typeof body.link_ticket === 'string' && body.link_ticket) {
+            // Hand the ticket to the sign-in page (sessionStorage, keyed by
+            // the server base so mirror setups cannot cross-wire tickets).
+            // Same deployment-key derivation as the flow nonce above: the
+            // terminal page reads it back under ITS `_serverUrl || origin`.
+            const serverBase = flowServerBase();
+            try {
+                sessionStorage.setItem('omt_oauth_link_ticket:' + serverBase.replace(/\/+$/, ''), JSON.stringify({
+                    provider_id: providerId,
+                    ticket: body.link_ticket,
+                    // Shown by the claim confirmation so the user can see
+                    // WHICH identity would be linked (gitea#24 S1).
+                    external_username: typeof body.external_username === 'string' ? body.external_username : '',
+                    // The nonce THIS exchange presented — the main page's
+                    // claim reads it back from the blob (the per-state key
+                    // is consumed below).
+                    flow_nonce: lastExchangeNonce,
+                    saved_at: Date.now(),
+                }));
+            } catch (_) { /* storage unavailable — generic failure below */ }
+            clearFlowNonce(flowServerBase());
+            if (!lastExchangeNonce) {
+                // No SPA to hand the ticket to (API-only deployment): the
+                // claim page does not exist and the ticket would die with
+                // the tab. Send the user through the settings link flow
+                // instead — same copy as the withheld-ticket branch.
+                finishOnCard('error', ZH ? '尚未绑定账号' : 'No linked account',
+                    ZH ? '该登录方式还没有绑定到任何账号：请返回应用，用账号密码登录后，在「设置 → 关联账号」里完成绑定。'
+                       : 'This sign-in method is not linked to an account yet: return to the app, sign in with your password, then link it under Settings → Linked accounts.');
+                return;
+            }
+            location.replace(basePath + '/?oauth_notice=oauth_not_linked');
+            return;
+        }
+        // omts classifies provider-side failures into stable codes; surface
+        // them (plus the sanitized provider detail, when present) instead of
+        // a generic failure — a missing console permission reads very
+        // differently from a expired auth code.
+        if (body && typeof body.error === 'string') {
+            if (body.error === 'provider misconfigured') {
+                fail('The sign-in provider is missing a required permission or is misconfigured'
+                    + (typeof body.detail === 'string' && body.detail ? ' (' + body.detail + ')' : '')
+                    + '. Please ask this site’s admin to check the provider settings.');
+                return;
+            }
+            if (body.error === 'upstream unavailable') {
+                fail('The sign-in provider is temporarily unavailable. Please try again shortly.');
+                return;
+            }
+            if (body.error === 'code invalid') {
+                fail('The authorization code was rejected (expired or already used). Return to Oh My Term and try again.');
+                return;
+            }
+        }
+        fail();
+    });
+})();
+</script>
+</body>
+</html>

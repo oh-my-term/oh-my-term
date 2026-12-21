@@ -1,0 +1,10 @@
+Oh My Term
+Copyright 2025-2026 Oh My Term contributors
+
+The project source is licensed under MITNC-1.0 (MIT + NO CLAUDE). Other licenses apply to third-party material.
+See licenses/ for web dependencies and vendor/vt100/LICENSE for the terminal parser.
+The Android Gradle wrapper is distributed under Apache-2.0 (see licenses/Apache-2.0.txt).
+The keyboard dictionary includes adapted Android Open Source Project entries (Apache-2.0)
+and Wanxiang Pinyin entries and weights by amzxyz and contributors (CC BY 4.0).
+See web/src/kb-pinyin-dict.txt for sources and scripts/build-kb-pinyin-dict.py for transformations.
+https://creativecommons.org/licenses/by/4.0/

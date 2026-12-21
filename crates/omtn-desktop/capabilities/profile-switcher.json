@@ -1,0 +1,16 @@
+{
+  "identifier": "profile-switcher",
+  "description": "Native trusted profile switcher (issue #18): loader entry plus profile registry list/create/update/delete and opening a window bound to a chosen profile. Deliberately has no business commands (terminal, admin, agent, ssh, identity) — the cross-profile control plane must not be reachable from business pages, and this window must not become one.",
+  "windows": [
+    "profile-switcher"
+  ],
+  "permissions": [
+    "core:path:default",
+    "core:app:default",
+    "core:image:default",
+    "core:resources:default",
+    "core:menu:default",
+    "core:tray:default",
+    "allow-profile-switcher"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "Capabilities for the bundled omta main window — event listen/unlisten required by the Rust-side WebSocket proxy bridge (ws_proxy), plus the app command set from permissions/omta.toml (issue #182). The agent command family rides its own allow-agent permission set (agent-harness contract §5).",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-omta-android",
+    "allow-agent"
+  ]
+}
