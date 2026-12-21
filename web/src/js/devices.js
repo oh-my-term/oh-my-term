@@ -1602,7 +1602,6 @@
         const isDirectDevice = !!(localProfile || d?.direct_endpoint || d?.direct_profile);
         const canManageAccountDevice = !isDirectDevice;
         const canRenameDevice = canSession && (canManageAccountDevice || isDirectDevice);
-        const supportsSignedDeviceActions = canManageAccountDevice && !d?.profile_id && !d?.catalog_on_device;
         const item = (act, key, extra = '') =>
             `<div class="ctx-item${extra}" data-act="${act}">${this.escHtml(this._deviceT(key))}</div>`;
         let html = '';
@@ -1618,7 +1617,7 @@
             html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-device-new-agent-submenu" data-arg-device="${this.escAttr(deviceId)}" aria-haspopup="menu" aria-expanded="false">${this.escHtml(this._deviceT('device_ctx_new_agent'))}<span aria-hidden="true">›</span></button>`;
         }
         if (canRenameDevice) html += item('ctx-device-rename', 'device_action_rename');
-        if (canSession && supportsSignedDeviceActions) html += item('ctx-device-authorize', 'device_action_authorize_pubkey');
+        if (canSession && canManageAccountDevice && !d._cachedAt) html += item('ctx-device-authorize', 'device_action_authorize_pubkey');
         html += `<div class="ctx-item ctx-submenu-trigger" data-act="ctx-device-move-to-group" aria-haspopup="menu" aria-expanded="false">${this.escHtml(this._deviceT('session_context_move_to_group'))}<span aria-hidden="true">›</span></div>`;
         html += item('ctx-device-info', 'device_ctx_info');
         html += item('ctx-device-settings', 'device_ctx_settings');
@@ -3969,9 +3968,10 @@
                 });
             }
             const identityPubkeyRaw = this._connectionPublicKey(identityPubkeySsh).raw;
+            const device = this.allDevices?.find(d => d.id === deviceId) || this.devices?.find(d => d.id === deviceId);
             const intent_b64 = await helper.buildAuthorizePubkeyIntent({
                 proto: this._Proto,
-                deviceId,
+                deviceId: device?.wire_id || deviceId,
                 targetPubkey: parsed.targetPubkey,
                 identityPubkeyRaw,
                 signWithIdentity: async msg => await this._signWithIdentity(msg, identityKeyRef),

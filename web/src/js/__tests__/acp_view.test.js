@@ -1369,6 +1369,14 @@ describe('AcpSessionView interactive lifecycle', () => {
         // One-click footer toggle enables fast-mode via set_config
         fastBtn.click();
         expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast-mode', value: 'on' });
+        expect(fastBtn.classList.contains('is-active')).toBe(false);
+        const confirmSpeed = (seq, currentValue, on = 'on') => emit(seq, {
+            type: 'config_update',
+            config_options: [{ id: 'fast-mode', type: 'select', category: 'speed', currentValue,
+                options: [{ value: 'off' }, { value: on }] }],
+        });
+        confirmSpeed(3, 'on');
+        expect(fastView.configOptions[0].currentValue).toBe('on');
         expect(fastBtn.classList.contains('is-active')).toBe(true);
 
         // Model popover renders speed toggle row reflecting active state
@@ -1378,7 +1386,10 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(menuRow.getAttribute('aria-checked')).toBe('true');
         menuRow.click();
         expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast-mode', value: 'off' });
+        confirmSpeed(4, 'off', 'fast');
         expect(fastBtn.classList.contains('is-active')).toBe(false);
+        fastBtn.click();
+        expect(sent.at(-1).value).toBe('fast');
 
         // Slash autocomplete includes /fast and submitting `/fast on` toggles without sending a prompt turn
         const ta = fastHost.querySelector('.acp-composer-input');
@@ -1391,7 +1402,7 @@ describe('AcpSessionView interactive lifecycle', () => {
         ta.value = '/fast on';
         const handled = fastView._submitPrompt();
         expect(handled).toBe(true);
-        expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast-mode', value: 'on' });
+        expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast-mode', value: 'fast' });
         expect(ta.value).toBe('');
     });
 

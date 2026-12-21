@@ -513,7 +513,7 @@ impl HolderConn {
         // must never block (see the deadlock note below).
         // Private ACP replies run outside the connections lock. Give them
         // the same bounded delivery guarantee, including snapshot frames.
-        if msg.msg_type == "session_event"
+        if matches!(msg.msg_type.as_str(), "session_event" | "snapshot_result" | "snapshot_v2")
             || (self.credit_gated.load(Ordering::Relaxed) && msg.msg_type == "output")
         {
             let deadline = std::time::Instant::now() + OUTPUT_CREDIT_STARVATION;
@@ -2065,7 +2065,8 @@ fn do_create(
                 match staged {
                     StagedMsg::Broadcast(msg) => broadcast(&out_conns, &msg),
                     StagedMsg::To(conn_id, msg) => {
-                        if let Some(conn) = out_conns.read().unwrap().get(&conn_id) {
+                        let target = out_conns.read().unwrap().get(&conn_id).cloned();
+                        if let Some(conn) = target {
                             // 2026-11-06 repro: a saturated/closed queue
                             // used to drop V2 frames without a trace.
                             if !conn.send(&msg) {
@@ -3167,10 +3168,8 @@ fn conns_send(
     conn_id: usize,
     msg: &HolderMessage,
 ) -> bool {
-    match conns.read().unwrap().get(&conn_id) {
-        Some(conn) => conn.send(msg),
-        None => false,
-    }
+    let target = conns.read().unwrap().get(&conn_id).cloned();
+    target.is_some_and(|conn| conn.send(msg))
 }
 
 #[cfg(unix)]
@@ -4651,17 +4650,21 @@ mod tests {
         conn.tx = tx;
         conn.tx.send(vec![]).unwrap();
         let writer = std::thread::spawn(move || {
-            assert!(conn.send(&HolderMessage {
-                msg_type: "session_event".into(),
-                data: "snapshot_end".into(),
-                ..Default::default()
-            }));
+            for kind in ["session_event", "snapshot_result", "snapshot_v2"] {
+                assert!(conn.send(&HolderMessage {
+                    msg_type: kind.into(),
+                    ..Default::default()
+                }));
+            }
         });
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(rx.recv().unwrap().is_empty());
+        for kind in ["session_event", "snapshot_result", "snapshot_v2"] {
+            let data = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            let event: HolderMessage = serde_json::from_slice(&data).unwrap();
+            assert_eq!(event.msg_type, kind);
+        }
         writer.join().unwrap();
-        let event: HolderMessage = serde_json::from_slice(&rx.recv().unwrap()).unwrap();
-        assert_eq!(event.data, "snapshot_end");
     }
 
     #[cfg(unix)]

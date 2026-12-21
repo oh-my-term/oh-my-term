@@ -1,10 +1,6 @@
 //! Local LLM Provider configuration & zero-secret-leak HTTP proxy for `omtc` (v5.4.0).
 //!
-//! Inspired by `claude-env`, lets users maintain a single set of LLM provider
-//! profiles (`~/.omt/llm-providers.json`, with optional read-only discovery from
-//! `~/.config/claude-env/`), including base URL, protocol (`anthropic` | `openai`),
-//! default model, `max_context_window` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), and
-//! extra env/args.
+//! Provider profiles live in ~/.omt/llm-providers.json.
 //!
 //! Security model:
 //! - Real upstream API keys NEVER enter ACP agent child processes (not in env,
@@ -48,14 +44,13 @@ pub(crate) use provider::{
     LlmProtocol, LlmProviderConfig, LlmProviderDetailInfo, LlmProviderPublicInfo,
     LlmProviderTestResult, UpsertLlmProviderInput, default_providers_path, delete_provider_at,
     discover_detail_providers, discover_public_providers, discover_public_providers_for_agent,
-    export_providers_at, import_providers_at, is_safe_claude_env_passthrough, load_providers_from,
+    export_providers_at, import_providers_at, is_safe_agent_env_passthrough, load_providers_from,
     resolve_provider_for_agent, save_providers_to, test_provider_connection, upsert_provider_at,
     validate_provider_base_url, validate_provider_id,
 };
 #[cfg(test)]
 use provider::{
-    LlmProviderModelConfig, discover_claude_env_providers_in, ensure_claude_env_imported_at,
-    provider_matches_agent,
+    LlmProviderModelConfig, provider_matches_agent,
 };
 
 const MAX_REQ_HEADER_BYTES: usize = 64 * 1024;
@@ -1054,56 +1049,6 @@ mod tests {
         assert_eq!(res2.status(), 401);
     }
 
-    #[test]
-    fn claude_env_discovery_reads_settings_without_leaking_key_in_public_info() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("providers.json"),
-            r#"{"version":3,"providers":{"ds":{"default_model":"deepseek-chat","wrapper_path":"/tmp/x"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("settings-ds.json"),
-            r#"{"model":"deepseek-reasoner","env":{"ANTHROPIC_BASE_URL":"https://api.example.com/anthropic","ANTHROPIC_AUTH_TOKEN":"sk-secret-123","ANTHROPIC_CUSTOM_HEADERS":"X-Vendor-Key: vendor-secret-99\nX-Route: cn-sh","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"128000","API_TIMEOUT_MS":"600000"}}"#,
-        )
-        .unwrap();
-        let list = discover_claude_env_providers_in(dir.path());
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].id, "ds");
-        assert_eq!(list[0].default_model.as_deref(), Some("deepseek-reasoner"));
-        assert_eq!(list[0].max_context_window, Some(128000));
-        assert_eq!(
-            list[0]
-                .custom_headers
-                .get("x-vendor-key")
-                .map(String::as_str),
-            Some("vendor-secret-99")
-        );
-        assert_eq!(
-            list[0].custom_headers.get("x-route").map(String::as_str),
-            Some("cn-sh")
-        );
-        assert_eq!(
-            list[0].extra_env.get("API_TIMEOUT_MS").map(String::as_str),
-            Some("600000")
-        );
-        assert!(!list[0].extra_env.contains_key("ANTHROPIC_CUSTOM_HEADERS"));
-        assert_eq!(
-            list[0].agents,
-            vec![
-                "claude-code".to_string(),
-                "codex".to_string(),
-                "pi".to_string(),
-                "opencode".to_string(),
-                "qoder".to_string(),
-            ]
-        );
-        let pub_json = serde_json::to_string(&list[0].to_public()).unwrap();
-        assert!(!pub_json.contains("sk-secret-123"));
-        assert!(!pub_json.contains("vendor-secret-99"));
-        assert!(!pub_json.contains("api.example.com"));
-    }
-
     #[tokio::test]
     async fn proxy_update_lease_provider_hot_swaps_upstream() {
         let up2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1175,49 +1120,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_env_strict_allowlist_and_canonical_header_dedup_and_hotswap_compat() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("providers.json"),
-            serde_json::json!({
-                "providers": {
-                    "strict": { "display_name": "Strict Provider" }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("settings-strict.json"),
-            serde_json::json!({
-                "env": {
-                    "ANTHROPIC_BASE_URL": "https://api.example.com/anthropic",
-                    "ANTHROPIC_AUTH_TOKEN": "sk-secret",
-                    "ANTHROPIC_CUSTOM_HEADERS": "X-Auth: first\nx-auth: second\nHost: evil.example",
-                    "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer secret-otel",
-                    "HTTPS_PROXY": "http://user:pass@proxy.internal:8080",
-                    "API_TIMEOUT_MS": "300000"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let providers = discover_claude_env_providers_in(dir.path());
-        assert_eq!(providers.len(), 1);
-        let p = &providers[0];
-        assert!(!p.extra_env.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
-        assert!(!p.extra_env.contains_key("HTTPS_PROXY"));
-        assert_eq!(
-            p.extra_env.get("API_TIMEOUT_MS").map(String::as_str),
-            Some("300000")
-        );
-        // Case-insensitive dedup + reserved Host rejected
-        assert_eq!(p.custom_headers.len(), 1);
-        assert_eq!(
-            p.custom_headers.get("x-auth").map(String::as_str),
-            Some("second")
-        );
-        assert!(!p.custom_headers.contains_key("host"));
+    async fn provider_header_filter_and_hotswap_compat() {
+        assert!(!is_safe_agent_env_passthrough("OTEL_EXPORTER_OTLP_HEADERS"));
+        assert!(!is_safe_agent_env_passthrough("HTTPS_PROXY"));
+        assert!(is_safe_agent_env_passthrough("API_TIMEOUT_MS"));
+        let p: LlmProviderConfig = serde_json::from_value(serde_json::json!({
+            "id":"test", "name":"test", "protocol":"anthropic",
+            "base_url":"https://api.example.com", "api_key":"test"
+        })).unwrap();
+        let headers = provider::normalize_custom_headers(&HashMap::from([
+            ("X-Auth".into(), "first".into()),
+            ("x-auth".into(), "test".into()),
+            ("Host".into(), "invalid".into()),
+        ]));
+        assert_eq!(headers, HashMap::from([("x-auth".into(), "test".into())]));
 
         // Cross-protocol hot-swap must be rejected
         let proxy = LlmProxy::start().await.unwrap();
@@ -1242,7 +1158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_env_provider_wires_codex_pi_and_opencode_without_key_leak() {
+    async fn provider_wires_codex_pi_and_opencode_without_key_leak() {
         let proxy = LlmProxy::start().await.unwrap();
         let provider = LlmProviderConfig {
             id: "opencode".into(),
@@ -1262,7 +1178,7 @@ mod tests {
                 "pi".into(),
                 "opencode".into(),
             ],
-            source: "claude-env".into(),
+            source: "local".into(),
         };
 
         for agent in ["claude", "claude-code", "codex", "pi", "opencode"] {
@@ -1664,7 +1580,7 @@ mod tests {
             extra_env: HashMap::new(),
             extra_args: Vec::new(),
             agents: vec!["codex".into()],
-            source: "claude-env".into(),
+            source: "local".into(),
         };
         let tok = proxy
             .bind_session_lease_for_agent(
@@ -1711,42 +1627,6 @@ mod tests {
             Some("ses-123")
         );
         assert_eq!(opencode_session_header_value("bad\r\nval"), None);
-    }
-
-    #[test]
-    fn claude_env_one_time_import_migrates_once_and_respects_local_deletes() {
-        let dir = tempfile::tempdir().unwrap();
-        let store_path = dir.path().join("llm-providers.json");
-        let ce_dir = dir.path().join("claude-env");
-        std::fs::create_dir_all(&ce_dir).unwrap();
-        std::fs::write(
-            ce_dir.join("providers.json"),
-            r#"{"providers":{"glm":{"default_model":"glm-5"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            ce_dir.join("settings-glm.json"),
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":"sk-glm-test","CLAUDE_CODE_AUTO_COMPACT_WINDOW":"200000","CLAUDE_CODE_MAX_OUTPUT_TOKENS":"32768"}}"#,
-        )
-        .unwrap();
-
-        let imported = ensure_claude_env_imported_at(&store_path, Some(&ce_dir));
-        assert!(imported.claude_env_imported);
-        assert_eq!(imported.providers.len(), 1);
-        assert_eq!(imported.providers[0].id, "glm");
-        assert_eq!(imported.providers[0].models.len(), 1);
-        assert_eq!(imported.providers[0].models[0].max_output_tokens, Some(32768));
-        assert_eq!(
-            imported.providers[0].models[0].effective_context_window,
-            Some(200_000)
-        );
-        assert!(store_path.is_file());
-
-        // Deleting the imported provider persists claude_env_imported=true so it does not resurrect.
-        assert!(delete_provider_at(&store_path, "glm").unwrap());
-        let after_delete = ensure_claude_env_imported_at(&store_path, Some(&ce_dir));
-        assert!(after_delete.claude_env_imported);
-        assert!(after_delete.providers.is_empty());
     }
 
     #[test]
@@ -1941,14 +1821,12 @@ mod tests {
                 .is_err()
         );
 
-        // Legacy claude-env imported store (4 agents without qoder) upgrades automatically on load.
         let dir = tempfile::tempdir().unwrap();
         let store_path = dir.path().join("llm-providers.json");
         std::fs::write(
             &store_path,
             serde_json::json!({
                 "schema_version": 1,
-                "claude_env_imported": true,
                 "providers": [{
                     "id": "legacy-ce",
                     "name": "legacy-ce",
@@ -1957,7 +1835,7 @@ mod tests {
                     "api_key": "sk-legacy",
                     "default_model": "m1",
                     "agents": ["claude-code", "codex", "pi", "opencode"],
-                    "source": "claude-env"
+                    "source": "local"
                 }]
             })
             .to_string(),
@@ -1965,6 +1843,6 @@ mod tests {
         .unwrap();
         let loaded = load_providers_from(&store_path);
         assert_eq!(loaded.providers.len(), 1);
-        assert!(provider_matches_agent(&loaded.providers[0].agents, "qoder"));
+        assert!(!provider_matches_agent(&loaded.providers[0].agents, "qoder"));
     }
 }

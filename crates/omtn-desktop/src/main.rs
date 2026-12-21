@@ -991,6 +991,16 @@ async fn apply_confirmed_profile_delete(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn workspace_title_bar<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
+    builder: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .initialization_script("window.__OMT_MAC_OVERLAY__ = true;")
+}
+
 fn recreate_main_workspace_window(
     app: &tauri::AppHandle,
     profile_id: &str,
@@ -1024,6 +1034,10 @@ fn recreate_main_workspace_window(
             }
             true
         });
+    #[cfg(target_os = "macos")]
+    {
+        wb = workspace_title_bar(wb);
+    }
     if let Some(dir) = profile_webview_data_dir(app, &profile)? {
         wb = wb.data_directory(dir);
     }
@@ -8776,6 +8790,9 @@ fn create_terminal_window(
     );
     #[cfg(target_os = "macos")]
     {
+        if !agent {
+            wb = workspace_title_bar(wb);
+        }
         wb = mac_window_state::apply_placement(wb, saved_window.as_ref());
     }
     if pending {
@@ -9440,7 +9457,7 @@ fn main() {
             let saved_window = mac_window_state::placement(app.handle(), "main", &startup_profile_id, None);
             #[cfg(target_os = "macos")]
             {
-                wb = mac_window_state::apply_placement(wb, saved_window.as_ref());
+                wb = mac_window_state::apply_placement(workspace_title_bar(wb), saved_window.as_ref());
             }
 
             // WebView-leg egress (#3 §0a-5): every window build carries the

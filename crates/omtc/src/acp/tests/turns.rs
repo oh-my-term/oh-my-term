@@ -1213,6 +1213,14 @@ fn speed_config_restore_target_reapplies_enabled_codex_fast_mode_on_wake() {
     let resumed_off = json!([
         { "id": "fast-mode", "category": "speed", "type": "select", "currentValue": "off" }
     ]);
+    let modern = json!([{"id":"fast-mode", "currentValue":"off",
+        "options":[{"value":"off"},{"value":"fast"}]}]);
+    assert_eq!(
+        speed_config_restore_target(Some(&prev), Some(&modern)),
+        Some(("fast-mode".into(), json!("fast")))
+    );
+    let ultra = json!([{"id":"fast-mode", "currentValue":"ultrafast"}]);
+    assert_eq!(speed_config_restore_target(Some(&ultra), Some(&modern)), None);
     let resumed_bool_off = json!([
         { "id": "fast-mode", "category": "speed", "type": "boolean", "currentValue": false }
     ]);

@@ -2123,7 +2123,7 @@ export function createBuiltinTools({ app, state }) {
                 cwd: { type: 'string', description: 'working directory on the target device' },
                 name: { type: 'string', description: 'optional display name' },
                 permission_mode: { type: 'string', enum: ['ask', 'auto_edit', 'yolo'] },
-                provider_id: { type: 'string', description: 'optional omtc LLM provider / claude-env ID' },
+                provider_id: { type: 'string', description: 'optional omtc LLM provider ID' },
                 initial_prompt: { type: 'string', description: 'optional opening prompt sent as soon as the agent starts' },
             },
             required: ['device_id', 'agent_id'],

@@ -817,6 +817,8 @@
             catalogAuthed: false,
             catalogAuthGen: 0,
             catalogRxSeq: -1,
+            receivedFrames: 0,
+            silentCatalogTimeouts: 0,
             catalogAuthPromise: null,
             catalogAuthResolve: null,
             catalogAuthReject: null,
@@ -830,6 +832,13 @@
             lastCatalogRaw: null,
             pushActive: false,
             activeTimeout: null,
+            detectSilentSocket(received, error) {
+                if (mux.receivedFrames !== received || mux.catalogPendingRpc.size || !mux.opened) return false;
+                if (++mux.silentCatalogTimeouts < 2) return false;
+                (app._stalledDeviceSockets ||= new Set()).add(mux.deviceId);
+                mux.destroy(error);
+                return true;
+            },
             hasTerminalChannels() {
                 for (const key of mux.channels.keys()) {
                     if (key !== controlSid) return true;
@@ -998,7 +1007,8 @@
                         : mux.target.derp ? { connectTimeoutMs: 32000, p2pEnabled } : null,
                 );
                 mux.privateSocket = () => createSocket(false);
-                const rawWs = createSocket(true);
+                const bypassPool = app._stalledDeviceSockets?.delete(mux.deviceId);
+                const rawWs = createSocket(!bypassPool);
                 if (shared) rawWs.addEventListener?.('catalog', () => {
                     if (mux.ws !== rawWs || !mux.catalogAuthed) return;
                     clearTimeout(mux.refreshTimer);
@@ -1040,6 +1050,8 @@
                         const header = app._Proto.Header.decode(frame.subarray(2, 2 + hdrLen));
                         const ch = mux.channels.get(header.sid);
                         if (ch && ch.readyState === 1) {
+                            mux.receivedFrames++;
+                            mux.silentCatalogTimeouts = 0;
                             if (header.sid !== controlSid) {
                                 const cachedDev = (app.allDevices || []).find(d => d?.id === mux.deviceId)
                                     || (app.devices || []).find(d => d?.id === mux.deviceId);
@@ -1253,6 +1265,7 @@
         }
         if (mux.catalogAuthPromise) return mux.catalogAuthPromise;
 
+        const received = mux.receivedFrames;
         const authGen = (mux.catalogAuthGen += 1);
         mux.catalogRxSeq = -1;
         const failCatalog = (err) => {
@@ -1284,6 +1297,7 @@
                 authTimeout.timer = null;
                 const error = new Error(this.t('direct_device_timeout'));
                 error.omtBeforeOpen = !mux.opened;
+                if (mux.hasTerminalChannels() && mux.detectSilentSocket(received, error)) return;
                 failCatalog(error);
             }, ms);
         };
@@ -1492,15 +1506,19 @@
                 timer: null,
                 userWaitTimer: null,
             };
+            const received = mux.receivedFrames;
             pending.timer = setTimeout(() => {
                 mux.catalogPendingRpc.delete(reqId);
                 const error = new Error(this.t('direct_device_timeout'));
                 error.omtBeforeOpen = false;
-                // Only tear down the physical WS if no active terminal channels
-                // AND no other in-flight catalog RPCs are sharing it; otherwise
-                // leave open terminals and concurrent mutations untouched.
-                if (!mux.hasTerminalChannels() && mux.catalogPendingRpc.size === 0) {
-                    mux.destroy(error);
+                // A live tab alone does not prove that the return path still works.
+                // Count only non-overlapping list reads with no incoming frames.
+                if (mux.catalogPendingRpc.size === 0) {
+                    if (!mux.hasTerminalChannels()) {
+                        mux.destroy(error);
+                    } else if (!operation) {
+                        mux.detectSilentSocket(received, error);
+                    }
                 }
                 reject(error);
             }, timeoutMs);
@@ -1801,9 +1819,10 @@
                 && (!this._workspacePrimaryUnavailable || target.profileId)) {
                 let resumed = false;
                 for (const row of rows) {
-                    if (row.device_id !== target.deviceId || !this.terminals?.[row.id]?.snapshotPreview) continue;
+                    if (row._cachedAt || row.device_id !== target.deviceId || !this.terminals?.[row.id]?.snapshotPreview) continue;
                     const index = this.sessions.findIndex(old => old.id === row.id
-                        && old.device_id === row.device_id && old._cachedAt && old.session_kind === row.session_kind);
+                        && old.device_id === row.device_id && old._cachedAt
+                        && (old.session_kind || 'terminal') === (row.session_kind || 'terminal'));
                     if (index < 0) continue;
                     this.sessions[index] = row;
                     resumed = true;
@@ -2255,7 +2274,7 @@
             const others = (await Promise.all(rest)).flat();
             return devices ? { devices: (primary?.devices || []).concat(others) } : (primary || []).concat(others);
         }
-        const deviceMutation = path.match(/^\/api\/v1\/user\/devices\/([^/]+)(\/(?:revoke|resume|rename))?$/);
+        const deviceMutation = path.match(/^\/api\/v1\/user\/devices\/([^/]+)(\/(?:revoke|resume|rename|authorize-pubkey))?$/);
         if (deviceMutation) {
             const devId = decodeURIComponent(deviceMutation[1]);
             const device = this.allDevices?.find(item => item.id === devId)
@@ -2519,6 +2538,17 @@
         notice.className = 'catalog-notice';
         notice.textContent = reason;
         menu.prepend(notice);
+    }
+
+    _refreshPreviewDevice(deviceId) {
+        if (this._mobilePaused || this._deviceCatalogRequests?.has(deviceId)) return;
+        const device = this.devices?.find(row => row.id === deviceId);
+        if (!device || device._cachedAt || !device.connected) return;
+        const target = this._deviceViewerTarget(deviceId);
+        if (!target) return;
+        // A visible preview gets an immediate read even during background polling backoff.
+        this._deviceCatalogBackoff?.delete(deviceId);
+        void this._listDeviceSessions(target, '/api/v1/terminal/sessions');
     }
 
     _resumeSnapshotViews() {

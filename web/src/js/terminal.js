@@ -9278,7 +9278,11 @@
         const preview = this.sessions?.find(s => s.id === sessionId && s._cachedAt);
         if (preview) {
             const entry = this._getOrCreateTerminal(sessionId);
-            if (entry.snapshotPreview || entry.ws?.readyState === WebSocket.OPEN) return;
+            if (entry.ws && entry.ws.readyState <= WebSocket.OPEN) return;
+            if (entry.snapshotPreview) {
+                this._refreshPreviewDevice(preview.device_id);
+                return;
+            }
             entry.snapshotPreview = true;
             this._resetSessionLoading(sessionId);
             const notice = document.createElement('div');
@@ -9299,8 +9303,11 @@
                     if (!shown && !entry.acpView.lastSeq) notice.append(' ' + this._sessionT('catalog_no_history'));
                 });
             } else {
-                notice.textContent += ' ' + this._sessionT('catalog_no_history');
+                const history = document.createElement('div');
+                history.textContent = this._sessionT('catalog_no_history');
+                notice.append(history);
             }
+            this._refreshPreviewDevice(preview.device_id);
             return;
         }
         if (this._splitView && !this._splitMayOpen(sessionId)) return;

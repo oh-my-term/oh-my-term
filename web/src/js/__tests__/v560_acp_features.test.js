@@ -139,7 +139,7 @@ describe('v5.6.0 ACP Delta Cache, Model/Provider Switcher, Context Breakdown & S
         },
     );
 
-    it('renders full token breakdown (total/input/cache/output/cost), custom model form, and claude-env provider switcher', () => {
+    it('renders full token breakdown (total/input/cache/output/cost), custom model form, and local provider switcher', () => {
         const view = new AcpSessionView(host, {
             sessionId: 'acp-2',
             session: { agent_id: 'claude', agent_name: 'Claude Code', agent_state: 'idle' },
@@ -158,8 +158,8 @@ describe('v5.6.0 ACP Delta Cache, Model/Provider Switcher, Context Breakdown & S
                 provider_id: 'opencode',
                 selected_model_id: 'deepseek-v4.1-flash',
                 available_providers: [
-                    { id: 'opencode', name: 'opencode', protocol: 'anthropic', default_model: 'deepseek-v4.1-flash', source: 'claude-env' },
-                    { id: 'glm', name: 'glm', protocol: 'anthropic', default_model: 'glm-5-turbo', source: 'claude-env' },
+                    { id: 'opencode', name: 'opencode', protocol: 'anthropic', default_model: 'deepseek-v4.1-flash', source: 'local' },
+                    { id: 'glm', name: 'glm', protocol: 'anthropic', default_model: 'glm-5-turbo', source: 'local' },
                 ],
                 state: 'idle',
             },
@@ -201,7 +201,7 @@ describe('v5.6.0 ACP Delta Cache, Model/Provider Switcher, Context Breakdown & S
         expect(popText).toContain('64%');
         expect(popText).toContain('2.5k');
         expect(popText).toContain('$0.0425');
-        expect(popText).toContain('claude-env');
+        expect(popText).toContain('glm');
 
         // Switch provider to glm
         const glmBtn = view.modelPopover.querySelector('[data-provider-id="glm"]');

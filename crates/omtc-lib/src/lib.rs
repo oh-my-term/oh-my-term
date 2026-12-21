@@ -2854,6 +2854,34 @@ pub mod ws {
         server.await.unwrap().unwrap();
     }
 
+    struct DeviceWriter<S>(S);
+
+    impl<S: futures_util::Sink<tungstenite::Message> + Unpin> DeviceWriter<S> {
+        async fn send(&mut self, frame: tungstenite::Message) -> Result<(), ()> {
+            match tokio::time::timeout(Duration::from_secs(15), self.0.send(frame)).await {
+                Ok(result) => result.map_err(|_| ()),
+                Err(_) => {
+                    tracing::warn!("device WebSocket write timed out after 15s");
+                    Err(())
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_writer_times_out_on_a_stalled_return_path() {
+        let sink = futures_util::sink::unfold((), |_, _: tungstenite::Message| {
+            std::future::pending::<Result<(), ()>>()
+        });
+        let mut writer = DeviceWriter(Box::pin(sink));
+        let start = tokio::time::Instant::now();
+        assert!(writer
+            .send(tungstenite::Message::Ping(Default::default()))
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
+    }
+
     /// Maximum time the client WS read loop may wait for a frame before
     /// treating the connection as half-open (silently dropped NAT/firewall
     /// mapping) and reconnecting. omts pings every 30s, so 75s tolerates two
@@ -4513,7 +4541,7 @@ pub mod ws {
                 TransportPeer::Omts(generation) => Some(generation),
                 TransportPeer::Viewer => None,
             };
-            let write_handle = tokio::spawn(async move {
+            let mut write_handle = tokio::spawn(async move {
                 // verify11 F4: the pump's many exit paths all share this
                 // guard — acks recorded as delivered since the pump
                 // started may never have left the socket, so the
@@ -4532,7 +4560,7 @@ pub mod ws {
                 let _exit_ledger = PumpExitLedger {
                     keys: write_key_store.clone(),
                 };
-                let mut sink = sink;
+                let mut sink = DeviceWriter(sink);
                 let mut rx = rx.lock().await;
                 let mut reconcile_rx = write_reconcile_rx.lock().await;
                 let viewer_ping_interval = Duration::from_secs(25);
@@ -5007,7 +5035,7 @@ pub mod ws {
                             }
                         }
                         _ = write_cancel.cancelled() => {
-                            let _ = sink.close().await;
+                            let _ = sink.0.close().await;
                             return;
                         }
                     }
@@ -5071,6 +5099,12 @@ pub mod ws {
             let mut viewer_authenticated = matches!(peer, TransportPeer::Omts(_));
             let result = loop {
                 tokio::select! {
+                    _ = &mut write_handle => {
+                        if cancel.is_cancelled() {
+                            break Ok(());
+                        }
+                        break Err("ws write pump stopped".into());
+                    }
                     _ = tokio::time::sleep_until(viewer_auth_deadline), if !viewer_authenticated => {
                         break Err("viewer did not authenticate".into());
                     }

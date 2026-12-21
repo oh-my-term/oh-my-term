@@ -1,6 +1,6 @@
 //! `omtc agent` subcommand — launch interactive CLI coding agents (`claude`,
 //! `codex`, `pi`, `opencode`, `agy`, `qoder`) using saved LLM provider profiles
-//! through `omtc`'s zero-secret-leak local loopback proxy (replacing `claude-env`).
+//! through `omtc`'s zero-secret-leak local loopback proxy.
 
 use std::process::Command;
 

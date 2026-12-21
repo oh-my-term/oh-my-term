@@ -104,6 +104,28 @@ describe('New Session device picker', () => {
         expect(app.sessions[0]).toEqual(live);
     });
 
+    it('rechecks a restored terminal during polling backoff and attaches only after a live reply', async () => {
+        const live = { id: 'd~bash', device_id: 'd', status: 'running' };
+        app.sessions = [{ ...live, _cachedAt: 123, session_kind: 'terminal' }];
+        const el = document.createElement('div');
+        el.innerHTML = '<div class="catalog-notice"></div>';
+        app.terminals = { [live.id]: { snapshotPreview: true, el } };
+        app.currentSessionId = live.id;
+        app.devices = [{ id: 'd', connected: true }];
+        app._deviceCatalogBackoff = new Map([['d', { nextAt: Date.now() + 60000 }]]);
+        app._deviceViewerTarget = () => ({deviceId: 'd'});
+        app._isDeviceTrustedInKnownHosts = () => true;
+        const attached = [];
+        app._openSessionWS = sid => attached.push(sid);
+        app._deviceSessionApi = async () => [live];
+        app._refreshPreviewDevice('d');
+        await Promise.resolve();
+        expect(attached).toEqual([live.id]);
+        expect(el.querySelector('.catalog-notice')).toBeNull();
+        app._resumeSnapshotViews();
+        expect(attached).toHaveLength(1);
+    });
+
     it('opens Agent first and keeps the same title when switching kinds', async () => {
         await openWithOmtcRows();
         const tabs = [...document.querySelectorAll('#newSessionModal .ns-kind-tab')];

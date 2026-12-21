@@ -1565,6 +1565,10 @@
             options.append(control('close', this._splitMobileViews ? 'split_close_view' : 'close',
                 () => this._splitMobileViews ? this._splitCloseMobileView() : this._leaveSplitView()));
         }
+        if (document.documentElement.classList.contains('omt-mac-overlay')) {
+            view.toolbar.setAttribute('data-tauri-drag-region', '');
+            view.identity.setAttribute('data-tauri-drag-region', '');
+        }
         view.toolbar.append(workspaceTabs, view.workspaceToggle, view.identity, view.quota, options, view.gear);
         window.__omtDropdowns.mountOmtDropdownsIn(options);
         this._splitAddGridIcons(view.selects);
@@ -2387,6 +2391,12 @@
         return ws;
     }
 
+    _splitPreserveReadingPosition(pane, update) {
+        const acp = this.terminals[pane.sid]?.acpView;
+        if (acp) acp._withHistoryAnchor(update);
+        else update();
+    }
+
     _splitTogglePaneExpansion(pane) {
         const view = this._splitView;
         if (view?.panes.get(pane.sid) !== pane) return;
@@ -2412,16 +2422,18 @@
             view.expandedPane = pane;
             // Move the existing pane and xterm instance so the grid position,
             // WebSocket and terminal state survive both size changes.
-            view.toolbar.parentElement.append(layer);
-            pane.element.style.removeProperty('grid-area');
-            layer.append(pane.element);
-            view.grid.inert = true;
-            view.toolbar.inert = true;
-            pane.expand.setAttribute('aria-expanded', 'true');
-            const files = view.filePanels.get(pane.sid);
-            if (files) this._focusSplitFilesPanel(files);
-            this._splitActivate(pane.sid);
-            this.applyFontSettings(pane.sid, 'split-pane-expand');
+            this._splitPreserveReadingPosition(pane, () => {
+                view.toolbar.parentElement.append(layer);
+                pane.element.style.removeProperty('grid-area');
+                layer.append(pane.element);
+                view.grid.inert = true;
+                view.toolbar.inert = true;
+                pane.expand.setAttribute('aria-expanded', 'true');
+                const files = view.filePanels.get(pane.sid);
+                if (files) this._focusSplitFilesPanel(files);
+                this._splitActivate(pane.sid);
+                this.applyFontSettings(pane.sid, 'split-pane-expand');
+            });
         }
         pane.expand.focus({ preventScroll: true });
     }
@@ -2431,18 +2443,20 @@
         if (!pane) return;
         this._splitCloseControlPopup(pane.element);
         if (this._navSessionId === pane.sid) this.closeNavDropdown();
-        view.expandedPane = null;
-        this._splitPlace(pane.element, pane);
-        view.grid.append(pane.element);
-        view.expandedLayer.remove();
-        view.expandedLayer = null;
-        view.grid.inert = false;
-        view.toolbar.inert = false;
-        pane.expand.setAttribute('aria-expanded', 'false');
-        this.applyFontSettings(pane.sid, fit ? 'split-pane-restore' : null);
-        if (fit) {
-            this._renderSplitChrome();
-        }
+        this._splitPreserveReadingPosition(pane, () => {
+            view.expandedPane = null;
+            this._splitPlace(pane.element, pane);
+            view.grid.append(pane.element);
+            view.expandedLayer.remove();
+            view.expandedLayer = null;
+            view.grid.inert = false;
+            view.toolbar.inert = false;
+            pane.expand.setAttribute('aria-expanded', 'false');
+            this.applyFontSettings(pane.sid, fit ? 'split-pane-restore' : null);
+            if (fit) {
+                this._renderSplitChrome();
+            }
+        });
     }
 
     async _splitConfirmPaneDetach(view, pane) {

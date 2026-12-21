@@ -111,12 +111,14 @@ describe('device context menu status matrix', () => {
         expect(acts).toContain('ctx-device-rename');
         expect(acts).toContain('ctx-device-delete');
         expect(acts).not.toContain('ctx-device-revoke');
+        expect(acts).not.toContain('ctx-device-authorize');
     });
 
     it('active + connected multi-profile account device shows rename', () => {
         app._workspaceProfiles = [{ id: 'p_acct', name: 'lab', web_base_url: 'https://lab.example/' }];
-        app.allDevices = [device('p_acct~dev-1', { connected: true, profile_id: 'p_acct', wire_id: 'dev-1' })];
+        app.allDevices = [device('p_acct~dev-1', { connected: true, profile_id: 'p_acct', wire_id: 'dev-1', catalog_on_device: true })];
         const menu = openMenu('p_acct~dev-1');
+        expect(actNames(menu)).toContain('ctx-device-authorize');
         expect(actNames(menu)).toContain('ctx-device-rename');
     });
 
@@ -138,6 +140,7 @@ describe('device context menu status matrix', () => {
         const acts = actNames(menu);
         expect(acts).not.toContain('ctx-device-new-session');
         expect(acts).not.toContain('ctx-device-revoke');
+        expect(acts).not.toContain('ctx-device-authorize');
         expect(acts).toContain('ctx-device-resume');
         expect(acts).toContain('ctx-device-delete');
         expect(acts).toContain('ctx-device-settings');

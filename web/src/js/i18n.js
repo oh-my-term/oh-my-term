@@ -1854,7 +1854,7 @@ export const OMT_I18N_DICTIONARIES = {
         device_settings_acp_synced_hint: { en: 'Saved on omtc and synced across all omtn clients automatically.', zh: '设备 Agent 配置保存在 omtc 端，跨客户端自动同步。' },
         acp_agent_not_installed_short: { en: 'Not installed', zh: '未安装' },
         device_settings_acp_provider_guide_title: { en: 'Terminal CLI shortcut', zh: '终端快速启动命令' },
-        device_settings_acp_provider_guide_desc: { en: 'Use saved providers directly in terminal (replaces claude-env):', zh: '在设备终端直接使用已保存的 Provider 启动 CLI Agent（替代 claude-env）：' },
+        device_settings_acp_provider_guide_desc: { en: 'Use saved providers directly in terminal:', zh: '在设备终端直接使用已保存的 Provider 启动 CLI Agent：' },
         ds_llm_mgr_title: { en: 'LLM Providers', zh: 'LLM Provider 管理' },
         ds_llm_add: { en: 'Add Provider', zh: '添加 Provider' },
         ds_llm_migrate: { en: 'Copy to Device', zh: '复制到其他设备' },

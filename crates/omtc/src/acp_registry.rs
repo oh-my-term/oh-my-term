@@ -523,92 +523,6 @@ pub(crate) fn configure_codex_proxy_launcher(
     Ok(())
 }
 
-/// Find an executable in `PATH` whose stem starts with `prefix`, skipping any
-/// names listed in `excluded` (e.g. `claude-env`, `claude-code-acp`).
-/// Supports `claude-env` alias binaries such as `claude-ds`, `claude-glm`, etc.
-pub(crate) fn find_executable_with_prefix(prefix: &str, excluded: &[&str]) -> Option<PathBuf> {
-    let path_var = effective_agent_path();
-    find_executable_with_prefix_in_path(prefix, excluded, &path_var)
-}
-
-pub(crate) fn find_executable_with_prefix_in_path(
-    prefix: &str,
-    excluded: &[&str],
-    path_var: &std::ffi::OsStr,
-) -> Option<PathBuf> {
-    if prefix.is_empty() {
-        return None;
-    }
-    let prefix_lower = prefix.to_ascii_lowercase();
-    for dir in std::env::split_paths(path_var) {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut matches: Vec<(String, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_executable_file(&path) {
-                continue;
-            }
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            #[cfg(windows)]
-            let Some(stem) = file_name
-                .len()
-                .checked_sub(4)
-                .and_then(|idx| {
-                    let ext = file_name.get(idx..)?;
-                    if ext.eq_ignore_ascii_case(".exe")
-                        || ext.eq_ignore_ascii_case(".cmd")
-                        || ext.eq_ignore_ascii_case(".bat")
-                    {
-                        file_name.get(..idx)
-                    } else {
-                        None
-                    }
-                })
-            else {
-                continue;
-            };
-            #[cfg(not(windows))]
-            let stem = file_name;
-            let stem_lower = stem.to_ascii_lowercase();
-            if !stem_lower.starts_with(&prefix_lower) || stem_lower.len() <= prefix_lower.len() {
-                continue;
-            }
-            if excluded
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(stem))
-            {
-                continue;
-            }
-            matches.push((stem_lower, path));
-        }
-        matches.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some((_, best)) = matches.into_iter().next() {
-            return Some(best);
-        }
-    }
-    None
-}
-
-const CLAUDE_PREFIX_EXCLUDED: &[&str] = &[
-    "claude-env",
-    "claude-code-acp",
-    "claude-agent-acp",
-];
-
-fn find_claude_cli() -> (Option<PathBuf>, bool) {
-    if let Some(exact) = find_executable("claude") {
-        return (Some(exact), false);
-    }
-    if let Some(prefixed) = find_executable_with_prefix("claude-", CLAUDE_PREFIX_EXCLUDED) {
-        return (Some(prefixed), true);
-    }
-    (None, false)
-}
-
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -719,14 +633,6 @@ fn discover_builtin_agent(
             }
         }
         BuiltinAcpAgent::Claude => {
-            let (claude_cli, claude_cli_is_prefixed) = find_claude_cli();
-            let mut claude_env = HashMap::new();
-            if claude_cli_is_prefixed && let Some(ref cli_path) = claude_cli {
-                claude_env.insert(
-                    "CLAUDE_CODE_EXECUTABLE".into(),
-                    cli_path.to_string_lossy().into_owned(),
-                );
-            }
             if let Some(bin) = find_executable("claude-code-acp")
                 .or_else(|| find_executable("claude-agent-acp"))
             {
@@ -735,12 +641,12 @@ fn discover_builtin_agent(
                     name: spec.display_name.into(),
                     command: bin.to_string_lossy().into_owned(),
                     args: Vec::new(),
-                    env: claude_env,
+                    env: HashMap::new(),
                     available: true,
                     source: "native".into(),
                     install_hint: String::new(),
                 })
-            } else if claude_cli.is_some()
+            } else if find_executable("claude").is_some()
                 && let Some(npx) = npx_path
             {
                 Some(AcpAgentDescriptor {
@@ -748,7 +654,7 @@ fn discover_builtin_agent(
                     name: spec.display_name.into(),
                     command: npx.to_string_lossy().into_owned(),
                     args: vec!["-y".into(), "@zed-industries/claude-code-acp".into()],
-                    env: claude_env,
+                    env: HashMap::new(),
                     available: true,
                     source: "adapter".into(),
                     install_hint: "npm i -g @zed-industries/claude-code-acp".into(),
@@ -1123,54 +1029,6 @@ mod tests {
         .unwrap();
         let agents = discover_agents_with_config_path(&cfg_path);
         assert!(!agents.iter().any(|a| a.id == "../evil"));
-    }
-
-    #[test]
-    fn claude_prefix_detection_matches_claude_env_aliases_and_skips_excluded() {
-        let dir = tempfile::tempdir().unwrap();
-        let make_exec = |name: &str| {
-            let p = dir.path().join(name);
-            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&p).unwrap().permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&p, perms).unwrap();
-            }
-            p
-        };
-        #[cfg(windows)]
-        {
-            make_exec("claude-env.cmd");
-            make_exec("claude-code-acp.exe");
-            make_exec("claude-notes.txt");
-            make_exec("claude-ds"); // extensionless file must be ignored on Windows
-        }
-        #[cfg(not(windows))]
-        {
-            make_exec("claude-env");
-            make_exec("claude-code-acp");
-        }
-        assert!(
-            find_executable_with_prefix_in_path(
-                "claude-",
-                CLAUDE_PREFIX_EXCLUDED,
-                dir.path().as_os_str(),
-            )
-            .is_none(),
-            "excluded names and non-executable files must not count as a claude-* alias"
-        );
-        #[cfg(windows)]
-        let ds = make_exec("claude-ds.cmd");
-        #[cfg(not(windows))]
-        let ds = make_exec("claude-ds");
-        let found = find_executable_with_prefix_in_path(
-            "claude-",
-            CLAUDE_PREFIX_EXCLUDED,
-            dir.path().as_os_str(),
-        );
-        assert_eq!(found, Some(ds));
     }
 
     #[test]

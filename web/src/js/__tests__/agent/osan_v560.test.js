@@ -59,7 +59,7 @@ function makeMockApp() {
             ['dev-a', [{ id: 'claude', name: 'Claude Code', available: true }]],
         ]),
         _deviceLlmProviders: new Map([
-            ['dev-a', [{ id: 'opencode', name: 'opencode', protocol: 'anthropic', source: 'claude-env' }]],
+            ['dev-a', [{ id: 'opencode', name: 'opencode', protocol: 'anthropic', source: 'local' }]],
         ]),
         sessions: [
             { id: 'sess-a1', name: 'dev-a-sh', device_id: 'dev-a', status: 'running', session_kind: 'terminal' },

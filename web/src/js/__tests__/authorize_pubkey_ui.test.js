@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readSource } from './helpers/source.js';
+import { fragmentClass, readSource } from './helpers/source.js';
 import { JSDOM } from 'jsdom';
 
 const devicesSrc = readSource('js/devices.js');
@@ -239,6 +239,27 @@ describe('device-card browser pubkey authorization UI', () => {
             expect.stringContaining('already authorized'),
             'success',
         );
+    });
+
+    it('signs the wire ID and sends the authorization through the device account', async () => {
+        const app = makeAuthorizeHarness({});
+        const device = { id: 'acct~dev-1', wire_id: 'dev-1', profile_id: 'acct', catalog_on_device: true };
+        app.allDevices = [device];
+        app._workspaceProfiles = [{ id: 'acct' }];
+        app._hostInvoke = vi.fn(async () => ({ status: 200, data: { status: 'authorized' } }));
+        const sessions = fragmentClass(readSource('js/sessions.js')).prototype;
+        app._workspaceServerRequest = sessions._workspaceServerRequest;
+        const fallback = vi.fn();
+        app.api = (...args) => sessions._workspaceApi.call(app, ...args, fallback);
+        await app.authorizePubkeyForDevice(device.id, 'Device One');
+        expect(app._captureDeviceIdentity).toHaveBeenCalledWith(device.id, expect.anything());
+        expect(window.__omtAuthorizePubkey.buildAuthorizePubkeyIntent)
+            .toHaveBeenCalledWith(expect.objectContaining({ deviceId: device.wire_id }));
+        expect(app._hostInvoke).toHaveBeenCalledWith('profile_workspace_request', {
+            profileId: 'acct', method: 'POST', path: '/api/v1/user/devices/dev-1/authorize-pubkey',
+            body: { intent_b64: 'intent' },
+        });
+        expect(fallback).not.toHaveBeenCalled();
     });
 
     it('includes omtc warnings in the authorize-pubkey success message', async () => {

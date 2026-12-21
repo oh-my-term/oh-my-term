@@ -9970,6 +9970,16 @@ body.theme-light .split-control-popup { border-color: var(--omt-border-strong); 
     justify-content: center;
     background: var(--omt-overlay);
 }
+html.omt-mac-overlay body:not(.omt-toolbar-bottom) #app > #header,
+html.omt-mac-overlay :not(.split-toolbar-bottom) > .split-toolbar {
+    padding-left: 82px;
+    min-height: 36px;
+}
+html.omt-mac-overlay body.omt-toolbar-bottom:not(.omt-split-active) #mainArea,
+html.omt-mac-overlay .split-toolbar-bottom,
+html.omt-mac-overlay body:not(.omt-toolbar-bottom, .omt-split-active) #terminal > .omt-acp-session-host > .is-reading {
+    padding-top: 28px;
+}
 .split-toolbar[inert] { z-index: auto; }
 .split-expanded-layer > .split-pane {
     box-sizing: border-box;
@@ -15189,8 +15199,8 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 4px;
-    padding: 6px 10px 7px;
+    gap: 2px;
+    padding: 6px 10px 4px;
     border-radius: 14px;
     border: 1px solid var(--omt-border);
     background: var(--omt-input-bg);
@@ -15237,7 +15247,7 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     align-items: center;
     flex-wrap: wrap;
     gap: 6px;
-    padding-top: 5px;
+    padding-top: 3px;
     border-top: 1px solid color-mix(in srgb, var(--omt-border-soft) 75%, transparent);
 }
 .acp-composer-actions {
@@ -18038,15 +18048,6 @@ select:not([hidden]) {
     min-width: 0;
     margin-right: auto;
 }
-.acp-provider-source-tag {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    background: var(--omt-bg);
-    border: 1px solid var(--omt-border-soft);
-    color: var(--omt-muted);
-    flex-shrink: 0;
-}
 .acp-provider-model-hint {
     font-size: 10.5px;
     font-family: var(--omt-mono-font);
@@ -18100,8 +18101,9 @@ select:not([hidden]) {
     .acp-perm-picker { min-width: 0; max-width: 32%; }
     .acp-perm-picker .acp-yolo-badge { max-width: 100%; }
     .acp-composer-actions { gap: 4px; }
-    .acp-composer-icon-btn { width: 38px; height: 38px; }
-    .acp-model-ctx-btn, .acp-send-btn, .acp-stop-btn, .acp-mode-option,
+    .acp-composer-icon-btn { width: 34px; height: 32px; }
+    .acp-model-ctx-btn, .acp-send-btn, .acp-stop-btn { min-height: 32px; padding-block: 3px; }
+    .acp-mode-option,
     .acp-custom-model-apply, .acp-custom-model-input, .acp-popover-chip { min-height: 38px; }
     .acp-model-ctx-usage { display: none; }
     .acp-mode-option { font-size: 14px; }

@@ -29,7 +29,7 @@ impl AcpSession {
         for (k, v) in penv {
             let upper = k.trim().to_ascii_uppercase();
             if ALLOWED_CLAUDE_PROXY_KEYS.contains(&upper.as_str())
-                || crate::llm_proxy::is_safe_claude_env_passthrough(k)
+                || crate::llm_proxy::is_safe_agent_env_passthrough(k)
             {
                 env_map.insert(k.clone(), Value::String(v.clone()));
             }

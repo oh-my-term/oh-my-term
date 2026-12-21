@@ -1602,7 +1602,19 @@ fn speed_config_restore_target(
         let value = if is_bool {
             Value::Bool(true)
         } else {
-            Value::String("on".into())
+            let previous = config_option_current_value(prev).unwrap_or("on");
+            let tier = if previous == "ultrafast" || id == "ultrafast-mode" {
+                "ultrafast"
+            } else {
+                "fast"
+            };
+            let choices = resumed.get("options").and_then(Value::as_array);
+            let target = [tier, "on", "true"].into_iter().find(|candidate| {
+                choices.map_or(*candidate == "on", |opts| {
+                    opts.iter().any(|o| o["value"].as_str() == Some(*candidate))
+                })
+            })?;
+            Value::String(target.into())
         };
         return Some((id.to_string(), value));
     }

@@ -184,7 +184,12 @@ async def verify_auth_recovery(page, session, outbound):
 
 
 async def verify(page, container, profile, gate, viewers, origin, outbound):
-    await page.add_init_script("window.__TAURI_INTERNALS__ = {invoke: async () => null}")
+    # Simulate the main window and its persistent test identity across reloads.
+    await page.add_init_script("""window.__TAURI_INTERNALS__ = {invoke: async () => null};
+        window.__OMT_NORMAL_WINDOW__ = 'main';
+        document.addEventListener('DOMContentLoaded', () => {
+            if (localStorage.getItem('omt_identity')) window.app?._loadIdentity();
+        });""")
     await page.add_init_script("window.__OMT_SHELL__ = " + json.dumps({
         "contract_version": 1, "platform": "linux", "local_assets": True, "profile": profile,
     }))
@@ -246,6 +251,26 @@ async def verify(page, container, profile, gate, viewers, origin, outbound):
     await send_input(page, session, "printf 'written-after-reconnect\\n'")
     await wait_output(page, session, "written-after-reconnect")
     await verify_auth_recovery(page, session, outbound)
+    await send_input(page, session, "restore_pid=$$; echo saved-shell")
+    await wait_output(page, session, "saved-shell")
+    await page.evaluate("""id => {
+        app.contextSessionId = id;
+        app.detachSession();
+        const row = app.sessions.find(s => s.id === id);
+        row._cachedAt = Date.now();
+        app._deviceCatalogBackoff = new Map([[row.device_id, { nextAt: Date.now() + 60000 }]]);
+        app.connectTerminal(id);
+    }""", session)
+    for action in ("reattached", "reloaded"):
+        if action == "reloaded":
+            await page.reload(wait_until="domcontentloaded")
+        await page.wait_for_function("""id => app.currentSessionId === id &&
+            app.terminals[id]?.e2eReady && !app.terminals[id].snapshotPreview &&
+            !app.terminals[id].el.querySelector('.catalog-notice')""", arg=session)
+        await wait_output(page, session, "saved-shell")
+        await send_input(page, session, f'test "$restore_pid" = "$$" && echo {action}')
+        await wait_output(page, session, action)
+        print(action, "same shell and restored screen")
 
 
 async def run(binary, image, static, tls):

@@ -100,7 +100,7 @@ pub(crate) fn allowed_request(method: &str, path: &str) -> bool {
                     })
                     .is_some_and(is_sid)
                     || account_device
-                        .and_then(|tail| tail.strip_suffix("/rename"))
+                        .and_then(|tail| tail.strip_suffix("/rename").or_else(|| tail.strip_suffix("/authorize-pubkey")))
                         .is_some_and(is_sid)
             }
             _ => false,
@@ -582,6 +582,8 @@ mod tests {
 
     #[test]
     fn allowed_request_permits_per_profile_settings_and_rejects_traversal() {
+        assert!(!allowed_request("POST", "/api/v1/user/devices/a/b/authorize-pubkey"));
+        assert!(!allowed_request("GET", "/api/v1/user/devices/a/authorize-pubkey"));
         for (method, path) in [
             ("GET", "/auth/providers"),
             ("GET", "/api/v1/version"),
@@ -589,6 +591,7 @@ mod tests {
             ("PUT", "/api/v1/user/profile"),
             ("PUT", "/api/v1/user/password"),
             ("POST", "/api/v1/user/password"),
+            ("POST", "/api/v1/user/devices/dev-1/authorize-pubkey"),
             ("POST", "/api/v1/user/totp/setup"),
             ("POST", "/api/v1/user/totp/enable"),
             ("DELETE", "/api/v1/user/totp"),

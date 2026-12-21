@@ -6,6 +6,8 @@
     "terminal-*"
   ],
   "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
     "core:path:default",
     "core:event:allow-listen",
     "core:event:allow-unlisten",

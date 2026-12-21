@@ -83,9 +83,7 @@ omtc acp agents
 omtc llm list
 ```
 
-`omtc acp agents` 显示助手是否已找到，`ready` 表示可以尝试启动。再用 `omtc llm list` 核对提供商 ID 和默认模型。Claude Code、Codex、Pi 和 OpenCode 可共用 `~/.config/claude-env/` 中已登记的提供商。用 `omtc llm add` 保存的独立配置和 `claude-env` 提供商 ID 相同时，优先使用独立配置。
-
-沿用 `claude-env` 时，在 `providers.json` 的 `providers` 下登记 ID，并在对应的 `settings-<id>.json` 的 `env` 中配置 `ANTHROPIC_BASE_URL` 和凭据。凭据优先读取 `ANTHROPIC_AUTH_TOKEN`，该字段未设置时读取 `ANTHROPIC_API_KEY`。默认模型依次取设置文件顶层的 `model`、`env.ANTHROPIC_MODEL`、登记项的 `default_model`。独立配置的添加参数可查 `omtc help llm`，已有配置可用 `omtc llm update <id> --model <模型ID>` 修改默认模型。
+`omtc acp agents` 显示助手是否已找到，`ready` 表示可以尝试启动。再用 `omtc llm list` 核对提供商 ID 和默认模型。用 `omtc llm add` 添加提供商，参数可查 `omtc help llm`。已有配置可用 `omtc llm update <id> --model <模型ID>` 修改默认模型。
 
 新建 Agent 会话时，选好设备和助手，在「LLM Provider 配置」中选择提供商。选「默认（使用设备本地环境）」时沿用助手自己的登录和配置。Pi 和 OpenCode 要求所选提供商有默认模型。运行后可以打开「模型与上下文」核对模型名，再发一条指令检查是否正常回复。
 

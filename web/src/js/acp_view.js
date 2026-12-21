@@ -7871,7 +7871,14 @@ export class AcpSessionView {
             const enabled = typeof rawVal === 'boolean'
                 ? rawVal
                 : ['on', 'true', 'fast', 'ultrafast'].includes(String(rawVal || '').trim().toLowerCase());
-            const isUltra = idLow === 'ultrafast-mode';
+            const isUltra = idLow === 'ultrafast-mode' || rawVal === 'ultrafast';
+            const values = Array.isArray(opt.options) ? opt.options.map(choice => choice?.value ?? choice) : null;
+            const tier = isUltra ? 'ultrafast' : 'fast';
+            const onValue = isBoolean ? true : values
+                ? [tier, 'on', 'true'].find(key => values.includes(key)) : 'on';
+            const offValue = isBoolean ? false : values
+                ? ['off', 'false'].find(key => values.includes(key)) : 'off';
+            if (onValue == null || offValue == null) continue;
             const name = isUltra
                 ? this._tr('acp_ultrafast_mode', 'Ultrafast mode')
                 : (idLow === 'fast-mode'
@@ -7888,7 +7895,8 @@ export class AcpSessionView {
                 shortName,
                 description,
                 enabled,
-                isBoolean,
+                onValue,
+                offValue,
             });
         }
         return out;
@@ -7897,29 +7905,8 @@ export class AcpSessionView {
     _toggleSpeedConfigOption(opt, forceEnable = null) {
         if (!opt || !opt.id) return;
         const nextEnabled = forceEnable === null ? !opt.enabled : Boolean(forceEnable);
-        const nextValue = opt.isBoolean ? nextEnabled : (nextEnabled ? 'on' : 'off');
-        if (Array.isArray(this.configOptions)) {
-            this.configOptions = this.configOptions.map((item) => {
-                if (!item || typeof item !== 'object') return item;
-                const itemId = String(item.id || '');
-                if (itemId === opt.id) {
-                    return { ...item, currentValue: nextValue, current_value: nextValue };
-                }
-                // Enabling one speed tier disables sibling speed tiers on Codex.
-                const isSiblingSpeed = nextEnabled
-                    && (String(item.category || '').toLowerCase() === 'speed'
-                        || itemId === 'fast-mode' || itemId === 'ultrafast-mode');
-                if (isSiblingSpeed) {
-                    const sibBool = String(item.type || '').toLowerCase() === 'boolean'
-                        || typeof (item.currentValue ?? item.current_value) === 'boolean';
-                    const offVal = sibBool ? false : 'off';
-                    return { ...item, currentValue: offVal, current_value: offVal };
-                }
-                return item;
-            });
-            this._footerState = null;
-            this._renderComposerFooter();
-        }
+        const nextValue = nextEnabled ? opt.onValue : opt.offValue;
+        if (nextValue == null) return;
         this.sendCommand({ op: 'set_config', config_id: opt.id, value: nextValue });
     }
 
@@ -8089,9 +8076,6 @@ export class AcpSessionView {
                 opt.dataset.providerId = id;
                 opt.disabled = busy && !active;
                 const checkEl = opt.querySelector('.acp-menu-check');
-                if (prov.source === 'claude-env') {
-                    opt.insertBefore(this._node('span', 'acp-provider-source-tag', 'claude-env'), checkEl);
-                }
                 if (prov.default_model) {
                     opt.insertBefore(this._node('span', 'acp-provider-model-hint', prov.default_model), checkEl);
                 }

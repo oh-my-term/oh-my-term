@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { fragmentClass } from './helpers/source.js';
 import { JSDOM } from 'jsdom';
 import * as tofuPrompt from '../tofu_prompt.js';
 
@@ -129,6 +130,45 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         expect(onceClose).toHaveBeenCalledOnce();
         expect(physicalSockets[0].close).not.toHaveBeenCalled();
         expect(ctx._sendFrame).toHaveBeenCalledOnce();
+    });
+
+    it('replaces only a silent return path without replaying terminal input', async () => {
+        vi.useFakeTimers();
+        const sockets = [];
+        vi.stubGlobal('window', { __omtNewWebSocket: (...args) => {
+            const ws = { send: vi.fn(), close: vi.fn(), pooled: args[6].sharedMux };
+            sockets.push(ws);
+            return ws;
+        } });
+        const app = new (fragmentClass(sessionsSrc))();
+        app.t = key => key;
+        app._shellInfo = { shared_device_mux: true };
+        app._Proto = { MsgType: { TYPE_LIST_SESSIONS: 1 }, Header: { decode: () => ({ sid: 'term' }) } };
+        app._markDeviceLive = vi.fn();
+        app._ensureDeviceMuxCatalog = async () => ({});
+        app._sendFrame = () => true;
+        const target = { deviceId: 'd', wsUrl: 'ws://localhost/ws/device' };
+        const mux = app._getOrCreateDeviceMux(target);
+        const ch = mux.attachChannel('term');
+        sockets[0].onopen();
+        ch.send('input');
+        const miss = async () => {
+            const done = expect(app._exchangeDeviceCatalogMux(target, target.wsUrl, null))
+                .rejects.toThrow('direct_device_timeout');
+            await vi.advanceTimersByTimeAsync(6001);
+            await done;
+        };
+        await miss();
+        sockets[0].onmessage({ data: encodeFakeFrame('term') });
+        await miss();
+        expect(ch.readyState).toBe(1);
+        await miss();
+        expect(ch.readyState).toBe(3);
+        const next = app._getOrCreateDeviceMux(target);
+        expect(sockets.map(s => s.pooled)).toEqual([true, false]);
+        sockets[1].onopen();
+        expect(sockets[1].send).not.toHaveBeenCalled();
+        next.destroy();
     });
 
     it('uses an independent link for a duplicate sid and never detaches the other viewer', async () => {

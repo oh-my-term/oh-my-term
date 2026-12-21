@@ -1,11 +1,11 @@
-//! Provider profiles and read-only discovery from claude-env.
+//! Local provider profiles.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-const CLAUDE_ENV_SAFE_PASSTHROUGH_KEYS: &[&str] = &[
+const SAFE_AGENT_ENV_KEYS: &[&str] = &[
     "API_TIMEOUT_MS",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
@@ -141,8 +141,7 @@ pub(crate) struct LlmProviderConfig {
     pub max_context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<LlmProviderModelConfig>,
-    /// Secret upstream HTTP headers injected server-side by `LlmProxy` (e.g. from
-    /// `claude-env`'s `ANTHROPIC_CUSTOM_HEADERS`). NEVER exposed in public info or child env.
+    /// Secret upstream headers must never enter public info or child environments.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub custom_headers: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -152,7 +151,6 @@ pub(crate) struct LlmProviderConfig {
     /// Optional agent IDs this provider targets (empty = available to all agents).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<String>,
-    /// `"local"` | `"claude-env"` | `"controller"` (reserved for future central push).
     #[serde(default = "default_source")]
     pub source: String,
 }
@@ -295,10 +293,6 @@ pub(crate) struct LlmProviderStoreFile {
     pub managed_by: String,
     #[serde(default)]
     pub revision: u64,
-    /// Set once `claude-env` providers have been imported (or local store has been
-    /// managed) so one-time import never resurrects deleted providers.
-    #[serde(default)]
-    pub claude_env_imported: bool,
     #[serde(default)]
     pub providers: Vec<LlmProviderConfig>,
 }
@@ -313,7 +307,6 @@ impl Default for LlmProviderStoreFile {
             schema_version: 1,
             managed_by: "local".into(),
             revision: 0,
-            claude_env_imported: false,
             providers: Vec::new(),
         }
     }
@@ -365,17 +358,6 @@ pub(crate) fn load_providers_from(path: &Path) -> LlmProviderStoreFile {
             for p in &mut store.providers {
                 p.custom_headers = normalize_custom_headers(&p.custom_headers);
                 p.models = sanitize_provider_models(std::mem::take(&mut p.models));
-                if p.source == "claude-env"
-                    && p.agents.len() == 4
-                    && p.agents
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case("claude-code"))
-                    && p.agents.iter().any(|a| a.eq_ignore_ascii_case("codex"))
-                    && p.agents.iter().any(|a| a.eq_ignore_ascii_case("pi"))
-                    && p.agents.iter().any(|a| a.eq_ignore_ascii_case("opencode"))
-                {
-                    p.agents.push("qoder".to_string());
-                }
             }
             store
         }
@@ -423,191 +405,9 @@ pub(crate) fn normalize_custom_headers(raw: &HashMap<String, String>) -> HashMap
     out
 }
 
-fn parse_custom_headers(raw: &str) -> HashMap<String, String> {
-    let mut headers = HashMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((k, v)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        if is_valid_custom_header(key, val) {
-            headers.insert(key.to_ascii_lowercase(), val.to_string());
-        }
-    }
-    headers
-}
-
-pub(crate) fn is_safe_claude_env_passthrough(key: &str) -> bool {
+pub(crate) fn is_safe_agent_env_passthrough(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
-    CLAUDE_ENV_SAFE_PASSTHROUGH_KEYS.contains(&upper.as_str())
-}
-
-/// Optional read-only discovery from `~/.config/claude-env/` (when not overridden
-/// in `~/.omt/llm-providers.json`) so users who already set up `claude-env`
-/// immediately see their providers without duplicating secrets.
-fn discover_claude_env_providers() -> Vec<LlmProviderConfig> {
-    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
-        return Vec::new();
-    };
-    let dir = PathBuf::from(home).join(".config").join("claude-env");
-    discover_claude_env_providers_in(&dir)
-}
-
-pub(super) fn discover_claude_env_providers_in(dir: &Path) -> Vec<LlmProviderConfig> {
-    let index_path = dir.join("providers.json");
-    let Ok(raw) = std::fs::read_to_string(&index_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(map) = val.get("providers").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (name, meta) in map {
-        let Ok(id) = validate_provider_id(name) else {
-            continue;
-        };
-        let settings_path = dir.join(format!("settings-{id}.json"));
-        let alt_path = dir.join("settings").join(format!("{id}.json"));
-        let env_dot_path = dir.join("env").join(format!("settings.{id}.json"));
-        let chosen = if settings_path.is_file() {
-            settings_path
-        } else if alt_path.is_file() {
-            alt_path
-        } else if env_dot_path.is_file() {
-            env_dot_path
-        } else {
-            continue;
-        };
-        let Ok(sraw) = std::fs::read_to_string(&chosen) else {
-            continue;
-        };
-        let Ok(sval) = serde_json::from_str::<serde_json::Value>(&sraw) else {
-            continue;
-        };
-        let env_obj = sval.get("env").and_then(|v| v.as_object());
-        let base_url = env_obj
-            .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let api_key = env_obj
-            .and_then(|e| {
-                e.get("ANTHROPIC_AUTH_TOKEN")
-                    .or_else(|| e.get("ANTHROPIC_API_KEY"))
-            })
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let Ok(base_url) = validate_provider_base_url(base_url) else {
-            continue;
-        };
-        if api_key.is_empty() {
-            continue;
-        }
-        let default_model = sval
-            .get("model")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                env_obj
-                    .and_then(|e| e.get("ANTHROPIC_MODEL"))
-                    .and_then(|v| v.as_str())
-            })
-            .or_else(|| meta.get("default_model").and_then(|v| v.as_str()))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let max_context_window = env_obj
-            .and_then(|e| e.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-            })
-            .filter(|&n| n > 0);
-        let custom_headers = env_obj
-            .and_then(|e| e.get("ANTHROPIC_CUSTOM_HEADERS"))
-            .and_then(|v| v.as_str())
-            .map(parse_custom_headers)
-            .unwrap_or_default();
-        let mut extra_env = HashMap::new();
-        if let Some(eobj) = env_obj {
-            for (k, v) in eobj {
-                if !is_safe_claude_env_passthrough(k) {
-                    continue;
-                }
-                let val_str = match v {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    serde_json::Value::Bool(b) => {
-                        if *b {
-                            "1".into()
-                        } else {
-                            "0".into()
-                        }
-                    }
-                    _ => continue,
-                };
-                if !val_str.trim().is_empty() {
-                    extra_env.insert(k.trim().to_string(), val_str);
-                }
-            }
-        }
-        let max_output_tokens = env_obj
-            .and_then(|e| e.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS"))
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-            })
-            .filter(|&n| n > 0);
-        let default_thinking_level = env_obj
-            .and_then(|e| e.get("CLAUDE_CODE_EFFORT_LEVEL"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let mut models = Vec::new();
-        if let Some(ref dm) = default_model {
-            let (base_id, suffix_ctx) = strip_claude_model_context_suffix(dm);
-            models.push(LlmProviderModelConfig {
-                id: base_id.clone(),
-                display_name: base_id,
-                supports_vision: true,
-                thinking_levels: default_thinking_level.iter().cloned().collect(),
-                default_thinking_level,
-                context_window: suffix_ctx.or(max_context_window),
-                effective_context_window: max_context_window,
-                max_output_tokens,
-            });
-        }
-        out.push(LlmProviderConfig {
-            id: id.clone(),
-            name: id,
-            protocol: LlmProtocol::Anthropic,
-            base_url,
-            api_key: api_key.to_string(),
-            default_model,
-            max_context_window,
-            models,
-            custom_headers,
-            extra_env,
-            extra_args: Vec::new(),
-            agents: vec![
-                "claude-code".to_string(),
-                "codex".to_string(),
-                "pi".to_string(),
-                "opencode".to_string(),
-                "qoder".to_string(),
-            ],
-            source: "claude-env".to_string(),
-        });
-    }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
+    SAFE_AGENT_ENV_KEYS.contains(&upper.as_str())
 }
 
 pub(crate) fn save_providers_to(path: &Path, store: &LlmProviderStoreFile) -> Result<(), String> {
@@ -634,52 +434,8 @@ pub(crate) fn save_providers_to(path: &Path, store: &LlmProviderStoreFile) -> Re
     Ok(())
 }
 
-/// One-time migration: when `~/.omt/llm-providers.json` does not exist yet (or
-/// has no local providers and has never imported `claude-env`), import any
-/// configured `claude-env` providers into `llm-providers.json` and persist
-/// `claude_env_imported = true` so subsequent edits/deletes are authoritative.
-pub(crate) fn ensure_claude_env_imported_at(
-    store_path: &Path,
-    claude_env_dir: Option<&Path>,
-) -> LlmProviderStoreFile {
-    let exists = store_path.is_file();
-    let mut store = load_providers_from(store_path);
-    if store.claude_env_imported || (exists && !store.providers.is_empty()) {
-        return store;
-    }
-    let discovered = match claude_env_dir {
-        Some(dir) => discover_claude_env_providers_in(dir),
-        None => discover_claude_env_providers(),
-    };
-    if discovered.is_empty() {
-        return store;
-    }
-    for ce in discovered {
-        if !store.providers.iter().any(|p| p.id == ce.id) {
-            store.providers.push(ce);
-        }
-    }
-    store.claude_env_imported = true;
-    store.revision = store.revision.saturating_add(1);
-    if let Err(err) = save_providers_to(store_path, &store) {
-        tracing::warn!(%err, path = %store_path.display(), "failed to persist one-time claude-env provider import");
-    }
-    store
-}
-
 pub(crate) fn discover_all_providers() -> Vec<LlmProviderConfig> {
-    discover_all_providers_with_paths(&default_providers_path(), true)
-}
-
-pub(crate) fn discover_all_providers_with_paths(
-    path: &Path,
-    include_claude_env: bool,
-) -> Vec<LlmProviderConfig> {
-    if include_claude_env {
-        ensure_claude_env_imported_at(path, None).providers
-    } else {
-        load_providers_from(path).providers
-    }
+    load_providers_from(&default_providers_path()).providers
 }
 
 pub(crate) fn discover_detail_providers() -> Vec<LlmProviderDetailInfo> {
@@ -696,7 +452,7 @@ pub(crate) fn upsert_provider_at(
     let id = validate_provider_id(&input.id)?;
     let base_url = validate_provider_base_url(&input.base_url)?;
     let protocol = LlmProtocol::parse(&input.protocol)?;
-    let mut store = ensure_claude_env_imported_at(path, None);
+    let mut store = load_providers_from(path);
     let existing_idx = store.providers.iter().position(|p| p.id == id);
     let existing = existing_idx.map(|i| store.providers[i].clone());
 
@@ -768,7 +524,6 @@ pub(crate) fn upsert_provider_at(
         Some(idx) => store.providers[idx] = cfg.clone(),
         None => store.providers.push(cfg.clone()),
     }
-    store.claude_env_imported = true;
     store.revision = store.revision.saturating_add(1);
     save_providers_to(path, &store)?;
     Ok(cfg)
@@ -776,11 +531,10 @@ pub(crate) fn upsert_provider_at(
 
 pub(crate) fn delete_provider_at(path: &Path, raw_id: &str) -> Result<bool, String> {
     let id = validate_provider_id(raw_id)?;
-    let mut store = ensure_claude_env_imported_at(path, None);
+    let mut store = load_providers_from(path);
     let before = store.providers.len();
     store.providers.retain(|p| p.id != id);
     let removed = store.providers.len() != before;
-    store.claude_env_imported = true;
     if removed || !path.is_file() {
         store.revision = store.revision.saturating_add(1);
         save_providers_to(path, &store)?;
@@ -789,7 +543,7 @@ pub(crate) fn delete_provider_at(path: &Path, raw_id: &str) -> Result<bool, Stri
 }
 
 pub(crate) fn export_providers_at(path: &Path, ids: &[String]) -> Vec<LlmProviderConfig> {
-    let all = ensure_claude_env_imported_at(path, None).providers;
+    let all = load_providers_from(path).providers;
     if ids.is_empty() {
         return all;
     }
@@ -802,7 +556,7 @@ pub(crate) fn import_providers_at(
     incoming: Vec<LlmProviderConfig>,
     overwrite: bool,
 ) -> Result<usize, String> {
-    let mut store = ensure_claude_env_imported_at(path, None);
+    let mut store = load_providers_from(path);
     let mut count = 0usize;
     for mut p in incoming {
         let Ok(id) = validate_provider_id(&p.id) else {
@@ -833,7 +587,6 @@ pub(crate) fn import_providers_at(
             count += 1;
         }
     }
-    store.claude_env_imported = true;
     if count > 0 {
         store.revision = store.revision.saturating_add(1);
         save_providers_to(path, &store)?;

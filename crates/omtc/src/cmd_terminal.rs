@@ -366,41 +366,34 @@ fn activity_marker(session_id: String, state: ActivityState) -> TerminalMessage 
     }
 }
 
-/// Build a coalesced raw-output frame. While the viewer-echo window is open
-/// the frame is stamped status="echo" so omts relays it to browsers but does
-/// not promote activity from it — the redraw it carries was caused by the
-/// viewer's own resize/refresh, not by work in the session.
-/// Codex round 5: lossless coalesced-output enqueue. Retries `try_send`
-/// until the message is in the channel (a functioning WS pump always
-/// drains) or the deadline passes — the same trade-off as the holder's
-/// lossless output send: a truly stalled downstream becomes a bounded
-/// drop instead of unbounded memory. Returns false only on closed
-/// channel (connection dying) or deadline.
-fn try_send_coalesced_lossless(
+// The holder callback runs on a Tokio worker. Keep the socket writer runnable
+// while preserving frame order and backpressure on a congested viewer.
+fn send_ordered_frame(
     sender: &tokio::sync::mpsc::Sender<TerminalMessage>,
     msg: TerminalMessage,
-    session_id: &str,
 ) -> bool {
-    const FLUSH_SEND_DEADLINE: Duration = Duration::from_secs(20);
-    let deadline = Instant::now() + FLUSH_SEND_DEADLINE;
-    let mut msg = msg;
-    loop {
-        match sender.try_send(msg) {
-            Ok(()) => return true,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(m)) => {
-                msg = m;
-                if Instant::now() >= deadline {
-                    tracing::warn!(
-                        session_id,
-                        "ws output channel stuck for 20s — dropping coalesced output"
-                    );
-                    return false;
+    use tokio::sync::mpsc::error::TrySendError;
+    let msg = match sender.try_send(msg) {
+        Ok(()) => return true,
+        Err(TrySendError::Closed(_)) => return false,
+        Err(TrySendError::Full(msg)) => msg,
+    };
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            match tokio::time::timeout(Duration::from_secs(20), sender.reserve()).await {
+                Ok(Ok(permit)) => {
+                    permit.send(msg);
+                    true
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                Ok(Err(_)) => false,
+                Err(_) => {
+                    tracing::warn!(session_id = %msg.session_id, frame = %msg.msg_type,
+                        "viewer queue blocked for 20s");
+                    false
+                }
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
-        }
-    }
+        })
+    })
 }
 
 /// Codex round 5: drain one session's coalesced bytes and enqueue them
@@ -416,11 +409,7 @@ fn flush_coalesced_session(
     sender: &tokio::sync::mpsc::Sender<TerminalMessage>,
     session_id: &str,
 ) {
-    // block_in_place: the retry loop below sleeps on the calling thread;
-    // moving it off the worker keeps the WS write pump runnable so a
-    // healthy downstream is never dragged to the deadline by our own
-    // wait (codex round 6). Requires the multi-thread runtime — omtc
-    // builds `Runtime::new()` (multi-thread) exclusively.
+    // Waiting on the shared buffer lock must not block the socket writer.
     tokio::task::block_in_place(|| {
         // ONE lock scope covers drain AND enqueue: the holder read task and
         // the periodic flush task share this mutex, so no control message
@@ -437,7 +426,7 @@ fn flush_coalesced_session(
         // bytes, never re-evaluated here.
         let msg =
             coalesced_output_message(session_id, STANDARD.encode(&entry.data), entry.echo_only);
-        if !try_send_coalesced_lossless(sender, msg, session_id) {
+        if !send_ordered_frame(sender, msg) {
             tracing::warn!(
                 session_id,
                 "coalesced output lost (channel closed or stalled)"
@@ -2481,6 +2470,7 @@ async fn run_terminal_link(
             let receipt_book = relay_create_receipt_book.clone();
             let ever_live = relay_ever_live.clone();
             let ever_live_for_spawns = relay_ever_live.clone();
+            let stalled_viewer = holder_cancel.clone();
             let holder_on_message = move |msg: omtc_lib::holder::HolderMessage| {
                 // Bound at iteration start: this callback belongs to
                 // generation `conn_generation` (see the bump above).
@@ -2559,6 +2549,13 @@ async fn run_terminal_link(
                         flush_coalesced_session(&cb, sender, session_id);
                     };
 
+                let forward = |frame| {
+                    let sent = send_ordered_frame(&fwd, frame);
+                    if !sent && is_viewer {
+                        stalled_viewer.cancel();
+                    }
+                    sent
+                };
                 match msg.msg_type.as_str() {
                     "session_event" if is_viewer => {
                         let Ok(mut event) = serde_json::from_str::<TerminalMessage>(&msg.data) else {
@@ -2581,10 +2578,7 @@ async fn run_terminal_link(
                             event.status = "acp_create_failed".into();
                             event.req_id.clear();
                         }
-                        let sid = event.session_id.clone();
-                        if !try_send_coalesced_lossless(&fwd, event, &sid) {
-                            tracing::warn!("viewer queue full or closed during session delivery");
-                        }
+                        forward(event);
                     }
                     "output" => {
                         // Only raw holder output drives activity. Snapshot
@@ -2767,25 +2761,13 @@ async fn run_terminal_link(
                         // proto frame; the send-side converter maps it to
                         // TYPE_SNAPSHOT_V2 with status="snapshot").
                         flush_session(&msg.session_id, &fwd);
-                        if let Err(tokio::sync::mpsc::error::TrySendError::Full(m)
-                        | tokio::sync::mpsc::error::TrySendError::Closed(m)) =
-                            fwd.try_send(TerminalMessage {
-                                msg_type: "snapshot_v2".into(),
-                                session_id: msg.session_id,
-                                data: msg.data,
-                                status: "snapshot".into(),
-                                ..Default::default()
-                            })
-                        {
-                            // 2026-11-06 repro: a lost V2 frame here strands
-                            // the viewer's request until its own deadline.
-                            // The failed message is recovered from the error
-                            // so the happy path pays no sid clone.
-                            tracing::warn!(
-                                "forward: snapshot_v2 frame drop (sid={})",
-                                m.session_id
-                            );
-                        }
+                        forward(TerminalMessage {
+                            msg_type: "snapshot_v2".into(),
+                            session_id: msg.session_id,
+                            data: msg.data,
+                            status: "snapshot".into(),
+                            ..Default::default()
+                        });
                     }
                     "terminal_path_result" => {
                         let _ = fwd.try_send(TerminalMessage {
@@ -2819,21 +2801,21 @@ async fn run_terminal_link(
                             } else {
                                 msg.message.clone()
                             };
-                            let _ = fwd.try_send(TerminalMessage {
+                            if !forward(TerminalMessage {
                                 msg_type: "snapshot_begin".into(),
                                 session_id: msg.session_id.clone(),
                                 data: begin_data, // "row,col" cursor or "cached:<unix>"
                                 ..Default::default()
-                            });
+                            }) { return; }
                             const CHUNK: usize = 16384;
                             for chunk in snapshot.chunks(CHUNK) {
-                                let _ = fwd.try_send(TerminalMessage {
+                                if !forward(TerminalMessage {
                                     msg_type: "output".into(),
                                     session_id: msg.session_id.clone(),
                                     data: STANDARD.encode(chunk),
                                     status: "snapshot".into(),
                                     ..Default::default()
-                                });
+                                }) { return; }
                             }
                             // Applied-geometry report (issue #174): the snapshot
                             // renders at the PTY's geometry, but the snapshot
@@ -2848,7 +2830,7 @@ async fn run_terminal_link(
                             // window) — behavior then matches the old world.
                             if let Some(confirm) = snapshot_geometry_confirmation_for_browser(&msg)
                             {
-                                let _ = fwd.try_send(confirm);
+                                forward(confirm);
                             }
                         }
                         if msg.cached && !msg.session_id.is_empty() {
@@ -5772,6 +5754,30 @@ mod activity_tracker_tests {
         let mut buf3 = HashMap::new();
         append_coalesced_batch(&mut buf3, "sid", b"work", false);
         assert!(!buf3["sid"].echo_only);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn full_viewer_queue_leaves_the_single_writer_runnable() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(TerminalMessage { msg_type: "session_event".into(), ..Default::default() }).unwrap();
+        let sender = tokio::spawn(async move {
+            let drain = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(msg) = rx.recv().await {
+                    frames.push(msg.msg_type);
+                }
+                frames
+            });
+            for kind in ["snapshot_begin", "output", "snapshot_v2"] {
+                assert!(send_ordered_frame(&tx, TerminalMessage {
+                    msg_type: kind.into(), ..Default::default()
+                }));
+            }
+            drop(tx);
+            drain.await.unwrap()
+        });
+        let frames = tokio::time::timeout(Duration::from_secs(3), sender).await.unwrap().unwrap();
+        assert_eq!(frames, ["session_event", "snapshot_begin", "output", "snapshot_v2"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
