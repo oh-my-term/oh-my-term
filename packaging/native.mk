@@ -21,6 +21,12 @@ OMT_ANDROID_DEBUG_KEY_PASSWORD ?= android
 MOBILE_ANDROID_OUTPUTS = crates/omtn-android/gen/android/app/build/outputs
 MOBILE_RELEASE_APK = $(MOBILE_ANDROID_OUTPUTS)/apk/universal/release/app-universal-release.apk
 MOBILE_RELEASE_AAB = $(MOBILE_ANDROID_OUTPUTS)/bundle/universalRelease/app-universal-release.aab
+MOBILE_RELEASE_MAPPING = $(MOBILE_ANDROID_OUTPUTS)/mapping/universalRelease/mapping.txt
+
+.PHONY: check-android-output-paths
+dist-mobile test-packaging: check-android-output-paths
+check-android-output-paths:
+	@$(foreach v,MOBILE_RELEASE_APK MOBILE_RELEASE_AAB MOBILE_RELEASE_MAPPING,$(if $(strip $($(v))),,$(error Missing Android output path for $(v)))):
 
 DESKTOP_OS := $(shell uname -s | tr A-Z a-z)
 DESKTOP_ARCH := $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
