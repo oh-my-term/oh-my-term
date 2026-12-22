@@ -825,3 +825,31 @@ for line in sys.stdin:
             );
         }
     }
+
+#[test]
+fn pi_version_diagnostics_exclude_paths_and_other_stderr() {
+    let error = pi_version_error("[openma-pi-acp] error: openma-pi-acp found Pi 0.84.2 at /private/name, which is outside the supported range >=1.3.0 <2.");
+    assert_eq!(error.as_deref(), Some("Pi 0.84.2 is incompatible with openma-pi-acp (requires >=1.3.0 <2)"));
+    assert!(pi_version_error("openma-pi-acp found Pi secret at /path, which is outside the supported range >=1.3.0 <2.").is_none());
+    assert!(pi_version_error("openma-pi-acp found Pi 0.84.2 at /path, which is outside the supported range >=1.3.0 <2. secret").is_none());
+}
+
+#[tokio::test]
+async fn pi_exit_reports_version_instead_of_stdout_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("pi.py");
+    std::fs::write(&script, r#"import sys
+sys.stdin.readline()
+print("[openma-pi-acp] error: openma-pi-acp found Pi 0.84.2 at /private/name, which is outside the supported range >=1.3.0 <2.", file=sys.stderr)
+sys.exit(1)
+"#).unwrap();
+    let mgr = Arc::new(AcpManager::new_with_store_dir(dir.path().join("sessions")));
+    let (tx, mut rx) = mpsc::channel(64);
+    let _session = mgr.create_session_with_descriptor(
+        "pi-test".into(), "Pi".into(), dir.path().to_string_lossy().into_owned(),
+        python_agent("pi", "Pi", &script), String::new(), HashMap::new(), Some(tx),
+    ).await.unwrap();
+    let event = wait_for_wake_event(&mut rx, "pi", "version mismatch", |e| e["type"] == "turn_error").await;
+    assert_eq!(event["dependency_issue"], "pi_version");
+    assert_eq!(event["message"], "Pi 0.84.2 is incompatible with openma-pi-acp (requires >=1.3.0 <2)");
+}

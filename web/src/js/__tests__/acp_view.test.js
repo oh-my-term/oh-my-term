@@ -34,6 +34,25 @@ describe('ACP safe markdown & diff utilities', () => {
         } finally { window.__omtTerminalPathLinks = saved; }
     });
 
+    it('unwraps bracketed destinations and padding while preserving code and rejecting unsafe URLs', () => {
+        const openFilePath = vi.fn();
+        const frag = renderSafeMarkdown([
+            '- [Excel](</reports/a.xlsx>)',
+            '- [CSV](  < /reports/样本 (1).csv >  )',
+            '- [doc](　./docs/path.md#L3　)',
+            '- [site]( <https://example.org/a(b)> )',
+            '- [bad](<javascript:alert(1)>) [host](<//host/a.csv>) [bad2](<data:text/html,bad>)',
+            '- \x60[raw](</x.csv>)\x60',
+        ].join('\n'), { openFilePath });
+        expect(frag.querySelectorAll('a')).toHaveLength(4);
+        const files = [...frag.querySelectorAll('.acp-file-link')];
+        expect(files.map(a => a.dataset.filePath)).toEqual(['/reports/a.xlsx', '/reports/样本 (1).csv', './docs/path.md']);
+        files[1].click();
+        expect(openFilePath).toHaveBeenCalledWith('/reports/样本 (1).csv', null, null);
+        expect(files[2].dataset.fileLine).toBe('3');
+        expect(frag.querySelector('code').textContent).toContain('[raw](</x.csv>)');
+    });
+
     it('blocks unsafe URL schemes and strips XSS payloads to literal text', () => {
         expect(isSafeExternalUrl('https://example.com/docs')).toBe(true);
         expect(isSafeExternalUrl('http://localhost:8080')).toBe(true);
@@ -188,6 +207,42 @@ describe('AcpSessionView interactive lifecycle', () => {
         await vi.waitFor(() => expect(host.textContent).toContain('Could not confirm'));
         expect(host.textContent).not.toContain('private diagnostic');
         expect(host.querySelectorAll('.acp-dependency button')).toHaveLength(1);
+    });
+
+    it('switches only one message between source and preview, including during streaming', () => {
+        const text = '**message**\n\n[report]( </docs/a.xlsx> )';
+        emit(1, { type: 'user_message', text: '**question**', turn_id: 't' });
+        emit(2, { type: 'agent_message_chunk', text, turn_id: 't' });
+        const toggle = () => host.querySelector('.acp-assistant-card .acp-toggle-markdown');
+        const body = () => host.querySelector('.acp-assistant-body');
+        expect(toggle().nextElementSibling.dataset.copyMode).toBe('rich');
+        expect(body().querySelector('strong')).toBeTruthy();
+        toggle().click();
+        expect(body().textContent).toBe(text);
+        expect(body().querySelector('a')).toBeNull();
+        emit(3, { type: 'agent_message_chunk', text: ' more', turn_id: 't' });
+        expect(body().textContent).toBe(text + ' more');
+        host.querySelector('.acp-user-bubble .acp-toggle-markdown').click();
+        expect(host.querySelector('.acp-user-bubble strong').textContent).toBe('question');
+        expect(body().querySelector('a')).toBeNull();
+        toggle().click();
+        expect(body().querySelector('a').dataset.filePath).toBe('/docs/a.xlsx');
+    });
+
+    it('offers a fixed Pi upgrade on the original device for a known supported range', async () => {
+        view.session.agent_id = 'pi';
+        const app = new (fragmentClass(readSource('js/dialog.js')))();
+        app.t = k => k;
+        app._readAcpInstallNpmMirrorPref = () => false;
+        app._launchAcpHelperTerminal = vi.fn();
+        view.installAdapter = opts => app._launchAcpAdapterInstallerFromSession({ ...opts, deviceId: 'dev1', agentId: 'pi' });
+        emit(1, { type: 'turn_error', dependency_issue: 'pi_version', message: 'Pi 0.84.2 is incompatible with openma-pi-acp (requires >=1.3.0 <2)' });
+        expect(host.textContent).toContain('Pi 0.84.2');
+        expect(app._launchAcpHelperTerminal).not.toHaveBeenCalled();
+        host.querySelector('.acp-dependency button').click();
+        expect(app._launchAcpHelperTerminal).toHaveBeenCalledWith(expect.objectContaining({
+            deviceId: 'dev1', trackInstall: true, rawCmd: expect.stringContaining('@earendil-works/pi-coding-agent@1 @openma/pi-acp'),
+        }));
     });
 
     it('explains an unavailable adapter version without blaming authentication', () => {

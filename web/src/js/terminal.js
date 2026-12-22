@@ -5158,7 +5158,8 @@
                     }
                     : null,
                 installAdapter: acpSession?.device_id && ['claude', 'codex', 'pi'].includes(acpSession.agent_id)
-                    ? ({ useMirror = false } = {}) => this._launchAcpAdapterInstallerFromSession?.({
+                    ? ({ useMirror = false, upgradePi = false } = {}) => this._launchAcpAdapterInstallerFromSession?.({
+                        upgradePi,
                         deviceId: acpSession.device_id,
                         agentId: acpSession.agent_id,
                         agentName: acpSession.agent_name || acpSession.agent_id,

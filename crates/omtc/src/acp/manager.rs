@@ -1193,35 +1193,7 @@ impl AcpManager {
         }
         session.notify_catalog();
 
-        let stderr_task = child_stderr.map(|stderr| {
-            let log_sid = sid.clone();
-            let log_agent = descriptor.id.clone();
-            let stderr_session = session.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let cat = classify_stderr_line(trimmed);
-                        if let Some(c) = cat {
-                            let mut st = stderr_session
-                                .state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            st.last_stderr_category = Some(c);
-                        }
-                        tracing::debug!(
-                            sid = %log_sid,
-                            agent = %log_agent,
-                            category = ?cat,
-                            bytes = trimmed.len(),
-                            "acp stderr line received"
-                        );
-                    }
-                }
-            })
-        });
-
+        let stderr_task = session.monitor_stderr(child_stderr, 1);
         let reader_session = session.clone();
         tokio::spawn(async move {
             reader_session.run_stdout_loop(child_stdout, 1, routed_model).await;
@@ -1249,18 +1221,16 @@ impl AcpManager {
                     {
                         break 'startup;
                     }
-                    // stdout EOF may win the race with the final stderr line.
-                    if let Some(task) = stderr_task {
-                        let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
-                    }
+                    let version_issue = startup_version_issue(stderr_task).await;
                     let stderr_cat = {
                         let st = init_session.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.last_stderr_category
                     };
-                    let full_err = match stderr_cat {
+                    let incompatible_pi = version_issue.is_some();
+                    let full_err = version_issue.unwrap_or_else(|| match stderr_cat {
                         Some(cat) => format!("{err} (category: {cat})"),
                         None => err,
-                    };
+                    });
                     tracing::warn!(
                         sid = %init_session.id,
                         category = ?stderr_cat,
@@ -1268,7 +1238,9 @@ impl AcpManager {
                         "ACP handshake failed"
                     );
                     let mut event = json!({"type": "turn_error", "message": full_err});
-                    if stderr_cat == Some("missing_optional_dependency")
+                    if incompatible_pi {
+                        event["dependency_issue"] = json!("pi_version");
+                    } else if stderr_cat == Some("missing_optional_dependency")
                         && full_err.starts_with("ACP 'initialize' error:")
                     {
                         event["dependency_issue"] = json!(npx_repair::diagnosis(&descriptor).await);

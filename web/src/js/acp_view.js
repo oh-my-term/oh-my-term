@@ -502,7 +502,7 @@ export function renderSafeMarkdown(text, options = {}) {
         // 9: **bold** (10)
         // 11: *italic* (12)
         // 13: ~~del~~ (14)
-        const pattern = /(`[^`\n]+`)|(\[([^\]]+)\]\(([^)\s]+)\))|(\(([^()\n]+)\)\[((?:https?:\/\/|file:\/\/|sandbox:\/)[^\]\s]+)\])|((?:https?:\/\/|file:\/\/\/|sandbox:\/)[^\s<>"'[\]{}`\u2000-\u206F\u3000-\u303F\uFF00-\uFFEF]+)|(\*\*((?:(?!\*\*|\n).)+)\*\*)|(\*(?!\s)([^*\n]+?)(?<!\s)\*)|(~~([^~\n]+)~~)/g;
+        const pattern = /(`[^`\n]+`)|(\[([^\]]+)\]\([^\S\r\n]*(<[^<>\r\n]+>|[^\s()<>]+)[^\S\r\n]*\))|(\(([^()\n]+)\)\[((?:https?:\/\/|file:\/\/|sandbox:\/)[^\]\s]+)\])|((?:https?:\/\/|file:\/\/\/|sandbox:\/)[^\s<>"'[\]{}`\u2000-\u206F\u3000-\u303F\uFF00-\uFFEF]+)|(\*\*((?:(?!\*\*|\n).)+)\*\*)|(\*(?!\s)([^*\n]+?)(?<!\s)\*)|(~~([^~\n]+)~~)/g;
         let last = 0;
         let match;
         while ((match = pattern.exec(raw)) !== null) {
@@ -515,7 +515,9 @@ export function renderSafeMarkdown(text, options = {}) {
                 code.textContent = match[1].slice(1, -1);
                 parent.appendChild(code);
             } else if (match[2]) {
-                appendLinkNode(parent, match[3], match[4], match[0], depth);
+                const dest = match[4];
+                const href = dest.startsWith('<') ? dest.slice(1, -1).trim() : dest;
+                appendLinkNode(parent, match[3], href, match[0], depth);
             } else if (match[5]) {
                 appendLinkNode(parent, match[6], match[7], match[0], depth);
             } else if (match[8]) {
@@ -2116,7 +2118,53 @@ export class AcpSessionView {
         };
     }
 
-    _makeBubbleCopyActions({ getHtml, getPlain, onEdit = null }) {
+    _messageBody(item, text) {
+        const body = this._node('div', item.kind === 'assistant' ? 'acp-assistant-body' : 'acp-user-body');
+        const render = () => renderSafeMarkdown(text, {
+            doc: this.doc,
+            openExternalUrl: this.openExternalUrl,
+            openFilePath: this.openFilePath,
+            copyText: this.copyText,
+            t: (k, fb) => this._tr(k, fb),
+        });
+        const raw = () => item.showSource ?? (item.kind === 'user');
+        const update = () => {
+            body.classList.toggle('acp-md-source', raw());
+            body.replaceChildren(raw() ? text : render());
+        };
+        update();
+        const toggle = this._node('button', 'acp-copy-btn acp-bubble-copy-btn acp-toggle-markdown');
+        toggle.type = 'button';
+        const refresh = () => {
+            const label = raw() ? this._tr('acp_show_rendered', 'Show rendered Markdown')
+                : this._tr('acp_show_source', 'Show Markdown source');
+            toggle.title = label;
+            toggle.setAttribute('aria-label', label);
+            toggle.replaceChildren(makeSvgIcon(this.doc, '0 0 24 24', raw() ? [
+                { d: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7Z' },
+                { tag: 'circle', cx: '12', cy: '12', r: '3' },
+            ] : [{ d: 'M7 6 1 12l6 6M17 6l6 6-6 6M14 3l-4 18' }], 14));
+        };
+        refresh();
+        toggle.addEventListener('click', ev => {
+            ev.stopPropagation();
+            this._withHistoryAnchor(() => {
+                item.showSource = !raw();
+                update();
+                refresh();
+            });
+        });
+        const getHtml = () => {
+            if (!raw()) return this._extractCleanRichHtml(body);
+            if (item.kind === 'user') return this._plainTextToRichHtml(text);
+            const formatted = this._node('div', '');
+            formatted.appendChild(render());
+            return this._extractCleanRichHtml(formatted);
+        };
+        return { body, toggle, getHtml };
+    }
+
+    _makeBubbleCopyActions({ getHtml, getPlain, onEdit = null, toggle = null }) {
         const group = this._node('div', 'acp-bubble-copy-actions');
         if (typeof onEdit === 'function') {
             const editLabel = this._tr('acp_edit_last_msg', 'Edit & resend last message');
@@ -2172,6 +2220,7 @@ export class AcpSessionView {
             );
         });
 
+        if (toggle) group.appendChild(toggle);
         group.append(richBtn, plainBtn);
         return group;
     }
@@ -8409,9 +8458,14 @@ export class AcpSessionView {
         if (item.kind === 'tool') return this._renderToolItem(item);
         if (item.kind === 'permission') return this._renderPermissionItem(item);
         const el = this._node('div', `acp-system-banner level-${item.level || 'muted'}`);
-        const msg = this._node('span', '', item.text);
-        if (!item.inlineLogin) el.appendChild(msg);
-        if (item.dependencyIssue) this._renderDependencyIssue(el, item);
+        const pi = this.session?.agent_id === 'pi' && item.level === 'error'
+            && String(item.text).match(/\bPi (\d+\.\d+\.\d+) is incompatible with openma-pi-acp \(requires ([\d. <>=^~|]+)\)/);
+        if (pi) {
+            this._renderPiVersionIssue(el, pi[1], pi[2]);
+        } else {
+            if (!item.inlineLogin) el.appendChild(this._node('span', '', item.text));
+            if (item.dependencyIssue) this._renderDependencyIssue(el, item);
+        }
         if (item.authIssue) this._renderAuthIssue(el, item);
         if (item.prevCwd && item.prevCwd !== this.cwd) {
             const undoBtn = this._node('button', 'acp-banner-undo-btn', this._tr('acp_undo', 'Undo'));
@@ -8426,6 +8480,32 @@ export class AcpSessionView {
         const metaEl = this._renderMsgMeta(item.completedAt || item.ts, item.durationMs);
         if (metaEl) el.appendChild(metaEl);
         return el;
+    }
+
+    _renderPiVersionIssue(el, version, range) {
+        el.classList.add('acp-dependency');
+        el.appendChild(this._node('span', '', this._tr('acp_pi_version_error',
+            'Pi {version} is incompatible. The adapter requires {range}.', { version, range })));
+        if (range !== '>=1.3.0 <2') return;
+        el.appendChild(this._node('code', 'acp-dependency-hint', 'npm install -g @earendil-works/pi-coding-agent@1 @openma/pi-acp'));
+        el.appendChild(this._node('div', 'acp-dependency-hint', this._tr('acp_pi_upgrade_hint',
+            'A terminal on this device will install Pi 1.x and its adapter globally via npm. After installation, start a new Pi session.')));
+        if (this.installAdapter && !this.isFrozen()) {
+            const button = this._node('button', 'acp-restart-btn primary', this._tr('acp_pi_upgrade', 'Upgrade Pi and adapter'));
+            button.type = 'button';
+            button.addEventListener('click', async () => {
+                if (this._destroyed || this.isFrozen() || button.disabled) return;
+                button.disabled = true;
+                try {
+                    await this.installAdapter({ upgradePi: true });
+                } catch (error) {
+                    this.showError(error.message || String(error));
+                } finally {
+                    button.disabled = false;
+                }
+            });
+            el.appendChild(button);
+        }
     }
 
     _renderDependencyIssue(el, item) {
@@ -9306,10 +9386,8 @@ export class AcpSessionView {
 
     _renderUserBubble(item, canEdit = false) {
         const bubble = this._node('div', 'acp-user-bubble');
-        if (item.text) {
-            const txt = this._node('div', '', item.text);
-            bubble.appendChild(txt);
-        }
+        const message = item.text ? this._messageBody(item, item.text) : null;
+        if (message) bubble.appendChild(message.body);
         if (Array.isArray(item.attachments) && item.attachments.length) {
             const list = this._node('div', 'acp-user-attachments');
             for (const att of item.attachments) {
@@ -9373,7 +9451,8 @@ export class AcpSessionView {
         }
         if (item.text) {
             bubble.appendChild(this._makeBubbleCopyActions({
-                getHtml: () => this._plainTextToRichHtml(item.text),
+                toggle: message.toggle,
+                getHtml: message.getHtml,
                 getPlain: () => item.text,
                 onEdit: canEdit ? () => this._startEditLastMessage(item) : null,
             }));
@@ -9450,17 +9529,8 @@ export class AcpSessionView {
             card.appendChild(this._node('div', 'acp-msg-meta', this._tr('acp_background_result', 'Background task result')));
         }
         const { text: cleanText, markers } = extractGoalMarkers(item.text || '');
-        const body = this._node('div', 'acp-assistant-body');
-        if (cleanText.trim()) {
-            body.appendChild(renderSafeMarkdown(cleanText, {
-                doc: this.doc,
-                openExternalUrl: this.openExternalUrl,
-                openFilePath: this.openFilePath,
-                copyText: this.copyText,
-                t: (k, fb) => this._tr(k, fb),
-            }));
-            card.appendChild(body);
-        }
+        const message = cleanText.trim() ? this._messageBody(item, cleanText) : null;
+        if (message) card.appendChild(message.body);
         if (markers.length) {
             const markerRow = this._node('div', 'acp-goal-marker-row');
             for (const kind of markers) {
@@ -9480,7 +9550,8 @@ export class AcpSessionView {
         const copySource = cleanText.trim() || String(item.text || '').trim();
         if (copySource) {
             card.appendChild(this._makeBubbleCopyActions({
-                getHtml: () => this._extractCleanRichHtml(body) || this._plainTextToRichHtml(copySource),
+                toggle: message?.toggle,
+                getHtml: () => message?.getHtml() || this._plainTextToRichHtml(copySource),
                 getPlain: () => copySource,
             }));
         }

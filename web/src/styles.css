@@ -14739,6 +14739,12 @@ body.theme-light #addClientModal .setup-target-tabs {
         display: none !important;
     }
 }
+.acp-user-body { white-space: normal; }
+.acp-md-source {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.acp-assistant-body.acp-md-source { font-family: var(--font-mono, monospace); }
 .acp-assistant-body {
     font-size: 14px;
     line-height: 1.6;
@@ -15062,6 +15068,7 @@ ol.acp-md-list ol.acp-md-list ol.acp-md-list { list-style-type: lower-roman; }
 .acp-system-banner.acp-auth-guidance {
     overflow-wrap: anywhere;
 }
+code.acp-dependency-hint { display: block; user-select: text; }
 .acp-dependency-hint {
     margin: 6px 0;
     line-height: 1.5;
@@ -18750,11 +18757,12 @@ select:not([hidden]) {
 .acp-assistant-card {
     position: relative;
 }
+.acp-user-bubble:has(.acp-bubble-edit-btn) { min-width: 108px; }
 .acp-user-bubble {
     padding-bottom: 24px;
 }
 .acp-assistant-card {
-    min-width: 72px;
+    min-width: 84px;
     padding-bottom: 26px;
 }
 .acp-bubble-copy-actions {

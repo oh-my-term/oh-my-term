@@ -1206,6 +1206,69 @@ impl JsonLine {
     }
 }
 
+fn pi_version_error(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once("openma-pi-acp found Pi ")?;
+    let (version, rest) = rest.split_once(" at ")?;
+    let (_, range) = rest.rsplit_once(", which is outside the supported range ")?;
+    let range = range.trim_end_matches('.');
+    // Only expose version numbers, never installation paths or arbitrary stderr.
+    if version.split('.').count() != 3
+        || !version.split('.').all(|v| v.parse::<u32>().is_ok())
+        || range.is_empty()
+        || range.len() > 48
+        || !range.bytes().all(|c| c.is_ascii_digit() || b". <>=^~|".contains(&c))
+    {
+        return None;
+    }
+    Some(format!("Pi {version} is incompatible with openma-pi-acp (requires {range})"))
+}
+
+impl AcpSession {
+    fn monitor_stderr(
+        self: &Arc<Self>,
+        stderr: Option<tokio::process::ChildStderr>,
+        generation: u64,
+    ) -> Option<tokio::task::JoinHandle<Option<String>>> {
+        let stderr = stderr?;
+        let session = self.clone();
+        Some(tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut issue = None;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if session.agent_id == "pi" && issue.is_none() {
+                    issue = pi_version_error(line);
+                }
+                let cat = classify_stderr_line(line);
+                if let Some(category) = cat {
+                    let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.child_gen == generation {
+                        st.last_stderr_category = Some(category);
+                    }
+                }
+                tracing::debug!(sid = %session.id, agent = %session.agent_id, category = ?cat,
+                    bytes = line.len(), "acp stderr line received");
+            }
+            issue
+        }))
+    }
+}
+
+async fn startup_version_issue(
+    task: Option<tokio::task::JoinHandle<Option<String>>>,
+) -> Option<String> {
+    // stdout EOF can arrive just before the last stderr line.
+    if let Some(task) = task
+        && let Ok(Ok(Some(issue))) = tokio::time::timeout(Duration::from_millis(250), task).await
+    {
+        return Some(issue);
+    }
+    None
+}
+
 fn classify_stderr_line(line: &str) -> Option<&'static str> {
     let lower = line.to_ascii_lowercase();
     if lower.contains("code etarget") || lower.contains("no matching version found for") {

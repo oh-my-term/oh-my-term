@@ -1605,7 +1605,7 @@
                 base = `npm install -g ${npmFlags} @openai/codex @agentclientprotocol/codex-acp`;
                 break;
             case 'pi':
-                base = `npm install -g ${npmFlags} @mariozechner/pi-coding-agent @openma/pi-acp`;
+                base = `npm install -g ${npmFlags} @earendil-works/pi-coding-agent@1 @openma/pi-acp`;
                 break;
             case 'opencode':
                 if (!isWin) {
@@ -1709,8 +1709,11 @@
         });
     }
 
-    async _launchAcpAdapterInstallerFromSession({ deviceId, agentId, agentName, useMirror = false, cwd = '' }) {
-        const rawCmd = this._acpAdapterInstallCommand(agentId, { useMirror });
+    async _launchAcpAdapterInstallerFromSession({ deviceId, agentId, agentName, useMirror = false, upgradePi = false, cwd = '' }) {
+        if (upgradePi && agentId !== 'pi') return;
+        const rawCmd = upgradePi
+            ? this._acpAgentInstallCommand('pi', '', '', { useNpmMirror: this._readAcpInstallNpmMirrorPref() })
+            : this._acpAdapterInstallCommand(agentId, { useMirror });
         if (!rawCmd) return;
         const sessionName = this.t('acp_install_session_name', { name: agentName || agentId || 'Agent' });
         return this._launchAcpHelperTerminal({

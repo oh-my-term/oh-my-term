@@ -375,26 +375,7 @@ impl AcpSession {
             return Err("Agent session has exited.".into());
         };
 
-        if let Some(stderr) = child_stderr {
-            let log_sid = self.id.clone();
-            let log_agent = self.agent_id.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let cat = classify_stderr_line(trimmed);
-                        tracing::debug!(
-                            sid = %log_sid,
-                            agent = %log_agent,
-                            category = ?cat,
-                            bytes = trimmed.len(),
-                            "acp stderr line received"
-                        );
-                    }
-                }
-            });
-        }
+        let stderr_task = self.monitor_stderr(child_stderr, my_gen);
         let reader_session = self.clone();
         tokio::spawn(async move {
             reader_session.run_stdout_loop(child_stdout, my_gen, routed_model).await;
@@ -413,6 +394,7 @@ impl AcpSession {
         let init_val = match init_res {
             Ok(v) => v,
             Err(err) => {
+                let err = startup_version_issue(stderr_task).await.unwrap_or(err);
                 let bumped_gen = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.child_gen = st.child_gen.saturating_add(1);

@@ -103,24 +103,7 @@ impl AcpSession {
             *self.child.lock().await = Some(child);
         }
 
-        if let Some(stderr) = child_stderr {
-            let stderr_session = self.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty()
-                        && let Some(cat) = classify_stderr_line(trimmed)
-                    {
-                        let mut st = stderr_session
-                            .state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        st.last_stderr_category = Some(cat);
-                    }
-                }
-            });
-        }
+        let stderr_task = self.monitor_stderr(child_stderr, my_gen);
         let reader_session = self.clone();
         tokio::spawn(async move {
             reader_session.run_stdout_loop(child_stdout, my_gen, routed_model).await;
@@ -139,6 +122,7 @@ impl AcpSession {
         {
             Ok(v) => v,
             Err(err) => {
+                let err = startup_version_issue(stderr_task).await.unwrap_or(err);
                 if let Some((proxy, tok)) = new_lease.take() {
                     proxy.revoke_token(&tok);
                 }
