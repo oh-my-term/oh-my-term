@@ -66,6 +66,7 @@ impl SessionState {
             mode_sync_pending: self.mode_sync_pending,
             mode_downgrade_blocked: self.mode_downgrade_blocked,
             pending_downgrade_mode: self.pending_downgrade_mode.map(|m| m.as_str().to_string()),
+            previous_conversation: self.previous_conversation.clone().filter(|_| dispatching_prompt.is_none()),
             unprompted_local: self.unprompted_local && dispatching_prompt.is_none(),
             acp_session_id: self.acp_session_id.clone(),
             supports_load_session: self.supports_load_session,
@@ -243,6 +244,7 @@ impl SessionState {
     }
 
     pub(in crate::acp) fn commit_prompt(&mut self, prompt: &QueuedPrompt, user_message: Value) {
+        self.previous_conversation = None;
         self.unprompted_local = false;
         self.prompt_dispatch = None;
         self.queued_prompts.retain(|entry| entry.queue_id != prompt.queue_id);

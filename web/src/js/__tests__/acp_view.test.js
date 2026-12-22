@@ -130,22 +130,17 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.statusPill.textContent).toBe('Resuming…');
     });
 
-    it('starts a separate session using the live agent settings without interrupting the turn', () => {
-        view.openNewAgentSession = vi.fn();
-        view.session.device_id = 'dev1';
-        view.agentId = 'claude';
-        view.cwd = '/repo/sub';
-        view.providerId = 'proxy';
-        view.agentState = 'thinking';
+    it('only enables new conversations on a compatible, idle holder', () => {
         view.render();
-        const button = host.querySelector('.acp-new-session-btn');
+        const button = view.newSessionBtn;
+        expect(button.hidden).toBe(true);
+        emit(1, { type: 'session_ready', capabilities: { new_session: true } });
         expect(button.hidden).toBe(false);
         expect(button.nextElementSibling).toBe(view.historyWrap);
-        expect(button.getAttribute('aria-label')).toBe('New session');
+        expect(button.getAttribute('aria-label')).toBe('New agent conversation');
+        emit(2, { type: 'agent_status', state: 'thinking' });
+        expect(button.disabled).toBe(true);
         button.click();
-        expect(view.openNewAgentSession).toHaveBeenCalledWith('dev1', {
-            agentId: 'claude', handoff: { providerId: 'proxy', cwd: '/repo/sub' },
-        });
         expect(sent).toEqual([]);
     });
 

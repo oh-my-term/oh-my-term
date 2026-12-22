@@ -556,6 +556,11 @@ impl AcpSession {
                 self.handle_list_sessions(cwd.as_deref(), cursor.as_deref(), viewer_tx)
                     .await;
             }
+            ViewerCommand::NewSession => {
+                if self.try_preclaim_session_switch(false) {
+                    self.new_agent_session().await;
+                }
+            }
             ViewerCommand::LoadSession {
                 session_id,
                 cwd,

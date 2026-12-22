@@ -459,6 +459,12 @@ impl QueuedDispatch {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PreviousConversation {
+    session_id: String,
+    cwd: String,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct PersistedAcpSession {
     #[serde(default = "default_v1")]
@@ -482,6 +488,8 @@ struct PersistedAcpSession {
     pending_downgrade_mode: Option<String>,
     #[serde(default)]
     acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_conversation: Option<PreviousConversation>,
     #[serde(default, rename = "claude_unprompted")]
     unprompted_local: bool,
     #[serde(default)]
@@ -643,6 +651,7 @@ enum ViewerCommand {
         #[serde(default)]
         cursor: Option<String>,
     },
+    NewSession,
     LoadSession {
         session_id: String,
         #[serde(default)]
@@ -789,6 +798,7 @@ struct SessionState {
     turn_cancelled: bool,
     active_turn_id: Option<String>,
     acp_session_id: Option<String>,
+    previous_conversation: Option<PreviousConversation>,
     // Claude and Qoder allocate an ID before the first prompt creates a loadable transcript.
     // Only a locally created, known-empty session may be recreated on wake.
     unprompted_local: bool,
@@ -1754,6 +1764,7 @@ fn generate_perm_epoch() -> Result<String, String> {
 
 enum RespawnOpenMode {
     ExternalSession { session_id: String, fork: bool },
+    Fresh,
     SwitchCwd { prev_session_id: Option<String> },
 }
 

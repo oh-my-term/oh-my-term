@@ -515,10 +515,14 @@ async fn e2e_multi_agent_provider_smoke() {
             "unclassified"
         }
     };
+    let exercise_new_session = matches!(
+        std::env::var("OMT_E2E_NEW_SESSION").as_deref(),
+        Ok("1")
+    );
     let mgr = Arc::new(AcpManager::new(None));
     let mut failures = Vec::new();
     for agent_id in agents {
-        let (tx, mut rx) = mpsc::channel(512);
+        let (mut tx, mut rx) = mpsc::channel(512);
         let sid = format!("e2e-{agent_id}-{}", now_ms());
         let exercise_pi_resume = agent_id == "pi";
         let codex_guarded_mode = agent_id == "codex"
@@ -575,9 +579,15 @@ async fn e2e_multi_agent_provider_smoke() {
         // Comma-separated targets. An empty entry switches back to the device default.
         let switch_targets = std::env::var("OMT_E2E_SWITCH_PROVIDER").ok();
         let mut switch_to = switch_targets.as_deref().into_iter().flat_map(|s| s.split(','));
+        let mut new_session_done = false;
         let mut phase = "spawn";
         let mut reply = String::new();
-        let result = tokio::time::timeout(Duration::from_secs(90), async {
+        let response_timeout = if exercise_new_session {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(90)
+        };
+        let result = tokio::time::timeout(response_timeout, async {
             let mut pi_restarted = false;
             while let Some(msg) = rx.recv().await {
                 let event = decode_event(&msg);
@@ -603,6 +613,70 @@ async fn e2e_multi_agent_provider_smoke() {
                                 && reply.trim_end().strip_suffix(expected.trim())
                                     .is_some_and(|prefix| prefix.ends_with('\n')));
                         if expected_stop_reason && expected_reply {
+                            if exercise_new_session && !new_session_done {
+                                let (old_id, epoch, provider, cwd) = {
+                                    let st = session.state.lock().unwrap();
+                                    (st.acp_session_id.clone(), st.history_epoch.clone(),
+                                     st.provider_id.clone(), st.cwd.clone())
+                                };
+                                mgr.handle_input(&sid, r#"{"op":"new_session"}"#, &tx).await;
+                                {
+                                    let st = session.state.lock().unwrap();
+                                    if st.agent_state != "idle" || st.acp_session_id == old_id
+                                        || st.acp_session_id.as_deref().is_none_or(str::is_empty)
+                                        || st.history_epoch == epoch || st.provider_id != provider
+                                        || st.cwd != cwd || session.id != sid
+                                    {
+                                        return Err("new_session failed to replace conversation in place".into());
+                                    }
+                                }
+                                let (tx2, mut rx2) = mpsc::channel(512);
+                                if !mgr.subscribe_and_replay(&sid, tx2.clone(), 0) {
+                                    return Err("resubscribe after new_session rejected".into());
+                                }
+                                loop {
+                                    let msg = rx2.recv().await.ok_or("resync channel closed")?;
+                                    match decode_event(&msg)["event"]["type"].as_str() {
+                                        Some("user_message") => return Err("resync leaked old message".into()),
+                                        Some("snapshot_end") => break,
+                                        _ => {}
+                                    }
+                                }
+                                if std::env::var("OMT_E2E_RETURN_PREVIOUS").as_deref() == Ok("1") {
+                                    let previous = session.state.lock().unwrap().previous_conversation.clone()
+                                        .ok_or("missing previous conversation")?;
+                                    let load = json!({"op":"load_session", "session_id":previous.session_id,
+                                        "cwd":previous.cwd});
+                                    mgr.handle_input(&sid, &load.to_string(), &tx2).await;
+                                    {
+                                        let st = session.state.lock().unwrap();
+                                        if st.acp_session_id != old_id || st.previous_conversation.is_some() {
+                                            let message = st.history.iter().rev()
+                                                .find(|(ev, _)| ev.event["type"] == "turn_error")
+                                                .and_then(|(ev, _)| ev.event["message"].as_str()).unwrap_or("");
+                                            let cause = if message.contains("Session not found") { "missing" }
+                                                else if message.contains("verification") { "settings" }
+                                                else if message.contains("historical session") { "load" }
+                                                else { error_category(message) };
+                                            return Err(format!("failed to resume previous conversation: {cause}"));
+                                        }
+                                    }
+                                    // Drain the replay before checking the next live reply.
+                                    if !mgr.subscribe_and_replay(&sid, tx2.clone(), 0) {
+                                        return Err("resubscribe after resume rejected".into());
+                                    }
+                                    while recv_event(&mut rx2).await["event"]["type"] != "snapshot_end" {}
+                                }
+                                let cmd = json!({"op":"prompt","text": prompt}).to_string();
+                                if !mgr.handle_input(&sid, &cmd, &tx2).await {
+                                    return Err("prompt after new_session rejected".into());
+                                }
+                                reply.clear();
+                                new_session_done = true;
+                                tx = tx2;
+                                rx = rx2;
+                                continue;
+                            }
                             if let Some(pid) = switch_to.next() {
                                 let before = session.state.lock().unwrap().acp_session_id.clone();
                                 let target = (!pid.is_empty()).then(|| pid.to_owned());

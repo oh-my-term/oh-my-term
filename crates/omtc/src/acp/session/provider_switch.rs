@@ -188,10 +188,11 @@ impl AcpSession {
                     }
                 }
             }
-            RespawnOpenMode::SwitchCwd { prev_session_id } => {
+            RespawnOpenMode::SwitchCwd { .. } | RespawnOpenMode::Fresh => {
+                let fresh = matches!(mode, RespawnOpenMode::Fresh);
                 let mut opened: Option<(String, Value)> = None;
                 if supports_load
-                    && let Some(ref old_sid) = prev_session_id
+                    && let RespawnOpenMode::SwitchCwd { prev_session_id: Some(ref old_sid) } = mode
                 {
                     {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -252,8 +253,14 @@ impl AcpSession {
                                 .get("sessionId")
                                 .or_else(|| v.get("session_id"))
                                 .and_then(Value::as_str)
+                                .filter(|sid| !sid.trim().is_empty())
                                 .ok_or_else(|| "ACP session/new reply missing sessionId".to_string())?
                                 .to_string();
+                            if fresh && self.state.lock().unwrap_or_else(|e| e.into_inner())
+                                .acp_session_id.as_ref() == Some(&sid)
+                            {
+                                return Err("ACP session/new reused the current session ID".into());
+                            }
                             Ok((sid, v))
                         })
                     {
@@ -310,6 +317,7 @@ impl AcpSession {
             "capabilities": {
                 "attachments": true,
                 "queue": true,
+                "new_session": true,
                 "load_session": supports_load,
                 "list_sessions": supports_list,
                 "fork_session": supports_fork,

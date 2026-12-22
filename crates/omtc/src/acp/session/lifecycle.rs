@@ -697,6 +697,7 @@ impl AcpSession {
                     "capabilities": {
                         "attachments": true,
                         "queue": true,
+                        "new_session": true,
                         "load_session": supports_load,
                         "list_sessions": supports_list,
                         "fork_session": supports_fork,

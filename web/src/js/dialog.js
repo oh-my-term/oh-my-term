@@ -66,17 +66,17 @@
         if (handoff) {
             const provider = document.getElementById('newAcpProvider');
             if (!matchedPreselected || this._selectedNewSessionDeviceId() !== preselectedDeviceId
-                || document.getElementById('newAcpAgentSelect').value !== agentId
+                || document.getElementById('newAcpAgentSelect').value !== 'codex'
                 || !Array.from(provider.options).some(opt => opt.value === handoff.providerId && !opt.disabled)) {
                 this.closeNewSessionDialog();
-                this.showToast(this.t('acp_handoff_unavailable'), 3500);
+                this.showToast(this.t('codex_handoff_unavailable'), 3500);
                 return;
             }
             this._nsUserPickedProvider = true;
             provider.value = handoff.providerId;
             this._renderNewSessionAcpProviders(preselectedDeviceId);
             document.getElementById('newAcpCwd').value = handoff.cwd || '';
-            document.getElementById('newAcpInitialPrompt').value = handoff.prompt || '';
+            document.getElementById('newAcpInitialPrompt').value = handoff.prompt;
             this._updateAutoAcpSessionName();
         }
 

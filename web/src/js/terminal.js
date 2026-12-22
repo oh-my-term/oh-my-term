@@ -5128,7 +5128,6 @@
                 draftKey: this._acpDraftKey?.(sessionId, session || acpSession),
                 onLiveState: (state, code) => this._cacheAgentState?.(sessionId, state, code),
                 availableProviders: deviceProviders,
-                openNewAgentSession: (deviceId, options) => this.openNewSessionDialog(deviceId, options),
                 openCodexHandoff: (view, id, name) => this._openCodexHandoff(view, id, name),
                 openAgentResources: (agent, cwd, kind) => this.openAgentResources(acpSession.device_id, agent, cwd, kind),
                 registerTaskPopup: (el, close) => {

@@ -69,6 +69,7 @@ impl SessionState {
             "agent_id": session.agent_id,
             "agent_name": session.agent_name,
             "acp_session_id": self.acp_session_id,
+            "previous_conversation": self.previous_conversation,
             "cwd": self.cwd,
             "permission_mode": self.permission_mode.as_str(),
             "yolo": self.permission_mode == AcpPermissionMode::Yolo,
@@ -567,6 +568,7 @@ impl SessionState {
         json!({
             "attachments": true,
             "queue": true,
+            "new_session": true,
             "load_session": self.supports_load_session,
             "list_sessions": self.supports_list_sessions,
             "fork_session": self.supports_fork_session,

@@ -13540,7 +13540,11 @@ body.theme-light #addClientModal .setup-target-tabs {
 .acp-history-btn-icon {
     flex-shrink: 0;
 }
-.acp-new-session-btn:hover,
+.acp-new-session-btn:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+}
+.acp-new-session-btn:enabled:hover,
 .acp-history-btn:hover,
 .acp-history-btn[aria-expanded="true"] {
     border-color: var(--omt-accent);
@@ -16767,6 +16771,13 @@ select:not([hidden]) {
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+}
+.acp-return-previous {
+    flex: none;
+    align-self: center;
+    margin: 4px 10px 10px;
+    min-height: 34px;
+    color: var(--omt-accent);
 }
 .acp-restart-btn.primary {
     background: var(--omt-accent);

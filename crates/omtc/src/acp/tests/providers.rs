@@ -83,6 +83,68 @@ for line in sys.stdin:
 "#;
 
     #[tokio::test]
+    async fn new_session_replaces_only_the_agent_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent.py");
+        std::fs::write(&script, UNPROMPTED_AGENT).unwrap();
+        let mgr = Arc::new(AcpManager::new(None));
+        let (sess, tx, mut rx) = spawn_test_acp_ready(
+            &mgr, "same", dir.path().to_str().unwrap(), python_agent("qoder", "Qoder", &script),
+        ).await;
+        wait_test_acp_idle(&sess).await;
+        sess.submit_prompt("old".into(), vec![], None, None).await;
+        wait_test_acp_idle(&sess).await;
+        let current = || {
+            let st = sess.state.lock().unwrap();
+            (st.acp_session_id.clone().unwrap(), st.history_epoch.clone())
+        };
+        let before = current();
+        let cmd = r#"{"op":"new_session"}"#;
+        sess.state.lock().unwrap().turn_active = true;
+        mgr.handle_input("same", cmd, &tx).await;
+        assert_eq!(current(), before);
+        sess.state.lock().unwrap().turn_active = false;
+        mgr.handle_input("same", cmd, &tx).await;
+        while recv_event(&mut rx).await["event"]["type"] != "resync_required" {}
+        let after = current();
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        assert!(Arc::ptr_eq(&mgr.get_session("same").unwrap(), &sess));
+        {
+            let st = sess.state.lock().unwrap();
+            assert!(st.unprompted_local);
+            assert!(st.history.is_empty());
+            assert_eq!(st.agent_state, "idle");
+        }
+        let previous = || sess.state.lock().unwrap().previous_conversation.clone();
+        assert_eq!(previous().unwrap().session_id, before.0);
+        mgr.handle_input("same", cmd, &tx).await;
+        assert_eq!(previous().unwrap().session_id, before.0);
+        let load = |id: &str| json!({"op":"load_session", "session_id": id}).to_string();
+        mgr.handle_input("same", &load("missing"), &tx).await;
+        assert_eq!(previous().unwrap().session_id, before.0);
+        mgr.handle_input("same", &load(&before.0), &tx).await;
+        assert_eq!(current().0, before.0);
+        assert!(previous().is_none());
+        mgr.handle_input("same", cmd, &tx).await;
+        let after = current();
+        sess.submit_prompt("new".into(), vec![], None, None).await;
+        wait_test_acp_idle(&sess).await;
+        assert!(previous().is_none());
+        assert_eq!(std::fs::read_to_string(dir.path().join("transcript")).unwrap(), after.0);
+        sess.sleep_idle().await;
+        std::fs::write(&script, UNPROMPTED_AGENT.replace("str(uuid.uuid4())", &format!("{:?}", after.0))).unwrap();
+        mgr.handle_input("same", cmd, &tx).await;
+        assert_eq!(current(), after);
+        {
+            let st = sess.state.lock().unwrap();
+            assert!(st.sleeping && !st.provider_switching);
+            assert!(st.history.iter().any(|(ev, _)| ev.event["type"] == "user_message"));
+        }
+        sess.kill().await;
+    }
+
+    #[tokio::test]
     async fn claude_switch_recreates_only_before_first_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("claude.py");

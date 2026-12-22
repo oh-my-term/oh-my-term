@@ -1629,7 +1629,6 @@ export class AcpSessionView {
         this.openFilePath = options.openFilePath || null;
         this.listFiles = typeof options.listFiles === 'function' ? options.listFiles : null;
         this.openAgentResources = options.openAgentResources;
-        this.openNewAgentSession = options.openNewAgentSession;
         this.openCodexHandoff = options.openCodexHandoff;
         this.registerTaskPopup = options.registerTaskPopup;
         this.repairAdapter = options.repairAdapter || null;
@@ -2405,10 +2404,7 @@ export class AcpSessionView {
         this.newSessionBtn = this._node('button', 'acp-new-session-btn', '+');
         this.newSessionBtn.type = 'button';
         this.newSessionBtn.addEventListener('click', () => {
-            this.openNewAgentSession?.(this.session.device_id, {
-                agentId: this.agentId,
-                handoff: { providerId: this.providerId, cwd: this.cwd },
-            });
+            if (this._canStartNewSession()) void this.sendCommand({ op: 'new_session' });
         });
         this.historyWrap = this._node('div', 'acp-history-wrap');
         this.historyBtn = this._node('button', 'acp-history-btn');
@@ -2821,6 +2817,15 @@ export class AcpSessionView {
             this.cameraInput,
         );
 
+        this.returnPreviousBtn = this._node('button', 'acp-restart-btn acp-return-previous');
+        this.returnPreviousBtn.type = 'button';
+        this.returnPreviousBtn.hidden = true;
+        this.returnPreviousBtn.addEventListener('click', () => {
+            const previous = this.previousConversation;
+            if (previous && this._canStartNewSession() && this.sessionCapabilities.load) {
+                this._triggerLoadExternalSession(previous.session_id, previous.cwd, false);
+            }
+        });
         const content = this._node('div', 'acp-session-content');
         content.append(
             this.reconnectBar,
@@ -2828,6 +2833,7 @@ export class AcpSessionView {
             this.loginPanel,
             this.planBar,
             this.streamStage,
+            this.returnPreviousBtn,
             this.cacheNotice,
             this.permTray,
             this.exitedBar,
@@ -5151,6 +5157,7 @@ export class AcpSessionView {
                 this.omtcCapabilities = {
                     attachments: Boolean(ev.capabilities.attachments),
                     queue: Boolean(ev.capabilities.queue),
+                    newSession: ev.capabilities.new_session === true,
                 };
                 this._omtcCapabilitiesKnown = true;
                 if ('load_session' in ev.capabilities || 'list_sessions' in ev.capabilities || 'fork_session' in ev.capabilities) {
@@ -5161,6 +5168,8 @@ export class AcpSessionView {
                     };
                 }
             }
+            this.previousConversation = ev.previous_conversation?.session_id
+                && ev.previous_conversation.session_id !== this.acpSessionId ? ev.previous_conversation : null;
             if (ev.session_capabilities && typeof ev.session_capabilities === 'object') {
                 this.sessionCapabilities = {
                     load: ev.session_capabilities.load !== false,
@@ -5371,6 +5380,7 @@ export class AcpSessionView {
                     this.omtcCapabilities = {
                         attachments: Boolean(ev.capabilities.attachments),
                         queue: Boolean(ev.capabilities.queue),
+                        newSession: ev.capabilities.new_session ?? this.omtcCapabilities.newSession,
                     };
                     this._omtcCapabilitiesKnown = true;
                     if ('load_session' in ev.capabilities || 'list_sessions' in ev.capabilities || 'fork_session' in ev.capabilities) {
@@ -5617,6 +5627,7 @@ export class AcpSessionView {
                 break;
 
             case 'user_message': {
+                this.previousConversation = null;
                 if (typeof ev.client_req_id === 'string' && ev.client_req_id) {
                     this._inflightPromptDrafts.delete(ev.client_req_id);
                 }
@@ -5748,6 +5759,9 @@ export class AcpSessionView {
 
     render() {
         this._renderHeader();
+        this.returnPreviousBtn.hidden = !this.previousConversation || !this.sessionCapabilities.load
+            || !this._canStartNewSession();
+        this.returnPreviousBtn.textContent = this._tr('acp_return_previous', 'Resume previous conversation');
         this._renderReconnectBar();
         this._renderRestartBar();
         if (!this.autoFollow) {
@@ -5777,6 +5791,9 @@ export class AcpSessionView {
     }
 
     _stateLabel(state) {
+        if (state === 'resuming' && this.stateReason === 'new_session') {
+            return this._tr('acp_state_new_session', 'Starting new conversation…');
+        }
         const stateLabels = {
             starting: this._tr('acp_state_starting', 'Starting…'),
             idle: this._tr('acp_state_idle', 'Ready'),
@@ -5822,8 +5839,9 @@ export class AcpSessionView {
         this.cwdEl.hidden = !this.cwd;
         if (!this.cwdPopover.hidden) this._renderCwdPopover();
         if (this.historyBtn) {
-            this.newSessionBtn.hidden = !this.openNewAgentSession || !this.session.device_id || !this.agentId;
-            this.newSessionBtn.title = this._tr('new_session', 'New session');
+            this.newSessionBtn.hidden = !this.omtcCapabilities.newSession;
+            this.newSessionBtn.disabled = !this._canStartNewSession();
+            this.newSessionBtn.title = this._tr('acp_new_session', 'New agent conversation');
             this.newSessionBtn.setAttribute('aria-label', this.newSessionBtn.title);
             const histLabel = this._tr('acp_history_btn', 'History');
             const icon = makeHistoryClockIconSvg(this.doc, 14);
@@ -6099,6 +6117,12 @@ export class AcpSessionView {
         this._taskPanel = { render, dismiss };
         render();
         close.focus();
+    }
+
+    _canStartNewSession() {
+        return this.omtcCapabilities.newSession && !this.isFrozen() && !this.inSnapshot
+            && !this._historyRecovering && !this._syncingFromCachePreview
+            && ['idle', 'sleeping'].includes(this.agentState) && !this.queuedPrompts.length;
     }
 
     _isTurnBusy() {

@@ -391,6 +391,7 @@ impl AcpManager {
                 running: !is_killed,
                 explicit_kill: is_killed,
                 exit_code: if is_killed { Some(-1) } else { None },
+                previous_conversation: rec.previous_conversation,
                 unprompted_local: rec.unprompted_local,
                 acp_session_id: rec.acp_session_id,
                 sleeping: !is_killed,
@@ -1381,6 +1382,13 @@ impl AcpManager {
                 if session.try_preclaim_provider_switch() {
                     self.spawn_tracked(async move {
                         session.switch_provider(provider_id).await;
+                    });
+                }
+            }
+            ViewerCommand::NewSession => {
+                if session.try_preclaim_session_switch(false) {
+                    self.spawn_tracked(async move {
+                        session.new_agent_session().await;
                     });
                 }
             }
