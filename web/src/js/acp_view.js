@@ -1976,11 +1976,8 @@ export class AcpSessionView {
         }
     }
 
-    async _copyRichTextWithFeedback(html, plainText, anchorEl, successMessage = null) {
-        const htmlStr = String(html ?? '');
-        const plainStr = String(plainText ?? '');
-        if (!htmlStr && !plainStr) return;
-        const win = this.doc.defaultView || (typeof window !== 'undefined' ? window : null);
+    static async writeRichClipboard(doc, htmlStr, plainStr) {
+        const win = doc.defaultView || (typeof window !== 'undefined' ? window : null);
         let ok = false;
         // 1. Modern Clipboard API with text/html + text/plain
         try {
@@ -1998,7 +1995,7 @@ export class AcpSessionView {
             ok = false;
         }
         // 2. Fallback via offscreen DOM selection + execCommand('copy') (Android WebView / WKWebView)
-        if (!ok && htmlStr && this.doc?.body && typeof this.doc.createRange === 'function') {
+        if (!ok && htmlStr && doc?.body && typeof doc.createRange === 'function') {
             let probe = null;
             const sel = win?.getSelection?.();
             const savedRanges = [];
@@ -2008,19 +2005,19 @@ export class AcpSessionView {
                         savedRanges.push(sel.getRangeAt(i).cloneRange());
                     }
                 }
-                probe = this.doc.createElement('div');
+                probe = doc.createElement('div');
                 probe.setAttribute('contenteditable', 'true');
                 probe.style.cssText = 'position:fixed;left:-99999px;top:0;opacity:0;pointer-events:none;user-select:text;-webkit-user-select:text;';
                 probe.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(htmlStr);
-                this.doc.body.appendChild(probe);
-                const range = this.doc.createRange();
+                doc.body.appendChild(probe);
+                const range = doc.createRange();
                 range.selectNodeContents(probe);
                 if (sel) {
                     sel.removeAllRanges();
                     sel.addRange(range);
                 }
-                if (typeof this.doc.execCommand === 'function') {
-                    ok = Boolean(this.doc.execCommand('copy'));
+                if (typeof doc.execCommand === 'function') {
+                    ok = Boolean(doc.execCommand('copy'));
                 }
             } catch (_) {
                 ok = false;
@@ -2034,6 +2031,15 @@ export class AcpSessionView {
                 }
             }
         }
+        return ok;
+    }
+
+    async _copyRichTextWithFeedback(html, plainText, anchorEl, successMessage = null) {
+        const htmlStr = String(html ?? '');
+        const plainStr = String(plainText ?? '');
+        if (!htmlStr && !plainStr) return;
+        const win = this.doc.defaultView || globalThis.window;
+        let ok = await AcpSessionView.writeRichClipboard(this.doc, htmlStr, plainStr);
         // 3. Last-resort fallback to plain text copy
         if (!ok && plainStr) {
             try {

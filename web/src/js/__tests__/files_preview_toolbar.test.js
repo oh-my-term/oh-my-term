@@ -57,6 +57,9 @@ function setupDom() {
         <div id="fileEditor"></div>
         <div id="fileEditorToolbar">
             <button id="fileEditorToggleView"></button>
+            <button id="fileCopyText"><span></span></button>
+            <button id="fileCopyRich"></button>
+            <button id="fileMarkdownToggle"></button>
             <button id="fileEditorWrapBtn" style="display:none"></button>
             <button id="fileEditorSaveBtn" style="display:none"></button>
             <button id="fileEditorRefreshBtn"></button>
@@ -78,6 +81,71 @@ describe('preview toolbar', () => {
         vi.useRealTimers();
         localStorage.clear();
         setupDom();
+    });
+
+    it('copies original text, updates translations on edit and hides actions during another read', async () => {
+        const app = loadApp();
+        app._filesDomAlive = () => true;
+        app.showToast = vi.fn();
+        app._fileT = key => ({files_edit: '编辑', files_view: '查看'}[key] || key);
+        const writeClipboardText = vi.fn();
+        vi.stubGlobal('__omtShellBridge', {writeClipboardText});
+        try {
+            app.fileOpen('/tmp/note.txt');
+            const plain = document.getElementById('fileCopyText');
+            const toggle = document.getElementById('fileEditorToggleView');
+            expect(plain.style.display).toBe('');
+            expect(document.getElementById('fileCopyRich').style.display).toBe('none');
+            await app.fileCopyContent(false);
+            expect(writeClipboardText.mock.calls[0][2]).toEqual({text: 'hello text'});
+            app.fileEditorToggleView();
+            expect(toggle.textContent).toBe('查看');
+            expect(toggle.dataset.i18n).toBe('files_view');
+            expect(plain.style.display).toBe('none');
+            document.getElementById('fileEditorContent').value = 'new draft';
+            app.fileEditorToggleView();
+            expect(toggle.textContent).toBe('编辑');
+            await app.fileCopyContent(false);
+            expect(writeClipboardText.mock.calls[1][2].text).toBe('new draft');
+            app._fileSend = (_, reply) => reply({error: 'offline'});
+            app.fileOpen('/tmp/other.txt');
+            expect(plain.style.display).toBe('none');
+            await app.fileCopyContent(false);
+            expect(writeClipboardText).toHaveBeenCalledTimes(2);
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it('switches Markdown locally and copies sanitized rich text from source mode', async () => {
+        const app = loadApp();
+        app._filesDomAlive = () => true;
+        app.showToast = vi.fn();
+        const raw = '# Title\n\n**Bold** <button data-act="file-editor-delete">bad</button>';
+        const writeRichClipboard = vi.fn().mockResolvedValue(true);
+        vi.stubGlobal('marked', (await import('marked')).marked);
+        vi.stubGlobal('DOMPurify', (await import('dompurify')).default(window));
+        vi.stubGlobal('__omtAcpView', {AcpSessionView: {writeRichClipboard}});
+        try {
+            app._fileSend = vi.fn((_, reply) => reply({data: btoa(raw)}));
+            app.fileOpen('/tmp/readme.md');
+            const view = document.getElementById('fileViewContent');
+            expect(view.querySelector('strong').textContent).toBe('Bold');
+            expect(document.getElementById('fileCopyRich').style.display).toBe('');
+            app.fileToggleMarkdown();
+            expect(view.textContent).toBe(raw);
+            expect(view.querySelector('button')).toBeNull();
+            await app.fileCopyContent(true);
+            const [, html, source] = writeRichClipboard.mock.calls[0];
+            expect(source).toBe(raw);
+            expect(html).toContain('<strong>Bold</strong>');
+            expect(html).not.toContain('data-act');
+            app.fileToggleMarkdown();
+            expect(view.querySelector('h1').textContent).toBe('Title');
+            expect(app._fileSend).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.unstubAllGlobals();
+        }
     });
 
     it('shows action buttons in view mode and hides them in edit mode', () => {

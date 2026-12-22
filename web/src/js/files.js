@@ -1349,7 +1349,6 @@
         items.forEach(item => {
             const actsAsDir = this._fileItemActsAsDir(item);
             const brokenLink = this._fileItemIsBrokenSymlink(item);
-            const icon = actsAsDir ? '&#128193;' : '&#128196;';
             const kindClass = actsAsDir ? 'is-dir' : 'is-file';
             const fullPath = this._fileJoin(path, item.name);
             const isSelected = multiSelect && selected.has(fullPath);
@@ -1375,7 +1374,7 @@
 
             html += '<div class="file-item ' + kindClass + ' ' + extraClasses + '" data-act="file-item" data-kind="' + clickKind + '" data-path="' + this.escAttr(fullPath) + '">' +
                 checkHtml +
-                this._fileIconHtml(icon, item) +
+                this._fileIconHtml(actsAsDir, item) +
                 '<span class="fi-name">' + this.escHtml(item.name) + '</span>' +
                 '<span class="fi-size">' + size + '</span>' +
                 '<span class="fi-time" title="' + this.escAttr(timeTitle) + '">' + this.escHtml(time) + '</span>' +
@@ -1908,11 +1907,7 @@
         const card = document.createElement('section');
         card.className = 'file-download-card';
         const ext = (name.match(/\.([a-z0-9]{1,10})$/i)?.[1] || '').toUpperCase();
-        const group = /^(ZIP|RAR|TAR|GZ|TGZ|XZ|7Z|BZ2|ZST)$/.test(ext) ? 'archive'
-            : /^(DOCX?|ODT|RTF|PAGES)$/.test(ext) ? 'document'
-            : /^(XLSX?|ODS|NUMBERS)$/.test(ext) ? 'sheet'
-            : /^(PPTX?|ODP|KEY)$/.test(ext) ? 'slides'
-            : /^(APK|AAB|IPA|HAP|HPA|DMG|EXE|MSI|DEB|RPM|PKG)$/.test(ext) ? 'package' : 'other';
+        const group = this._fileGroup(ext);
         const badge = document.createElement('div');
         badge.className = 'file-download-icon ' + group;
         badge.setAttribute('aria-hidden', 'true');
@@ -2014,8 +2009,49 @@
             : (this._isTextFile(name) ? this._fileT('files_info_text_file') : this._fileT('files_info_detecting'));
     }
 
-    _fileIconHtml(icon, item) {
-        let html = '<span class="fi-icon fi-icon-wrap"><span class="fi-icon-base">' + icon + '</span>';
+    _fileGroup(ext) {
+        return /^(ZIP|RAR|TAR|GZ|TGZ|XZ|7Z|BZ2|ZST)$/.test(ext) ? 'archive'
+            : /^(DOCX?|ODT|RTF|PAGES)$/.test(ext) ? 'document'
+            : /^(XLSX?|ODS|NUMBERS)$/.test(ext) ? 'sheet'
+            : /^(PPTX?|ODP|KEY)$/.test(ext) ? 'slides'
+            : /^(APK|AAB|IPA|HAP|HPA|DMG|EXE|MSI|DEB|RPM|PKG)$/.test(ext) ? 'package' : 'other';
+    }
+
+    _fileIconHtml(folder, item) {
+        const ext = this._fileExt(item.name).toUpperCase();
+        const group = this._fileGroup(ext);
+        let tone = 'text';
+        let path = 'M7 8h5M7 12h10M7 16h7';
+        if (folder) {
+            tone = 'folder';
+            path = 'M2 9h20';
+        } else if (/^(PNG|JPE?G|WEBP|SVG|BMP|GIF|AVIF|HEIC)$/.test(ext)) {
+            tone = 'image';
+            path = 'M5 18l5-6 3 3 2-2 4 5M9 8h.1';
+        } else if (/^(MP[34]|MOV|OGG|WAV|WEBM|FLAC|M4A|MKV)$/.test(ext)) {
+            tone = 'media';
+            path = 'M10 10l5 3-5 3z';
+        } else if (group === 'archive' || group === 'package') {
+            tone = 'archive';
+            path = 'M9 3v2h2v2H9v2h2v2H9v2h2v4H9v-2';
+        } else if (group === 'sheet' || /^(CSV|TSV)$/.test(ext)) {
+            tone = 'sheet';
+            path = 'M7 10h10v7H7zM7 13h10M11 10v7';
+        } else if (ext === 'PDF' || group === 'slides') {
+            tone = 'pdf';
+            path = 'M7 15h10M7 18h6M7 12h10';
+        } else if (this._isMarkdownFile(item.name)) {
+            tone = 'doc';
+            path = 'M7 16v-5l2.5 3 2.5-3v5M16 11v5m-1.6-1.6L16 16l1.6-1.6';
+        } else if (/^(JSX?|TSX?|MJS|CJS|PY|GO|RS|C|CPP|H|JAVA|KT|SWIFT|SH|CSS|HTML?|JSON|YAML|YML|TOML|SQL|PHP|RB|VUE)$/.test(ext)) {
+            tone = 'code';
+            path = 'M9 11l-2.5 2.5L9 16m6-5 2.5 2.5L15 16m-2-6-2 7';
+        } else if (group === 'document') tone = 'doc';
+        const shape = folder ? 'M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z'
+            : 'M4 4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM14 2v6h6';
+        let html = '<span class="fi-icon fi-icon-wrap" aria-hidden="true"><span class="fi-icon-base fi-' + tone + '">'
+            + '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round">'
+            + '<path fill="currentColor" fill-opacity=".14" d="' + shape + '"/><path d="' + path + '"/></svg></span>';
         if (item?.is_symlink) {
             html += '<span class="fi-icon-link-badge" aria-hidden="true">&#x21AA;</span>';
         }
@@ -2311,6 +2347,8 @@
         const effectiveViewerMime = viewerMime || '';
         this._fileState().fileManagerEditing = path;
         this._fileState()._fileViewerKind = effectiveViewerKind;
+        this._fileState()._fileRawContent = null;
+        this._filesElement('fileViewContent').dataset.source = this._fileState()._pendingJumpLine ? 'true' : 'false';
         this._fileState()._fileViewerMime = effectiveViewerMime;
         this._fileState()._fileViewMode = editMode && supportsEdit ? 'edit' : 'view';
 
@@ -2330,7 +2368,6 @@
         // Toggle button always visible for text files
         const toggleBtn = this._filesElement('fileEditorToggleView');
         toggleBtn.style.display = supportsEdit ? '' : 'none';
-        toggleBtn.textContent = this._fileState()._fileViewMode === 'view' ? this._fileT('files_edit') : this._fileT('files_view');
         if (this._fileViewWrap === undefined) {
             let storedWrap = null;
             try { storedWrap = localStorage.getItem('files_view_wrap'); } catch (e) { /* ignore */ }
@@ -2467,6 +2504,7 @@
                 const content = this._decodeBase64ToText(msg.data);
                 this._fileState()._fileRawContent = content;
                 this._filesElement('fileEditorContent').value = content;
+                this._syncFileTextActions();
 
                 // Show encoding badge if not UTF-8
                 const encEl = this._filesElement('fileEditorEncoding');
@@ -3055,6 +3093,148 @@
         viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="file-media-wrap"><iframe class="file-pdf-preview" title="' + this.escAttr(name) + '" src="' + src + '"></iframe></div>');
     }
 
+    _renderFileMarkdown(viewEl, content) {
+        viewEl.className = 'markdown-body';
+        if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+            // File content is attacker-controlled (the user is viewing
+            // a file from a remote device that might be compromised).
+            // Sanitize before assigning to innerHTML. DOMPurify's default
+            // profile still lets forms and styling through, which is
+            // enough to draw a fake dialog over the app or ship typed
+            // text off-site (issue #16 W4-02). So: no form controls, no
+            // <style>, no top-layer <dialog>, and no style / id / name /
+            // class attributes — class would let the content borrow the
+            // app's own modal styling. The preview's CSS only targets
+            // elements, so markdown loses nothing. No data-* attributes
+            // either (codex r1): the app dispatches clicks on
+            // `closest('[data-act]')` at document level, so file content
+            // must not be able to address the app's own actions.
+            // marked draws a task item as a disabled checkbox <input>,
+            // which the profile removes — done and not-done items then
+            // looked the same (codex r1). The box becomes inert text
+            // first. This is done on the parsed elements, never on the
+            // markup as text (codex r2): a hand-written `<input
+            // type="checkbox" data-checked="no">` is NOT done, a
+            // `title="<input type=checkbox>"` is not an element at all,
+            // and an `<input>` written by hand becomes the same text.
+            // The elements are the tree DOMPurify has itself parsed
+            // (codex r3): parsing marked's output a second time, in a
+            // detached <template> that was then serialised and parsed
+            // again, lost content — a stray `<col>` took the rest of the
+            // preview with it, a hand-written <pre> one more newline.
+            // The mark goes in just before the checkbox; DOMPurify then
+            // removes the <input> as it always did, so its walk of the
+            // content carries on from the next node.
+            // `doc.createElement` of the document being sanitised can be
+            // the form named "createElement" in it (WebKit, codex r5):
+            // the method is read off that document's prototype chain,
+            // which file content cannot shadow. (Its depth differs
+            // between engines, so it is looked up, not counted.)
+            const createElementOf = (doc) => {
+                for (let proto = Object.getPrototypeOf(doc); proto; proto = Object.getPrototypeOf(proto)) {
+                    if (typeof proto.createElement === 'function') return proto.createElement;
+                }
+                return null;
+            };
+            const markCheckbox = (node) => {
+                // A file with `<form><input name="matches">` makes the
+                // form's `matches` that control (named form fields shadow
+                // what the element inherits, in browsers): not callable,
+                // and nothing to mark either (codex r4).
+                if (typeof node.matches !== 'function' || !node.matches('input[type="checkbox" i]')) return;
+                const doc = node.ownerDocument;
+                const createElement = createElementOf(doc);
+                if (!createElement) return;
+                const done = node.hasAttribute('checked');
+                const mark = createElement.call(doc, 'span');
+                mark.setAttribute('role', 'checkbox');
+                mark.setAttribute('aria-checked', done ? 'true' : 'false');
+                mark.setAttribute('aria-disabled', 'true');
+                mark.textContent = done ? '☑' : '☐';
+                node.before(mark);
+            };
+            DOMPurify.addHook('beforeSanitizeElements', markCheckbox);
+            try {
+                // issue #16 W4-06: DOMPurify produces the TrustedHTML
+                // itself under require-trusted-types-for 'script'
+                // (RETURN_TRUSTED_TYPE + its own `dompurify` policy,
+                // listed in the CSP); without Trusted Types the option is
+                // ignored and a plain string comes back, as before.
+                viewEl.innerHTML = DOMPurify.sanitize(marked.parse(content), {
+                    FORBID_TAGS: ['form', 'input', 'button', 'select', 'option', 'textarea', 'style', 'dialog'],
+                    FORBID_ATTR: ['style', 'id', 'name', 'class'],
+                    ALLOW_DATA_ATTR: false,
+                    RETURN_TRUSTED_TYPE: true,
+                });
+            } finally {
+                DOMPurify.removeHook('beforeSanitizeElements', markCheckbox);
+            }
+            // Open links in new tab
+            viewEl.querySelectorAll('a').forEach(a => {
+                a.setAttribute('target', '_blank');
+                a.setAttribute('rel', 'noopener noreferrer');
+            });
+        } else {
+            // Fail-closed: if either library is missing, fall back to
+            // the safe escaped <pre> path rather than the unsafe
+            // marked-only path.
+            viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<pre>' + this.escHtml(content) + '</pre>');
+        }
+    }
+
+    _syncFileTextActions() {
+        const state = this._fileState();
+        const view = state._fileViewMode === 'view';
+        const text = view && ['text', 'unknown'].includes(state._fileViewerKind) && typeof state._fileRawContent === 'string';
+        const md = text && this._isMarkdownFile(state.fileManagerEditing || '');
+        const source = this._filesElement('fileViewContent')?.dataset.source === 'true';
+        const label = (btn, key) => {
+            if (!btn) return;
+            btn.dataset.i18n = key;
+            btn.textContent = this._fileT(key);
+        };
+        label(this._filesElement('fileEditorToggleView'), view ? 'files_edit' : 'files_view');
+        label(this._filesElement('fileCopyText')?.querySelector('span'), md ? 'files_plain' : 'files_copy');
+        label(this._filesElement('fileMarkdownToggle'), source ? 'files_md_preview' : 'files_md_source');
+        for (const id of ['fileCopyText', 'fileCopyRich', 'fileMarkdownToggle']) {
+            const el = this._filesElement(id);
+            if (el) el.style.display = (id === 'fileCopyText' ? text : md) ? '' : 'none';
+        }
+    }
+
+    fileToggleMarkdown() {
+        const state = this._fileState();
+        if (state._fileViewMode !== 'view' || !this._isMarkdownFile(state.fileManagerEditing || '')) return;
+        const el = this._filesElement('fileViewContent');
+        const fraction = el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight);
+        el.dataset.source = String(el.dataset.source !== 'true');
+        this._renderViewContent(state._fileRawContent, this._fileBaseName(state.fileManagerEditing));
+        el.scrollTop = fraction * Math.max(0, el.scrollHeight - el.clientHeight);
+        this._syncFileTextActions();
+    }
+
+    async fileCopyContent(rich) {
+        const state = this._fileState();
+        const text = state._fileRawContent;
+        if (state._fileViewMode !== 'view' || typeof text !== 'string' || !['text', 'unknown'].includes(state._fileViewerKind)) return;
+        try {
+            if (rich && this._isMarkdownFile(state.fileManagerEditing) && typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+                const preview = document.createElement('div');
+                this._renderFileMarkdown(preview, text);
+                if (await globalThis.__omtAcpView?.AcpSessionView?.writeRichClipboard(document, preview.innerHTML, text)) {
+                    this.showToast(this._fileT('acp_copied_rich_text'), 1800);
+                    return;
+                }
+            }
+            const bridge = window.__omtShellBridge;
+            if (bridge?.writeClipboardText) await bridge.writeClipboardText(window, this._shellInfo, { text });
+            else await navigator.clipboard.writeText(text);
+            this.showToast(this._fileT(rich ? 'files_plain_fallback' : 'copied'), 1800);
+        } catch {
+            this.showToast(this._fileT('copy_failed'), 2400);
+        }
+    }
+
     // --- View rendering by file type ---
     _renderViewContent(content, name) {
         const viewEl = this._filesElement('fileViewContent');
@@ -3084,93 +3264,14 @@
             this._applyTextWrap();
             return;
         }
-        if (this._isMarkdownFile(name)) {
-            viewEl.className = 'markdown-body';
-            if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
-                // File content is attacker-controlled (the user is viewing
-                // a file from a remote device that might be compromised).
-                // Sanitize before assigning to innerHTML. DOMPurify's default
-                // profile still lets forms and styling through, which is
-                // enough to draw a fake dialog over the app or ship typed
-                // text off-site (issue #16 W4-02). So: no form controls, no
-                // <style>, no top-layer <dialog>, and no style / id / name /
-                // class attributes — class would let the content borrow the
-                // app's own modal styling. The preview's CSS only targets
-                // elements, so markdown loses nothing. No data-* attributes
-                // either (codex r1): the app dispatches clicks on
-                // `closest('[data-act]')` at document level, so file content
-                // must not be able to address the app's own actions.
-                // marked draws a task item as a disabled checkbox <input>,
-                // which the profile removes — done and not-done items then
-                // looked the same (codex r1). The box becomes inert text
-                // first. This is done on the parsed elements, never on the
-                // markup as text (codex r2): a hand-written `<input
-                // type="checkbox" data-checked="no">` is NOT done, a
-                // `title="<input type=checkbox>"` is not an element at all,
-                // and an `<input>` written by hand becomes the same text.
-                // The elements are the tree DOMPurify has itself parsed
-                // (codex r3): parsing marked's output a second time, in a
-                // detached <template> that was then serialised and parsed
-                // again, lost content — a stray `<col>` took the rest of the
-                // preview with it, a hand-written <pre> one more newline.
-                // The mark goes in just before the checkbox; DOMPurify then
-                // removes the <input> as it always did, so its walk of the
-                // content carries on from the next node.
-                // `doc.createElement` of the document being sanitised can be
-                // the form named "createElement" in it (WebKit, codex r5):
-                // the method is read off that document's prototype chain,
-                // which file content cannot shadow. (Its depth differs
-                // between engines, so it is looked up, not counted.)
-                const createElementOf = (doc) => {
-                    for (let proto = Object.getPrototypeOf(doc); proto; proto = Object.getPrototypeOf(proto)) {
-                        if (typeof proto.createElement === 'function') return proto.createElement;
-                    }
-                    return null;
-                };
-                const markCheckbox = (node) => {
-                    // A file with `<form><input name="matches">` makes the
-                    // form's `matches` that control (named form fields shadow
-                    // what the element inherits, in browsers): not callable,
-                    // and nothing to mark either (codex r4).
-                    if (typeof node.matches !== 'function' || !node.matches('input[type="checkbox" i]')) return;
-                    const doc = node.ownerDocument;
-                    const createElement = createElementOf(doc);
-                    if (!createElement) return;
-                    const done = node.hasAttribute('checked');
-                    const mark = createElement.call(doc, 'span');
-                    mark.setAttribute('role', 'checkbox');
-                    mark.setAttribute('aria-checked', done ? 'true' : 'false');
-                    mark.setAttribute('aria-disabled', 'true');
-                    mark.textContent = done ? '☑' : '☐';
-                    node.before(mark);
-                };
-                DOMPurify.addHook('beforeSanitizeElements', markCheckbox);
-                try {
-                    // issue #16 W4-06: DOMPurify produces the TrustedHTML
-                    // itself under require-trusted-types-for 'script'
-                    // (RETURN_TRUSTED_TYPE + its own `dompurify` policy,
-                    // listed in the CSP); without Trusted Types the option is
-                    // ignored and a plain string comes back, as before.
-                    viewEl.innerHTML = DOMPurify.sanitize(marked.parse(content), {
-                        FORBID_TAGS: ['form', 'input', 'button', 'select', 'option', 'textarea', 'style', 'dialog'],
-                        FORBID_ATTR: ['style', 'id', 'name', 'class'],
-                        ALLOW_DATA_ATTR: false,
-                        RETURN_TRUSTED_TYPE: true,
-                    });
-                } finally {
-                    DOMPurify.removeHook('beforeSanitizeElements', markCheckbox);
-                }
-                // Open links in new tab
-                viewEl.querySelectorAll('a').forEach(a => {
-                    a.setAttribute('target', '_blank');
-                    a.setAttribute('rel', 'noopener noreferrer');
-                });
-            } else {
-                // Fail-closed: if either library is missing, fall back to
-                // the safe escaped <pre> path rather than the unsafe
-                // marked-only path.
-                viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<pre>' + this.escHtml(content) + '</pre>');
-            }
+        if (this._isMarkdownFile(name) && viewEl.dataset.source !== 'true') {
+            this._renderFileMarkdown(viewEl, content);
+            viewEl.querySelectorAll('table').forEach(table => {
+                const scroll = document.createElement('div');
+                scroll.className = 'file-table-scroll';
+                table.replaceWith(scroll);
+                scroll.append(table);
+            });
         } else if (this._isJsonFile(name)) {
             viewEl.className = '';
             try {
@@ -3241,6 +3342,7 @@
         // Preview actions live in the editor toolbar and only make sense in
         // view mode; the wrap toggle additionally only applies to text kinds.
         const isView = this._fileState()._fileViewMode === 'view';
+        this._syncFileTextActions();
         const previewBtnIds = ['fileEditorRefreshBtn', 'fileEditorDownloadBtn', 'fileEditorInfoBtn', 'fileEditorRenameBtn', 'fileEditorDeleteBtn'];
         for (const id of previewBtnIds) {
             const btn = this._filesElement(id);
@@ -3299,8 +3401,6 @@
             this._fileState()._fileRawContent = this._filesElement('fileEditorContent').value;
             this._fileState()._fileViewMode = 'view';
         }
-        const toggleBtn = this._filesElement('fileEditorToggleView');
-        toggleBtn.textContent = this._fileState()._fileViewMode === 'view' ? 'Edit' : 'View';
         this._applyFileViewMode();
         if (this._fileState()._fileViewMode === 'view' && this._fileState().fileManagerEditing) {
             const name = this._fileBaseName(this._fileState().fileManagerEditing);

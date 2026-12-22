@@ -5824,9 +5824,6 @@ svg[stroke="currentColor"] {
         body.theme-light .file-item {
             border-bottom: 1px solid var(--omt-border-soft);
         }
-        body.theme-light .file-item:nth-child(even) {
-            background: var(--omt-surface-raised);
-        }
 
         /* Inputbox */
 
@@ -7808,20 +7805,21 @@ svg[stroke="currentColor"] {
             padding: 4px;
         }
 
-        .files-instance {
+        .files-instance { container: file-window / inline-size; }
+        .files-instance, #filesView {
             --files-size-column: clamp(45px, 16%, 72px);
             --files-time-column: clamp(76px, 28%, 120px);
         }
         .file-list-header, .file-item {
             display: grid;
-            grid-template-columns: 20px minmax(0, 1fr) var(--files-size-column) var(--files-time-column);
+            grid-template-columns: 28px minmax(0, 1fr) var(--files-size-column) var(--files-time-column);
             align-items: center;
             gap: 6px;
             padding-inline: 8px;
         }
         .is-multiselect .file-list-header,
         .is-multiselect .file-item {
-            grid-template-columns: 22px 20px minmax(0, 1fr) var(--files-size-column) var(--files-time-column);
+            grid-template-columns: 22px 28px minmax(0, 1fr) var(--files-size-column) var(--files-time-column);
         }
         .is-multiselect .file-list-header button:first-child { grid-column: 1 / 4; }
         .file-list-header {
@@ -8068,7 +8066,7 @@ svg[stroke="currentColor"] {
 
         @media (max-width: 640px) {
             .file-editor-toolbar { gap: 4px; }
-            .file-editor-meta { max-width: 100%; flex-basis: 100%; order: 8; }
+            .file-editor-meta { max-width: 100%; order: 8; }
             .file-media-toolbar { flex-wrap: wrap; gap: 8px; }
             .file-media-actions { flex-wrap: wrap; gap: 6px; }
             /* Small screens: the preview stage goes near-edge-to-edge —
@@ -11677,17 +11675,17 @@ body.theme-light .session-item.active:hover {
     background: var(--omt-surface-hover);
     color: var(--omt-accent);
 }
-#fileToolbar {
-    margin-bottom: 0 !important;
+:is(#fileToolbar, [data-file-id="fileToolbar"]) {
+    margin-bottom: 8px !important;
     align-items: center;
     gap: 6px !important;
 }
-#fileToolbar .header-btn,
-#fileEditorToolbar .header-btn,
-#filesView .file-icon-btn,
-body.theme-light #fileToolbar .header-btn,
-body.theme-light #fileEditorToolbar .header-btn,
-body.theme-light #filesView .file-icon-btn {
+:is(#fileToolbar, [data-file-id="fileToolbar"]) .header-btn,
+:is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn,
+:is(#filesView, .files-instance) .file-icon-btn,
+body.theme-light :is(#fileToolbar, [data-file-id="fileToolbar"]) .header-btn,
+body.theme-light :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn,
+body.theme-light :is(#filesView, .files-instance) .file-icon-btn {
     height: 32px;
     padding: 0 11px;
     border-radius: 8px;
@@ -11698,21 +11696,21 @@ body.theme-light #filesView .file-icon-btn {
     font-weight: 500;
     transition: all 0.14s ease;
 }
-#filesView .file-icon-btn,
+:is(#filesView, .files-instance) .file-icon-btn,
 #filesView .files-refresh-btn,
-body.theme-light #filesView .file-icon-btn,
+body.theme-light :is(#filesView, .files-instance) .file-icon-btn,
 body.theme-light #filesView .files-refresh-btn {
     width: 32px;
     min-width: 32px;
     padding: 0;
     color: var(--omt-muted);
 }
-#fileToolbar .header-btn:hover,
-#fileEditorToolbar .header-btn:hover,
-#filesView .file-icon-btn:hover,
-body.theme-light #fileToolbar .header-btn:hover,
-body.theme-light #fileEditorToolbar .header-btn:hover,
-body.theme-light #filesView .file-icon-btn:hover {
+:is(#fileToolbar, [data-file-id="fileToolbar"]) .header-btn:hover,
+:is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn:hover,
+:is(#filesView, .files-instance) .file-icon-btn:hover,
+body.theme-light :is(#fileToolbar, [data-file-id="fileToolbar"]) .header-btn:hover,
+body.theme-light :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn:hover,
+body.theme-light :is(#filesView, .files-instance) .file-icon-btn:hover {
     background: var(--omt-surface-hover);
     border-color: var(--omt-border);
     color: var(--omt-accent);
@@ -11731,18 +11729,85 @@ body.theme-light #fileFilterInput {
 @media (min-width: 641px) {
     #filesView .files-filter-toggle { display: none; }
 }
-#fileList {
+:is(#fileList, [data-file-id="fileList"]) {
+    container: file-list / inline-size;
     background: var(--omt-surface);
     border: 1px solid var(--omt-border-soft);
     border-radius: 10px;
     padding: 6px;
     box-shadow: var(--omt-card-shadow);
 }
-.file-item {
-    padding: 9px 12px;
+.file-list-header, .file-item {
+    padding-inline: 10px;
+    gap: 9px;
+}
+.file-list-header {
+    padding-block: 5px;
+    background: var(--omt-surface-raised);
     border-radius: 7px;
-    gap: 10px;
+}
+.file-item {
+    padding-block: 6px;
+    border-radius: 7px;
     border-bottom: 1px solid color-mix(in srgb, var(--omt-border-soft) 55%, transparent);
+}
+.file-item .fi-icon-wrap { width: 28px; }
+.file-item .fi-icon-base {
+    height: 28px;
+    border-radius: 7px;
+    color: var(--omt-muted);
+    background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.file-item .fi-folder, .file-item .fi-doc { color: var(--omt-info); }
+.file-item .fi-folder svg { width: 23px; height: 23px; }
+.file-item .fi-folder path:first-child { fill-opacity: .32; }
+.file-item .fi-sheet, .file-item .fi-code { color: var(--omt-accent); }
+.file-item .fi-image, .file-item .fi-media { color: color-mix(in srgb, #a275ed 80%, var(--omt-text)); }
+.file-item .fi-pdf { color: var(--omt-danger); }
+.file-item .fi-archive, .file-item.is-broken-link .fi-icon-base { color: var(--omt-warm); }
+.file-item :is(.fi-size, .fi-time) { font-variant-numeric: tabular-nums; }
+@container file-list (max-width: 430px) {
+    .file-list-header, .file-item { padding-inline: 5px; gap: 5px; }
+    .file-list-header ~ .file-item .fi-name { font-size: 12px; }
+    .file-item :is(.fi-size, .fi-time) { font-size: 11px; }
+}
+.file-editor-toolbar .header-btn { min-height: 31px; border-radius: 8px; }
+body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn.file-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding-inline: 7px;
+    white-space: nowrap;
+}
+body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .file-copy-btn svg { color: var(--omt-accent); }
+body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn[data-act="file-editor-markdown"] {
+    color: var(--omt-accent);
+    background: var(--omt-accent-soft);
+}
+@container file-window (max-width: 480px) {
+    .file-editor-toolbar { gap: 4px; }
+    body .files-instance :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn:not(.file-icon-btn) {
+        padding-inline: 6px;
+        font-size: 12px;
+    }
+}
+:is(#fileViewContent, [data-file-id="fileViewContent"]).markdown-body {
+    overflow-wrap: anywhere;
+    line-height: 1.75 !important;
+    padding: 12px clamp(12px, 4%, 40px) !important;
+}
+.markdown-body :is(ol, ul) > li::marker { color: var(--omt-accent); font-weight: 600; }
+.markdown-body li { padding-inline-start: 3px; }
+.file-table-scroll { overflow-x: auto; }
+.markdown-body :is(th, td) { min-width: 5em; overflow-wrap: normal; }
+:is(#fileViewContent, [data-file-id="fileViewContent"]).markdown-body th {
+    background: var(--omt-accent-soft);
+    text-align: start;
+}
+:is(#fileViewContent, [data-file-id="fileViewContent"]).markdown-body blockquote {
+    border-color: var(--omt-accent);
+    background: var(--omt-surface-raised);
+    border-radius: 0 8px 8px 0;
 }
 .file-item:last-child { border-bottom: none; }
 .file-item .fi-name {

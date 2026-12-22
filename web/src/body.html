@@ -389,6 +389,13 @@
                         <div id="fileEditorToolbar" class="file-editor-toolbar">
                             <button class="header-btn" data-act="file-editor-back" data-i18n="files_back">Back</button>
                             <button id="fileEditorToggleView" class="header-btn" data-act="file-editor-toggle-view" data-i18n="files_edit">Edit</button>
+                            <button id="fileMarkdownToggle" class="header-btn" data-act="file-editor-markdown" style="display:none"></button>
+                            <button id="fileCopyText" class="header-btn file-copy-btn" data-act="file-editor-copy" data-i18n-title="files_copy_text" data-i18n-aria-label="files_copy_text" style="display:none">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg><span data-i18n="files_plain">Plain text</span>
+                            </button>
+                            <button id="fileCopyRich" class="header-btn file-copy-btn" data-act="file-editor-copy-rich" data-i18n-title="files_copy_rich" data-i18n-aria-label="files_copy_rich" style="display:none">
+                                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H5a1 1 0 0 0-1 1v18a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V8zM14 2v6h6M7 11l2 7 3-6 3 6 2-7"/></svg><span data-i18n="files_rich">Rich text</span>
+                            </button>
                             <button id="fileEditorWrapBtn" class="header-btn file-icon-btn" data-act="file-editor-toggle-wrap" data-i18n-aria-label="files_wrap_toggle" aria-label="Toggle line wrap" data-i18n-title="files_wrap_toggle" title="Toggle line wrap" aria-pressed="true" style="display:none">
                                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M3 11h15a3.5 3.5 0 010 7h-5"/><path d="M13 15l-3 3 3 3"/></svg>
                             </button>
