@@ -427,6 +427,12 @@ fn qoder_effort_level(raw: &str) -> Option<&'static str> {
 fn link_qoder_resources(source: &std::path::Path, profile: &std::path::Path) -> Result<(), String> {
     for name in [".auth", "projects", "skills", "agents", "commands", "plugins"] {
         let target = source.join(name);
+        // A login-only profile may not have a projects directory yet. Otherwise
+        // the first transcript would disappear when the proxy lease is revoked.
+        if name == "projects" && source.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("Cannot prepare Qoder session history: {e}"))?;
+        }
         if !target.is_dir() {
             continue;
         }
@@ -927,11 +933,10 @@ mod tests {
     fn qoder_profile_links_resources_without_changing_user_settings() {
         let source = tempfile::tempdir().unwrap();
         let profile = tempfile::tempdir().unwrap();
-        std::fs::create_dir(source.path().join("projects")).unwrap();
-        std::fs::write(source.path().join("projects/record"), "keep").unwrap();
         std::fs::write(source.path().join("settings.json"), "{}").unwrap();
         link_qoder_resources(source.path(), profile.path()).unwrap();
-        assert_eq!(std::fs::read_to_string(profile.path().join("projects/record")).unwrap(), "keep");
+        std::fs::write(profile.path().join("projects/record"), "keep").unwrap();
+        assert_eq!(std::fs::read_to_string(source.path().join("projects/record")).unwrap(), "keep");
         assert!(!profile.path().join("settings.json").exists());
         drop(profile);
         assert!(source.path().join("projects/record").exists());

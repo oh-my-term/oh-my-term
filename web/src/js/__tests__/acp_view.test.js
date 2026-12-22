@@ -118,6 +118,37 @@ describe('AcpSessionView interactive lifecycle', () => {
         view.render();
     };
 
+    it('keeps the draft while a provider restart blocks sending', () => {
+        view.textarea.value = 'draft';
+        emit(1, { type: 'agent_status', state: 'resuming', reason: 'provider_switch' });
+        expect(view.statusPill.textContent).toBe('Switching provider…');
+        expect(view.actionBtn.disabled).toBe(true);
+        emit(2, { type: 'agent_status', state: 'idle' });
+        expect(view.textarea.value).toBe('draft');
+        expect(view.actionBtn.disabled).toBe(false);
+        emit(3, { type: 'agent_status', state: 'resuming' });
+        expect(view.statusPill.textContent).toBe('Resuming…');
+    });
+
+    it('starts a separate session using the live agent settings without interrupting the turn', () => {
+        view.openNewAgentSession = vi.fn();
+        view.session.device_id = 'dev1';
+        view.agentId = 'claude';
+        view.cwd = '/repo/sub';
+        view.providerId = 'proxy';
+        view.agentState = 'thinking';
+        view.render();
+        const button = host.querySelector('.acp-new-session-btn');
+        expect(button.hidden).toBe(false);
+        expect(button.nextElementSibling).toBe(view.historyWrap);
+        expect(button.getAttribute('aria-label')).toBe('New session');
+        button.click();
+        expect(view.openNewAgentSession).toHaveBeenCalledWith('dev1', {
+            agentId: 'claude', handoff: { providerId: 'proxy', cwd: '/repo/sub' },
+        });
+        expect(sent).toEqual([]);
+    });
+
     it.each([['', 'proxy'], ['proxy', '']])('offers a fresh Codex session for %s -> %s without stopping the original', async (from, to) => {
         const app = new (fragmentClass(readSource('js/dialog.js')))();
         app.t = k => k;

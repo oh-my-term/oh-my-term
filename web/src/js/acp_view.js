@@ -1622,13 +1622,14 @@ export class AcpSessionView {
         this._retryCountdownTimer = null;
         this.canEditLastMessage = false;
         this.editingLastMessage = null;
-        this.sleepReason = '';
+        this.stateReason = '';
         this.sendCommand = options.sendCommand || (() => false);
         this.isFrozen = options.isFrozen || (() => false);
         this.openExternalUrl = options.openExternalUrl || null;
         this.openFilePath = options.openFilePath || null;
         this.listFiles = typeof options.listFiles === 'function' ? options.listFiles : null;
         this.openAgentResources = options.openAgentResources;
+        this.openNewAgentSession = options.openNewAgentSession;
         this.openCodexHandoff = options.openCodexHandoff;
         this.registerTaskPopup = options.registerTaskPopup;
         this.repairAdapter = options.repairAdapter || null;
@@ -2401,6 +2402,14 @@ export class AcpSessionView {
         this.headerLeft.append(this.agentWrap, this.versionEl, this.cwdWrap, this.providerBadge);
 
         this.headerRight = this._node('div', 'acp-header-right');
+        this.newSessionBtn = this._node('button', 'acp-new-session-btn', '+');
+        this.newSessionBtn.type = 'button';
+        this.newSessionBtn.addEventListener('click', () => {
+            this.openNewAgentSession?.(this.session.device_id, {
+                agentId: this.agentId,
+                handoff: { providerId: this.providerId, cwd: this.cwd },
+            });
+        });
         this.historyWrap = this._node('div', 'acp-history-wrap');
         this.historyBtn = this._node('button', 'acp-history-btn');
         this.historyPopover = this._node('div', 'acp-history-popover');
@@ -2519,7 +2528,7 @@ export class AcpSessionView {
             { d: 'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6' },
         ], 18));
         read.onclick = () => this._setReading(true);
-        this.headerRight.append(this.historyWrap, this.permPicker, this.keepAliveBtn, this.statusPill, read);
+        this.headerRight.append(this.newSessionBtn, this.historyWrap, this.permPicker, this.keepAliveBtn, this.statusPill, read);
         this.header.append(this.headerLeft, this.headerRight);
 
         // Non-blocking Reconnect Banner
@@ -2917,7 +2926,7 @@ export class AcpSessionView {
             : (running
                 ? this._tr('acp_send_queue', 'Send')
                 : this._tr('acp_send', 'Send'));
-        if (this.agentState === 'resuming') this.actionBtn.textContent = this._tr('acp_state_resuming', 'Resuming…');
+        if (this.agentState === 'resuming') this.actionBtn.textContent = this._stateLabel('resuming');
         this.actionBtn.disabled = exited || starting || this.agentState === 'resuming' || this._composerComposing || uploadingAny || queueBlocked || (running && syncingPreview) || !hasDraft;
         const enterMode = this._enterMode || getAcpEnterMode();
         this.actionBtn.title = starting
@@ -5385,7 +5394,7 @@ export class AcpSessionView {
                 if (ev.state) {
                     this.agentState = ev.state;
                     if (['idle', 'error', 'exited', 'sleeping'].includes(ev.state)) this._clearInsertChoice();
-                    this.sleepReason = ev.state === 'sleeping' ? String(ev.reason || '') : '';
+                    this.stateReason = String(ev.reason || '');
                     this.exitCode = ev.state === 'exited' && typeof ev.exit_code === 'number'
                         ? ev.exit_code
                         : null;
@@ -5772,7 +5781,9 @@ export class AcpSessionView {
             starting: this._tr('acp_state_starting', 'Starting…'),
             idle: this._tr('acp_state_idle', 'Ready'),
             sleeping: this._tr('acp_state_sleeping', 'Sleeping'),
-            resuming: this._tr('acp_state_resuming', 'Resuming…'),
+            resuming: this.stateReason === 'provider_switch'
+                ? this._tr('acp_state_switching_provider', 'Switching provider…')
+                : this._tr('acp_state_resuming', 'Resuming…'),
             thinking: this._tr('acp_state_thinking', 'Thinking…'),
             running_tool: this._tr('acp_state_running_tool', 'Running tool…'),
             awaiting_permission: this._tr('acp_state_awaiting_permission', 'Approval needed'),
@@ -5811,6 +5822,9 @@ export class AcpSessionView {
         this.cwdEl.hidden = !this.cwd;
         if (!this.cwdPopover.hidden) this._renderCwdPopover();
         if (this.historyBtn) {
+            this.newSessionBtn.hidden = !this.openNewAgentSession || !this.session.device_id || !this.agentId;
+            this.newSessionBtn.title = this._tr('new_session', 'New session');
+            this.newSessionBtn.setAttribute('aria-label', this.newSessionBtn.title);
             const histLabel = this._tr('acp_history_btn', 'History');
             const icon = makeHistoryClockIconSvg(this.doc, 14);
             icon.classList.add('acp-history-btn-icon');
@@ -5826,7 +5840,7 @@ export class AcpSessionView {
         this.providerBadge.textContent = this.providerId || '';
         this.providerBadge.hidden = !this.providerId;
         this.statusPill.className = `acp-status-pill state-${this.agentState || 'idle'}`;
-        this.statusPill.textContent = (this.agentState === 'sleeping' && this.sleepReason === 'memory_pressure')
+        this.statusPill.textContent = (this.agentState === 'sleeping' && this.stateReason === 'memory_pressure')
             ? this._tr('acp_state_sleeping_memory', 'Sleeping (RAM)')
             : status;
         if (this.keepAliveBtn) {
@@ -8517,7 +8531,7 @@ export class AcpSessionView {
         if (this._isRunningTurn() && this.pendingPerms.size === 0) {
             const typing = this._node('div', 'acp-working-indicator');
             const label = this.agentState === 'resuming'
-                ? this._tr('acp_state_resuming', 'Resuming…')
+                ? this._stateLabel('resuming')
                 : this.agentState === 'running_tool'
                     ? this._tr('acp_working_tool', 'Executing tool…')
                     : this._tr('acp_working_thinking', 'Agent is thinking…');

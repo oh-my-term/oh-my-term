@@ -10856,7 +10856,8 @@ body.theme-light :is(.files-panel, .split-sessions-window, .floating-keyboard) {
     font-size: 11px;
     font-variant-numeric: tabular-nums;
 }
-@container split-pane (max-width: 360px) {
+@container split-pane (max-width: 480px) {
+    .split-pane-header .split-pane-grip,
     .split-pane-actions > .session-font-actions { display: none; }
     .split-pane-actions > .split-pane-font-toggle {
         display: inline-flex;
@@ -10866,7 +10867,9 @@ body.theme-light :is(.files-panel, .split-sessions-window, .floating-keyboard) {
         font-variant-numeric: tabular-nums;
     }
     .split-pane > .split-pane-header { padding-inline: 3px; }
-    .split-pane-header .split-pane-title { gap: 3px; }
+    .split-pane-header .split-pane-title { gap: 3px; padding-inline: 2px; }
+    .split-pane-actions, .split-pane-window-actions { gap: 1px; }
+    .split-pane-window-actions { padding-inline-start: 2px; }
     .split-pane-header .split-button:is(.split-icon-button, .split-pane-font-toggle) { padding: 0 2px; }
     .split-pane-header .split-icon-button { inline-size: 22px; }
 }
@@ -13512,6 +13515,7 @@ body.theme-light #addClientModal .setup-target-tabs {
 .acp-history-wrap {
     flex-shrink: 0;
 }
+.acp-new-session-btn:not([hidden]),
 .acp-history-btn {
     display: inline-flex;
     align-items: center;
@@ -13527,9 +13531,16 @@ body.theme-light #addClientModal .setup-target-tabs {
     white-space: nowrap;
     transition: border-color 120ms ease, background 120ms ease;
 }
+.acp-new-session-btn:not([hidden]) {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    font-size: 18px;
+}
 .acp-history-btn-icon {
     flex-shrink: 0;
 }
+.acp-new-session-btn:hover,
 .acp-history-btn:hover,
 .acp-history-btn[aria-expanded="true"] {
     border-color: var(--omt-accent);

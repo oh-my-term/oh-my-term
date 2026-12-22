@@ -146,6 +146,16 @@ for line in sys.stdin:
             sess.state.lock().unwrap().provider_id = Some("previous".into());
             assert!(sess.try_preclaim_provider_switch());
             sess.switch_provider(None).await;
+            {
+                let st = sess.state.lock().unwrap();
+                let mut statuses = st.history.iter().rev()
+                    .map(|(ev, _)| &ev.event)
+                    .filter(|ev| ev["type"] == "agent_status");
+                assert_eq!(statuses.next().unwrap()["state"], "idle");
+                let switching = statuses.next().unwrap();
+                assert_eq!(switching["state"], "resuming");
+                assert_eq!(switching["reason"], "provider_switch");
+            }
             assert_ne!(sid(), before);
             assert!(sess.state.lock().unwrap().provider_id.is_none());
         }

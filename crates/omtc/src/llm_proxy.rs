@@ -261,6 +261,21 @@ impl LlmProxy {
         drop(lease);
     }
 
+    // Qoder reads its model catalog, limits and launch flags only at startup.
+    // A change confined to upstream routing can reuse the running process.
+    pub(crate) fn can_reuse_qoder_profile(&self, token: &str, next: &LlmProviderConfig) -> bool {
+        let leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lease) = leases.get(token) else { return false };
+        let old = &lease.provider;
+        lease.agent_id == "qoder"
+            && old.protocol == next.protocol
+            && old.default_model == next.default_model
+            && old.models == next.models
+            && old.max_context_window == next.max_context_window
+            && old.extra_args == next.extra_args
+            && old.extra_env == next.extra_env
+    }
+
     /// Hot-swap the upstream provider bound to an active virtual token only when
     /// protocol, child extra_args, child extra_env, and max_context_window are
     /// compatible. Returns the previous provider config so callers can roll back
@@ -1752,6 +1767,14 @@ mod tests {
         assert_eq!(args_a[model_idx + 1], "omt-proxy/claude-sonnet-4-6");
         let effort_idx = args_a.iter().position(|a| a == "--reasoning-effort").unwrap();
         assert_eq!(args_a[effort_idx + 1], "high");
+
+        let mut rerouted = anthropic_provider.clone();
+        rerouted.id = "alternate".into();
+        rerouted.base_url = "https://alternate.example.com".into();
+        assert!(proxy.can_reuse_qoder_profile(&tok_a, &rerouted));
+        assert!(!proxy.can_reuse_qoder_profile("expired", &rerouted));
+        rerouted.models[0].supports_vision = false;
+        assert!(!proxy.can_reuse_qoder_profile(&tok_a, &rerouted));
 
         let mut changed_limits = anthropic_provider.clone();
         changed_limits.models[0].effective_context_window = Some(320_000);

@@ -47,6 +47,20 @@ describe('New Session device picker', () => {
         connections = [...omtcRows];
         ({ app, window, document, requests, routes } = await sessionHttp(connections));
     });
+    it('opens a blank session for the current agent even after a previous prompt', async () => {
+        await app.openNewSessionDialog('dev-a');
+        document.getElementById('newAcpInitialPrompt').value = 'old prompt';
+        app.closeNewSessionDialog();
+        await app.openNewSessionDialog('dev-a', {
+            agentId: 'claude', handoff: { providerId: '', cwd: '/repo/sub' },
+        });
+        expect(document.getElementById('newSessionModal').style.display).toBe('flex');
+        expect(document.getElementById('newAcpAgentSelect').value).toBe('claude');
+        expect(document.getElementById('newAcpCwd').value).toBe('/repo/sub');
+        expect(document.getElementById('newAcpInitialPrompt').value).toBe('');
+        expect(app._nsAcpResume?.selected).toBeFalsy();
+    });
+
     it.each(['', 'proxy'])('prefills a new Codex handoff for provider "%s" without submitting it', async providerId => {
         app._deviceLlmProviders = new Map([['dev-a', [{ id: 'proxy', agents: ['codex'] }]]]);
         app.getEffectiveDeviceAcpAgentDefaults = () => ({ provider_id: providerId ? '' : 'proxy' });

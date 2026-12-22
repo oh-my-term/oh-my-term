@@ -501,6 +501,12 @@ impl AcpSession {
 
         let action = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let reuse_qoder = || {
+                self.agent_id == "qoder"
+                    && target_default_model == st.selected_model_id
+                    && st.active_lease.as_ref().zip(resolved_provider.as_ref())
+                        .is_some_and(|((proxy, token), next)| proxy.can_reuse_qoder_profile(token, next))
+            };
             if !st.running {
                 SwitchAction::Rejected("Agent session has exited.".into())
             } else if st.turn_active {
@@ -522,7 +528,7 @@ impl AcpSession {
                 SwitchAction::Rejected(
                     "Set default_model on the selected LLM provider before switching to it.".into(),
                 )
-            } else if st.sleeping || (st.supports_load_session && st.acp_session_id.is_some()) {
+            } else if st.sleeping || (st.supports_load_session && st.acp_session_id.is_some() && !reuse_qoder()) {
                 // Even a sleeping session must confirm the target model before we
                 // publish or persist a new provider. A failed switch leaves it asleep.
                 st.provider_switching = true;
@@ -530,6 +536,11 @@ impl AcpSession {
                 st.pid = 0;
                 st.child_gen = st.child_gen.saturating_add(1);
                 st.agent_state = "resuming".into();
+                st.emit_event(json!({
+                    "type": "agent_status",
+                    "state": "resuming",
+                    "reason": "provider_switch",
+                }));
                 let killed_gen = st.child_gen;
                 let revoked_lease = st.active_lease.take();
                 SwitchAction::RestartResume {
@@ -650,8 +661,8 @@ impl AcpSession {
                 if let Some((proxy, tok)) = revoked_lease {
                     proxy.revoke_token(&tok);
                 }
+                self.notify_catalog();
                 self.terminate_child_process(Some(killed_gen)).await;
-                self.set_agent_state("resuming");
                 match self
                     .ensure_awake_locked(
                         &mode_guard,
