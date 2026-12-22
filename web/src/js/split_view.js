@@ -1968,7 +1968,7 @@
         };
         pane.terminal.addEventListener('focusin', activate);
         pane.terminal.addEventListener('pointerdown', activate, true);
-        pane.element.addEventListener('wheel', () => this._splitActivateFromWheel(sid), { capture: true, passive: true });
+        pane.element.addEventListener('wheel', event => this._splitActivateFromWheel(sid, event.target), { capture: true, passive: true });
         pane.preview = this._splitElement('div', 'split-preview');
         pane.preview.addEventListener('pointerdown', activate, true);
         pane.previewMessage = this._splitElement('div', '', this.t('split_preview'));
@@ -2218,7 +2218,8 @@
             .sort((a, b) => a.row - b.row || a.col - b.col)[0]?.sid || null;
     }
 
-    _splitActivateFromWheel(sid) {
+    _splitActivateFromWheel(sid, target) {
+        if (target?.closest?.('.acp-popup')) return;
         const view = this._splitView;
         if (!view) return;
         const focusedTerminal = document.activeElement?.closest('.split-terminal');

@@ -86,6 +86,7 @@
                     && n.scrollHeight > n.clientHeight + 1) {
                     return n;
                 }
+                if (n.classList?.contains('acp-popup')) break;
             }
             return null;
         };
@@ -241,7 +242,7 @@
                 note('native-list');
                 return;
             }
-            const entry = inSessionList ? null : entryAt(e.target);
+            const entry = inSessionList || e.target.closest?.('.acp-popup') ? null : entryAt(e.target);
             const stage = (!inSessionList && !entry && e.target.closest)
                 ? e.target.closest('.file-media-stage') : null;
             const scroller = (!inSessionList && !entry && !stage) ? findScrollable(e.target) : null;

@@ -1896,6 +1896,7 @@ export class AcpSessionView {
     }
 
     _bindPopup(panel, role, render, ...triggers) {
+        panel.classList.add('acp-popup');
         panel.setAttribute('role', role);
         panel.hidden = true;
         for (const trigger of triggers) {

@@ -42,6 +42,25 @@ describe('v5.8.0 ACP UX polish (goal markers, submenus, unified menu, copy toolt
         host?.remove();
     });
 
+    it.each(['yoloBadge', 'agentLogoBtn', 'modelCtxBtn'])('keeps %s open on split-pane wheel input', key => {
+        const Split = fragmentClass(splitSrc);
+        const app = Object.assign(new Split(), {
+            _shellInfo: { desktop_shell: true },
+            _splitView: { panes: new Map([['s', { terminal: host }]]) },
+            currentSessionId: 's',
+            terminals: { s: { term: { focus: () => view.textarea.focus() } } },
+            _splitActivate(sid, focus) { if (focus) this.terminals[sid].term.focus(); },
+        });
+        view[key].click();
+        const panel = view._popup.panel;
+        const target = panel.appendChild(document.createElement('span'));
+        app._splitActivateFromWheel('s', target);
+        expect(panel.hidden).toBe(false);
+        app._splitActivateFromWheel('s', view.streamWrap);
+        expect(document.activeElement).toBe(view.textarea);
+        expect(panel.hidden).toBe(true);
+    });
+
     const emit = (seq, event) => {
         view.handleWireEvent({ v: 1, seq, ts: 1700000000000 + seq, event });
         view.render();
