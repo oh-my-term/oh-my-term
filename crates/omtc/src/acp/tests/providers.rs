@@ -851,20 +851,70 @@ fn pi_version_diagnostics_exclude_paths_and_other_stderr() {
 
 #[tokio::test]
 async fn pi_exit_reports_version_instead_of_stdout_closed() {
+    let event = pi_failed_start("openma-pi-acp found Pi 0.84.2 at /private/name, which is outside the supported range >=1.3.0 <2.").await;
+    assert_eq!(event["dependency_issue"], "pi_version");
+    assert_eq!(event["message"], "Pi 0.84.2 is incompatible with openma-pi-acp (requires >=1.3.0 <2)");
+}
+
+#[tokio::test]
+async fn pi_exit_reports_rejected_peer_without_leaking_paths() {
+    let event = pi_failed_start("openma-pi-acp could not find a @earendil-works/pi-coding-agent installation.\nLooked at:\n /private/name — installed automatically as this package's peer dependency, not chosen by you").await;
+    assert_eq!(event["dependency_issue"], "pi_sdk_missing");
+    let message = event["message"].as_str().unwrap();
+    assert!(message.contains("automatic peer dependency"));
+    assert!(!message.contains("/private"));
+}
+
+async fn pi_failed_start(stderr: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("pi.py");
-    std::fs::write(&script, r#"import sys
+    std::fs::write(&script, format!(r#"import sys
 sys.stdin.readline()
-print("[openma-pi-acp] error: openma-pi-acp found Pi 0.84.2 at /private/name, which is outside the supported range >=1.3.0 <2.", file=sys.stderr)
+print("[openma-pi-acp] error: " + {stderr:?}, file=sys.stderr)
 sys.exit(1)
-"#).unwrap();
+"#)).unwrap();
     let mgr = Arc::new(AcpManager::new_with_store_dir(dir.path().join("sessions")));
     let (tx, mut rx) = mpsc::channel(64);
     let _session = mgr.create_session_with_descriptor(
         "pi-test".into(), "Pi".into(), dir.path().to_string_lossy().into_owned(),
         python_agent("pi", "Pi", &script), String::new(), HashMap::new(), Some(tx),
     ).await.unwrap();
-    let event = wait_for_wake_event(&mut rx, "pi", "version mismatch", |e| e["type"] == "turn_error").await;
-    assert_eq!(event["dependency_issue"], "pi_version");
-    assert_eq!(event["message"], "Pi 0.84.2 is incompatible with openma-pi-acp (requires >=1.3.0 <2)");
+    wait_for_wake_event(&mut rx, "pi", "Pi startup", |e| e["type"] == "turn_error").await
+}
+
+#[test]
+fn pi_sdk_errors_are_actionable_without_exposing_paths() {
+    let missing = pi_startup_issue("[openma-pi-acp] error: openma-pi-acp could not find a @earendil-works/pi-coding-agent installation.").unwrap();
+    assert_eq!(missing.code, "pi_sdk_missing");
+    assert!(missing.message.contains("PI_ACP_PI_PACKAGE_DIR"));
+    let invalid = pi_startup_issue("[openma-pi-acp] error: openma-pi-acp could not find a @earendil-works/pi-coding-agent installation at /private/name.").unwrap();
+    assert_eq!(invalid.code, "pi_sdk_path");
+    assert!(!invalid.message.contains("/private"));
+    assert!(pi_startup_issue("some other failure").is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires globally installed Pi and OpenMA"]
+async fn real_pi_global_sdk_initialize() {
+    use tokio::io::AsyncWriteExt;
+    let descriptor = resolve_agent("pi").unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let mut cmd = agent_command(&descriptor, &HashMap::new(), &cwd, false).unwrap();
+    assert!(cmd.as_std().get_envs().any(|(k, v)| k == "PI_ACP_PI_PACKAGE_DIR" && v.is_some()));
+    let mut child = cmd.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == 1 {
+                assert_eq!(reply["result"]["protocolVersion"], 1);
+                break;
+            }
+        }
+    }).await.unwrap();
+    drop(input);
+    child.kill().await.unwrap();
 }

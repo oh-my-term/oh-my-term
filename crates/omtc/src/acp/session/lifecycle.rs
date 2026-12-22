@@ -394,7 +394,7 @@ impl AcpSession {
         let init_val = match init_res {
             Ok(v) => v,
             Err(err) => {
-                let err = startup_version_issue(stderr_task).await.unwrap_or(err);
+                let err = startup_issue(stderr_task).await.map_or(err, |issue| issue.message);
                 let bumped_gen = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.child_gen = st.child_gen.saturating_add(1);

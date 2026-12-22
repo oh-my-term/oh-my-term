@@ -122,7 +122,7 @@ impl AcpSession {
         {
             Ok(v) => v,
             Err(err) => {
-                let err = startup_version_issue(stderr_task).await.unwrap_or(err);
+                let err = startup_issue(stderr_task).await.map_or(err, |issue| issue.message);
                 if let Some((proxy, tok)) = new_lease.take() {
                     proxy.revoke_token(&tok);
                 }

@@ -85,6 +85,14 @@ pub(crate) fn agent_command_with_options(
     }
     command.envs(&descriptor.env).envs(extra_env);
     crate::agent_proxy::apply(command.as_std_mut(), &descriptor.id);
+    if descriptor.id == "pi"
+        && (npx_repair::target(descriptor).is_some()
+            || (descriptor.source == "native" && Path::new(&descriptor.command).file_stem()
+                .is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new("openma-pi-acp")))))
+        && !launch_args.iter().any(|a| a == "--pi-package-dir" || a.starts_with("--pi-package-dir="))
+    {
+        crate::acp_registry::configure_pi_sdk(command.as_std_mut(), cwd);
+    }
     if descriptor.id == "claude" && (descriptor.source == "native" || npx_repair::target(descriptor).is_some()) {
         let preload = BASE64.encode(include_bytes!("acp/claude_turns.mjs"));
         let mut options = extra_env.get("NODE_OPTIONS").or_else(|| descriptor.env.get("NODE_OPTIONS"))
@@ -1207,6 +1215,27 @@ impl JsonLine {
     }
 }
 
+struct StartupIssue {
+    code: &'static str,
+    message: String,
+}
+
+fn pi_startup_issue(line: &str) -> Option<StartupIssue> {
+    if line.ends_with("openma-pi-acp could not find a @earendil-works/pi-coding-agent installation.") {
+        return Some(StartupIssue {
+            code: "pi_sdk_missing",
+            message: "OpenMA could not select the Pi SDK. Install Pi or set PI_ACP_PI_PACKAGE_DIR to the installed @earendil-works/pi-coding-agent directory.".into(),
+        });
+    }
+    if line.contains("openma-pi-acp could not find a @earendil-works/pi-coding-agent installation at ") {
+        return Some(StartupIssue {
+            code: "pi_sdk_path",
+            message: "The configured Pi SDK path is invalid. Check PI_ACP_PI_PACKAGE_DIR or --pi-package-dir.".into(),
+        });
+    }
+    pi_version_error(line).map(|message| StartupIssue { code: "pi_version", message })
+}
+
 fn pi_version_error(line: &str) -> Option<String> {
     let (_, rest) = line.split_once("openma-pi-acp found Pi ")?;
     let (version, rest) = rest.split_once(" at ")?;
@@ -1229,7 +1258,7 @@ impl AcpSession {
         self: &Arc<Self>,
         stderr: Option<tokio::process::ChildStderr>,
         generation: u64,
-    ) -> Option<tokio::task::JoinHandle<Option<String>>> {
+    ) -> Option<tokio::task::JoinHandle<Option<StartupIssue>>> {
         let stderr = stderr?;
         let session = self.clone();
         Some(tokio::spawn(async move {
@@ -1240,8 +1269,14 @@ impl AcpSession {
                 if line.is_empty() {
                     continue;
                 }
-                if session.agent_id == "pi" && issue.is_none() {
-                    issue = pi_version_error(line);
+                if session.agent_id == "pi" {
+                    if issue.is_none() {
+                        issue = pi_startup_issue(line);
+                    } else if let Some(StartupIssue { code: "pi_sdk_missing", message }) = &mut issue
+                        && line.ends_with("installed automatically as this package's peer dependency, not chosen by you")
+                    {
+                        *message = "OpenMA skipped the installed Pi SDK as an automatic peer dependency. Set PI_ACP_PI_PACKAGE_DIR to the intended Pi SDK directory.".into();
+                    }
                 }
                 let cat = classify_stderr_line(line);
                 if let Some(category) = cat {
@@ -1258,9 +1293,9 @@ impl AcpSession {
     }
 }
 
-async fn startup_version_issue(
-    task: Option<tokio::task::JoinHandle<Option<String>>>,
-) -> Option<String> {
+async fn startup_issue(
+    task: Option<tokio::task::JoinHandle<Option<StartupIssue>>>,
+) -> Option<StartupIssue> {
     // stdout EOF can arrive just before the last stderr line.
     if let Some(task) = task
         && let Ok(Ok(Some(issue))) = tokio::time::timeout(Duration::from_millis(250), task).await

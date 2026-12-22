@@ -1221,13 +1221,13 @@ impl AcpManager {
                     {
                         break 'startup;
                     }
-                    let version_issue = startup_version_issue(stderr_task).await;
+                    let issue = startup_issue(stderr_task).await;
                     let stderr_cat = {
                         let st = init_session.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.last_stderr_category
                     };
-                    let incompatible_pi = version_issue.is_some();
-                    let full_err = version_issue.unwrap_or_else(|| match stderr_cat {
+                    let dependency = issue.as_ref().map(|issue| issue.code);
+                    let full_err = issue.map(|issue| issue.message).unwrap_or_else(|| match stderr_cat {
                         Some(cat) => format!("{err} (category: {cat})"),
                         None => err,
                     });
@@ -1238,8 +1238,8 @@ impl AcpManager {
                         "ACP handshake failed"
                     );
                     let mut event = json!({"type": "turn_error", "message": full_err});
-                    if incompatible_pi {
-                        event["dependency_issue"] = json!("pi_version");
+                    if let Some(code) = dependency {
+                        event["dependency_issue"] = json!(code);
                     } else if stderr_cat == Some("missing_optional_dependency")
                         && full_err.starts_with("ACP 'initialize' error:")
                     {

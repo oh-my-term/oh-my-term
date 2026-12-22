@@ -452,6 +452,39 @@ pub(crate) fn find_executable(program: &str) -> Option<PathBuf> {
     find_executable_in_path(program, &path_var)
 }
 
+fn pi_sdk_dir(cwd: &Path, path: &OsStr) -> Option<PathBuf> {
+    const PACKAGE: &str = "@earendil-works/pi-coding-agent";
+    if cwd.ancestors().any(|dir| dir.join("node_modules").join(PACKAGE).join("package.json").is_file()) {
+        return None;
+    }
+    let pi = find_executable_in_path("pi", path)?;
+    if !pi.is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    if pi.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(OsStr::new("cmd"))) {
+        let sdk = pi.parent()?.join("node_modules").join(PACKAGE);
+        return sdk.join("package.json").is_file().then_some(sdk);
+    }
+    pi.canonicalize().ok()?.ancestors()
+        .find(|dir| dir.ends_with(PACKAGE) && dir.join("package.json").is_file())
+        .map(Path::to_owned)
+}
+
+pub(crate) fn configure_pi_sdk(command: &mut std::process::Command, cwd: &Path) {
+    const KEY: &str = "PI_ACP_PI_PACKAGE_DIR";
+    if std::env::var_os(KEY).is_some()
+        || command.get_envs().any(|(k, _)| k.eq_ignore_ascii_case(OsStr::new(KEY)))
+    {
+        return;
+    }
+    // OpenMA skips the PATH installation as an implicit peer when npm installs both globally.
+    let path = command.get_envs().find(|(k, _)| k.eq_ignore_ascii_case(OsStr::new("PATH")));
+    if let Some((_, Some(path))) = path && let Some(dir) = pi_sdk_dir(cwd, path) {
+        command.env(KEY, dir);
+    }
+}
+
 fn find_executable_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
     if program.is_empty() {
         return None;
@@ -1155,4 +1188,30 @@ mod tests {
             Some(home.join(".opencode/bin/opencode"))
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_sdk_follows_global_cli_unless_project_has_pi() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let package = "node_modules/@earendil-works/pi-coding-agent";
+    let sdk = root.join("lib").join(package);
+    let cli = sdk.join("dist/bundle/cli.js");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    std::fs::write(sdk.join("package.json"), "{}").unwrap();
+    std::fs::write(&cli, "").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&cli, root.join("pi")).unwrap();
+    let cwd = root.join("project/app");
+    assert_eq!(pi_sdk_dir(&cwd, root.as_os_str()), Some(sdk.canonicalize().unwrap()));
+    let mut cmd = std::process::Command::new("openma-pi-acp");
+    cmd.env("PATH", root).env("PI_ACP_PI_PACKAGE_DIR", "custom");
+    configure_pi_sdk(&mut cmd, &cwd);
+    assert!(cmd.get_envs().any(|(k, v)| k == "PI_ACP_PI_PACKAGE_DIR" && v == Some(OsStr::new("custom"))));
+    let local = root.join("project").join(package);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("package.json"), "{}").unwrap();
+    assert_eq!(pi_sdk_dir(&cwd, root.as_os_str()), None);
 }
