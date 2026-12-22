@@ -227,7 +227,7 @@ impl SessionState {
             return;
         }
         self.cwd = target_cwd.clone();
-        self.claude_unprompted = false;
+        self.unprompted_local = false;
         self.acp_session_id = Some(resolved_sid.clone());
         self.flush_text();
         self.history_epoch = new_epoch;

@@ -149,7 +149,7 @@ impl AcpSession {
             st.resuming_commands = None;
             st.resuming_config_options = None;
             st.child_settings = ChildSettings::default();
-            let load_sid = if st.claude_unprompted { None } else { st.acp_session_id.clone() };
+            let load_sid = if st.unprompted_local { None } else { st.acp_session_id.clone() };
             (load_sid, cur_cwd)
         };
 

@@ -60,11 +60,7 @@ async fn real_claude_switch_before_first_prompt() {
     sess.kill().await;
 }
 
-    #[tokio::test]
-    async fn claude_switch_recreates_only_before_first_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("claude.py");
-        std::fs::write(&script, r#"
+    const UNPROMPTED_AGENT: &str = r#"
 import json,sys,uuid,os
 for line in sys.stdin:
     req=json.loads(line)
@@ -84,7 +80,13 @@ for line in sys.stdin:
             del reply["result"]
             reply["error"]={"code":-32603,"message":"Internal error","data":{"details":"Session not found"}}
     print(json.dumps(reply),flush=True)
-"#).unwrap();
+"#;
+
+    #[tokio::test]
+    async fn claude_switch_recreates_only_before_first_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude.py");
+        std::fs::write(&script, UNPROMPTED_AGENT).unwrap();
         let mgr = Arc::new(AcpManager::new(None));
         let desc = python_agent("claude", "Claude Code", &script);
         let (tx, mut rx) = mpsc::channel(128);
@@ -101,7 +103,7 @@ for line in sys.stdin:
             panic!("no missing history notice");
         }).await.unwrap();
         wait_test_acp_idle(&recovered).await;
-        assert!(recovered.state.lock().unwrap().claude_unprompted);
+        assert!(recovered.state.lock().unwrap().unprompted_local);
         assert!(!dir.path().join("transcript").exists());
         recovered.kill().await;
         let (tx, mut rx) = mpsc::channel(128);
@@ -122,7 +124,20 @@ for line in sys.stdin:
         }).await.unwrap();
         guarded.kill().await;
         assert!(!dir.path().join("transcript").exists());
-        let (sess, _tx, _rx) = spawn_test_acp_ready(&mgr, "blank", dir.path().to_str().unwrap(), desc).await;
+        check_unprompted_switch(&mgr, &dir, desc).await;
+    }
+
+    #[tokio::test]
+    async fn qoder_switch_recreates_only_before_first_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("qoder.py");
+        std::fs::write(&script, UNPROMPTED_AGENT).unwrap();
+        let mgr = Arc::new(AcpManager::new(None));
+        check_unprompted_switch(&mgr, &dir, python_agent("qoder", "Qoder", &script)).await;
+    }
+
+    async fn check_unprompted_switch(mgr: &Arc<AcpManager>, dir: &tempfile::TempDir, desc: AcpAgentDescriptor) {
+        let (sess, _tx, _rx) = spawn_test_acp_ready(mgr, "blank", dir.path().to_str().unwrap(), desc).await;
         wait_test_acp_idle(&sess).await;
         let sid = || sess.state.lock().unwrap().acp_session_id.clone().unwrap();
         for sleeping in [false, true] {

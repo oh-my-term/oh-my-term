@@ -391,7 +391,7 @@ impl AcpManager {
                 running: !is_killed,
                 explicit_kill: is_killed,
                 exit_code: if is_killed { Some(-1) } else { None },
-                claude_unprompted: rec.claude_unprompted,
+                unprompted_local: rec.unprompted_local,
                 acp_session_id: rec.acp_session_id,
                 sleeping: !is_killed,
                 exit_emitted: is_killed,

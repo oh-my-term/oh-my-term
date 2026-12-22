@@ -485,9 +485,11 @@ impl AcpSession {
         } else {
             None
         };
-        let claude_unprompted = loaded.is_none()
-            && omt_common::acp_agents::BuiltinAcpAgent::from_id(&self.agent_id)
-                == Some(omt_common::acp_agents::BuiltinAcpAgent::Claude);
+        let unprompted_local = loaded.is_none()
+            && matches!(
+                omt_common::acp_agents::BuiltinAcpAgent::from_id(&self.agent_id),
+                Some(omt_common::acp_agents::BuiltinAcpAgent::Claude | omt_common::acp_agents::BuiltinAcpAgent::Qoder)
+            );
         let (acp_session_id, new_res) = if let Some((resolved_sid, reply, replayed)) = loaded {
             if !replayed.is_empty() {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -584,7 +586,7 @@ impl AcpSession {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.startup_model_target = wanted_model;
             st.check_prompt_model(&self.agent_id)?;
-            st.claude_unprompted = claude_unprompted;
+            st.unprompted_local = unprompted_local;
             st.record_agent_ready(AgentReady {
                 acp_session_id: &acp_session_id,
                 supports_load_session,

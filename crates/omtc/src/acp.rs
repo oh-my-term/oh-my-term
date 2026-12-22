@@ -473,8 +473,8 @@ struct PersistedAcpSession {
     pending_downgrade_mode: Option<String>,
     #[serde(default)]
     acp_session_id: Option<String>,
-    #[serde(default)]
-    claude_unprompted: bool,
+    #[serde(default, rename = "claude_unprompted")]
+    unprompted_local: bool,
     #[serde(default)]
     supports_load_session: bool,
     #[serde(default)]
@@ -538,7 +538,7 @@ struct PersistedAcpSession {
 impl PersistedAcpSession {
     fn journal_prompt(&mut self, prompt: &QueuedPrompt, turn_id: &str) {
         self.queued_prompts.retain(|entry| entry.queue_id != prompt.queue_id);
-        self.claude_unprompted = false;
+        self.unprompted_local = false;
         self.dispatching_prompt = Some(QueuedDispatch { prompt: prompt.clone(), turn_id: turn_id.to_owned() });
     }
 }
@@ -775,9 +775,9 @@ struct SessionState {
     turn_cancelled: bool,
     active_turn_id: Option<String>,
     acp_session_id: Option<String>,
-    // Claude allocates an ID before the first prompt creates a loadable transcript.
+    // Claude and Qoder allocate an ID before the first prompt creates a loadable transcript.
     // Only a locally created, known-empty session may be recreated on wake.
-    claude_unprompted: bool,
+    unprompted_local: bool,
     activity_completed_unread: bool,
     pid: u32,
     sleeping: bool,
