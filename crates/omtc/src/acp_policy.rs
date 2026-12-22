@@ -79,6 +79,8 @@ pub(crate) struct AcpPolicy {
     /// Prefer reusing the last-selected provider & model per agent on this device.
     #[serde(default)]
     pub use_last_selection: bool,
+    #[serde(default)]
+    pub agent_proxy: BTreeMap<String, bool>,
     /// Explicit default provider & model per agent ID.
     #[serde(default)]
     pub agent_defaults: BTreeMap<String, AcpAgentSelection>,
@@ -121,6 +123,7 @@ impl Default for AcpPolicy {
             permission_mode: default_permission_mode(),
             default_cwd: String::new(),
             use_last_selection: false,
+            agent_proxy: BTreeMap::new(),
             agent_defaults: BTreeMap::new(),
             last_selections: BTreeMap::new(),
             known_models: BTreeMap::new(),
@@ -205,6 +208,9 @@ impl AcpPolicy {
         self.max_auto_retries = validate_auto_retry_limit(self.max_auto_retries)?;
         self.permission_mode = normalize_permission_mode(&self.permission_mode);
         self.default_cwd = trim_capped(&self.default_cwd, MAX_POLICY_STR_LEN);
+        self.agent_proxy = self.agent_proxy.into_iter()
+            .filter(|(id, _)| !id.trim().is_empty() && id.len() <= 64)
+            .take(MAX_POLICY_AGENTS).collect();
         self.agent_defaults = sanitize_selection_map(self.agent_defaults);
         self.last_selections = sanitize_selection_map(self.last_selections);
         self.known_models = sanitize_known_models_map(self.known_models);
@@ -563,6 +569,7 @@ mod tests {
                 permission_mode: "yolo".to_string(),
                 default_cwd: "/home/dev/work".to_string(),
                 use_last_selection: true,
+                agent_proxy: BTreeMap::from([("codex".into(), false)]),
                 agent_defaults,
                 last_selections: BTreeMap::new(),
                 known_models,

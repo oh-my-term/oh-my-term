@@ -97,6 +97,7 @@ fn installer(agent: &str, adapter: bool, mirror: bool) -> Result<Command> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::agent_proxy::apply(cmd.as_std_mut(), agent);
     Ok(cmd)
 }
 

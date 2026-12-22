@@ -9,7 +9,8 @@ omtc proxy none          Connect directly
 omtc proxy system        Use https_proxy or all_proxy
 omtc proxy custom <url>  Use a fixed HTTP, SOCKS5 or SOCKS5H proxy
 
-Changes apply to the next WebSocket connection after restarting the transport.";
+Changes apply to the next WebSocket connection after restarting the transport.
+Agents follow this setting on launch unless disabled in device settings.";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");

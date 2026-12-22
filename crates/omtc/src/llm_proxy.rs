@@ -59,6 +59,7 @@ const MAX_REQ_BODY_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_UPSTREAM_READ_TIMEOUT_SECS: u64 = 120;
 
 struct ProxySessionLease {
+    http: reqwest::Client,
     session_id: String,
     agent_id: String,
     provider: LlmProviderConfig,
@@ -102,7 +103,16 @@ pub(crate) struct AgentProxyBinding {
     pub(crate) args: Vec<String>,
 }
 
+fn upstream_client(read_timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(read_timeout)
+        // A redirect could forward upstream credentials to another origin.
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 pub(crate) struct LlmProxy {
+    read_timeout: Duration,
     port: u16,
     leases: Arc<Mutex<HashMap<String, ProxySessionLease>>>,
 }
@@ -140,17 +150,7 @@ impl LlmProxy {
             .port();
         let leases: Arc<Mutex<HashMap<String, ProxySessionLease>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let client = || {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .read_timeout(read_timeout)
-                // A redirect could forward upstream credentials to another origin.
-                .redirect(reqwest::redirect::Policy::none())
-        };
-        let http = client()
-            .build()
-            .map_err(|e| format!("init LLM proxy HTTP client: {e}"))?;
-        let http_local = client()
+        let http_local = upstream_client(read_timeout)
             .no_proxy()
             .build()
             .map_err(|e| format!("init LLM proxy local HTTP client: {e}"))?;
@@ -173,12 +173,11 @@ impl LlmProxy {
                 };
                 let _ = stream.set_nodelay(true);
                 let leases_c = Arc::clone(&leases_bg);
-                let http_c = http.clone();
                 let http_local_c = http_local.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(err) =
-                        handle_proxy_conn(stream, leases_c, http_c, http_local_c).await
+                        handle_proxy_conn(stream, leases_c, http_local_c).await
                     {
                         tracing::debug!(%err, "LLM proxy connection ended");
                     }
@@ -187,7 +186,7 @@ impl LlmProxy {
         });
 
         tracing::info!(port, "omtc local LLM provider proxy listening on 127.0.0.1");
-        Ok(Arc::new(Self { port, leases }))
+        Ok(Arc::new(Self { port, leases, read_timeout }))
     }
 
     pub fn base_url(&self) -> String {
@@ -228,12 +227,14 @@ impl LlmProxy {
         } else {
             None
         };
+        let http = crate::agent_proxy::client(&agent_norm, upstream_client(self.read_timeout))?;
         args.extend(provider.extra_args.iter().cloned());
         {
             let mut guard = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
                 virtual_token.clone(),
                 ProxySessionLease {
+                    http,
                     session_id: session_id.to_string(),
                     gemini_usage: routed_model.as_ref().map(|_| gemini::UsageSlot::default()),
                     agent_id: agent_norm,
@@ -376,7 +377,7 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
 fn lookup_lease(
     leases: &Arc<Mutex<HashMap<String, ProxySessionLease>>>,
     candidate: &str,
-) -> Option<(LlmProviderConfig, String, Option<gemini::UsageSlot>)> {
+) -> Option<(LlmProviderConfig, String, Option<gemini::UsageSlot>, reqwest::Client)> {
     let guard = leases.lock().unwrap_or_else(|e| e.into_inner());
     for (tok, lease) in guard.iter() {
         if ct_eq_str(tok, candidate) {
@@ -384,6 +385,7 @@ fn lookup_lease(
                 lease.provider.clone(),
                 lease.session_id.clone(),
                 lease.gemini_usage.clone(),
+                lease.http.clone(),
             ));
         }
     }
@@ -412,7 +414,6 @@ fn opencode_session_header_value(session_id: &str) -> Option<&str> {
 async fn handle_proxy_conn(
     stream: TcpStream,
     leases: Arc<Mutex<HashMap<String, ProxySessionLease>>>,
-    http: reqwest::Client,
     http_local: reqwest::Client,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
@@ -523,7 +524,7 @@ async fn handle_proxy_conn(
         request_error(reader.get_mut(), gemini_path, 401, "missing proxy virtual token").await;
         return Ok(());
     };
-    let Some((provider, lease_session_id, gemini_route)) = lookup_lease(&leases, token) else {
+    let Some((provider, lease_session_id, gemini_route, http)) = lookup_lease(&leases, token) else {
         request_error(
             reader.get_mut(),
             gemini_path,

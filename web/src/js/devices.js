@@ -3004,6 +3004,7 @@
                 }).join('')
                 + `<option value="__custom__">${this.escHtml(this._deviceT('device_settings_acp_model_custom_opt'))}</option>`;
         };
+        const acpPolicy = this._deviceAcpPolicies?.get?.(deviceId) || { idle_sleep_secs: 3600, memory_budget_pct: 20, max_auto_retries: 10 };
         const agentDefaultsRowsHtml = agentRows.map((ag) => {
             const saved = this.getDeviceAcpAgentDefaults(deviceId, ag.id);
             const matchingProvs = deviceProviders.filter(p => matchesAgent(p, ag.id));
@@ -3017,14 +3018,21 @@
                     ? `<option value="${this.escAttr(saved.provider_id)}" selected>${this.escHtml(saved.provider_id)}</option>`
                     : '');
             const modelOptsHtml = buildModelOptionsHtml(ag.id, saved.provider_id, saved.model_id);
-            return `<div class="ds-acp-agent-default-row" data-ds-agent-id="${this.escAttr(ag.id)}">
-                <div class="ds-acp-agent-default-name">${this.escHtml(ag.name)}${ag.available ? '' : ` <span class="ds-acp-agent-unavail">(${this.escHtml(this._deviceT('acp_agent_not_installed_short'))})</span>`}</div>
+            const useProxy = acpPolicy.agent_proxy?.[ag.id] !== false;
+            return `<details name="ds-agent" class="ds-acp-agent-default-row" data-ds-agent-id="${this.escAttr(ag.id)}">
+                <summary class="ds-acp-agent-default-name"><span>${this.escHtml(ag.name)}${ag.available ? '' : ` <span class="ds-acp-agent-unavail">(${this.escHtml(this._deviceT('acp_agent_not_installed_short'))})</span>`}</span>
+                    ${acpPolicy.agent_proxy ? `<small data-ds-proxy-state>${this.escHtml(this._deviceT(useProxy ? 'ds_proxy_auto' : 'ds_proxy_direct'))}</small>` : ''}
+                </summary>
                 <div class="ds-acp-agent-default-controls">
                     <select class="omt-dd ds-acp-agent-prov-sel" data-ds-agent-prov="${this.escAttr(ag.id)}" aria-label="${this.escAttr(ag.name + ' Provider')}">${provOptsHtml}</select>
                     <select class="omt-dd ds-acp-agent-model-sel" data-ds-agent-model-select="${this.escAttr(ag.id)}" aria-label="${this.escAttr(ag.name + ' Model')}">${modelOptsHtml}</select>
                 </div>
                 <input type="text" class="ds-acp-agent-model-input ds-acp-agent-model-custom" data-ds-agent-model="${this.escAttr(ag.id)}" autocomplete="off" spellcheck="false" value="${this.escAttr(saved.model_id)}" placeholder="${this.escAttr(this._deviceT('device_settings_acp_model_placeholder'))}" aria-label="${this.escAttr(ag.name + ' Custom Model')}" hidden>
-            </div>`;
+                ${acpPolicy.agent_proxy ? `<label class="ds-proxy-switch">
+                    <span>${this.escHtml(this._deviceT('ds_proxy'))}</span>
+                    <span class="st-switch"><input type="checkbox" data-ds-agent-proxy${useProxy ? ' checked' : ''}><span></span></span>
+                </label>` : ''}
+            </details>`;
         }).join('');
         const recentCwdSet = new Set();
         const recentCwds = [];
@@ -3040,7 +3048,6 @@
             if (s?.device_id === deviceId && s?.cwd) addRecentCwd(s.cwd);
         }
         const llmCliExample = 'omtc agent claude -p my-provider';
-        const acpPolicy = this._deviceAcpPolicies?.get?.(deviceId) || { idle_sleep_secs: 3600, memory_budget_pct: 20, max_auto_retries: 10 };
         const acpMemStats = this._deviceAcpMemoryStats?.get?.(deviceId) || null;
         const idlePresets = [60, 300, 600, 1800, 3600, 0];
         const idleIsCustom = !idlePresets.includes(acpPolicy.idle_sleep_secs);
@@ -3069,12 +3076,22 @@
         const canBrowseCwd = supportsAcpPolicy && typeof this._listDeviceDirectory === 'function';
         const cwdMenuItemsHtml = `<button type="button" class="ns-recent-cwd-chip${!devAcpDefaultCwd ? ' is-active' : ''}" role="option" data-ds-cwd-opt="" aria-selected="${!devAcpDefaultCwd ? 'true' : 'false'}">${this.escHtml(this._deviceT('device_settings_acp_cwd_default_opt'))}</button>`
             + recentCwds.map((dir) => `<button type="button" class="ns-recent-cwd-chip${devAcpDefaultCwd === dir ? ' is-active' : ''}" role="option" data-ds-cwd-opt="${this.escAttr(dir)}" title="${this.escAttr(dir)}" aria-selected="${devAcpDefaultCwd === dir ? 'true' : 'false'}">${this.escHtml(dir)}</button>`).join('');
+        const agentPages = ['agents', 'general', 'providers'];
+        if (supportsAcpPolicy) agentPages.push('runtime');
         const agentSectionHtml = `
+            <div class="ds-agent-tabs">
+                ${agentPages.map(page => `<button type="button" data-agent-page="${page}" aria-pressed="${page === 'agents'}">${this.escHtml(this._deviceT('ds_' + page))}</button>`).join('')}
+            </div>
+            <div data-agent-pane="agents">
             <div class="ar-line">
                 <strong class="ar-grow">${this.escHtml(this._deviceT('ar_title'))}</strong>
                 <button type="button" class="modal-btn" data-ar="skills">Skills</button>
                 <button type="button" class="modal-btn" data-ar="mcp">MCP</button>
             </div>
+                <p class="ds-acp-policy-hint">${this.escHtml(this._deviceT(acpPolicy.agent_proxy ? 'ds_proxy_hint' : 'ds_proxy_upgrade'))}</p>
+                <div class="ds-acp-agent-defaults-list">${agentDefaultsRowsHtml}</div>
+            </div>
+            <div data-agent-pane="general" hidden>
             <div class="settings-section-desc">
                 ${this.escHtml(this._deviceT('device_settings_acp_perm_desc'))}
                 <div class="ds-acp-policy-hint">${this.escHtml(this._deviceT('device_settings_acp_synced_hint'))}</div>
@@ -3123,10 +3140,9 @@
                         <span></span>
                     </label>
                 </div>
-                <div class="modal-field">
-                    <label>${this.escHtml(this._deviceT('device_settings_acp_agent_defaults_title'))}</label>
-                    <div class="ds-acp-agent-defaults-list">${agentDefaultsRowsHtml}</div>
-                </div>
+            </div>
+            </div>
+            <div data-agent-pane="providers" hidden>
                 ${supportsAcpPolicy ? '<div class="ds-llm-providers-panel" data-ds-llm-providers-panel></div>' : ''}
                 <div class="ds-acp-provider-guide">
                     <div class="ds-acp-provider-guide-head">
@@ -3137,6 +3153,7 @@
                     <code class="ds-acp-provider-cmd">${this.escHtml(llmCliExample)}</code>
                 </div>
             </div>
+            <div data-agent-pane="runtime" hidden>
             ${supportsAcpPolicy ? `
             <div class="ds-acp-policy-block">
                 <div class="modal-field">
@@ -3194,7 +3211,7 @@
                 <div class="settings-actions ds-inline-save-legacy">
                     <button type="button" class="modal-btn primary" data-ds-acp-policy-save>${this.tHtml ? this.tHtml('save') : 'Save'}</button>
                 </div>
-            </div>` : ''}`;
+            </div>` : ''}</div>`;
         const sessionSectionHtml = `
             <div class="settings-section-desc">
                 ${this.escHtml(this._deviceT('device_settings_session_desc'))}
@@ -3678,8 +3695,31 @@
                 showSectionStatus(acpUseLastSwitch.closest('.ds-section'), this._deviceT('device_settings_session_saved'));
             });
         }
+        const pages = overlay.querySelectorAll('[data-agent-page]');
+        pages.forEach(btn => btn.addEventListener('click', () => {
+            pages.forEach(item => item.setAttribute('aria-pressed', String(item === btn)));
+            overlay.querySelectorAll('[data-agent-pane]').forEach(pane => {
+                pane.hidden = pane.dataset.agentPane !== btn.dataset.agentPage;
+            });
+        }));
         overlay.querySelectorAll('.ds-acp-agent-default-row').forEach((row) => {
             const agId = row.getAttribute('data-ds-agent-id') || '';
+            const proxy = row.querySelector('[data-ds-agent-proxy]');
+            proxy?.addEventListener('change', async () => {
+                const enabled = proxy.checked;
+                proxy.disabled = true;
+                try {
+                    const result = await this.setDeviceAcpPolicy(deviceId, { agent_proxy: { [agId]: enabled } });
+                    if (result?.acp_policy?.agent_proxy?.[agId] !== enabled) throw new Error();
+                    row.querySelector('[data-ds-proxy-state]').textContent = this._deviceT(enabled ? 'ds_proxy_auto' : 'ds_proxy_direct');
+                    showSectionStatus(row.closest('.ds-section'), this._deviceT('device_settings_session_saved'));
+                } catch {
+                    proxy.checked = !enabled;
+                    showSectionStatus(row.closest('.ds-section'), this._deviceT('ds_proxy_error'));
+                } finally {
+                    proxy.disabled = false;
+                }
+            });
             const provSel = row.querySelector('[data-ds-agent-prov]');
             const modelSel = row.querySelector('[data-ds-agent-model-select]');
             const modelIn = row.querySelector('[data-ds-agent-model]');

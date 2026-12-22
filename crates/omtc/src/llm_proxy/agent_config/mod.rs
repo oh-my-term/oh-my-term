@@ -599,6 +599,7 @@ pub(super) fn prepare_agent_launch(
     for (k, v) in &provider.extra_env {
         let upper = k.trim().to_ascii_uppercase();
         if upper.is_empty()
+            || crate::agent_proxy::is_proxy_key(&upper)
             || BLOCKED_EXTRA_ENV_KEYS.contains(&upper.as_str())
             || BLOCKED_EXTRA_ENV_PREFIXES
                 .iter()
@@ -909,20 +910,6 @@ pub(super) fn prepare_agent_launch(
         }
         _ => {}
     }
-
-    let bypass = env
-        .remove("no_proxy")
-        .or_else(|| env.remove("NO_PROXY"))
-        .or_else(|| std::env::var("no_proxy").ok())
-        .or_else(|| std::env::var("NO_PROXY").ok())
-        .unwrap_or_default();
-    let bypass = if bypass.trim().is_empty() {
-        "127.0.0.1,localhost,::1".to_string()
-    } else {
-        format!("{bypass},127.0.0.1,localhost,::1")
-    };
-    env.insert("NO_PROXY".into(), bypass.clone());
-    env.insert("no_proxy".into(), bypass);
 
     Ok(AgentLaunchConfig {
         env,

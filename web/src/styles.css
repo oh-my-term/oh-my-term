@@ -14127,20 +14127,64 @@ body.theme-light #addClientModal .setup-target-tabs {
     flex-direction: column;
     gap: 8px;
 }
-.ds-acp-agent-default-row {
+.ds-agent-tabs {
     display: flex;
-    flex-direction: column;
-    gap: 5px;
-    padding: 8px 10px;
+    flex-wrap: wrap;
+    gap: 3px;
+    padding: 3px;
+    margin-bottom: 14px;
+    border-radius: 10px;
+    background: var(--omt-border-soft);
+}
+.ds-agent-tabs button {
+    flex: 1 0 auto;
+    padding: 7px 5px;
+    color: var(--omt-muted);
+    background: transparent;
+    border: none;
     border-radius: 7px;
+    font-size: 12px;
+}
+.ds-agent-tabs button[aria-pressed="true"] {
+    background: var(--omt-surface-raised);
+    color: var(--omt-text);
+    font-weight: 600;
+}
+[data-agent-pane][hidden] { display: none !important; }
+.ds-acp-agent-default-row {
+    min-width: 0;
+    padding: 0 12px;
+    border-radius: 9px;
     border: 1px solid var(--omt-border-soft);
     background: var(--omt-surface-raised);
 }
-.ds-acp-agent-default-name {
-    font-size: 12px;
-    font-weight: 600;
+.ds-acp-agent-default-row[open] { padding-bottom: 10px; }
+.ds-acp-agent-default-name, .ds-proxy-switch {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 42px;
+    font-size: 13px;
+    cursor: pointer;
     color: var(--omt-text);
 }
+.ds-acp-agent-default-name { font-weight: 600; }
+.ds-acp-agent-default-name::-webkit-details-marker { display: none; }
+.ds-acp-agent-default-name > span, .ds-proxy-switch > span:first-child {
+    flex: 1;
+    overflow-wrap: anywhere;
+}
+.ds-acp-agent-default-name small { color: var(--omt-muted); font-weight: 400; }
+.ds-acp-agent-default-name::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border: solid var(--omt-muted);
+    border-width: 1.5px 1.5px 0 0;
+    transform: rotate(45deg);
+}
+.ds-acp-agent-default-row[open] summary::after { transform: rotate(135deg); }
+.ds-acp-agent-default-row .ds-proxy-switch { margin: 6px 0 0; }
 .ds-acp-agent-unavail {
     font-weight: 400;
     font-size: 11px;
@@ -14148,11 +14192,13 @@ body.theme-light #addClientModal .setup-target-tabs {
 }
 .ds-acp-agent-default-controls {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
     gap: 6px;
     align-items: center;
 }
+.ds-acp-agent-default-controls select,
 .ds-acp-agent-default-controls .omt-dd-btn {
+    min-height: 34px;
     width: 100%;
     min-width: 0;
 }

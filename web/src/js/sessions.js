@@ -505,6 +505,7 @@
             const hasAgentSettings = 'permission_mode' in raw
                 || 'default_cwd' in raw
                 || 'use_last_selection' in raw
+                || 'agent_proxy' in raw
                 || 'agent_defaults' in raw
                 || 'last_selections' in raw
                 || 'known_models' in raw;
@@ -512,6 +513,8 @@
             const normalized = {
                 idle_sleep_secs: Number(raw.idle_sleep_secs ?? prev.idle_sleep_secs ?? 3600),
                 memory_budget_pct: Number(raw.memory_budget_pct ?? prev.memory_budget_pct ?? 20),
+                max_auto_retries: Number(raw.max_auto_retries ?? prev.max_auto_retries ?? 10),
+                agent_proxy: raw.agent_proxy && typeof raw.agent_proxy === 'object' ? raw.agent_proxy : undefined,
                 _has_agent_settings: hasAgentSettings || Boolean(prev._has_agent_settings),
                 permission_mode: hasAgentSettings
                     ? String(raw.permission_mode || 'inherit')
@@ -553,6 +556,8 @@
         if (patch.permission_mode !== undefined) payload.permission_mode = String(patch.permission_mode || 'inherit');
         if (patch.default_cwd !== undefined) payload.default_cwd = String(patch.default_cwd || '').trim();
         if (patch.use_last_selection !== undefined) payload.use_last_selection = Boolean(patch.use_last_selection);
+        if (patch.agent_proxy !== undefined) payload.agent_proxy = patch.agent_proxy;
+        if (patch.max_auto_retries !== undefined) payload.max_auto_retries = Number(patch.max_auto_retries);
         if (patch.agent_defaults !== undefined) payload.agent_defaults = patch.agent_defaults;
         if (patch.last_selections !== undefined) payload.last_selections = patch.last_selections;
         if (patch.known_models !== undefined) payload.known_models = patch.known_models;

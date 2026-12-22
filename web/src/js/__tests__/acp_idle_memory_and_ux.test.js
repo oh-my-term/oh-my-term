@@ -699,6 +699,8 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
         const oldOverlay = document.querySelector('[data-device-settings-modal]');
         oldOverlay.querySelector('[data-ds-tab="agent"]').click();
         await new Promise((r) => setTimeout(r, 15));
+        expect(oldOverlay.querySelector('[data-ds-agent-proxy]')).toBeNull();
+        oldOverlay.querySelector('[data-agent-page="providers"]').click();
         expect(oldOverlay.querySelector('.ds-llm-error-box')).not.toBeNull();
         expect(oldOverlay.querySelector('.ds-llm-error-box').textContent).toContain('Upgrade omtc (5.8.1)');
         expect(oldOverlay.querySelector('[data-ds-llm-retry]')).not.toBeNull();
@@ -737,10 +739,15 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
                 models: [{ id: 'glm-5', display_name: 'GLM 5', context_window: 204800 }],
             },
         ];
+        let rejectProxy = false;
         const app = makeModalApp(async (_t, op) => {
             savedOps.push(op);
             if (op.op === 'list_llm_providers_detail') {
                 return { llm_providers: providers, llm_providers_detail: providers };
+            }
+            if (op.agent_proxy) {
+                if (rejectProxy) throw new Error('offline');
+                return { acp_policy: { ...app._deviceAcpPolicies.get('dev-ui'), agent_proxy: op.agent_proxy } };
             }
             if (op.op === 'set_acp_policy') {
                 return { acp_policy: { idle_sleep_secs: op.idle_sleep_secs ?? 3600, memory_budget_pct: op.memory_budget_pct ?? 20 } };
@@ -751,6 +758,7 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             acp_policy: {
                 idle_sleep_secs: 3600,
                 memory_budget_pct: 20,
+                agent_proxy: {},
                 agent_defaults: { claude: { provider_id: 'ds', model_id: 'deepseek-v4.1-flash' } },
                 known_models: { claude: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }] },
             },
@@ -762,6 +770,22 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
 
         // Per-provider model filtering: claude row has provider='ds', so ONLY DeepSeek models appear (not glm-5 or claude-opus-4-6).
         const claudeRow = overlay.querySelector('.ds-acp-agent-default-row[data-ds-agent-id="claude"]');
+        for (const name of ['general', 'runtime', 'providers', 'agents']) {
+            overlay.querySelector('[data-agent-page="' + name + '"]').click();
+            expect([...overlay.querySelectorAll('[data-agent-pane]:not([hidden])')].map(p => p.dataset.agentPane)).toEqual([name]);
+        }
+        claudeRow.querySelector('summary').click();
+        const proxy = claudeRow.querySelector('[data-ds-agent-proxy]');
+        expect(proxy.checked).toBe(true);
+        proxy.click();
+        await new Promise(r => setTimeout(r, 0));
+        expect(savedOps.at(-1)).toEqual({ op: 'set_acp_policy', agent_proxy: { claude: false } });
+        expect(app._deviceAcpPolicies.get('dev-ui').agent_proxy.claude).toBe(false);
+        rejectProxy = true;
+        proxy.click();
+        await new Promise(r => setTimeout(r, 0));
+        expect(proxy.checked).toBe(false);
+        expect(proxy.disabled).toBe(false);
         const provSel = claudeRow.querySelector('[data-ds-agent-prov]');
         const modelSel = claudeRow.querySelector('[data-ds-agent-model-select]');
         const optionVals = () => [...modelSel.options].map((o) => o.value);

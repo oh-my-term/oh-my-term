@@ -84,6 +84,7 @@ pub(crate) fn agent_command_with_options(
             .env("npm_config_update_notifier", "false");
     }
     command.envs(&descriptor.env).envs(extra_env);
+    crate::agent_proxy::apply(command.as_std_mut(), &descriptor.id);
     if descriptor.id == "claude" && (descriptor.source == "native" || npx_repair::target(descriptor).is_some()) {
         let preload = BASE64.encode(include_bytes!("acp/claude_turns.mjs"));
         let mut options = extra_env.get("NODE_OPTIONS").or_else(|| descriptor.env.get("NODE_OPTIONS"))

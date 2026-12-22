@@ -460,9 +460,11 @@ async fn probe_antigravity(agent_cmd: Option<&str>, ts_ms: u64) -> Option<Subscr
             None => std::borrow::Cow::Borrowed("agy"),
         },
     };
+    let mut cmd = tokio::process::Command::new(bin.as_ref());
+    crate::agent_proxy::apply(cmd.as_std_mut(), "antigravity");
     let output = tokio::time::timeout(
         CLI_TIMEOUT,
-        tokio::process::Command::new(bin.as_ref())
+        cmd
             .args(["usage", "--json"])
             .env("PATH", crate::acp_registry::effective_agent_path())
             .stdin(std::process::Stdio::null())
@@ -683,6 +685,7 @@ async fn run_codex_app_server_rpc(method: &str, params: Value) -> Result<Value, 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let mut cmd = tokio::process::Command::new("codex");
+    crate::agent_proxy::apply(cmd.as_std_mut(), "codex");
     cmd.arg("app-server")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -809,7 +812,7 @@ async fn probe_codex(ts_ms: u64) -> Option<SubscriptionQuota> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Ok(client) = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
+        if let Ok(client) = crate::agent_proxy::client("codex", reqwest::Client::builder().timeout(HTTP_TIMEOUT)) {
             let mut req = client
                 .get("https://chatgpt.com/backend-api/wham/usage")
                 .header("Authorization", format!("Bearer {}", token.trim()))
@@ -936,7 +939,7 @@ async fn read_claude_oauth_creds() -> Option<(String, Option<String>)> {
 
 async fn probe_claude(ts_ms: u64) -> Option<SubscriptionQuota> {
     let (token, plan) = read_claude_oauth_creds().await?;
-    let client = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().ok()?;
+    let client = crate::agent_proxy::client("claude", reqwest::Client::builder().timeout(HTTP_TIMEOUT)).ok()?;
     let resp = client
         .get("https://api.anthropic.com/api/oauth/usage")
         .header("Authorization", format!("Bearer {token}"))

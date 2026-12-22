@@ -257,6 +257,7 @@ impl AcpSession {
                     }
                     command.args(["--provider", id]);
                 }
+                crate::agent_proxy::apply(command.as_std_mut(), &self.agent_id);
                 let child = command
                     .env("PATH", crate::acp_registry::effective_agent_path())
                     .env("NO_COLOR", "1")

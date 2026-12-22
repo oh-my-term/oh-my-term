@@ -185,6 +185,7 @@ pub(crate) async fn cmd_agent(args: &[String]) {
 
     let mut cmd = Command::new(&bin_path);
     cmd.env("PATH", acp_registry::effective_agent_path());
+    crate::agent_proxy::apply(&mut cmd, &parsed.agent_id);
     if parsed.agent_id == "codex" {
         cmd.env("OMT_CODEX_EXECUTABLE", &bin_path);
     }

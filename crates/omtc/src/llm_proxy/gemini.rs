@@ -1039,7 +1039,7 @@ mod tests {
         assert_eq!(cfg["modelProvider"], "gemini");
         assert_eq!(cfg["theme"], "test");
         assert!(cfg.get("customModelsConfig").is_none());
-        let (_, _, slot) = super::super::lookup_lease(&proxy.leases, &binding.token).unwrap();
+        let (_, _, slot, _) = super::super::lookup_lease(&proxy.leases, &binding.token).unwrap();
         let slot = slot.unwrap();
         slot.record(&json!({"input_tokens":10,"output_tokens":3}), true);
         assert_eq!(proxy.gemini_usage(&binding.token).unwrap()["used"], 13);

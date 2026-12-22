@@ -143,6 +143,8 @@ enum Operation {
         #[serde(default)]
         use_last_selection: Option<bool>,
         #[serde(default)]
+        agent_proxy: Option<BTreeMap<String, bool>>,
+        #[serde(default)]
         agent_defaults: Option<BTreeMap<String, crate::acp_policy::AcpAgentSelection>>,
         #[serde(default)]
         last_selections: Option<BTreeMap<String, crate::acp_policy::AcpAgentSelection>>,
@@ -1067,6 +1069,7 @@ impl Catalog {
                 permission_mode,
                 default_cwd,
                 use_last_selection,
+                agent_proxy,
                 agent_defaults,
                 last_selections,
                 known_models,
@@ -1092,6 +1095,9 @@ impl Catalog {
                 }
                 if let Some(v) = use_last_selection {
                     policy.use_last_selection = v;
+                }
+                if let Some(v) = agent_proxy {
+                    policy.agent_proxy.extend(v);
                 }
                 if let Some(v) = agent_defaults {
                     policy.agent_defaults = v;

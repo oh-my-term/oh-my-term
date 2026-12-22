@@ -238,12 +238,22 @@ fn cached_login_shell_path() -> &'static [PathBuf] {
 
 #[cfg(unix)]
 fn probe_login_shell_path() -> Option<Vec<PathBuf>> {
+    let raw_path = probe_shell("-lc", "printf '__OMT_ENV_BEGIN__%s__OMT_ENV_END__' \"$PATH\"")?;
+    Some(
+        std::env::split_paths(OsStr::new(&raw_path))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect(),
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn probe_shell(flag: &str, script: &str) -> Option<String> {
     use std::process::{Command, Stdio};
-    const BEGIN: &str = "__OMT_PATH_BEGIN__";
-    const END: &str = "__OMT_PATH_END__";
+    const BEGIN: &str = "__OMT_ENV_BEGIN__";
+    const END: &str = "__OMT_ENV_END__";
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-    let shell = std::env::var("SHELL")
+    let mut shell = std::env::var("SHELL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && Path::new(s).is_file())
@@ -258,8 +268,12 @@ fn probe_login_shell_path() -> Option<Vec<PathBuf>> {
                 .find(|p| Path::new(p).is_file())
                 .map(|p| (*p).to_string())
         })?;
+    if flag == "-ic" && shell.ends_with("/sh") && Path::new("/bin/bash").is_file() {
+        shell = "/bin/bash".into();
+    }
     let mut child = Command::new(&shell)
-        .args(["-lc", "printf '__OMT_PATH_BEGIN__%s__OMT_PATH_END__' \"$PATH\""])
+        .current_dir(std::env::home_dir()?)
+        .args([flag, script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -289,15 +303,11 @@ fn probe_login_shell_path() -> Option<Vec<PathBuf>> {
     let start = stdout.find(BEGIN)? + BEGIN.len();
     let rest = &stdout[start..];
     let end = rest.find(END)?;
-    let raw_path = &rest[..end];
-    if raw_path.is_empty() {
-        return None;
-    }
-    Some(
-        std::env::split_paths(OsStr::new(raw_path))
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect(),
-    )
+    (end > 0).then(|| rest[..end].to_owned())
+}
+
+pub(crate) fn builtin_env(agent: &str) -> HashMap<String, String> {
+    load_agent_config(&default_acp_agents_config_path()).builtin_env.remove(agent).unwrap_or_default()
 }
 
 fn push_unique_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf) {

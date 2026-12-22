@@ -4,6 +4,7 @@ mod acp_history_replay;
 mod acp_policy;
 mod acp_quota;
 mod acp_registry;
+mod agent_proxy;
 mod agent_resources;
 mod autostart;
 mod cli_util;
