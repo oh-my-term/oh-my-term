@@ -11815,11 +11815,14 @@ body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn[dat
     font-size: 13px;
     font-weight: 500;
 }
-.file-item .fi-size,
-.file-item .fi-time {
-    font-size: 11.5px;
+.file-item .fi-size { font-size: 11.5px; color: var(--omt-subtle); }
+:is(#fileList, [data-file-id="fileList"]) .file-item .fi-time {
+    display: grid;
+    font-size: 10.5px;
+    line-height: 12px;
     color: var(--omt-subtle);
 }
+.file-item .fi-time > span { overflow: hidden; text-overflow: ellipsis; }
 .file-content-pane {
     border-radius: 10px;
     border: 1px solid var(--omt-border-soft);

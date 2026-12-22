@@ -1245,6 +1245,25 @@
         breadcrumb.hidden = true;
         pencil.hidden = true;
         editor.hidden = false;
+        const sid = this._fileSurfaceSessionId();
+        const baseDir = breadcrumb.dataset.dir || this._fileState().fileManagerPath || '~';
+        let requestedHome = false;
+        editor.oninput = (event) => {
+            if (requestedHome || event.isComposing || !sid || !input.value.startsWith('~/')
+                || !(baseDir.startsWith('/') || baseDir.startsWith('~'))) return;
+            requestedHome = true;
+            const editing = editor.oninput;
+            this._fileSend({ type: 'file_list', session_id: sid, cwd: '~' }, msg => {
+                if (editor.oninput !== editing || editor.hidden || !input.value.startsWith('~/')
+                    || msg?.error || !msg?.cwd?.startsWith('/')) return;
+                const home = msg.cwd.replace(/\/+$/, '');
+                const start = input.selectionStart;
+                const end = input.selectionEnd;
+                input.value = home + input.value.slice(1);
+                const shift = pos => pos > 0 ? pos + home.length - 1 : 0;
+                input.setSelectionRange(shift(start), shift(end));
+            }, undefined, { quiet: true });
+        };
         editor.onsubmit = (event) => {
             event.preventDefault();
             if (!input.value.trim()) return;
@@ -1271,6 +1290,7 @@
         if (!editor || editor.hidden) return;
         editor.hidden = true;
         editor.onsubmit = null;
+        editor.oninput = null;
         editor.onkeydown = null;
         this._filesElement('fileBreadcrumb').hidden = false;
         const pencil = this._filesElement('filePathEdit');
@@ -1296,15 +1316,14 @@
             console.warn('omta: skipping file entry with non-string name', item);
             return false;
         });
-        if (this._filesHideDotfiles()) {
-            items = items.filter(item => item.name === revealName || !item.name.startsWith('.'));
-        }
         // Name filter (toolbar input): client-side substring on the CURRENT
         // listing — re-renders on each keystroke from the stored items, no
         // new file_list round-trip.
         const q = String(this._fileState()._filesFilterText || '').trim().toLowerCase();
         if (q) {
             items = items.filter(item => item.name === revealName || item.name.toLowerCase().includes(q));
+        } else if (this._filesHideDotfiles()) {
+            items = items.filter(item => item.name === revealName || !item.name.startsWith('.'));
         }
         const sortOwner = this._filesScope?.files || this._getFilesInstance(this._activeFilesSessionId) || this;
         const { key, direction } = sortOwner.listSort || { key: 'name', direction: 1 };
@@ -1333,6 +1352,8 @@
         const selected = state._selectedPaths instanceof Set ? state._selectedPaths : (state._selectedPaths = new Set());
         list.classList.toggle('is-multiselect', multiSelect);
 
+        const dateFormat = new Intl.DateTimeFormat(undefined, { year: '2-digit', month: '2-digit', day: '2-digit' });
+        const clockFormat = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
         // Store items for context menu / info / range selection
         state._currentFileItems = {};
         state._visibleFilePaths = [];
@@ -1360,9 +1381,10 @@
             ].filter(Boolean).join(' ');
             const size = actsAsDir ? '-' : this._formatSize(item.size);
             const modified = new Date(typeof item.mod_time === 'string' ? item.mod_time : '');
-            const time = Number.isNaN(modified.getTime()) ? '—'
-                : modified.toLocaleDateString(undefined, { year: '2-digit', month: '2-digit', day: '2-digit' });
-            const timeTitle = time === '—' ? '' : modified.toLocaleString();
+            const validTime = !Number.isNaN(modified.getTime());
+            const time = validTime ? '<span>' + this.escHtml(dateFormat.format(modified)) + '</span>'
+                + '<span>' + this.escHtml(clockFormat.format(modified)) + '</span>' : '—';
+            const timeTitle = validTime ? modified.toLocaleString() : '';
             // data-kind carries the click target the inline handler used to
             // encode: broken symlinks show info, dirs navigate, files open.
             const clickKind = brokenLink ? 'info' : actsAsDir ? 'dir' : 'open';
@@ -1377,7 +1399,7 @@
                 this._fileIconHtml(actsAsDir, item) +
                 '<span class="fi-name">' + this.escHtml(item.name) + '</span>' +
                 '<span class="fi-size">' + size + '</span>' +
-                '<span class="fi-time" title="' + this.escAttr(timeTitle) + '">' + this.escHtml(time) + '</span>' +
+                '<span class="fi-time" title="' + this.escAttr(timeTitle) + '">' + time + '</span>' +
                 '</div>';
         });
 
@@ -1691,7 +1713,7 @@
     // one-time global getElementById bind only ever reached the first
     // mounted root — the filter looked dead in every other session.
     _initFilesFilterOnce(root) {
-        const input = root && root.querySelector('#fileFilterInput');
+        const input = root && root.querySelector(':is(#fileFilterInput, [data-file-id="fileFilterInput"])');
         if (!input) return;
         if (!this._filesFilterBoundInputs) this._filesFilterBoundInputs = new WeakSet();
         if (this._filesFilterBoundInputs.has(input)) return;
@@ -1704,6 +1726,15 @@
         };
         input.addEventListener('input', apply);
         input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.isComposing && input.value.startsWith('~/')
+                && this._fileState().fileManagerPath?.startsWith('/')) {
+                e.preventDefault();
+                const path = input.value;
+                input.value = '';
+                apply();
+                window.__omtTerminalPathLinks.navigateFilesPath(this, path);
+                return;
+            }
             if (e.key === 'Escape') {
                 input.value = '';
                 apply();

@@ -42,6 +42,65 @@ describe('Files dotfile visibility preference', () => {
         expect(document.getElementById('fileList').textContent).toContain('visible.txt');
     });
 
+    it('temporarily reveals matching dotfiles in a split window and restores hiding on clear', () => {
+        localStorage.setItem('files_hide_dotfiles', '1');
+        const app = loadApp();
+        document.body.insertAdjacentHTML('beforeend', '<input data-file-id="fileFilterInput">');
+        const input = document.querySelector('input');
+        app._initFilesFilterOnce(document.body);
+        app._renderFileList([{ name: '.config', is_dir: true }, { name: '.env' }], '/tmp');
+        const list = document.getElementById('fileList');
+        for (const query of ['.con', 'CONFIG']) {
+            input.value = query;
+            input.dispatchEvent(new Event('input'));
+            expect(list.textContent).toContain('.config');
+            expect(list.textContent).not.toContain('.env');
+        }
+        input.value = '';
+        input.dispatchEvent(new Event('input'));
+        expect(list.textContent).not.toContain('.config');
+        expect(localStorage.getItem('files_hide_dotfiles')).toBe('1');
+    });
+
+    it('shows local date and clock separately, with a single placeholder for invalid timestamps', () => {
+        loadApp()._renderFileList([
+            { name: 'a', mod_time: '2026-01-02T13:14:15' }, { name: 'b', mod_time: 'bad' },
+        ], '/tmp');
+        const times = document.querySelectorAll('.fi-time');
+        expect(times[0].children).toHaveLength(2);
+        expect(times[0].lastElementChild.textContent).toBe('13:14:15');
+        expect(times[1].textContent).toBe('—');
+    });
+
+    it('expands the remote Unix home while preserving subsequent typing and ignoring stale replies', () => {
+        document.body.innerHTML += '<form hidden id="filePathEditor"><input id="filePathInput"></form>'
+            + '<div id="fileBreadcrumb"></div><button id="filePathEdit"></button>';
+        const app = loadApp();
+        app.currentSessionId = 'unix';
+        app._fileSend = vi.fn();
+        const input = document.querySelector('input');
+        const type = value => {
+            input.value = value;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        app._editFilesPath();
+        type('~/');
+        type('~/.config');
+        expect(app._fileSend).toHaveBeenCalledTimes(1);
+        const [req, reply] = app._fileSend.mock.calls[0];
+        expect(req).toMatchObject({ type: 'file_list', session_id: 'unix', cwd: '~' });
+        reply({ cwd: '/home/remote' });
+        expect(input.value).toBe('/home/remote/.config');
+        expect(input.selectionStart).toBe(input.value.length);
+        app._closeFilesPathEditor();
+        app.fileManagerPath = 'D:\\work';
+        app._editFilesPath();
+        type('~/other');
+        reply({ cwd: '/home/previous' });
+        expect(input.value).toBe('~/other');
+        expect(app._fileSend).toHaveBeenCalledTimes(1);
+    });
+
     it('persists toggle changes and refreshes the current directory', () => {
         const app = loadApp();
         app.fileListDir = (path) => { app.lastRefresh = path; };
