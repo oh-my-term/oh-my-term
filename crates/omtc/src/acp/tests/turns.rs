@@ -525,7 +525,26 @@ for line in sys.stdin:
                 assert!(st.turn_active && !st.turn_cancelled);
                 assert_eq!(st.active_turn_id.as_ref(), Some(&original));
             }
-            sess.cancel_turn_target(None).await;
+            if immediate {
+                assert!(sess.state.lock().unwrap().queue_update()["interrupt"].is_null());
+                sess.cancel_turn_target(None).await;
+            } else {
+                let offer = sess.state.lock().unwrap().queue_update()["interrupt"].clone();
+                assert_eq!(offer["queue_id"], id);
+                assert_eq!(offer["turn_id"], original);
+                let generation = offer["child_gen"].as_u64().unwrap();
+                for (gen_id, turn, queue) in [
+                    (generation + 1, original.as_str(), id.as_str()),
+                    (generation, "previous", id.as_str()),
+                    (generation, original.as_str(), "other"),
+                ] {
+                    sess.cancel_active_turn(gen_id, turn.into(), Some(queue)).await;
+                    assert!(!sess.state.lock().unwrap().turn_cancelled);
+                }
+                sess.handle_viewer_command(ViewerCommand::InterruptQueued {
+                    queue_id: id, turn_id: original, child_gen: generation,
+                }, &_tx).await;
+            }
             wait_log(if immediate { "main|first|a\n\nb|last|CANCEL|" } else { "main|CANCEL|first|" }).await;
             sess.kill().await;
         }

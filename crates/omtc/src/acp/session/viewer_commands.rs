@@ -145,6 +145,9 @@ impl AcpSession {
                     self.drain_next_queued_prompt();
                 }
             }
+            ViewerCommand::InterruptQueued { queue_id, turn_id, child_gen } => {
+                self.cancel_active_turn(child_gen, turn_id, Some(&queue_id)).await;
+            }
             ViewerCommand::SendQueuedNow { queue_id } => {
                 self.promote_queued_prompt(&queue_id, false).await;
             }

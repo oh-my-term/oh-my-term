@@ -191,6 +191,15 @@ impl SessionState {
         Some(SteerTarget { child_gen, turn_id, queue_id })
     }
 
+    pub(in crate::acp) fn can_interrupt_for(&self, queue_id: &str) -> bool {
+        self.turn_active && !self.turn_cancelled && self.active_turn_id.is_some()
+            && self.running && !self.sleeping && !self.deleted && !self.provider_switching
+            && self.prompt_dispatch.is_none() && self.prioritized.as_deref() == Some(queue_id)
+            && self.next_waiting_prompt().is_some_and(|q| {
+                q.queue_id == queue_id && !q.continuation && q.provider_id == self.provider_id
+            })
+    }
+
     pub(in crate::acp) fn interrupt_target(&self) -> Option<(u64, String)> {
         if self.prompt_dispatch.is_some() {
             return None;

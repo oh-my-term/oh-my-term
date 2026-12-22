@@ -573,6 +573,11 @@ enum ViewerCommand {
     CancelQueued {
         queue_id: String,
     },
+    InterruptQueued {
+        queue_id: String,
+        turn_id: String,
+        child_gen: u64,
+    },
     SendQueuedNow {
         queue_id: String,
     },

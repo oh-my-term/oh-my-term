@@ -17401,6 +17401,19 @@ select:not([hidden]) {
     box-shadow: var(--omt-shadow);
     overflow: hidden;
 }
+.acp-insert-choice {
+    width: min(380px, 100%);
+    padding: 16px;
+    gap: 12px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    font-size: 13px;
+    line-height: 1.55;
+}
+.acp-insert-choice strong { font-size: 15px; }
+.acp-insert-choice .acp-queue-text { flex: none; color: var(--omt-muted); }
+.acp-insert-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.acp-insert-actions button { min-height: 34px; font-size: 13px; }
 .acp-attach-modal-header {
     display: flex;
     align-items: center;

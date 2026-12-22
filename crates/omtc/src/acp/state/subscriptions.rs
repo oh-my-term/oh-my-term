@@ -424,7 +424,17 @@ impl SessionState {
                 })
             })
             .collect();
-        json!({ "type": "queue_update", "items": items })
+        let mut update = json!({ "type": "queue_update", "items": items });
+        if let Some(head) = self.next_waiting_prompt()
+            && self.can_interrupt_for(&head.queue_id)
+        {
+            update["interrupt"] = json!({
+                "queue_id": head.queue_id,
+                "turn_id": self.active_turn_id,
+                "child_gen": self.child_gen,
+            });
+        }
+        update
     }
 
     pub(in crate::acp) fn history_floor(&self) -> u64 {

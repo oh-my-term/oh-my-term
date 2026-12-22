@@ -5065,6 +5065,7 @@ export class AcpSessionView {
             clearTimeout(this._resyncTimer);
             this._resyncTimer = null;
             this._scheduleCacheFlush(true);
+            this._clearInsertChoice();
             this.inSnapshot = true;
             this._armSnapshotStallWatchdog();
             this._pageJob = null;
@@ -5382,6 +5383,7 @@ export class AcpSessionView {
             case 'agent_status':
                 if (ev.state) {
                     this.agentState = ev.state;
+                    if (['idle', 'error', 'exited', 'sleeping'].includes(ev.state)) this._clearInsertChoice();
                     this.sleepReason = ev.state === 'sleeping' ? String(ev.reason || '') : '';
                     this.exitCode = ev.state === 'exited' && typeof ev.exit_code === 'number'
                         ? ev.exit_code
@@ -5592,6 +5594,7 @@ export class AcpSessionView {
 
             case 'queue_update':
                 this.queuedPrompts = Array.isArray(ev.items) ? ev.items : [];
+                if (!fromCache && (!this.inSnapshot || !seq)) this._syncInsertChoice(ev.interrupt);
                 for (const q of this.queuedPrompts) {
                     if (q?.client_req_id) this._inflightPromptDrafts.delete(q.client_req_id);
                 }
@@ -5645,6 +5648,7 @@ export class AcpSessionView {
             }
 
             case 'turn_done': {
+                this._clearInsertChoice();
                 if (this._activeTurnGoalRev === this._goalRev
                     && this.activeGoal?.objective && this.activeGoal.status === 'active') {
                     for (let i = this.items.length - 1; i >= 0; i--) {
@@ -7074,6 +7078,100 @@ export class AcpSessionView {
         this.showToast?.(this._tr('acp_prompt_restored_to_input', 'Message was not sent and has been restored to the input box.'));
     }
 
+    async _requestInsert(q) {
+        if (this.isFrozen()) return;
+        if (q?.prioritized && this._interruptOffer?.queue_id === q.queue_id) {
+            this._showInsertChoice(q);
+            return;
+        }
+        const attempt = q ? { id: q.queue_id } : { merged: this.queuedPrompts.filter(item => !item.delivery_unknown).map(item => item.queue_id) };
+        this._insertAttempt = attempt;
+        try {
+            const sent = await this.sendCommand(q ? { op: 'send_queued_now', queue_id: q.queue_id } : { op: 'promote_all_queued' });
+            if (sent === false) throw new Error();
+        } catch {
+            if (this._insertAttempt === attempt) this._insertAttempt = null;
+            this.showToast?.(this._tr('acp_side_failed', 'Could not send. Try again.'));
+        }
+    }
+
+    _clearInsertChoice() {
+        this._insertAttempt = null;
+        this._interruptOffer = null;
+        this._insertDialog?.remove();
+        this._insertDialog = null;
+    }
+
+    _syncInsertChoice(offer) {
+        const previous = this._interruptOffer;
+        if (previous && (previous.queue_id !== offer?.queue_id || previous.turn_id !== offer.turn_id
+            || previous.child_gen !== offer.child_gen)) {
+            this._insertDialog?.remove();
+            this._insertDialog = null;
+        }
+        this._interruptOffer = offer;
+        const attempt = this._insertAttempt;
+        if (!attempt) return;
+        const items = this.queuedPrompts;
+        if (attempt.merged) {
+            if (items.some(item => attempt.merged.includes(item.queue_id))) return;
+            attempt.id = items.find(item => !item.delivery_unknown)?.queue_id;
+            delete attempt.merged;
+        }
+        const item = items.find(q => q.queue_id === attempt.id);
+        if (item && !item.prioritized && !item.delivery_unknown) return;
+        this._insertAttempt = null;
+        if (item?.prioritized && offer?.queue_id === item.queue_id) this._showInsertChoice(item);
+    }
+
+    _showInsertChoice(q) {
+        if (this._insertDialog || this.isFrozen()) return;
+        const offer = this._interruptOffer;
+        const backdrop = this._node('div', 'acp-attach-modal-backdrop acp-popup');
+        const dialog = this._node('div', 'acp-attach-modal acp-insert-choice');
+        const title = this._tr('acp_insert_choice', 'This agent cannot insert a message mid-turn');
+        dialog.setAttribute('role', 'alertdialog');
+        dialog.setAttribute('aria-modal', 'true');
+        dialog.setAttribute('aria-label', title);
+        const actions = this._node('div', 'acp-insert-actions');
+        const wait = this._node('button', 'acp-restart-btn primary', this._tr('acp_insert_wait', 'Wait until this turn ends'));
+        const stop = this._node('button', 'acp-stop-btn', this._tr('acp_insert_stop', 'Interrupt and send'));
+        const close = () => {
+            backdrop.remove();
+            this._insertDialog = null;
+        };
+        wait.onclick = close;
+        stop.onclick = async () => {
+            if (this._insertDialog !== backdrop || this.isFrozen() || stop.disabled) return;
+            stop.disabled = true;
+            try {
+                const sent = await this.sendCommand({ op: 'interrupt_queued', queue_id: q.queue_id,
+                    turn_id: offer.turn_id, child_gen: offer.child_gen });
+                if (sent === false) throw new Error();
+                if (this._insertDialog === backdrop) close();
+            } catch {
+                stop.disabled = false;
+                this.showToast?.(this._tr('acp_side_failed', 'Could not send. Try again.'));
+            }
+        };
+        backdrop.onclick = e => { if (e.target === backdrop) close(); };
+        dialog.onkeydown = e => {
+            if (e.key === 'Escape') { e.stopPropagation(); close(); }
+            if (e.key === 'Tab') {
+                e.preventDefault();
+                (e.target === wait && !stop.disabled ? stop : wait).focus();
+            }
+        };
+        actions.append(wait, stop);
+        dialog.append(this._node('strong', '', title), this._node('div', 'acp-queue-text', q.text),
+            this._node('div', '', this._tr('acp_insert_warning',
+                'Waiting sends this message first after the current turn. Interrupting may also stop subagents and background tasks.')), actions);
+        backdrop.append(dialog);
+        this._insertDialog = backdrop;
+        this.root.append(backdrop);
+        wait.focus({ preventScroll: true });
+    }
+
     _renderQueueBar() {
         if (!this.queueBar) return;
         if (!this.queuedPrompts || !this.queuedPrompts.length) {
@@ -7099,10 +7197,10 @@ export class AcpSessionView {
             insertAllBtn.type = 'button';
             insertAllBtn.title = this._tr(
                 'acp_queue_insert_all_hint',
-                'Merge and insert during this turn if supported, otherwise send next',
+                'Merge and insert now if supported, otherwise choose whether to wait or interrupt',
             );
             insertAllBtn.addEventListener('click', () => {
-                void this.sendCommand({ op: 'promote_all_queued' });
+                void this._requestInsert();
             });
             hdr.appendChild(insertAllBtn);
             this.queueBar.appendChild(hdr);
@@ -7129,7 +7227,8 @@ export class AcpSessionView {
                 ? this._tr('acp_queue_resend', 'Resend')
                 : this._tr('acp_send_now', 'Insert');
             nowBtn.addEventListener('click', () => {
-                this.sendCommand({ op: unknown ? 'resend_queued' : 'send_queued_now', queue_id: q.queue_id });
+                if (unknown) this.sendCommand({ op: 'resend_queued', queue_id: q.queue_id });
+                else void this._requestInsert(q);
             });
             const rmBtn = this._node('button', 'acp-queue-cancel-btn', '×');
             const remove = unknown
@@ -7143,7 +7242,10 @@ export class AcpSessionView {
             });
             txt.title = q.full_text || txt.textContent;
             if (q.inserting) editBtn.disabled = nowBtn.disabled = rmBtn.disabled = true;
-            if (q.prioritized) nowBtn.hidden = true;
+            if (q.prioritized) {
+                nowBtn.hidden = this._interruptOffer?.queue_id !== q.queue_id;
+                nowBtn.textContent = this._tr('acp_insert_change', 'Options');
+            }
             row.append(badge, txt, editBtn, nowBtn, rmBtn);
             this.queueBar.appendChild(row);
         }
@@ -9952,6 +10054,7 @@ export class AcpSessionView {
         this.loginPanel.replaceChildren();
         this._taskPanel?.dismiss();
         this._destroyed = true;
+        this._clearInsertChoice();
         this._archiveExport?.abort();
         this._history.cancel();
         this._clearSyncWatchdog();

@@ -101,6 +101,51 @@ describe('ACP 输入框的命令和技能补全', () => {
         expect(receive()).toBeUndefined();
     });
 
+    it.each([false, true])('offers a scoped interrupt only after insertion falls back (merge=%s)', merge => {
+        const { input, emit, receive } = open('claude', true);
+        emit({ type: 'agent_status', state: 'thinking' });
+        const first = { queue_id: 'a', text: 'one' };
+        const items = merge ? [first, { queue_id: 'b', text: 'two' }] : [first];
+        emit({ type: 'queue_update', items });
+        const root = input.closest('.acp-view');
+        root.querySelector(merge ? '.acp-queue-insert-all-btn' : '.acp-queue-now-btn').click();
+        expect(receive()).toEqual(merge ? { op: 'promote_all_queued' } : { op: 'send_queued_now', queue_id: 'a' });
+        const head = merge ? { queue_id: 'c', text: 'one two' } : first;
+        emit({ type: 'queue_update', items: [head] });
+        expect(root.querySelector('[role=alertdialog]')).toBeNull();
+        const interrupt = { queue_id: head.queue_id, turn_id: 't1', child_gen: 2 };
+        const fallback = { type: 'queue_update', items: [{ ...head, prioritized: true }], interrupt };
+        emit(fallback);
+        const wait = root.querySelector('.acp-insert-actions .primary');
+        expect(document.activeElement).toBe(wait);
+        wait.click();
+        emit(fallback);
+        expect(receive()).toBeUndefined();
+        expect(root.querySelector('[role=alertdialog]')).toBeNull();
+        root.querySelector('.acp-queue-now-btn').click();
+        const stop = root.querySelector('.acp-insert-actions .acp-stop-btn');
+        stop.click();
+        stop.click();
+        expect(receive()).toEqual({ op: 'interrupt_queued', ...interrupt });
+        expect(receive()).toBeUndefined();
+    });
+
+    it('closes the interrupt offer if the queued prompt leaves while deciding', () => {
+        const { input, emit, receive } = open('claude', false);
+        const root = input.closest('.acp-view');
+        const item = { queue_id: 'a', text: 'one' };
+        emit({ type: 'queue_update', items: [item] });
+        root.querySelector('.acp-queue-now-btn').click();
+        receive();
+        emit({ type: 'queue_update', items: [{ ...item, prioritized: true }],
+            interrupt: { queue_id: 'a', turn_id: 't1', child_gen: 1 } });
+        const stop = root.querySelector('.acp-insert-actions .acp-stop-btn');
+        emit({ type: 'queue_update', items: [] });
+        expect(root.querySelector('[role=alertdialog]')).toBeNull();
+        stop.click();
+        expect(receive()).toBeUndefined();
+    });
+
     it('Codex 的 / 列表同时支持内部命令与技能并展示区分标签，发送时自动把 /skill 转为 $skill', () => {
         const { input, popup, receive, emit, type, press, labels } = open('codex', false);
         emit({ type: 'available_commands', commands });

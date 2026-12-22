@@ -1037,9 +1037,15 @@ impl AcpSession {
             }
             Ok(None) => {}
         }
+        self.cancel_active_turn(expected_gen, turn_id, None).await;
+    }
+
+    pub(in crate::acp) async fn cancel_active_turn(
+        self: &Arc<Self>, expected_gen: u64, turn_id: String, queued: Option<&str>,
+    ) {
         let (acp_sid, pending) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.child_gen != expected_gen || st.active_turn_id.as_deref() != Some(&turn_id)
+            if queued.is_some_and(|id| !st.can_interrupt_for(id)) || st.child_gen != expected_gen || st.active_turn_id.as_deref() != Some(&turn_id)
                 || st.prompt_dispatch.as_ref().is_some_and(|d| !d.steering)
             {
                 return;
