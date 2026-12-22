@@ -655,7 +655,29 @@ it('allows selecting uninstalled ACP agents and offers guided terminal installat
     expect(installCmd.value).toBe('curl -fL --progress-bar --retry 3 --retry-delay 2 --connect-timeout 15 https://antigravity.google/cli/install.sh | bash');
     expect(app._acpAgentInstallCommand('antigravity', 'windows')).toBe('irm https://antigravity.google/cli/install.ps1 | iex');
 
-    // Clicking Create while uninstalled asks confirmation and launches terminal installer with sentinel
+    const catalogCalls = [];
+    const originalCatalog = app._requestDeviceCatalog;
+    const initialAgents = app._deviceAcpAgents.get(deviceId);
+    app._requestDeviceCatalog = async (device, op) => {
+        if (!op) return {};
+        catalogCalls.push(op);
+        return { agent_resources: { id: op.request.job_id, state: 'succeeded' } };
+    };
+    const recheck = app._recheckNewSessionAcpAgents;
+    let checked = false;
+    app._recheckNewSessionAcpAgents = async () => { checked = true; };
+    await app._launchAcpAgentInstaller({ deviceId, agentId: 'antigravity', agentName: 'Antigravity', installCmd: installCmd.value });
+    expect(checked).toBe(true);
+    expect(catalogCalls).toHaveLength(1);
+    expect(catalogCalls[0].request).toEqual({ kind: 'runtime', action: 'start', agent: 'antigravity', adapter: false, mirror: false, job_id: expect.any(String) });
+    expect(connected).toEqual([]);
+    expect(queued).toEqual([]);
+    app._requestDeviceCatalog = originalCatalog;
+    app._deviceAcpAgents.set(deviceId, initialAgents);
+    app._recheckNewSessionAcpAgents = recheck;
+
+    // A user-edited command must still be visible in a terminal.
+    installCmd.value += ' # custom';
     const createdBodies = [];
     const origApi = app.api.bind(app);
     app.api = async (method, path, body) => {

@@ -8489,7 +8489,7 @@ export class AcpSessionView {
         if (range !== '>=1.3.0 <2') return;
         el.appendChild(this._node('code', 'acp-dependency-hint', 'npm install -g @earendil-works/pi-coding-agent@1 @openma/pi-acp'));
         el.appendChild(this._node('div', 'acp-dependency-hint', this._tr('acp_pi_upgrade_hint',
-            'A terminal on this device will install Pi 1.x and its adapter globally via npm. After installation, start a new Pi session.')));
+            'This device will install Pi 1.x and its adapter globally via npm. After installation, start a new Pi session.')));
         if (this.installAdapter && !this.isFrozen()) {
             const button = this._node('button', 'acp-restart-btn primary', this._tr('acp_pi_upgrade', 'Upgrade Pi and adapter'));
             button.type = 'button';
@@ -8742,15 +8742,7 @@ export class AcpSessionView {
         const copy = this._node('button', 'acp-restart-btn', this._tr('copy', 'Copy'));
         copy.type = 'button';
         copy.addEventListener('click', () => this._copyWithFeedback(value.textContent, copy));
-        const open = this._node('a', 'acp-link', this._tr('acp_login_browser', 'Open sign-in page') + ' ↗');
-        open.href = link.href;
-        open.target = '_blank';
-        open.rel = 'noopener noreferrer';
-        if (this.openExternalUrl) open.addEventListener('click', e => {
-            e.preventDefault();
-            this.openExternalUrl(open.href);
-        });
-        row.append(value, copy, open);
+        row.append(value, copy, ...this._loginLink(link.href));
         const hint = panel.querySelector('span');
         hint.textContent = this._tr('acp_login_device_hint', 'Enter this code on the OpenAI sign-in page. Do not share it. This session will resume automatically.');
         const details = this._node('details', 'acp-login-details');
@@ -8761,14 +8753,51 @@ export class AcpSessionView {
         panel.scrollTop = 0;
     }
 
+    _loginLink(url) {
+        const link = this._node('a', 'acp-link', this._tr('acp_login_browser', 'Open sign-in page') + ' ↗');
+        link.title = new URL(url).hostname;
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        if (this.openExternalUrl) link.addEventListener('click', e => {
+            e.preventDefault();
+            this.openExternalUrl(url);
+        });
+        const copy = this._makeCopyButton(url, { label: this._tr('acp_login_copy_link', 'Copy sign-in link'), size: 16 });
+        copy.type = 'button';
+        return [link, copy];
+    }
+
+    _showAntigravityLogin(text) {
+        const url = text.match(/https:\/\/[^\s<>"'\x1b]+(?=\s)/)?.[0];
+        if (!url || !isSafeExternalUrl(url)) return;
+        const panel = this.loginPanel;
+        const row = panel.querySelector('.acp-login-link');
+        if (!row || row.querySelector('a') || this._loginStep === 'verifying') return;
+        row.replaceChildren(...this._loginLink(url));
+        panel.querySelector('input').disabled = false;
+    }
+
+    _antigravityFailure() {
+        const output = this._loginOutput.replace(/https?:\/\/\S+/g, '');
+        if (/malformed auth code/i.test(output)) return this._tr('acp_login_malformed', 'Google rejected the code format. Retry with the full code or redirect URL.');
+        if (/invalid_grant|invalid.*state|state mismatch/i.test(output)) return this._tr('acp_login_invalid', 'Authorization is invalid or expired. Retry with a new code from this session.');
+        if (/access_denied|access denied/i.test(output)) return this._tr('acp_login_denied', 'Google denied access. Check the account and permissions.');
+        if (/dial tcp|lookup .*host|timeout|timed out|certificate|connection (?:refused|reset)|network is unreachable|unexpected EOF/i.test(output)) return this._tr('acp_login_network', 'The device could not connect to Google. Check its network and proxy.');
+        if (/token exchange failed/i.test(output)) return this._tr('acp_login_exchange', 'Google token exchange failed. Retry with a new code.');
+        return '';
+    }
+
     _loginEvent(ev) {
         const panel = this.loginPanel;
         if (this._destroyed || !panel || !this._loginActive) return;
         const state = ev.state;
-        if (state === 'starting' && panel.querySelector('pre')) return;
+        const agy = this.agentId === 'antigravity';
+        if (state === 'starting' && panel.querySelector('pre, .acp-login-link')) return;
         if (state === 'output') {
             this._loginOutput = (this._loginOutput + String(ev.text || '')).slice(-65536);
             const text = this._loginOutput.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\r/g, '');
+            if (agy) return this._showAntigravityLogin(text);
             if (this._loginOptionsFromOutput(text)) return;
             const output = panel.querySelector('pre');
             if (!output) return;
@@ -8794,16 +8823,7 @@ export class AcpSessionView {
                     output.append(part);
                     continue;
                 }
-                const link = this._node('a', 'acp-link', part);
-                if (interactive) link.textContent = this._tr('acp_login_browser', 'Open sign-in page') + ' ↗ (' + new URL(part).hostname + ')';
-                link.href = part;
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                if (this.openExternalUrl) link.addEventListener('click', e => {
-                    e.preventDefault();
-                    this.openExternalUrl(part);
-                });
-                output.appendChild(link);
+                output.append(...this._loginLink(part));
             }
             if (this.agentId === 'codex') this._showCodexDeviceCode(output, text);
             return;
@@ -8817,6 +8837,7 @@ export class AcpSessionView {
             panel.appendChild(btn);
         };
         if (state !== 'starting') {
+            const reason = agy && state === 'failed' && this._antigravityFailure();
             this._loginOutput = '';
             if (state !== 'restarting') clearTimeout(this._loginTimer);
             this._loginActive = state === 'restarting';
@@ -8831,24 +8852,40 @@ export class AcpSessionView {
                 busy: this._tr('acp_login_busy', 'Sign-in already started.'),
                 unavailable: this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
-            panel.appendChild(this._node('span', '', message));
+            panel.appendChild(this._node('span', '', reason || message));
+            if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
             if (!this._loginActive) button(this._tr('close', 'Close'), () => { panel.hidden = true; });
             return;
         }
         const interactive = ['pi', 'opencode'].includes(this.agentId);
-        panel.appendChild(this._node('span', '', interactive ? this._tr('acp_login_loading', 'Loading sign-in options…')
-            : this._tr('acp_login_hint', 'Follow the sign-in link. This session will resume automatically.')));
-        panel.appendChild(this._node('pre', 'acp-login-output'));
+        if (agy) {
+            const row = this._node('div', 'acp-login-link', this._tr('acp_login_wait_link', 'Preparing sign-in link…'));
+            row.setAttribute('role', 'status');
+            panel.appendChild(row);
+        } else {
+            panel.appendChild(this._node('span', '', interactive ? this._tr('acp_login_loading', 'Loading sign-in options…')
+                : this._tr('acp_login_hint', 'Follow the sign-in link. This session will resume automatically.')));
+            panel.appendChild(this._node('pre', 'acp-login-output'));
+        }
         if (this.agentId !== 'codex') {
             const input = this._node('input', '');
             input.type = 'password';
             input.autocomplete = 'off';
-            input.placeholder = this._tr('acp_login_code', 'Authorization code, if requested');
+            input.disabled = agy;
+            input.placeholder = agy ? this._tr('acp_login_redirect', 'Code or redirect URL')
+                : this._tr('acp_login_code', 'Authorization code, if requested');
             input.setAttribute('aria-label', input.placeholder);
             const submit = () => {
                 const value = input.value.trim();
+                if (!value || input.disabled) return;
                 input.value = '';
-                if (value) this._loginCommand('reply', value);
+                if (agy) {
+                    input.disabled = true;
+                    input.nextElementSibling.disabled = true;
+                    this._loginStep = 'verifying';
+                    panel.querySelector('.acp-login-link').textContent = this._tr('acp_login_verifying', 'Verifying authorization…');
+                }
+                this._loginCommand('reply', value);
             };
             input.addEventListener('keydown', e => {
                 e.stopPropagation();
@@ -8856,6 +8893,10 @@ export class AcpSessionView {
             });
             panel.appendChild(input);
             button(interactive ? this._tr('acp_login_continue', 'Continue') : this._tr('acp_login_submit', 'Submit code'), submit);
+            if (agy) {
+                input.nextElementSibling.disabled = true;
+                input.addEventListener('input', () => { input.nextElementSibling.disabled = !input.value.trim(); });
+            }
             if (interactive) {
                 input.hidden = true;
                 input.nextElementSibling.hidden = true;

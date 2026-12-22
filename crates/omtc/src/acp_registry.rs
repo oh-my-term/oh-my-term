@@ -840,6 +840,23 @@ pub(crate) fn discover_agents_with_config_path(config_path: &Path) -> Vec<AcpAge
     agents
 }
 
+pub(crate) fn refresh_installed_agent(agent: &str, adapter: bool) -> bool {
+    let mut cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    *cache = None;
+    let bins: &[&str] = match agent {
+        "claude" => &["claude-code-acp", "claude"],
+        "codex" => &["codex-acp", "codex"],
+        "pi" => &["pi-acp", "pi"],
+        "antigravity" => &["agy"],
+        "qoder" => &["qodercli"],
+        "opencode" => &["opencode"],
+        _ => return false,
+    };
+    bins.iter().take(if adapter { 1 } else { bins.len() }).all(|bin| {
+        find_executable(bin).is_some() || (*bin == "pi-acp" && find_executable("openma-pi-acp").is_some())
+    })
+}
+
 pub(crate) fn discover_agents_cached() -> Vec<AcpAgentDescriptor> {
     let lock = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());

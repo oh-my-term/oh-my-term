@@ -271,6 +271,76 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.querySelectorAll('.acp-dependency')).toHaveLength(1);
     });
 
+    it('tracks device installs without resending a start after disconnection and supports cancellation', async () => {
+        vi.useFakeTimers();
+        try {
+            const app = new (fragmentClass(readSource('js/dialog.js')))();
+            app.t = k => k;
+            app._deviceViewerTarget = () => ({ deviceId: 'device', profileId: 'profile' });
+            const actions = [];
+            let cancelled = false;
+            app._requestDeviceCatalog = async (_, { request }) => {
+                actions.push(request.action);
+                if (request.action === 'start') throw new Error('lost acknowledgement');
+                if (request.action === 'cancel') cancelled = true;
+                return { agent_resources: { id: request.job_id, state: cancelled ? 'cancelled' : 'running', log: ['npm http fetch'] } };
+            };
+            const options = { host, deviceId: 'device', agentId: 'pi', agentName: 'Pi' };
+            const first = app._installOnDevice(options);
+            await app._installOnDevice(options);
+            await vi.advanceTimersByTimeAsync(3500);
+            expect(host.querySelector('.acp-runtime-install pre').textContent).toContain('npm http fetch');
+            host.querySelector('.acp-runtime-install button').click();
+            await vi.advanceTimersByTimeAsync(1500);
+            await first;
+            expect(actions).toEqual(['start', 'status', 'cancel', 'status']);
+            expect(host.querySelector('.acp-runtime-install').textContent).toContain('acp_install_bar_cancelled');
+        } finally { vi.useRealTimers(); }
+    });
+
+    it('keeps Antigravity controls stable, opens and copies only the complete URL, and reports verification errors', () => {
+        view.session.agent_id = view.agentId = 'antigravity';
+        view.acpSessionId = '';
+        view.sendCommand = vi.fn(() => true);
+        view.openExternalUrl = vi.fn();
+        view.copyText = vi.fn(() => true);
+        emit(1, { type: 'turn_error', auth_issue: 'agent_login', inline_login: true });
+        host.querySelector('.acp-auth-guidance button').click();
+        const panel = view.loginPanel;
+        const login = (state, text) => emit(0, { type: 'agent_login', state, text });
+        const url = 'https://example.org/login?state=' + 'a'.repeat(1500);
+        const input = panel.querySelector('input');
+        const submit = input.nextElementSibling;
+        expect(input.disabled).toBe(true);
+        login('output', 'Open this link:\n' + url.slice(0, 120));
+        expect(panel.querySelector('a')).toBeNull();
+        login('output', url.slice(120) + '\nThen paste the authorization code');
+        expect(panel.textContent).not.toContain('state=');
+        panel.querySelector('a').click();
+        panel.querySelector('.acp-copy-btn').click();
+        expect(view.openExternalUrl).toHaveBeenCalledWith(url);
+        expect(view.copyText).toHaveBeenCalledWith(url);
+        input.value = ' test-code ';
+        input.dispatchEvent(new Event('input'));
+        submit.click();
+        submit.click();
+        login('output', 'Checking…');
+        expect(view.sendCommand).toHaveBeenCalledTimes(2);
+        expect(view.sendCommand).toHaveBeenLastCalledWith({ op: 'agent_login', action: 'reply', reply: 'test-code' });
+        expect(input.disabled && submit.disabled).toBe(true);
+        expect(panel.textContent).toContain('Verifying');
+        expect(panel.querySelector('a')).toBeNull();
+        login('output', 'token exchange failed: oauth2: "invalid_grant" "Malformed auth code." test-code');
+        login('failed');
+        expect(panel.textContent).toContain('code format');
+        expect(panel.textContent).not.toContain('test-code');
+        expect(view._loginOutput).toBe('');
+        panel.querySelector('button').click();
+        expect(view.sendCommand).toHaveBeenCalledTimes(3);
+        expect(panel.querySelector('input').disabled).toBe(true);
+        login('cancelled');
+    });
+
     it.each(['codex', 'claude', 'antigravity', 'qoder'])('signs in to %s inside ACP without replaying private output', agent => {
         view.session.agent_id = view.agentId = agent;
         view.acpSessionId = '';
@@ -287,6 +357,8 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.textContent).not.toContain('abc123');
         emit(0, output);
         expect(view.loginPanel.querySelector('a').href).toBe('https://example.org/verify');
+        expect(view.loginPanel.textContent).not.toContain('https://');
+        expect(view.loginPanel.querySelector('.acp-copy-btn')).not.toBeNull();
         expect(Boolean(view.loginPanel.querySelector('input'))).toBe(agent !== 'codex');
         emit(0, { type: 'agent_login', state: 'restarting' });
         emit(2, { type: 'session_ready', acp_session_id: 'ok' });

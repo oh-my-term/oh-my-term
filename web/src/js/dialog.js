@@ -1641,6 +1641,143 @@
         return shouldMirror ? this._applyNpmMirrorToCommand(base, true) : base;
     }
 
+    async _installOnDevice({ deviceId, agentId, agentName, host, adapter = false, mirror = false, create = false }) {
+        const target = () => this._deviceViewerTarget?.(deviceId, this.allDevices) || this._deviceViewerTarget?.(deviceId, this.devices);
+        const device = target();
+        if (!device || !host) {
+            this.showToast?.(this.t('device_upgrade_omtc_offline'), 'error');
+            return;
+        }
+        const key = JSON.stringify([device.profileId, deviceId, agentId]);
+        const jobs = this._deviceInstallerJobs ||= new Map();
+        if (jobs.has(key)) {
+            this.showToast?.(this.t('acp_install_bar_running', { name: agentName }));
+            return;
+        }
+        const job = { id: crypto.randomUUID() };
+        const offline = this._cachedSessionReason?.(deviceId);
+        if (offline) return this.showToast?.(offline, 'error');
+        jobs.set(key, job);
+        const panel = document.createElement('div');
+        panel.className = 'acp-restart-bar acp-runtime-install';
+        const status = document.createElement('span');
+        status.setAttribute('role', 'status');
+        const log = document.createElement('details');
+        const summary = document.createElement('summary');
+        const lines = document.createElement('pre');
+        summary.textContent = this.t('acp_runtime_log');
+        log.append(summary, lines);
+        log.hidden = true;
+        panel.append(status, log);
+        panel.dataset.deviceId = deviceId;
+        panel.dataset.agentId = agentId;
+        for (const prev of host.querySelectorAll('.acp-runtime-install')) {
+            if (prev.dataset.deviceId === deviceId && prev.dataset.agentId === agentId) prev.remove();
+            else prev.hidden = true;
+        }
+        host.prepend(panel);
+        const action = (label, fn) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'acp-restart-btn';
+            btn.textContent = this.t(label, { name: agentName });
+            btn.addEventListener('click', fn);
+            panel.insertBefore(btn, log);
+            return btn;
+        };
+        const query = async op => {
+            const live = target();
+            if (!live || live.profileId !== device.profileId || live.wireDeviceId !== device.wireDeviceId) throw new Error(this.t('device_upgrade_omtc_offline'));
+            const page = await this._requestDeviceCatalog(live, { op: 'agent_resources', request: {
+                kind: 'runtime', action: op, agent: agentId, adapter, mirror, job_id: job.id,
+            } });
+            const data = page?.agent_resources;
+            if (!data || data.error === 'Unsupported resource type') return { error: this.t('acp_runtime_update') };
+            return data;
+        };
+        let cancelling = false;
+        const cancel = action('cancel', async () => {
+            cancelling = true;
+            cancel.disabled = true;
+            try {
+                const result = await query('cancel');
+                if (result.error) throw new Error(result.error);
+            } catch (e) {
+                cancelling = false;
+                cancel.disabled = false;
+                this.showToast?.(e.message, 'error');
+            }
+        });
+        cancel.disabled = true;
+        const running = this.t('acp_install_bar_running', { name: agentName });
+        status.textContent = running;
+        const generation = this._newSessionDialogGen;
+        const inDialog = () => host.id === 'newAcpPanel' && generation === this._newSessionDialogGen
+            && document.getElementById('newSessionModal')?.style.display !== 'none'
+            && this._selectedNewSessionDeviceId() === deviceId && document.getElementById('newAcpAgentSelect')?.value === agentId;
+        try {
+            let op = 'start';
+            const deadline = Date.now() + 16 * 60 * 1000;
+            let misses = 0;
+            while (Date.now() < deadline) {
+                let data;
+                try {
+                    data = await query(op);
+                    misses = 0;
+                    cancel.disabled = cancelling;
+                } catch (e) {
+                    if (++misses >= 3 && target() && !this._cachedSessionReason?.(deviceId)) throw e;
+                    status.textContent = this.t('acp_runtime_wait');
+                    await new Promise(resolve => setTimeout(resolve, 3500));
+                    op = 'status';
+                    continue;
+                }
+                if (data.error) throw new Error(data.error);
+                if (data.id !== job.id) throw new Error(this.t('acp_runtime_update'));
+                lines.textContent = (data.log || []).join('\n');
+                log.hidden = !lines.textContent;
+                if (data.state === 'running') {
+                    status.textContent = running;
+                    op = 'status';
+                    await new Promise(resolve => setTimeout(resolve, 1500));
+                    continue;
+                }
+                if (data.state === 'cancelled') {
+                    status.textContent = this.t('acp_install_bar_cancelled', { name: agentName });
+                    return;
+                }
+                if (data.state !== 'succeeded') {
+                    const code = data.state === 'not_found' ? this.t('acp_runtime_missing')
+                        : data.state === 'timeout' ? this.t('acp_runtime_timeout') : data.failure || data.state;
+                    throw new Error(this.t('acp_runtime_failed', { name: agentName, code }));
+                }
+                status.textContent = this.t('acp_install_bar_succeeded', { name: agentName });
+                this._deviceAcpAgents?.delete(deviceId);
+                this.showToast?.(status.textContent, 'success');
+                if (inDialog()) {
+                    await this._recheckNewSessionAcpAgents();
+                    if (create && inDialog() && document.getElementById('newAcpAgentSelect')?.selectedOptions[0]?.dataset.available === '1') {
+                        await this.createSession().catch(error => this.showModalError(error.message));
+                    }
+                } else {
+                    const live = target();
+                    if (live && live.profileId === device.profileId) await this._requestDeviceCatalog(live, null).catch(() => {});
+                    action('acp_install_create_now', () => this.openNewSessionDialog(deviceId, { sessionKind: 'acp', agentId }));
+                }
+                return;
+            }
+            throw new Error(this.t('acp_runtime_timeout'));
+        } catch (e) {
+            status.textContent = e.message;
+            this.showToast?.(e.message, 'error');
+            action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror, create }));
+        } finally {
+            jobs.delete(key);
+            cancel.remove();
+            action('close', () => panel.remove());
+        }
+    }
+
     async _launchAcpHelperTerminal({
         deviceId,
         agentId,
@@ -1709,12 +1846,15 @@
         });
     }
 
-    async _launchAcpAdapterInstallerFromSession({ deviceId, agentId, agentName, useMirror = false, upgradePi = false, cwd = '' }) {
+    async _launchAcpAdapterInstallerFromSession({ host, deviceId, agentId, agentName, useMirror = false, upgradePi = false, cwd = '' }) {
         if (upgradePi && agentId !== 'pi') return;
         const rawCmd = upgradePi
             ? this._acpAgentInstallCommand('pi', '', '', { useNpmMirror: this._readAcpInstallNpmMirrorPref() })
             : this._acpAdapterInstallCommand(agentId, { useMirror });
         if (!rawCmd) return;
+        if (host && !/--registry=(?!https:\/\/registry\.npmmirror\.com(?: |$))/.test(rawCmd)) {
+            return this._installOnDevice({ deviceId, agentId, agentName, host, adapter: !upgradePi, mirror: rawCmd.includes('--registry=') });
+        }
         const sessionName = this.t('acp_install_session_name', { name: agentName || agentId || 'Agent' });
         return this._launchAcpHelperTerminal({
             deviceId,
@@ -1802,6 +1942,11 @@
         const selectedOpt = select?.selectedOptions?.[0] || null;
         const deviceId = this._selectedNewSessionDeviceId();
         const missing = Boolean(deviceId && selectedOpt && selectedOpt.dataset?.available === '0');
+        for (const progress of document.querySelectorAll('#newAcpPanel .acp-runtime-install')) {
+            progress.hidden = progress.dataset.deviceId !== deviceId || progress.dataset.agentId !== select?.value;
+        }
+        const upgrade = document.getElementById('newAcpUpgradeBtn');
+        if (upgrade) upgrade.hidden = missing || !this._deviceAcpAgents?.has(deviceId) || !selectedOpt || !this._acpAgentInstallCommand(select.value, this._selectedNewSessionClientOs());
         box.hidden = !missing;
         if (!missing) return;
 
@@ -1850,6 +1995,7 @@
         agentId,
         agentName,
         installCmd,
+        createAfterInstall = false,
         cwd,
         groupName,
         split,
@@ -1861,6 +2007,11 @@
             this.showModalError(this.t('acp_install_cmd_required'));
             document.getElementById('newAcpInstallCmd')?.focus?.();
             return;
+        }
+        const clientOs = this._selectedNewSessionClientOs();
+        const mirror = cmdText.includes('--registry=https://registry.npmmirror.com ');
+        if (cmdText === this._acpAgentInstallCommand(agentId, clientOs, '', { useNpmMirror: mirror }) && typeof this._requestDeviceCatalog === 'function') {
+            return this._installOnDevice({ deviceId, agentId, agentName, mirror, create: createAfterInstall, host: document.getElementById('newAcpPanel') });
         }
         const dialogGen = this._newSessionDialogGen;
         return this._runExclusiveUiAction('newSession:installAcpAgent', {
@@ -6008,6 +6159,7 @@
                 selectedVal,
                 agentId: acpAgentId,
                 agentName: acpAgentName,
+                createAfterInstall: true,
                 installCmd,
                 cwd,
                 groupName,
@@ -6208,6 +6360,18 @@
                 'select-new-session-kind': (el) => this._setNewSessionKind(el.getAttribute('data-arg-kind')),
                 'select-new-acp-agent': (el) => this._selectNewAcpAgent(el),
                 'install-ns-acp-agent': (el) => { void this._installSelectedMissingAcpAgent(el); },
+                'upgrade-ns-acp-agent': async () => {
+                    const select = document.getElementById('newAcpAgentSelect');
+                    const agentId = select.value;
+                    const agentName = select.selectedOptions[0]?.dataset.agentName || agentId;
+                    const deviceId = this._selectedNewSessionDeviceId();
+                    const mirror = this._readAcpInstallNpmMirrorPref() && this._readAcpInstallNpmRegistryPref() === 'https://registry.npmmirror.com';
+                    const cmd = this._acpAgentInstallCommand(agentId, this._selectedNewSessionClientOs(), '', { useNpmMirror: mirror });
+                    if (cmd && await this.showConfirm(this.t('acp_runtime_upgrade'), this.t('acp_runtime_confirm', { name: agentName, cmd }))
+                        && deviceId === this._selectedNewSessionDeviceId() && agentId === select.value) {
+                        await this._installOnDevice({ deviceId, agentId, agentName, mirror, host: document.getElementById('newAcpPanel') });
+                    }
+                },
                 'recheck-ns-acp-agents': () => { void this._recheckNewSessionAcpAgents(); },
                 'toggle-ns-acp-resume': () => this._toggleNsAcpResumePicker(),
                 'refresh-ns-acp-resume': () => { void this._loadNsAcpResumeSessions({ append: false, force: true }); },

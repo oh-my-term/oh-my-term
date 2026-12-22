@@ -5160,6 +5160,7 @@
                 installAdapter: acpSession?.device_id && ['claude', 'codex', 'pi'].includes(acpSession.agent_id)
                     ? ({ useMirror = false, upgradePi = false } = {}) => this._launchAcpAdapterInstallerFromSession?.({
                         upgradePi,
+                        host: acpView?.loginPanel?.parentElement,
                         deviceId: acpSession.device_id,
                         agentId: acpSession.agent_id,
                         agentName: acpSession.agent_name || acpSession.agent_id,

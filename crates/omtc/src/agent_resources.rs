@@ -1,5 +1,6 @@
 //! Manage native agent resources over the authenticated device catalog.
 //! Client selects a known source by index and path; never accept arbitrary file names.
+mod install;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use jsonc_parser::cst::{CstInputValue as Input, CstRootNode};
 use serde::Deserialize;
@@ -17,6 +18,9 @@ use tokio::process::Command;
 #[serde(default)]
 pub(crate) struct Request {
     agent: String,
+    adapter: bool,
+    mirror: bool,
+    job_id: String,
     cwd: String,
     kind: String,
     action: String,
@@ -640,6 +644,9 @@ fn execute(home: &Path, r: &Request) -> Result<Value> {
 }
 
 async fn run(mut r: Request) -> Result<Value> {
+    if r.kind == "runtime" {
+        return install::handle(r);
+    }
     let home = std::env::home_dir()
         .context("Missing home")?
         .canonicalize()?;

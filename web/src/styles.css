@@ -16557,8 +16557,18 @@ select:not([hidden]) {
     color: var(--omt-accent);
 }
 
+.acp-restart-bar.acp-runtime-install[hidden] { display: none; }
+.acp-runtime-install { max-height: 40%; overflow: auto; overflow-wrap: anywhere; }
+.acp-runtime-install details { flex-basis: 100%; }
+.acp-runtime-install pre { white-space: pre-wrap; margin: 4px 0; }
+.acp-runtime-install summary { cursor: pointer; }
 .acp-login-panel[hidden] { display: none; }
 .acp-login-panel { max-height: 45%; overflow: auto; }
+.acp-login-link { display: flex; align-items: center; gap: 6px; flex: 1 0 100%; min-height: 32px; }
+.acp-login-link .acp-copy-btn { width: 32px; height: 32px; color: var(--omt-accent); }
+.acp-login-panel:has(.acp-login-link) { max-height: 100%; }
+.acp-login-panel:has(.acp-login-link) input { flex-basis: 104px; }
+.acp-login-panel .acp-restart-btn:disabled { opacity: .55; cursor: default; }
 .acp-device-auth {
     flex: 1 0 100%;
     display: flex;
