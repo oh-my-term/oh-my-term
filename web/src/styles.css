@@ -14494,6 +14494,10 @@ body.theme-light #addClientModal .setup-target-tabs {
     min-width: min(164px, calc(100cqi - 24px));
     max-width: min(300px, calc(100cqi - 24px));
 }
+.acp-perm-menu {
+    max-height: calc(100cqb - 72px);
+    overflow-x: hidden;
+}
 .acp-mode-option {
     flex-shrink: 0;
     display: flex;
@@ -16254,16 +16258,13 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     white-space: nowrap;
 }
 .acp-yolo-badge { cursor: pointer; }
-.acp-perm-badge.is-auto-edit {
+.acp-perm-badge.is-auto-edit,
+.acp-perm-badge.is-yolo {
     border-color: color-mix(in srgb, var(--omt-accent) 45%, transparent);
     background: var(--omt-accent-soft);
     color: var(--omt-accent);
 }
-.acp-perm-badge.is-yolo {
-    border-color: color-mix(in srgb, var(--omt-warm) 50%, transparent);
-    background: color-mix(in srgb, var(--omt-warm) 16%, transparent);
-    color: var(--omt-warm);
-}
+
 
 /* ── Global themed baseline fallback for all interactive controls (light/dark) ──
    Per AGENTS.md: strictly refuse raw OS/browser native chrome even when a control
@@ -16674,7 +16675,17 @@ select:not([hidden]) {
 .acp-runtime-install pre { white-space: pre-wrap; margin: 4px 0; }
 .acp-runtime-install summary { cursor: pointer; }
 .acp-login-panel[hidden] { display: none; }
-.acp-login-panel { max-height: 45%; overflow: auto; }
+.acp-restart-bar.acp-login-panel {
+    max-height: 45%;
+    overflow: auto;
+    background: var(--omt-accent-soft);
+    border-bottom-color: var(--omt-border-soft);
+}
+.acp-login-panel .acp-restart-btn:not(.primary) {
+    color: var(--omt-accent);
+    background: var(--omt-surface);
+    border-color: color-mix(in srgb, var(--omt-accent) 35%, var(--omt-border));
+}
 .acp-login-link { display: flex; align-items: center; gap: 6px; flex: 1 0 100%; min-height: 32px; }
 .acp-login-link .acp-copy-btn { width: 32px; height: 32px; color: var(--omt-accent); }
 .acp-login-panel:has(.acp-login-link) { max-height: 100%; }
@@ -18226,7 +18237,13 @@ select:not([hidden]) {
 @container (max-width: 520px) {
     .acp-history-btn-label, .acp-keep-alive-label, .acp-perm-mode-detail { display: none; }
     .acp-history-btn, .acp-keep-alive-btn { padding: 0; width: 28px; height: 28px; justify-content: center; }
-    .acp-perm-picker { min-width: 0; max-width: 32%; }
+    .acp-perm-picker { position: static; min-width: 0; max-width: 32%; }
+    .acp-perm-menu {
+        right: 7px;
+        max-width: calc(100% - 14px);
+        max-height: calc(100cqb - 100% - 12px);
+    }
+    .acp-perm-menu .acp-menu-label { white-space: normal; overflow-wrap: anywhere; }
     .acp-perm-picker .acp-yolo-badge { max-width: 100%; }
     .acp-composer-actions { gap: 4px; }
     .acp-composer-icon-btn { width: 34px; height: 32px; }
