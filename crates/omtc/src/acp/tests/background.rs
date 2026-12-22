@@ -11,6 +11,35 @@ fn ready_state() -> SessionState {
     }
 }
 
+#[test]
+fn holder_upgrade_requires_restorable_quiescent_sessions_without_idle_delay() {
+    let mut st = ready_state();
+    st.cwd = "/project".into();
+    st.agent_state = "idle".into();
+    st.last_activity_ms = now_ms();
+    assert!(st.can_hibernate_for_upgrade());
+    st.turn_active = true;
+    assert!(!st.can_hibernate_for_upgrade());
+    st.turn_active = false;
+    st.background_tasks.insert("worker".into());
+    assert!(!st.can_hibernate_for_upgrade());
+    st.background_tasks.clear();
+    st.sleeping = true;
+    st.agent_state = "sleeping".into();
+    assert!(st.can_hibernate_for_upgrade());
+    st.auto_retry_pending = true;
+    assert!(!st.can_hibernate_for_upgrade());
+    st.auto_retry_pending = false;
+    st.provider_switching = true;
+    assert!(!st.can_hibernate_for_upgrade());
+    st.provider_switching = false;
+    st.keep_alive = true;
+    assert!(!st.can_hibernate_for_upgrade());
+    st.keep_alive = false;
+    st.supports_load_session = false;
+    assert!(!st.can_hibernate_for_upgrade());
+}
+
 #[cfg(unix)]
 fn write_script(
     dir: &tempfile::TempDir,
@@ -469,6 +498,7 @@ async fn claude_background_task_blocks_reaping_forwards_and_persists_reply() {
                 && ev.event["text"].as_str() != Some("bg-reply-main")
         }));
     }
+    assert!(!mgr.prepare_holder_upgrade());
     let activity_before = sess.state.lock().unwrap().last_activity_ms;
     tokio::time::sleep(Duration::from_millis(25)).await;
 
@@ -543,7 +573,35 @@ async fn claude_background_task_blocks_reaping_forwards_and_persists_reply() {
         }
     }
     assert!(saw_next);
-    sess.kill().await;
+    wait_test_acp_idle(&sess).await;
+    let descriptor = sess.test_descriptor.lock().unwrap().clone();
+    assert!(mgr.prepare_holder_upgrade());
+    mgr.shutdown_all().await;
+    let successor = AcpManager::new_with_store_dir(store.clone());
+    let restored = successor.get_session("acp-bg-main").unwrap();
+    assert!(restored.state.lock().unwrap().sleeping);
+    assert!(successor.prepare_holder_upgrade());
+    let backup = dir.path().join("saved-store");
+    std::fs::rename(&store, &backup).unwrap();
+    std::fs::write(&store, b"not a directory").unwrap();
+    assert!(!successor.prepare_holder_upgrade());
+    std::fs::remove_file(&store).unwrap();
+    std::fs::rename(&backup, &store).unwrap();
+    *restored.test_descriptor.lock().unwrap() = descriptor;
+    let (tx, mut rx) = mpsc::channel(64);
+    restored.subscribe_and_replay(tx, 0);
+    while recv_event(&mut rx).await["event"]["type"] != "snapshot_end" {}
+    restored.submit_prompt("next".into(), vec![], None, None).await;
+    let mut answered = false;
+    loop {
+        let ev = recv_event(&mut rx).await;
+        answered |= ev["event"]["text"] == "next-main";
+        if ev["event"]["type"] == "turn_done" {
+            break;
+        }
+    }
+    assert!(answered);
+    restored.kill().await;
 }
 
 #[cfg(unix)]

@@ -235,6 +235,9 @@ fn holder_left_running_notice(
              sessions still open at the time. The holder also predates holder-side IPC \
              authentication (issue #16): run `omtc restart` when convenient."
         )),
+        HolderVersionClass::Proves if omt_common::version::holder_can_hibernate_for_upgrade(shown) => Some(format!(
+            "[self-update] HOLDER {shown} will hand off to {target_holder} once terminals close and all agents can safely sleep. Running tasks and pinned agents stay active."
+        )),
         HolderVersionClass::Proves if omt_common::version::holder_hosts_acp(shown) => Some(format!(
             "[self-update] HOLDER {shown} was left running to preserve sessions. HOLDER {target_holder} activates automatically after the old holder exits when idle. Older holders need all viewers disconnected for at least five minutes. No forced restart is required."
         )),

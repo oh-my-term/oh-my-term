@@ -61,7 +61,7 @@ With no update available, --restart-holder has no effect.",
         "ls" => "omtc ls
 
 List local sessions, their IDs, commands and last lines. This starts the local
-session holder if needed. An idle holder exits after about five minutes.",
+session holder if needed. An empty holder exits after 15–20 seconds with no viewers.",
         "attach" => "omtc attach [<id>]
 
 Use an ID or unique prefix. Without an ID, select a session with the arrow keys

@@ -243,7 +243,7 @@ pub(crate) fn maintenance_request(
     let activation = holder.as_deref().and_then(|v| {
         use omt_common::version::{HOLDER, HolderVersionClass, can_retire_holder, holder_hosts_acp, holder_version_class};
         if can_retire_holder(v, HOLDER) {
-            Some("idle")
+            Some(if omt_common::version::holder_can_hibernate_for_upgrade(v) { "hibernate" } else { "idle" })
         } else if holder_hosts_acp(v) && holder_version_class(v) == HolderVersionClass::Proves {
             Some("disconnected")
         } else {

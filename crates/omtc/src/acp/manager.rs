@@ -518,6 +518,38 @@ impl AcpManager {
             .cloned()
     }
 
+    // The holder excludes new requests until this check and the exit decision complete.
+    pub(crate) fn prepare_holder_upgrade(&self) -> bool {
+        if self.has_pending_work() {
+            return false;
+        }
+        let sessions = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.starting.is_empty() {
+                return false;
+            }
+            inner.sessions.values().cloned().collect::<Vec<_>>()
+        };
+        let ready = || sessions.iter().all(|session| {
+            let st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+            !st.running || (session.store_dir.is_some()
+                && !session.wake_task_active.load(Ordering::Acquire)
+                && st.can_hibernate_for_upgrade())
+        });
+        if !ready() {
+            return false;
+        }
+        for session in &sessions {
+            if session.state.lock().unwrap_or_else(|e| e.into_inner()).running
+                && let Err(error) = session.persist_to_disk()
+            {
+                tracing::warn!(%error, "holder upgrade deferred: cannot save ACP session");
+                return false;
+            }
+        }
+        !self.has_pending_work() && ready()
+    }
+
     pub(crate) fn live_session_ids(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids: Vec<String> = inner

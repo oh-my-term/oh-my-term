@@ -266,7 +266,6 @@ async fn activate_holder_when_idle(pid: u32, version: String) {
         ..Default::default()
     };
     loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
         if read_pid_file(&pid_file_path()) != Some(std::process::id()) {
             return;
         }
@@ -293,6 +292,7 @@ async fn activate_holder_when_idle(pid: u32, version: String) {
                 }
             }
         }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 

@@ -207,6 +207,21 @@ impl SessionState {
             && !self.has_active_background_tasks()
     }
 
+    pub(in crate::acp) fn can_hibernate_for_upgrade(&self) -> bool {
+        (self.sleeping || self.agent_state == "idle")
+            && !self.keep_alive
+            && !self.provider_switching
+            && !self.auto_retry_pending
+            && (self.sleeping || (!self.mode_sync_pending && self.pending_model_id.is_none()))
+            && self.child_settings.pending_write.is_none()
+            && !self.replaying_history
+            && !self.deleted
+            && !self.explicit_kill
+            && self.acp_session_id.as_ref().is_some_and(|id| !id.trim().is_empty())
+            && !self.cwd.trim().is_empty()
+            && self.background_reap_eligible()
+    }
+
     pub(in crate::acp) fn idle_reap_eligible_now(&self, now_ms: u64, idle_ms: u64) -> bool {
         self.running
             && !self.sleeping

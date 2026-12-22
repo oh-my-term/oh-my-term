@@ -648,6 +648,7 @@ pub trait SessionService: Send + Sync {
     fn connect(self: Arc<Self>, reply: Box<dyn Fn(HolderMessage) -> bool + Send + Sync>) -> Box<dyn SessionPeer>;
     fn active_count(&self) -> usize;
     fn idle(&self) -> bool;
+    fn prepare_upgrade(&self) -> bool;
     fn owns(&self, sid: &str) -> bool;
 }
 
@@ -947,16 +948,6 @@ impl PtyHolder {
             listener
         };
 
-        // Idle watcher thread
-        {
-            let sessions = self.sessions.clone();
-            let conns = self.conns.clone();
-            let done = self.done.clone();
-            let sock = self.sock_path.clone();
-            let service = self.service.clone();
-            std::thread::spawn(move || idle_watcher(sessions, conns, done, &sock, service));
-        }
-
         // Last-page cache (feature train 2026-10): startup TTL sweep (the
         // sweep is an optimization — reads ALWAYS check the expiry too),
         // then the periodic flush worker when the feature is enabled.
@@ -979,6 +970,17 @@ impl PtyHolder {
     /// Accept loop — shared between Unix and Windows after listener is bound.
     fn run_accept_loop(&self, listener: Listener) -> std::io::Result<()> {
         let admission = Arc::new(RwLock::new(()));
+        // Idle watcher thread
+        {
+            let sessions = self.sessions.clone();
+            let conns = self.conns.clone();
+            let done = self.done.clone();
+            let sock = self.sock_path.clone();
+            let service = self.service.clone();
+            let admission = admission.clone();
+            std::thread::spawn(move || idle_watcher(sessions, conns, done, &sock, service, admission));
+        }
+
         for stream in listener.incoming() {
             if self.done.load(Ordering::Relaxed) {
                 break;
@@ -1221,20 +1223,25 @@ fn idle_watcher(
     done: Arc<AtomicBool>,
     sock_path: &str,
     service: Option<Arc<dyn SessionService>>,
+    admission: Arc<RwLock<()>>,
 ) {
     let mut idle_since: Option<std::time::Instant> = None;
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_secs(5));
         if done.load(Ordering::Relaxed) {
             return;
         }
+        let Ok(_exclusive) = admission.try_write() else {
+            idle_since = None;
+            continue;
+        };
         let n_sessions = sessions.read().unwrap().len();
         let n_conns = conns.read().unwrap().len();
         if n_sessions == 0 && n_conns == 0 && service.as_ref().is_none_or(|s| s.idle()) {
             let since = idle_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= std::time::Duration::from_secs(300) {
-                tracing::info!("holder: idle for 5+ minutes, shutting down");
-                done.store(true, Ordering::Relaxed);
+            if since.elapsed() >= std::time::Duration::from_secs(15) {
+                tracing::info!("holder: idle for 15 seconds, shutting down");
+                done.store(true, Ordering::Release);
                 unblock_accept(sock_path);
                 return;
             }
@@ -1655,7 +1662,8 @@ fn handle_conn(stream: Stream, conn_id: usize, ctx: Arc<HolderCtx>, conn: Option
                         if msg.attempt == u64::from(std::process::id())
                             && omt_common::version::can_retire_holder(omt_common::version::HOLDER, &msg.data)
                             && ctx.sessions.read().unwrap().is_empty()
-                            && ctx.service.as_ref().is_none_or(|s| s.idle())
+                            && !done.load(Ordering::Acquire)
+                            && ctx.service.as_ref().is_none_or(|s| s.prepare_upgrade())
                         {
                             done.store(true, Ordering::Release);
                             unblock_accept(socket);
@@ -4237,6 +4245,16 @@ mod tests {
         let creating = admission.read().unwrap();
         assert!(!request(pid));
         drop(creating);
+
+        let args = ["-c".into(), "read -t 5 value && test \"$value\" = alive".into()];
+        let terminal = Arc::new(
+            pty::start_pty("live", "/bin/bash", &args, "", &HashMap::new(), 80, 24).unwrap(),
+        );
+        ctx.sessions.write().unwrap().insert("live".into(), terminal.clone());
+        assert!(!request(pid));
+        terminal.write_input(b"alive\n").unwrap();
+        assert_eq!(terminal.wait(), 0);
+        ctx.sessions.write().unwrap().remove("live");
         assert!(request(pid));
     }
 

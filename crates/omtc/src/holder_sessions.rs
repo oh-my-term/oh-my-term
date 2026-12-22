@@ -68,6 +68,12 @@ impl SessionService for Sessions {
             && self.active_count() == 0
     }
 
+    fn prepare_upgrade(&self) -> bool {
+        self.pending.lock().unwrap().is_empty()
+            && self.catalog.get().and_then(|result| result.as_ref().ok())
+                .is_none_or(|catalog| catalog.acp_manager().unwrap().prepare_holder_upgrade())
+    }
+
     fn owns(&self, sid: &str) -> bool {
         self.pending.lock().unwrap().contains(sid)
             || self
@@ -175,6 +181,7 @@ impl SessionPeer for Peer {
                 msg.msg_type.as_str(),
                 "session_catalog"
                     | "acp_create"
+                    | "acp_resubscribe"
                     | "input"
                     | "kill"
                     | "snapshot"
@@ -202,6 +209,11 @@ impl SessionPeer for Peer {
         };
         let manager = catalog.acp_manager().unwrap().clone();
         match msg.msg_type.as_str() {
+            "acp_resubscribe" => {
+                if let Some(session) = manager.get_session(&sid) {
+                    session.subscribe_and_replay(tx, 0);
+                }
+            }
             "session_catalog" => {
                 let version = self.version.clone().unwrap();
                 if self.control.is_none() {
@@ -352,8 +364,10 @@ async fn pending_catalog_work_blocks_retirement_without_using_session_quota() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     manager.spawn_tracked(async move { let _ = rx.await; });
     assert!(manager.has_pending_work());
+    assert!(!manager.prepare_holder_upgrade());
     assert!(manager.live_session_ids().is_empty());
     tx.send(()).unwrap();
     tokio::task::yield_now().await;
     assert!(!manager.has_pending_work());
+    assert!(manager.prepare_holder_upgrade());
 }

@@ -2648,6 +2648,7 @@ export const OMT_I18N_DICTIONARIES = {
         device_upgrade_downloading: { en: 'Downloading and verifying the update…', zh: '正在下载并校验更新…' },
         device_upgrade_activating: { en: 'Installing and waiting for the device to reconnect…', zh: '正在安装，等待设备重新连接…' },
         device_upgrade_pending: { en: 'Installed {version}. Restart omtc to activate it.', zh: '已安装 {version}，需重启 omtc 才能生效。' },
+        device_holder_hibernate: { en: 'Holder {holder} will switch to {expected} automatically once terminals close and all agents can safely sleep. Running tasks and pinned agents stay active.', zh: '当前由 {holder} 托管。终端关闭且所有 Agent 都可安全休眠后，将自动启用 {expected}。执行中的任务和常驻 Agent 会继续保留。' },
         device_holder_idle: { en: 'Holder {holder} is keeping sessions alive. Version {expected} will start automatically when terminals and agents finish.', zh: '会话由 {holder} 继续托管。终端和 Agent 全部结束后会自动启用 {expected}，无需强制重启。' },
         device_holder_disconnected: { en: 'Holder {holder} is keeping sessions alive. Version {expected} will start after all terminals and agents finish and all viewers disconnect for at least five minutes.', zh: '会话由 {holder} 继续托管。终端和 Agent 全部结束、所有查看端断开至少 5 分钟后，旧进程退出时会自动启用 {expected}。' },
         device_upgrade_holder: { en: 'Session holder {holder} is still running. Restart omtc to use {expected}.', zh: '会话托管进程仍为 {holder}，重启 omtc 后可启用 {expected}。' },

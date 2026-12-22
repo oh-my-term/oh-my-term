@@ -2445,6 +2445,8 @@ async fn run_terminal_link(
     tokio::spawn(async move {
         // Threshold for immediate flush (bytes per session)
         const COALESCE_THRESHOLD: usize = 32 * 1024;
+        let subscriptions = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
+        let catalog_view = Arc::new(std::sync::Mutex::new(None::<String>));
 
         loop {
             if holder_cancel.is_cancelled() {
@@ -2469,6 +2471,8 @@ async fn run_terminal_link(
             let create_registry = relay_create_registry.clone();
             let receipt_book = relay_create_receipt_book.clone();
             let ever_live = relay_ever_live.clone();
+            let subscribed = subscriptions.clone();
+            let catalog_sid = catalog_view.clone();
             let ever_live_for_spawns = relay_ever_live.clone();
             let stalled_viewer = holder_cancel.clone();
             let holder_on_message = move |msg: omtc_lib::holder::HolderMessage| {
@@ -2562,7 +2566,11 @@ async fn run_terminal_link(
                             tracing::warn!("malformed holder session event");
                             return;
                         };
+                        if event.msg_type == "list_sessions_reply" {
+                            *catalog_sid.lock().unwrap() = Some(event.session_id.clone());
+                        }
                         if event.msg_type == "acp_live" {
+                            subscribed.lock().unwrap().insert(event.session_id.clone());
                             ever_live.lock().unwrap().insert(event.session_id);
                             return;
                         }
@@ -2571,6 +2579,7 @@ async fn run_terminal_link(
                             let spawned = event.status == "spawned";
                             receipt_book.resolve_with_attempt(&event.session_id, attempt, spawned, &event.data);
                             if event.status != "error" {
+                                subscribed.lock().unwrap().insert(event.session_id.clone());
                                 ever_live.lock().unwrap().insert(event.session_id);
                                 return;
                             }
@@ -2961,6 +2970,26 @@ async fn run_terminal_link(
                         }).await.is_err() {
                             read_handle.abort();
                             continue;
+                        }
+                        // Restore this viewer's read subscriptions only. Never repeat a catalog mutation.
+                        let catalog = catalog_view.lock().unwrap().clone();
+                        let sessions = subscriptions.lock().unwrap().clone();
+                        if let Some(session_id) = catalog {
+                            let _ = sender.send(holder::HolderMessage {
+                                msg_type: "session_catalog".into(),
+                                session_id,
+                                req_id: "__push__".into(),
+                                ..Default::default()
+                            }).await;
+                        }
+                        for session_id in sessions {
+                            if sender.send(holder::HolderMessage {
+                                msg_type: "acp_resubscribe".into(),
+                                session_id,
+                                ..Default::default()
+                            }).await.is_err() {
+                                break;
+                            }
                         }
                         tracing::debug!("holder connected (viewer)");
                     } else {

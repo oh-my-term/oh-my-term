@@ -132,6 +132,10 @@ fn retirement_requires_cooperation_and_a_forward_compatible_target() {
     }
 }
 
+pub fn holder_can_hibernate_for_upgrade(running: &str) -> bool {
+    version_tuple(running).is_some_and(|v| v >= (2, 1, 9))
+}
+
 pub fn can_retire_holder(running: &str, target: &str) -> bool {
     matches!((version_tuple(running), version_tuple(target)),
         (Some(old), Some(new)) if old >= (2, 1, 5) && old < new && new.0 == old.0)

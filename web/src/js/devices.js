@@ -2726,7 +2726,8 @@
             restart.hidden = !meta.holder_pid;
             const older = meta.holder && meta.expected_holder && meta.holder !== meta.expected_holder;
             holderNote.hidden = !older;
-            const note = meta.holder_activation === 'idle' ? 'device_holder_idle'
+            const note = meta.holder_activation === 'hibernate' ? 'device_holder_hibernate'
+                : meta.holder_activation === 'idle' ? 'device_holder_idle'
                 : meta.holder_activation === 'disconnected' ? 'device_holder_disconnected' : 'device_upgrade_holder';
             holderNote.textContent = older ? tr(note, { holder: meta.holder, expected: meta.expected_holder }) : '';
         };
