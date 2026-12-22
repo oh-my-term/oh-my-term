@@ -76,16 +76,29 @@ describe('ACP 输入框的命令和技能补全', () => {
         expect(request).toMatchObject({ op: 'side_question', session_id: 'active', question: 'hello' });
         expect(receive()).toBeUndefined();
         type('draft');
-        const answer = { type: 'side_answer', request_id: request.request_id, answer: 'answer-42' };
+        const answer = { type: 'side_answer', request_id: request.request_id, answer: '**answer-42**' };
         view._applyWireEvent({ seq: 0, event: answer }, true);
         emit({ ...answer, request_id: 'other' });
         expect(view.sidePanel.textContent).not.toContain('answer-42');
         emit(answer);
-        expect(view.sidePanel.textContent).toContain('answer-42');
+        expect(view.sidePanel.querySelector('.acp-side-body strong').textContent).toBe('answer-42');
         expect(input.value).toBe('draft');
         expect(view.agentState).toBe('thinking');
         view.sidePanel.querySelector('button').click();
         expect(view.sidePanel.textContent).toBe('');
+    });
+
+    it('旧版 omtc 返回 DSML 时旁问面板不会展示工具指令', async () => {
+        const { type, emit, receive } = open('claude', true);
+        emit({ type: 'session_ready', agent_id: 'claude', acp_session_id: 'active' });
+        emit({ type: 'available_commands', commands: [{ name: 'btw', input_hint: 'omt:side-question' }] });
+        emit({ type: 'user_message', text: 'first', turn_id: 'first' });
+        type('/btw progress?');
+        await view._submitPrompt();
+        emit({ type: 'side_answer', request_id: receive().request_id, answer: '\n<｜DSML｜calls>\n<｜DSML｜invoke name="Bash">' });
+        expect(view.sidePanel.textContent).not.toMatch(/DSML|Bash/);
+        expect(view.sidePanel.textContent).toContain('The model tried to use a tool');
+        expect(receive()).toBeUndefined();
     });
 
     it('Codex 的 / 列表同时支持内部命令与技能并展示区分标签，发送时自动把 /skill 转为 $skill', () => {

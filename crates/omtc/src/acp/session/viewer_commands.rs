@@ -1,5 +1,35 @@
 use super::*;
 
+impl SessionState {
+    pub(in crate::acp) fn side_question_context(&self) -> Value {
+        let mut messages = Vec::new();
+        let mut remaining = 32768;
+        for (item, _) in self.history.iter().rev() {
+            let event = &item.event;
+            let role = match event["type"].as_str() {
+                Some("user_message") => "user",
+                Some("agent_message_chunk") => "assistant",
+                _ => continue,
+            };
+            let Some(text) = event["text"].as_str() else { continue };
+            let text = truncate_str(text, remaining);
+            remaining = remaining.saturating_sub(text.len());
+            messages.push((role, text));
+            if remaining == 0 { break; }
+        }
+        messages.reverse();
+        let plan: Vec<_> = self.latest_plan.as_ref()
+            .and_then(|plan| plan["entries"].as_array()).into_iter().flatten().take(32)
+            .filter_map(|e| Some((e["status"].as_str()?, truncate_str(e["content"].as_str()?, 512))))
+            .collect();
+        json!({
+            "messages": messages,
+            "plan": plan,
+            "goal": self.active_goal.as_ref().map(|goal| truncate_str(&goal.objective, 4096)),
+        })
+    }
+}
+
 impl AcpSession {
     pub(in crate::acp) fn try_preclaim_provider_switch(&self) -> bool {
         self.try_preclaim_session_switch(false)
@@ -39,9 +69,15 @@ impl AcpSession {
             return Err("Expected a Claude side question of up to 16 KiB".into());
         }
         let ready = |st: &SessionState| st.check_side_question(sid);
-        let (generation, model) = self.state.lock().unwrap_or_else(|e| e.into_inner()).begin_side_question(sid)?;
-        let result = self.send_rpc_request_checked("_omt/btw",
-            json!({"sessionId":sid,"question":question,"model":model}),
+        let (generation, params) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (generation, model) = st.begin_side_question(sid)?;
+            (generation, json!({
+                "sessionId": sid, "question": question, "model": model,
+                "proxy": st.provider_id.is_some(), "context": st.side_question_context(),
+            }))
+        };
+        let result = self.send_rpc_request_checked("_omt/btw", params,
             Some(Duration::from_secs(95)), generation, ready).await;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.record_background_task(generation, "side", "btw", "completed");

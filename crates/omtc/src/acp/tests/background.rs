@@ -968,3 +968,21 @@ async fn resume_handoff_reports_failure_when_sibling_stays_awake() {
     assert!(!sess.state.lock().unwrap().sleeping);
     sess.kill().await;
 }
+
+#[test]
+fn side_question_keeps_plan_and_text_but_not_raw_tool_calls() {
+    let mut st = ready_state();
+    st.latest_plan = Some(json!({"entries":[{"status":"completed","content":"verified"}]}));
+    for ev in [
+        json!({"type":"user_message","text":"progress?"}),
+        json!({"type":"tool_call","raw_input":{"command":"private"}}),
+        json!({"type":"agent_thought_chunk","text":"internal"}),
+        json!({"type":"agent_message_chunk","text":"ready"}),
+    ] {
+        st.emit_event(ev);
+    }
+    let snapshot = st.side_question_context();
+    assert_eq!(snapshot["messages"], json!([["user","progress?"],["assistant","ready"]]));
+    st.history.clear();
+    assert_eq!(st.side_question_context()["plan"], json!([["completed","verified"]]));
+}

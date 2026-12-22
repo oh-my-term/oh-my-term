@@ -16394,7 +16394,8 @@ select:not([hidden]) {
     margin: 0 auto 4px;
     max-width: var(--acp-column-width);
     max-height: min(36vh, 300px);
-    max-height: min(36cqb, 300px);
+    max-height: min(48cqb, 420px);
+    grid-template-rows: auto minmax(0, 1fr);
     touch-action: pan-y;
     overflow: auto;
     padding: 10px 12px;
@@ -16408,8 +16409,10 @@ select:not([hidden]) {
     gap: 6px;
     overflow-wrap: anywhere;
 }
-.acp-side-panel strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.acp-side-panel p { grid-column: 1 / -1; margin: 0; white-space: pre-wrap; line-height: 1.5; }
+.acp-side-panel > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acp-side-body { grid-column: 1 / -1; align-self: stretch; min-height: 0; overflow: auto; overscroll-behavior: contain; line-height: 1.5; }
+.acp-side-body > :first-child { margin-top: 0; }
+.acp-side-body > :last-child { margin-bottom: 0; }
 .acp-side-panel .primary { justify-self: start; }
 .acp-slash-popup {
     position: absolute;

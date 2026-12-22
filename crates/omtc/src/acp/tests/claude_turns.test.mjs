@@ -216,3 +216,31 @@ test("side questions use the current provider and an isolated read-only fork", a
     assert.equal(options.strictMcpConfig, true);
     assert.equal(a.sessions.s.asking, false);
 });
+
+test("proxied /btw uses current progress without replaying tools and retries DSML once", async () => {
+    class A {}
+    const calls = [];
+    const dsml = '\n\n<｜DSML｜calls>\n<｜DSML｜invoke name="Bash">';
+    const outputs = [dsml, "  progress report  ", dsml, dsml];
+    install(A, async function* (req) {
+        calls.push(req);
+        yield { type: "result", result: outputs.shift() };
+    });
+    const agent = new A();
+    agent.sessions = { s: { sideOptions: { cwd: "/project" }, currentQuestion: () => "continue" } };
+    const req = { sessionId: "s", question: "progress?", proxy: true, model: "deepseek",
+        context: { plan: [["completed", "build"]], messages: [] } };
+    assert.deepEqual(await agent.extMethod("_omt/btw", req), { answer: "progress report" });
+    assert.equal(calls.length, 2);
+    await assert.rejects(agent.extMethod("_omt/btw", req), /No tool ran/);
+    assert.equal(calls.length, 4);
+    for (const {prompt, options} of calls) {
+        assert.match(prompt, /completed.*build.*continue/);
+        assert.match(prompt, /progress\?/);
+        assert.equal(options.resume, undefined);
+        assert.equal(options.model, "deepseek");
+        assert.equal(options.persistSession, false);
+        assert.deepEqual(options.tools, []);
+    }
+    assert.equal(agent.sessions.s.asking, false);
+});

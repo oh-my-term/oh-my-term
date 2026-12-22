@@ -1057,6 +1057,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_action_empty: { en: 'Send a message first.', zh: '当前会话还没有对话记录，请先发送一条消息。' },
         acp_fork_usage: { en: 'Send /fork on its own, then type in the new branch.', zh: '请单独发送 /fork，再到新分支中输入消息。' },
         acp_action_missing: { en: 'This session does not offer that command.', zh: '当前会话未提供这个命令。' },
+        acp_side_tool_reply: { en: 'The model tried to use a tool. Side questions can only use existing conversation context.', zh: '模型尝试调用工具。旁问只能根据已有会话内容回答，未执行操作。' },
         acp_side_failed: { en: 'Could not send. Try again.', zh: '发送失败，请重试。' },
         acp_side_timeout: { en: 'Side question timed out. Try again.', zh: '临时提问超时，请重试。' },
         acp_resume_mode_fork: { en: 'Fork', zh: '分叉' },

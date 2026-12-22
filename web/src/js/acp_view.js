@@ -2798,7 +2798,7 @@ export class AcpSessionView {
         const editor = this._node('div', 'acp-composer-editor');
         editor.append(this.attachPreview, this.textarea);
         this.composerInner.append(editor, this.composerFooter);
-        this.sidePanel = this._node('section', 'acp-side-panel');
+        this.sidePanel = this._node('section', 'acp-side-panel acp-popup');
         this.sidePanel.hidden = true;
         this.sidePanel.setAttribute('aria-live', 'polite');
         this.composer.append(
@@ -3905,7 +3905,19 @@ export class AcpSessionView {
         if (!this._sideRequest || ev.request_id !== this._sideRequest) return;
         clearTimeout(this._sideTimer);
         this._sideRequest = null;
-        this.sidePanel.querySelector('p').textContent = ev.error || ev.answer;
+        const body = this.sidePanel.querySelector('.acp-side-body');
+        if (/<\s*[|｜]?\s*DSML\s*[|｜]/i.test(ev.answer || ev.error || '')
+            || ev.error?.includes('The model returned a tool request instead of an answer.')) {
+            body.textContent = this._tr('acp_side_tool_reply', 'The model tried to use a tool. Side questions can only use existing conversation context.');
+        } else if (ev.error) {
+            body.textContent = ev.error;
+        } else {
+            body.replaceChildren(renderSafeMarkdown(ev.answer || '', {
+                doc: this.doc, openExternalUrl: this.openExternalUrl, openFilePath: this.openFilePath,
+                copyText: this.copyText, t: (k, fb) => this._tr(k, fb),
+            }));
+        }
+        body.scrollTop = 0;
     }
 
     _sessionAction(text, fork, question) {
@@ -3941,7 +3953,7 @@ export class AcpSessionView {
                 this.textarea.focus();
             }
         };
-        const body = this._node('p', '', fork
+        const body = this._node('div', 'acp-side-body acp-assistant-body', fork
             ? this._tr('acp_fork_confirm', 'Continue in a branch here. The original remains available in History.')
             : this._tr('acp_btw_wait', 'Asking separately…'));
         panel.replaceChildren(title, close, body);
