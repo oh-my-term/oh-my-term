@@ -52,6 +52,14 @@
     }
 
     _deviceViewerTarget(deviceId, devices = this.devices) {
+        const derpFlags = ({ tailscale }) => {
+            const servers = tailscale?.derp_servers;
+            if (!servers?.length) return { derp: false };
+            const publicOnly = servers.every(server =>
+                /^(?:txt:\/\/stun\.ohmyterm\.com|https:\/\/(?:public\.ohmyterm\.cn|public-us\.ohmyterm\.com)(?::443)?(?:\/derp)?)\/?$/i.test(
+                    String(server?.url ?? server).trim()));
+            return publicOnly ? { derp: true, publicStunOnly: true } : { derp: true };
+        };
         let device = devices?.find(item => item.id === deviceId);
         if (!device && devices === this.devices) {
             device = this.allDevices?.find(item => item.id === deviceId);
@@ -66,7 +74,7 @@
                 profileId: profile?.id, accountEndpointId: device.wire_id || device.id,
                 accountToken: this._shellInfo?.mobile_shell && !profile ? this._jwtToken : undefined,
                 wsUrl: this._directEndpointWsUrl(endpoint),
-                derp: !!(endpoint.tailscale?.derp_servers?.length),
+                ...derpFlags(endpoint),
                 fingerprint: endpoint.fingerprint || '',
                 fingerprintFromServer: true,
                 name,
@@ -76,7 +84,7 @@
             return {
                 deviceId, wireDeviceId: device.wire_id, profileId: profile.id,
                 wsUrl: this._directEndpointWsUrl(profile.direct_device),
-                derp: !!(profile.direct_device.tailscale?.derp_servers?.length),
+                ...derpFlags(profile.direct_device),
                 fingerprint: profile.direct_device.fingerprint || '', name: profile.name,
             };
         }
@@ -93,7 +101,7 @@
         if (direct && !profile) {
             return direct.device_id === deviceId ? {
                 deviceId, wsUrl: direct.ws_url, fingerprint: direct.fingerprint,
-                derp: !!(direct.tailscale?.derp_servers?.length),
+                ...derpFlags(direct),
                 name: this._shellInfo.profile.name,
                 socketProfileId: window.__OMT_NORMAL_WINDOW__ === 'main' ? this._shellInfo.profile.id : null,
             } : null;
@@ -779,6 +787,21 @@
         if (this._pendingNormalSessionKey) this._restoreRememberedNormalSession(this._pendingNormalSessionKey);
     }
 
+    _recordPublicStunDrop(target, path) {
+        if (this._mobilePaused || globalThis.navigator?.onLine === false) return;
+        if (path !== 'derp-relay' && !path?.startsWith('p2p-')) return;
+        const now = Date.now();
+        const history = this._publicStunDrops ||= new Map();
+        const state = history.get(target.deviceId) || { drops: [], mutedUntil: 0 };
+        if (now < state.mutedUntil) return;
+        state.drops = state.drops.filter(at => now - at <= 90000);
+        state.drops.push(now);
+        history.set(target.deviceId, state);
+        if (state.drops.length < 3) return;
+        state.mutedUntil = now + 30 * 60000;
+        this.showToast?.(this._sessionT('public_stun_unstable', { name: target.name || target.deviceId }), 10000);
+    }
+
     _getOrCreateDeviceMux(target, preferredUrl = null, deviceProxy = null) {
         if (this._mobilePaused) throw new Error('mobile transport suspended');
         const map = this._deviceMuxMap ||= new Map();
@@ -952,6 +975,10 @@
                 if (map.get(mux.deviceId) === mux) map.delete(mux.deviceId);
                 const rawWs = mux.ws;
                 mux.ws = null;
+                if (target.publicStunOnly && mux.opened && !mux.sustainedRelay
+                    && (err?.omtSilentPath || closeEvent?.code === 1006)) {
+                    app._recordPublicStunDrop(target, rawWs?.transportPath);
+                }
                 if (rawWs) {
                     rawWs.onopen = rawWs.onmessage = rawWs.onerror = rawWs.onclose = null;
                     // Catalog deadlines expire well before the native socket's idle timer.
@@ -1046,6 +1073,7 @@
                     if (mux.ws !== rawWs || mux.state === 'closed') return;
                     mux.state = 'open';
                     mux.opened = true;
+                    mux.openedAt = Date.now();
                     for (const ch of Array.from(mux.channels.values())) {
                         if (ch.readyState === 0) ch.open();
                     }
@@ -1062,6 +1090,12 @@
                         const ch = mux.channels.get(header.sid);
                         if (ch && ch.readyState === 1) {
                             mux.receivedFrames++;
+                            // Punch-only nodes also report derp-relay during the 15s startup window.
+                            if (target.publicStunOnly && !mux.sustainedRelay && rawWs.transportPath === 'derp-relay'
+                                && Date.now() - mux.openedAt > 20000) {
+                                mux.sustainedRelay = true;
+                                app._publicStunDrops?.get(target.deviceId)?.drops.splice(0);
+                            }
                             mux.silentCatalogTimeouts = 0;
                             if (header.sid !== controlSid) {
                                 const cachedDev = (app.allDevices || []).find(d => d?.id === mux.deviceId)

@@ -245,6 +245,10 @@ export const OMT_I18N_DICTIONARIES = {
         account_direct_name: { en: "Device name in this account", zh: "设备在此账号中的名称" },
         account_direct_address: { en: "Device IP address and port", zh: "设备 IP 地址和端口" },
         account_direct_fingerprint: { en: "SHA256 fingerprint (optional; leave blank for TOFU)", zh: "SHA256 设备指纹（可选，留空则首次连接时 TOFU 确认）" },
+        public_stun_unstable: {
+            en: 'Connection to {name} is unstable. Public STUN servers help establish P2P connections and do not relay traffic by default. For a more reliable connection, self-host omts or a Tailscale DERP server with relaying enabled.',
+            zh: '与「{name}」的连接频繁中断。公共 STUN 默认只协助 P2P 打洞，不转发流量。建议自建 omts 或 Tailscale DERP 服务器并开启中继，减少断线。',
+        },
         direct_device_unavailable: { en: "Could not connect to the device.", zh: "无法连接设备。" },
         direct_device_catalog_error: { en: "Could not read the device's sessions.", zh: "无法读取设备上的会话。" },
         direct_device_action_unavailable: { en: "This action is unavailable on a direct device.", zh: "直连设备暂不支持此操作。" },

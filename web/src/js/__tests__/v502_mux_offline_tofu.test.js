@@ -132,6 +132,63 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         expect(ctx._sendFrame).toHaveBeenCalledOnce();
     });
 
+    it('warns once for repeated public STUN path failures on the same device', () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('window', { __omtNewWebSocket: () => ({ close: vi.fn() }) });
+        const app = new (fragmentClass(sessionsSrc))();
+        app._hasTauriHost = true;
+        app.t = key => key;
+        app._sessionT = (key, { name }) => key + '/' + name;
+        app.showToast = vi.fn();
+        app._Proto = { Header: { decode: () => ({ sid: 'term' }) } };
+        const target = (id, ...urls) => app._deviceViewerTarget(id, [{
+            id, name: 'Desk', direct_endpoint: { tailscale: { node_key: 'a'.repeat(64),
+                derp_servers: urls.map(url => ({ url })) } },
+        }]);
+        const txt = 'txt://stun.ohmyterm.com';
+        const desk = target('d', txt);
+        const other = target('other', 'https://public.ohmyterm.cn/derp', 'https://public-us.ohmyterm.com');
+        expect(other.publicStunOnly).toBe(true);
+        expect(target('d', txt, 'https://self.example').publicStunOnly).toBeFalsy();
+        expect(target('d', txt + '.example').publicStunOnly).toBeFalsy();
+        const open = (device = desk, path = 'derp-relay') => {
+            const mux = app._getOrCreateDeviceMux(device);
+            mux.ws.transportPath = path;
+            mux.attachChannel('term');
+            mux.ws.onopen();
+            return mux;
+        };
+        const drop = (device, path) => open(device, path).ws.onclose({ code: 1006 });
+        drop();
+        vi.advanceTimersByTime(91000);
+        drop();
+        drop(other);
+        drop(desk, null);
+        open().destroy();
+        open().ws.onclose({ code: 1000 });
+        app._getOrCreateDeviceMux(desk).ws.onclose({ code: 1006 });
+        drop(desk, 'p2p-udp');
+        expect(app.showToast).not.toHaveBeenCalled();
+        const silent = open();
+        silent.detectSilentSocket(0, new Error());
+        silent.detectSilentSocket(0, new Error());
+        expect(app.showToast).toHaveBeenCalledWith('public_stun_unstable/Desk', 10000);
+        drop();
+        expect(app.showToast).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(1800001);
+        drop();
+        drop();
+        const relay = open();
+        vi.advanceTimersByTime(21000);
+        relay.ws.onmessage({ data: encodeFakeFrame('term') });
+        relay.ws.onclose({ code: 1006 });
+        drop();
+        drop();
+        expect(app.showToast).toHaveBeenCalledTimes(1);
+        drop();
+        expect(app.showToast).toHaveBeenCalledTimes(2);
+    });
+
     it('replaces only a silent return path without replaying terminal input', async () => {
         vi.useFakeTimers();
         const sockets = [];
