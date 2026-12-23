@@ -2971,18 +2971,24 @@
         if (this._mobileProfileDraft || this._workspacePrimaryUnavailable || !this._userId) return;
         if (this._shellInfo?.profile?.direct) return;
         const now = Date.now();
-        if (!force && this._lastPrimaryJwtRenewAt && (now - this._lastPrimaryJwtRenewAt) < 6 * 3600 * 1000) {
+        const minIntervalMs = 6 * 3600 * 1000;
+        if (!force && this._lastPrimaryJwtRenewAt && (now - this._lastPrimaryJwtRenewAt) < minIntervalMs) {
             return;
         }
         this._primaryJwtRenewInFlight = true;
         this._lastPrimaryJwtRenewAt = now;
         const ctxGen = this._identityAccountCtxGen || 0;
         const prevToken = this._jwtToken;
+        // Only an answer from the server earns the 6h throttle. A resume
+        // usually fires before the network is back; stamping that failure
+        // would skip every later resume until the app is closed again.
+        let answered = false;
         try {
             if (this._usesNativeJwtAuth?.()) {
-                if (!prevToken) return;
+                if (!prevToken) { answered = true; return; }
                 const resp = await this._fetch('/api/v1/auth/renew', { method: 'POST' });
                 if (!resp.ok) return;
+                answered = true;
                 const data = await resp.json().catch(() => null);
                 if ((this._identityAccountCtxGen || 0) !== ctxGen || this._jwtToken !== prevToken) return;
                 if (typeof data?.token === 'string' && data.token) {
@@ -3008,12 +3014,16 @@
                 }
             } else {
                 // Cookie sessions renew via HttpOnly Set-Cookie on /auth/status.
-                await this.testAuth(() => (this._identityAccountCtxGen || 0) === ctxGen);
+                answered = await this.testAuth(() => (this._identityAccountCtxGen || 0) === ctxGen) === true;
             }
         } catch (_) {
             // Best-effort renewal; next foreground resume or interval will retry.
         } finally {
             this._primaryJwtRenewInFlight = false;
+            // Failed: allow a retry after one minute instead of six hours.
+            if (!answered && this._lastPrimaryJwtRenewAt === now) {
+                this._lastPrimaryJwtRenewAt = now - minIntervalMs + 60 * 1000;
+            }
         }
     }
 
