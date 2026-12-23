@@ -804,6 +804,8 @@ export const OMT_I18N_DICTIONARIES = {
         theme_dark: { en: 'Theme: Dark', zh: '主题：深色' },
         theme_light: { en: 'Theme: Light', zh: '主题：浅色' },
         theme_system: { en: 'Theme: System', zh: '主题：跟随系统' },
+        layout_mode_mobile: { en: 'Mode: Mobile', zh: '模式：移动版' },
+        layout_mode_desktop: { en: 'Mode: Desktop', zh: '模式：桌面版' },
         paste_safety: { en: 'Terminal paste safety', zh: '终端粘贴安全' },
         settings_p2p_title: { en: 'P2P direct connection', zh: 'P2P 直连' },
         settings_p2p_desc: { en: 'Terminal data may flow directly between this device and the target (not via the server). Turning it off keeps everything on the relay.', zh: '终端数据可在本机与目标设备之间直连（不经服务器）。关闭后全部流量走服务器中继。' },

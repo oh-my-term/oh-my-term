@@ -5206,10 +5206,17 @@
                 uploadAttachment: (file, opts) => this._uploadAcpAttachment(sessionId, file, opts),
                 showToast: (msg, isError) => this.showToast?.(msg, isError ? 3000 : 1800),
                 copyText: (text) => this._copyTextRaw?.(text),
-                saveHistoryArchive: (text, name, signal) => {
+                saveHistoryArchive: async (text, name, signal) => {
                     const invoke = this._fileSaveBridgeInvoke();
-                    if (invoke) return this._saveFileViaBridge(invoke, new TextEncoder().encode(text), name,
-                        { mime: 'application/json', signal });
+                    if (invoke) {
+                        const bytes = new TextEncoder().encode(text);
+                        const saved = await this._saveFileViaBridge(invoke, bytes, name,
+                            { mime: 'application/json', signal });
+                        if (!signal?.aborted && typeof this._showFileSavedModal === 'function') {
+                            this._showFileSavedModal(saved.handle, saved.path, name, bytes.length);
+                        }
+                        return saved;
+                    }
                     if (this._shellInfo?.platform === 'android' || this._shellInfo?.platform === 'ios') {
                         throw new Error('history_export_unavailable');
                     }

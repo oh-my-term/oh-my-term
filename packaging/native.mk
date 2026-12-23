@@ -89,11 +89,16 @@ dist-mobile: assemble
 	echo "dist-mobile: JAVA_HOME=$$ANDROID_JAVA_HOME JAVA_TOOL_OPTIONS=$$ANDROID_JTOPTS"; \
 	set --; \
 	DEV_VERSION_CODE=; \
+	EXPECT_ANDROID_VERSION="$(PROJECT_VERSION)"; \
 	if [ "$(OMT_ANDROID_DEV)" = "1" ]; then \
 		BUILD_EPOCH="$$(date +%s)"; \
 		DEV_VERSION_CODE=$$((BUILD_EPOCH - 1600000000)); \
 		test "$$DEV_VERSION_CODE" -gt 0 && test "$$DEV_VERSION_CODE" -le 2100000000 || { echo "ERROR: Android dev versionCode is out of range"; exit 1; }; \
-		echo "dist-mobile: dev versionCode=$$DEV_VERSION_CODE"; \
+		DEV_GIT_SHA="$$(git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"; \
+		DEV_GIT_DIRTY=""; \
+		if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then DEV_GIT_DIRTY=".dirty"; fi; \
+		EXPECT_ANDROID_VERSION="$(PROJECT_VERSION)-dev.$$DEV_GIT_SHA$$DEV_GIT_DIRTY"; \
+		echo "dist-mobile: dev versionName=$$EXPECT_ANDROID_VERSION versionCode=$$DEV_VERSION_CODE"; \
 		set -- --config "{\"bundle\":{\"android\":{\"versionCode\":$$DEV_VERSION_CODE}}}"; \
 	fi; \
 	CARGO_BIN_DIR="$$(dirname "$$(command -v $(CARGO))")"; \
@@ -101,6 +106,7 @@ dist-mobile: assemble
 		PATH="$$CARGO_BIN_DIR:$$PATH" \
 		CARGO_TARGET_DIR="$(CURDIR)/target/android" \
 		OMT_ANDROID_DEV="$(OMT_ANDROID_DEV)" \
+		OMT_ANDROID_VERSION_NAME="$$EXPECT_ANDROID_VERSION" \
 		JAVA_HOME="$$ANDROID_JAVA_HOME" \
 		JAVA_TOOL_OPTIONS="$$ANDROID_JTOPTS" \
 		OMT_ANDROID_KEYSTORE_PATH="$$KEYSTORE_PATH" \
@@ -118,7 +124,7 @@ dist-mobile: assemble
 	python3 scripts/release/verify_android_release_artifact.py \
 		--apk "$(MOBILE_RELEASE_APK)" \
 		--aab "$(MOBILE_RELEASE_AAB)" \
-		--expect-version $(PROJECT_VERSION) \
+		--expect-version "$$EXPECT_ANDROID_VERSION" \
 		--expect-package "$(ANDROID_PACKAGE_ID)" \
 		--expect-label "$(ANDROID_APP_LABEL)" "$$@"; \
 	# The dist/ output names are per-variant (play- prefix vs not), so a

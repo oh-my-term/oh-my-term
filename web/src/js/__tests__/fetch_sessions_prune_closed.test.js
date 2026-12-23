@@ -340,4 +340,81 @@ describe('local account session catalog', () => {
         app._restoreSessionSnapshot();
         expect(app.sessions).toEqual([]);
     });
+
+    it('caches and restores local mobile direct-device and standalone direct-profile sessions on cold start', async () => {
+        const { appDom } = await import('./helpers/app_dom.js');
+        const { app, window, document } = appDom('https://server.example', { lang: 'zh' });
+        const directProfile = {
+            id: 'local-direct-1',
+            name: 'OnePlus15',
+            local_mobile: true,
+            direct_device: {
+                address: '10.196.0.99:9900',
+                fingerprint: 'SHA256:abc123directfp',
+            },
+        };
+        const devId = 'local-direct-1~abc123directfp';
+        Object.assign(app, {
+            _hasTauriHost: true,
+            _shellInfo: { mobile_shell: true, local_direct_devices: true, workspace_first: true },
+            _workspaceProfiles: [directProfile],
+            devices: [{
+                id: devId,
+                wire_id: 'abc123directfp',
+                name: 'OnePlus15',
+                profile_id: 'local-direct-1',
+                status: 'active',
+                connected: true,
+                direct_profile: true,
+                local_direct_device: true,
+            }],
+            sessions: [{
+                id: `${devId}~sess-1`,
+                device_id: devId,
+                device_name: 'OnePlus15',
+                profile_id: 'local-direct-1',
+                name: 'Local ACP',
+                status: 'running',
+                session_kind: 'acp',
+                agent_id: 'codex',
+                cwd: '/secret/private/dir',
+            }],
+        });
+
+        const key = app._sessionSnapshotKeys().get('local-direct-1');
+        expect(key).toBeTruthy();
+        app._saveSessionSnapshot();
+        const stored = window.localStorage.getItem(key);
+        expect(stored).toBeTruthy();
+        // Never leak raw IP/port routes or private cwd into localStorage snapshot.
+        expect(key + stored).not.toMatch(/10\.196\.0\.99|9900|\/secret\/private/);
+
+        // Draft key works for direct-device sessions too.
+        expect(app._acpDraftKey(`${devId}~sess-1`)).toBeTruthy();
+
+        // Simulate cold start restore before direct device handshake finishes.
+        app.devices = [];
+        app.sessions = [];
+        expect(app._restoreSessionSnapshot()).toBe(true);
+        expect(app.devices).toHaveLength(1);
+        expect(app.devices[0].id).toBe(devId);
+        expect(app.devices[0].direct_profile).toBe(true);
+        expect(app.devices[0].local_direct_device).toBe(true);
+        expect(app.devices[0].connected).toBe(false);
+        expect(app.devices[0]._cachedAt).toBeUndefined();
+        expect(app.sessions).toHaveLength(1);
+        expect(app.sessions[0].name).toBe('Local ACP');
+        expect(app.sessions[0]._cachedAt).toBeTypeOf('number');
+        expect(app.sessions[0]._cachedAccount).toBeUndefined();
+        // Direct device shows "设备尚未同步" rather than "账号未连接".
+        expect(app._cachedSessionReason(devId)).toContain('设备尚未同步');
+        app.renderSessionList();
+        expect(document.getElementById('sessionList').textContent).toContain('Local ACP');
+
+        // Fingerprint change isolates cache from a different host.
+        directProfile.direct_device = { address: '10.196.0.99:9900', fingerprint: 'SHA256:otherhostfp' };
+        app.devices = [];
+        app.sessions = [];
+        expect(app._restoreSessionSnapshot()).toBe(false);
+    });
 });

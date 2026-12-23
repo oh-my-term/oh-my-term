@@ -488,8 +488,8 @@ svg[stroke="currentColor"] {
             pointer-events: none;
             overflow-x: hidden;
         }
-        /* Desktop: collapsed sidebar shows mini icon strip */
-        @media (min-width: 641px) {
+        /* Desktop / tablet: collapsed sidebar shows mini icon strip */
+        @media (min-width: 641px) and (min-height: 501px) {
             #sidebar.collapsed {
                 transform: none;
                 opacity: 1;
@@ -947,8 +947,10 @@ svg[stroke="currentColor"] {
         }
         .ns-layout {
             display: flex;
+            flex: 1 1 auto;
             gap: 16px;
             min-height: 0;
+            overflow: hidden;
         }
         .ns-connections {
             width: auto;
@@ -2768,6 +2770,7 @@ svg[stroke="currentColor"] {
         }
         .modal-overlay.prompt-anchored { z-index: 75; }
         body.omt-toolbar-bottom:not(.omt-split-active) .modal-overlay { z-index: 80; }
+        body.omt-split-active .modal-overlay { z-index: 80; }
         body.omt-new-session-open.omt-toolbar-bottom #header { transform: none !important; }
         .prompt-anchored > .modal-content { position: absolute; box-sizing: border-box; }
         #_promptInput { scroll-margin-bottom: 60px; }
@@ -2805,6 +2808,10 @@ svg[stroke="currentColor"] {
             width: min(780px, calc(100% - 32px));
             max-width: 780px;
         }
+        #newSessionModal .new-session-regular-heading,
+        #newSessionModal .new-session-split-heading,
+        #newSessionModal #newSessionStatus,
+        #newSessionModal #newSessionError,
         #newSessionModal .modal-actions {
             flex-shrink: 0;
         }
@@ -4031,7 +4038,7 @@ svg[stroke="currentColor"] {
             background: var(--omt-accent-softer);
         }
         .normal-workspace-tabs svg { width: 16px; height: 16px; }
-        @media (min-width: 641px) {
+        @media (min-width: 641px) and (min-height: 501px) {
             /* Wide/desktop Normal View pins the sidebar permanently: no collapse
                toggle and no redundant top-left workspace shortcut icons. */
             .normal-workspace-tabs { display: none !important; }
@@ -4920,9 +4927,6 @@ svg[stroke="currentColor"] {
                 display: inline-block !important;
                 max-width: 32vw;
             }
-            #sidebar {
-                max-width: 40vw;
-            }
             #softKeyboard {
                 position: fixed;
                 left: var(--omt-terminal-area-left, 0px);
@@ -4937,6 +4941,144 @@ svg[stroke="currentColor"] {
             .file-item .fi-actions button { padding: 1px 4px; font-size: 10px; }
         }
 
+        /* Phone / short-landscape drawer sidebar: keep the sidebar collapsed by
+           default and reveal it via the hamburger button instead of pinning a
+           permanent side-by-side column that starves the terminal/ACP view. */
+        @media (max-height: 500px) and (orientation: landscape) {
+            :root {
+                --omt-landscape-edge-left: calc(12px + var(--omt-safe-left, 0px));
+                --omt-landscape-edge-right: calc(12px + var(--omt-safe-right, 0px));
+            }
+            #header {
+                padding-right: var(--omt-landscape-edge-right);
+                padding-left: var(--omt-landscape-edge-left);
+            }
+            #header .normal-sidebar-toggle {
+                margin-left: -4px;
+            }
+            #header h1 { display: none; }
+            #menuSessionInfo { display: block !important; }
+            #desktopChordShortcuts { display: none !important; }
+            #sidebar {
+                position: static;
+                width: 100%;
+                max-width: none;
+                min-width: auto;
+                flex: 1;
+                min-height: 0;
+                box-shadow: none;
+                z-index: auto;
+                padding-left: var(--omt-safe-left, 0px);
+                padding-right: var(--omt-safe-right, 0px);
+            }
+            #sidebarResizeHandle { display: none; }
+            #sidebar.collapsed {
+                display: none;
+                transform: none;
+                opacity: 1;
+                pointer-events: auto;
+            }
+            /* Keep horizontal borders full-bleed while aligning all left/right
+               content edges (header, ACP topbar, chat stream, composer, files,
+               terminal) on one consistent safe-area grid. */
+            body:not(.omt-split-active) .acp-header,
+            body:not(.omt-split-active) .acp-stream-wrap,
+            body:not(.omt-split-active) .acp-composer,
+            body:not(.omt-split-active) #filesView {
+                padding-left: var(--omt-landscape-edge-left);
+                padding-right: var(--omt-landscape-edge-right);
+            }
+            body:not(.omt-split-active) #terminal > .term-instance {
+                padding-left: var(--omt-safe-left, 0px);
+                padding-right: var(--omt-safe-right, 0px);
+                box-sizing: border-box;
+            }
+            body.mobile-sidebar-open:not(.agent-mode):not(.omt-split-active) #terminalArea { display: none !important; }
+            body.mobile-sidebar-open:not(.omt-split-active)
+                #softKeyboard:not(body.omt-toolbar-bottom #app > #softKeyboard:not([data-expanded])) {
+                display: none !important;
+            }
+            #sessionsPanel,
+            #devicesPanel {
+                min-height: 0;
+            }
+            #sidebarBackdrop { display: none !important; }
+            .agent-mobile-only { display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; font-size: 18px; }
+            .agent-session-sidebar { position: absolute; inset: 0 auto 0 0; z-index: 4; width: min(86vw, 310px); min-width: 0; transform: translateX(-102%); transition: transform .18s ease; }
+            .agent-session-sidebar.is-open { transform: translateX(0); box-shadow: 8px 0 24px rgba(0, 0, 0, .38); }
+            .agent-sidebar-backdrop.is-visible { display: block; position: absolute; inset: 0; z-index: 3; background: rgba(0, 0, 0, .54); }
+        }
+
+        /* Explicit user layout-mode overrides toggled from the mobile gear menu
+           ("Mode: Mobile" / "Mode: Desktop", Chrome-style override). */
+        body.omt-layout-mobile:not(.split-view) .normal-sidebar-toggle { display: flex !important; }
+        body.omt-layout-mobile #sidebar {
+            position: static;
+            width: 100%;
+            max-width: none;
+            min-width: auto;
+            flex: 1;
+            min-height: 0;
+            box-shadow: none;
+            z-index: auto;
+            padding-left: var(--omt-safe-left, 0px);
+            padding-right: var(--omt-safe-right, 0px);
+        }
+        body.omt-layout-mobile #sidebarResizeHandle { display: none !important; }
+        body.omt-layout-mobile #sidebar.collapsed {
+            display: none !important;
+            transform: none;
+            opacity: 1;
+            pointer-events: auto;
+        }
+        body.omt-layout-mobile:not(.omt-split-active) .acp-header,
+        body.omt-layout-mobile:not(.omt-split-active) .acp-stream-wrap,
+        body.omt-layout-mobile:not(.omt-split-active) .acp-composer,
+        body.omt-layout-mobile:not(.omt-split-active) #filesView {
+            padding-left: calc(12px + var(--omt-safe-left, 0px));
+            padding-right: calc(12px + var(--omt-safe-right, 0px));
+        }
+        body.omt-layout-mobile:not(.omt-split-active) #terminal > .term-instance {
+            padding-left: var(--omt-safe-left, 0px);
+            padding-right: var(--omt-safe-right, 0px);
+            box-sizing: border-box;
+        }
+        body.omt-layout-mobile.mobile-sidebar-open:not(.agent-mode):not(.omt-split-active) #terminalArea { display: none !important; }
+        body.omt-layout-mobile.mobile-sidebar-open:not(.omt-split-active)
+            #softKeyboard:not(body.omt-toolbar-bottom #app > #softKeyboard:not([data-expanded])) {
+            display: none !important;
+        }
+        body.omt-layout-mobile #sessionsPanel,
+        body.omt-layout-mobile #devicesPanel {
+            min-height: 0;
+        }
+        body.omt-layout-mobile #sidebarBackdrop { display: none !important; }
+
+        body.omt-layout-desktop .normal-workspace-tabs { display: none !important; }
+        body.omt-layout-desktop:not(.split-view) .normal-sidebar-toggle { display: none !important; }
+        body.omt-layout-desktop:not(.omt-split-active) #sidebar {
+            position: relative;
+            width: calc(var(--sidebar-width, 260px) + var(--omt-safe-left, 0px));
+            min-width: calc(150px + var(--omt-safe-left, 0px));
+            max-width: 40vw;
+            flex: none;
+            padding-left: var(--omt-safe-left, 0px);
+            padding-right: 0;
+        }
+        body.omt-layout-desktop:not(.omt-split-active) #sidebarResizeHandle { display: block; }
+        body.omt-layout-desktop:not(.omt-split-active) #sidebar.collapsed {
+            display: flex;
+            transform: none;
+            opacity: 1;
+            pointer-events: auto;
+            width: calc(44px + var(--omt-safe-left, 0px));
+            min-width: calc(44px + var(--omt-safe-left, 0px));
+        }
+        body.omt-layout-desktop:not(.omt-split-active) #terminalArea {
+            display: flex !important;
+            padding-left: 0;
+        }
+
         /* Mobile modal: compact layout for narrow/landscape screens */
         @media (max-width: 640px) {
             .terminal-manual-unwrap-list,
@@ -4946,11 +5088,16 @@ svg[stroke="currentColor"] {
                 max-height: 95vh;
                 max-height: min(95dvh, var(--omt-form-height, 100vh));
             }
+            #newSessionModal {
+                padding: var(--omt-safe-top, 0px) var(--omt-safe-right, 0px) var(--omt-safe-bottom, 0px) var(--omt-safe-left, 0px);
+                box-sizing: border-box;
+            }
             #newSessionModal .new-session-modal-content {
                 width: 100%;
                 max-width: 100%;
-                max-height: calc(100dvh - var(--omt-safe-top, 0px) - var(--omt-safe-bottom, 0px));
+                max-height: 100%;
                 height: 100%;
+                box-sizing: border-box;
                 border-radius: 0;
             }
             #newSessionModal .ns-layout {
@@ -5014,6 +5161,14 @@ svg[stroke="currentColor"] {
         @media (max-height: 420px) {
             .modal-content {
                 padding: 10px 14px;
+            }
+            #newSessionModal {
+                padding: var(--omt-safe-top, 0px) var(--omt-safe-right, 0px) var(--omt-safe-bottom, 0px) var(--omt-safe-left, 0px);
+                box-sizing: border-box;
+            }
+            #newSessionModal .new-session-modal-content {
+                max-height: 100%;
+                box-sizing: border-box;
             }
             #newSessionModal .modal-content h3 { margin-bottom: 8px; }
             #newSessionModal .modal-field { margin-bottom: 10px; }
@@ -5650,7 +5805,7 @@ svg[stroke="currentColor"] {
             color: var(--omt-text);
             box-shadow: var(--omt-shadow);
         }
-        @media (min-width: 641px) {
+        @media (min-width: 641px) and (min-height: 501px) {
             body.theme-light #sidebar.collapsed .session-item .session-activity-indicator.is-active {
                 background: var(--omt-info);
             }
@@ -9545,6 +9700,8 @@ li.peers-row { background: var(--omt-surface); border: 1px solid var(--omt-borde
 .session-font-actions button:disabled { opacity: .5; cursor: default; }
 #navDropdown .session-font-actions { margin: 2px 6px; }
 #navDropdown .session-font-actions button[data-adjust="0"] { flex: 1; }
+html[data-omt-immersive-landscape="1"] body.omt-split-active #header,
+html[data-omt-immersive-landscape="1"] body.omt-split-active #softKeyboard,
 body.omt-split-active #header,
 body.omt-split-active #mainArea > #sidebar,
 body.omt-split-active #sidebarResizeHandle,
@@ -9599,6 +9756,9 @@ body.omt-toolbar-bottom:not(.omt-split-active) #headerMenu,
 }
 body.omt-split-active #terminal { overflow: auto; }
 body.omt-split-active #terminal > [id^="term-"],
+body.omt-split-active #terminal > .term-instance,
+body.omt-split-active #terminal > .terminal-instance,
+body.omt-split-active #terminal > .omt-acp-session-host,
 .split-grid[hidden], .split-files-layer[hidden] { display: none !important; }
 .split-sessions-window {
     position: absolute;
@@ -9983,11 +10143,98 @@ html.omt-mac-overlay body:not(.omt-toolbar-bottom, .omt-split-active) #terminal 
 }
 .split-toolbar[inert] { z-index: auto; }
 .split-expanded-layer > .split-pane {
+    position: relative;
     box-sizing: border-box;
     width: 90%;
     height: 90%;
+    max-width: calc(100% - 16px);
+    max-height: calc(100% - 16px);
     box-shadow: var(--omt-shadow), 0 10px 28px color-mix(in srgb, #000 34%, transparent);
 }
+.split-expanded-layer > .split-pane.is-expanded-resizing {
+    user-select: none;
+    -webkit-user-select: none;
+}
+.split-expanded-resize-handle {
+    position: absolute;
+    z-index: 20;
+    touch-action: none;
+}
+.split-expanded-resize-e { top: 10px; right: -5px; bottom: 10px; width: 10px; cursor: ew-resize; }
+.split-expanded-resize-w { top: 10px; left: -5px; bottom: 10px; width: 10px; cursor: ew-resize; }
+.split-expanded-resize-n { top: -5px; left: 10px; right: 10px; height: 10px; cursor: ns-resize; }
+.split-expanded-resize-s { bottom: -5px; left: 10px; right: 10px; height: 10px; cursor: ns-resize; }
+.split-expanded-resize-se { right: -5px; bottom: -5px; width: 14px; height: 14px; cursor: nwse-resize; }
+.split-expanded-resize-sw { left: -5px; bottom: -5px; width: 14px; height: 14px; cursor: nesw-resize; }
+.split-expanded-resize-handle:hover::after {
+    content: '';
+    position: absolute;
+    background: var(--omt-accent);
+    opacity: .55;
+    border-radius: 2px;
+}
+.split-expanded-resize-e:hover::after,
+.split-expanded-resize-w:hover::after { top: 20%; bottom: 20%; left: 4px; width: 2px; }
+.split-expanded-resize-n:hover::after,
+.split-expanded-resize-s:hover::after { left: 20%; right: 20%; top: 4px; height: 2px; }
+.split-expanded-size-badge {
+    position: absolute;
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--omt-surface-raised);
+    border: 1px solid var(--omt-border);
+    color: var(--omt-text);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    box-shadow: var(--omt-shadow);
+}
+#navDropdown {
+    max-height: min(78dvh, 520px);
+    overflow-y: auto;
+}
+.nav-session-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.nav-session-actions[hidden] { display: none; }
+.nav-session-actions .ctx-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 5px 10px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--omt-text);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.nav-session-actions .ctx-item svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+}
+.nav-session-actions .ctx-item:hover:not(:disabled) {
+    background: var(--omt-surface-hover);
+    color: var(--omt-accent);
+}
+.nav-session-actions .ctx-item.danger { color: var(--omt-danger); }
+.nav-session-actions .ctx-item.danger:hover:not(:disabled) { background: var(--omt-danger-soft); color: var(--omt-danger); }
+.nav-session-actions .ctx-item:disabled { opacity: .45; cursor: default; }
+.nav-session-actions .ctx-submenu-trigger > span[aria-hidden="true"],
+.nav-session-actions .ctx-item-check { margin-left: auto; }
 body.theme-light .split-expanded-layer > .split-pane {
     box-shadow: var(--omt-shadow), 0 10px 28px color-mix(in srgb, #000 18%, transparent);
 }

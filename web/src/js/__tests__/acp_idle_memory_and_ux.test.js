@@ -1630,4 +1630,110 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
 
         view.destroy();
     });
+
+    it('downscales large picked images into tiny thumbnails without FileReader base64 bloat, opens full-res object URL in modal, and revokes evicted preview URLs', async () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const view = new AcpSessionView(host, {
+            sessionId: 'dev1~acp-img-mem',
+            session: { id: 'dev1~acp-img-mem', agent_id: 'claude', agent_name: 'Claude Code' },
+            sendCommand: () => true,
+            uploadAttachment: async (f) => `/tmp/omtc/acp-${f.name}`,
+            t: (_k, fb) => fb || _k,
+        });
+
+        const readAsDataUrlSpy = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+        const bitmapClose = vi.fn();
+        const origCreateImageBitmap = globalThis.createImageBitmap;
+        const origCreateElement = document.createElement.bind(document);
+        const origCreateObjectURL = URL.createObjectURL;
+        const origRevokeObjectURL = URL.revokeObjectURL;
+
+        const createdCanvases = [];
+        const drawCalls = [];
+        const revokedUrls = [];
+        let objCounter = 0;
+
+        globalThis.createImageBitmap = vi.fn(async (_file, opts) => ({
+            width: opts?.resizeWidth || 96,
+            height: 72,
+            close: bitmapClose,
+        }));
+        const createElSpy = vi.spyOn(document, 'createElement').mockImplementation((tag, options) => {
+            const el = origCreateElement(tag, options);
+            if (String(tag).toLowerCase() === 'canvas') {
+                createdCanvases.push(el);
+                el.getContext = () => ({
+                    drawImage: (...args) => drawCalls.push(args),
+                });
+                el.toDataURL = (mime) => `data:${mime};base64,TINYTHUMB`;
+            }
+            return el;
+        });
+        URL.createObjectURL = vi.fn(() => `blob:test-${++objCounter}`);
+        URL.revokeObjectURL = vi.fn((u) => { revokedUrls.push(u); });
+
+        try {
+            // 1 MiB JPEG (> 384 KiB inline threshold): should create a downscaled thumbnail
+            // via createImageBitmap + canvas and NEVER read the full file via FileReader.
+            const bigPhoto = new File([new Uint8Array(1024 * 1024)], 'camera.jpg', { type: 'image/jpeg' });
+            await view._handlePickedFiles([bigPhoto]);
+
+            expect(view.pendingAttachments).toHaveLength(1);
+            expect(view.pendingAttachments[0].previewUrl).toBe('data:image/jpeg;base64,TINYTHUMB');
+            expect(view.pendingAttachments[0].data_b64).toBeNull();
+            expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+            expect(bitmapClose).toHaveBeenCalledTimes(1);
+            expect(drawCalls).toHaveLength(1);
+            expect(drawCalls[0][3]).toBeLessThanOrEqual(96);
+            expect(drawCalls[0][4]).toBeLessThanOrEqual(96);
+            expect(createdCanvases[0].width).toBe(0);
+            expect(createdCanvases[0].height).toBe(0);
+
+            const chipImg = host.querySelector('.acp-attach-thumb');
+            expect(chipImg).not.toBeNull();
+            expect(chipImg.src).toBe('data:image/jpeg;base64,TINYTHUMB');
+            expect(chipImg.decoding).toBe('async');
+
+            // Clicking the chip opens the modal with an on-demand object URL of the original file
+            // (full resolution) instead of the tiny 96px thumbnail, and revokes it on close.
+            host.querySelector('.acp-attach-open').click();
+            const modalImg = host.querySelector('.acp-attach-modal-img');
+            expect(modalImg).not.toBeNull();
+            expect(modalImg.src).toBe('blob:test-1');
+            host.querySelector('.acp-attach-modal-close').click();
+            expect(revokedUrls).toContain('blob:test-1');
+
+            // When canvas is unavailable for a large image, never fall back to full-size FileReader base64.
+            createElSpy.mockRestore();
+            const bigPng = new File([new Uint8Array(600 * 1024)], 'screen.png', { type: 'image/png' });
+            await view._handlePickedFiles([bigPng]);
+            expect(readAsDataUrlSpy).not.toHaveBeenCalled();
+            expect(view.pendingAttachments[1].previewUrl).toBeNull();
+            expect(view.pendingAttachments[1].data_b64).toBeNull();
+
+            // Evicting > 24 entries from _sentInlinePreviews revokes cached _thumbObjectUrl.
+            for (let i = 0; i < 25; i++) {
+                view._rememberSentInlinePreview({
+                    kind: 'image',
+                    name: `img-${i}.jpg`,
+                    mime_type: 'image/jpeg',
+                    size: 100,
+                    previewUrl: 'data:image/jpeg;base64,TINY',
+                    path: `/tmp/img-${i}.jpg`,
+                });
+                if (i === 0) {
+                    view._sentInlinePreviews.get('/tmp/img-0.jpg')._thumbObjectUrl = 'blob:evict-me';
+                }
+            }
+            expect(revokedUrls).toContain('blob:evict-me');
+        } finally {
+            createElSpy.mockRestore();
+            readAsDataUrlSpy.mockRestore();
+            globalThis.createImageBitmap = origCreateImageBitmap;
+            URL.createObjectURL = origCreateObjectURL;
+            URL.revokeObjectURL = origRevokeObjectURL;
+            view.destroy();
+        }
+    });
 });

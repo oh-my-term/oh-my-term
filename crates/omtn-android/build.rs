@@ -104,6 +104,12 @@ fn build_web_bundle_and_patch() {
     }
 
     let bundle = build_bundle(&terminal_html, &onboarding_html);
+    println!("cargo:rerun-if-env-changed=OMT_ANDROID_DEV");
+    if std::env::var("OMT_ANDROID_DEV").as_deref() == Ok("1") {
+        use sha2::{Digest, Sha256};
+        let dev_hash = hex_lower(&Sha256::digest(&bundle));
+        println!("cargo:rustc-env=OMTN_DEV_BUNDLE_SHA256={dev_hash}");
+    }
 
     // Always write to target/web-bundle/ (usable on all platforms).
     let out_dir_env = std::env::var("OUT_DIR").expect("OUT_DIR set by cargo");

@@ -603,6 +603,22 @@ pub fn run() {
                 // release key would otherwise reactivate on restart with no
                 // pin and quarantine a legitimately signed bundle (issue
                 // #184 N1; codex round-3 P1-1).
+                if let (Some(dev_hash), Some(bytes)) = (
+                    option_env!("OMTN_DEV_BUNDLE_SHA256"),
+                    bundle_bytes.as_deref(),
+                ) {
+                    match sync_dev_bundled_omta(&app_data_dir, dev_hash, bytes) {
+                        Ok(true) => tracing::info!(
+                            dev_hash,
+                            "omtn: refreshed web/active from updated dev APK bundle"
+                        ),
+                        Ok(false) => {}
+                        Err(error) => tracing::warn!(
+                            error = %error,
+                            "omtn: failed to refresh dev APK bundle into web/active"
+                        ),
+                    }
+                }
                 let pinned_pubkey_b64 = read_effective_activation_pin();
                 let runtime = omtn_shell::OmtaRuntime::initialize(
                     &app_data_dir,
@@ -1043,9 +1059,78 @@ pub fn run() {
             crate::agent::agent_mcp_list,
         ]));
 
+    #[cfg(target_os = "android")]
+    {
+        // tao's Android EventLoop::run calls std::process::exit(code) (libc::exit)
+        // immediately after LoopDestroyed, which runs __cxa_finalize and destroys
+        // libhwui's static CommonPool mutex while hwuiTask worker threads are
+        // still parked on it — aborting with bionic FORTIFY SIGABRT when
+        // MainActivity.onDestroy() tears down the event loop.
+        //
+        // Use App::run_return so Tauri's RunEvent::Exit and cleanup_before_exit()
+        // finish normally, then terminate via POSIX _exit(code) without running
+        // C++ global destructors underneath live Android framework threads.
+        let app = builder
+            .build(tauri::generate_context!())
+            .expect("error while building tauri application");
+        let exit_code = app.run_return(|_, _| {});
+        exit_android_process_without_atexit(exit_code);
+    }
+
+    #[cfg(not(target_os = "android"))]
     builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[allow(dead_code)]
+fn sync_dev_bundled_omta(
+    app_data_dir: &std::path::Path,
+    dev_hash: &str,
+    bundle_bytes: &[u8],
+) -> std::result::Result<bool, String> {
+    let web_root = app_data_dir.join("web");
+    let stamp_path = web_root.join(".dev_bundle_sha256");
+    let active_index = web_root.join("active/terminal.html");
+    if active_index.exists()
+        && std::fs::read_to_string(&stamp_path)
+            .ok()
+            .is_some_and(|s| s.trim() == dev_hash)
+    {
+        return Ok(false);
+    }
+    for name in ["active", "pending", "previous", "previous_old"] {
+        let dir = web_root.join(name);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("remove {name}: {e}"))?;
+        }
+    }
+    let state_path = web_root.join("state.json");
+    if state_path.exists() {
+        std::fs::remove_file(&state_path).map_err(|e| format!("remove state.json: {e}"))?;
+    }
+    let store = omta_updater::Store::new(&web_root);
+    let mut state = omta_updater::State::new("0.0.0", 0);
+    omta_updater::seed_from_bundle_if_needed(
+        &store,
+        &mut state,
+        omt_common::version::WEB_ASSETS,
+        bundle_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&stamp_path, dev_hash).map_err(|e| format!("write dev stamp: {e}"))?;
+    Ok(true)
+}
+
+#[cfg(target_os = "android")]
+fn exit_android_process_without_atexit(exit_code: i32) -> ! {
+    extern "C" {
+        fn _exit(status: std::ffi::c_int) -> !;
+    }
+    // SAFETY: POSIX `_exit` is async-signal-safe and exits the process group
+    // directly with `exit_code`, skipping `__cxa_finalize` / `atexit` handlers
+    // that race with Android's live `hwuiTask` threads.
+    unsafe { _exit(exit_code as std::ffi::c_int) }
 }
 
 #[tauri::command]
@@ -6915,5 +7000,106 @@ class RustWebViewClient(webView: RustWebView, context: Context): WebViewClient()
     fn sha2_hash(data: &[u8]) -> [u8; 32] {
         use sha2::Digest;
         sha2::Sha256::digest(data).into()
+    }
+
+    #[test]
+    fn android_run_uses_run_return_and_posix_exit_to_avoid_hwui_cxa_finalize_abort() {
+        let src = include_str!("lib.rs");
+        let run_start = src
+            .find("pub fn run()")
+            .expect("omtn_android::run must exist");
+        let run_end = src[run_start..]
+            .find("#[tauri::command]")
+            .map(|i| run_start + i)
+            .expect("commands follow run()");
+        let run_body = &src[run_start..run_end];
+        assert!(
+            run_body.contains("app.run_return("),
+            "Android entry must use App::run_return instead of tao's std::process::exit"
+        );
+        assert!(
+            run_body.contains("exit_android_process_without_atexit(exit_code)"),
+            "Android entry must terminate with _exit to avoid libhwui CommonPool FORTIFY SIGABRT"
+        );
+        assert!(
+            run_body.contains("fn _exit(status: std::ffi::c_int) -> !"),
+            "exit helper must invoke POSIX _exit directly"
+        );
+    }
+
+    #[test]
+    fn android_immersive_landscape_overrides_do_not_resurrect_header_in_split_view() {
+        let kt = include_str!(
+            "../gen/android/app/src/main/java/com/ohmyterm/mobile/MainActivity.kt"
+        );
+        assert!(
+            kt.contains(
+                r#"html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #header { display:flex!important;"#
+            ),
+            "Android landscape override must scope #header display:flex!important away from Split View"
+        );
+        assert!(
+            !kt.contains(r#"html[data-omt-immersive-landscape="1"] #header {"#),
+            "unscoped immersive-landscape #header override leaks a ghost bar below Split View toolbar"
+        );
+    }
+
+    #[test]
+    fn dev_bundle_sync_refreshes_same_version_active_tree_when_hash_changes() {
+        use flate2::{write::GzEncoder, Compression};
+        use sha2::{Digest, Sha256};
+        use std::io::{Cursor, Write};
+        use tar::{Builder, Header};
+
+        let make_bundle = |html: &[u8]| -> Vec<u8> {
+            let hash = omt_common::crypto::hex_lower(&Sha256::digest(html));
+            let manifest = format!("{hash}  terminal.html\n");
+            let gz = GzEncoder::new(Vec::new(), Compression::fast());
+            let mut tar = Builder::new(gz);
+            for (name, bytes) in [("terminal.html", html), ("FILES.sha256", manifest.as_bytes())] {
+                let mut h = Header::new_gnu();
+                h.set_size(bytes.len() as u64);
+                h.set_mode(0o644);
+                h.set_path(name).unwrap();
+                h.set_cksum();
+                tar.append(&h, Cursor::new(bytes)).unwrap();
+            }
+            let mut out = tar.into_inner().unwrap().finish().unwrap();
+            out.flush().unwrap();
+            out
+        };
+
+        let td = tempfile::TempDir::new().unwrap();
+        let old_bundle = make_bundle(b"<html>old-dev-build</html>");
+        let new_bundle = make_bundle(b"<html>new-dev-build</html>");
+
+        // Initial seed at same WEB_ASSETS version.
+        let store = omta_updater::Store::new(&td.path().join("web"));
+        let mut state = omta_updater::State::new("0.0.0", 0);
+        assert!(omta_updater::seed_from_bundle_if_needed(
+            &store,
+            &mut state,
+            omt_common::version::WEB_ASSETS,
+            &old_bundle,
+        )
+        .unwrap());
+        assert_eq!(
+            std::fs::read_to_string(td.path().join("web/active/terminal.html")).unwrap(),
+            "<html>old-dev-build</html>"
+        );
+
+        // New dev APK with same version but different bundle hash replaces active/.
+        assert!(sync_dev_bundled_omta(td.path(), "hash-v2", &new_bundle).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(td.path().join("web/active/terminal.html")).unwrap(),
+            "<html>new-dev-build</html>"
+        );
+
+        // Relaunching the same dev APK is a fast no-op.
+        assert!(!sync_dev_bundled_omta(td.path(), "hash-v2", &old_bundle).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(td.path().join("web/active/terminal.html")).unwrap(),
+            "<html>new-dev-build</html>"
+        );
     }
 }

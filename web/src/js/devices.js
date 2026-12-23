@@ -2966,9 +2966,18 @@
                         if (device.id === d.id) device.direct_endpoint = endpoint;
                     }
                 } else {
+                    const prevSnapshotKey = this._sessionSnapshotKeys?.().get(profile ? profileId : '');
                     await this._hostInvoke('local_direct_device_update', { id: profileId, expected, endpoint });
                     if (profile) profile.direct_device = endpoint;
-                    if (own) Object.assign(own, { ws_url: this._directEndpointWsUrl(endpoint), tailscale: endpoint.tailscale });
+                    if (own) Object.assign(own, {
+                        ws_url: this._directEndpointWsUrl(endpoint),
+                        fingerprint: endpoint.fingerprint || '',
+                        tailscale: endpoint.tailscale,
+                    });
+                    const nextSnapshotKey = this._sessionSnapshotKeys?.().get(profile ? profileId : '');
+                    if (prevSnapshotKey && prevSnapshotKey !== nextSnapshotKey) {
+                        try { localStorage.removeItem(prevSnapshotKey); } catch (_) {}
+                    }
                 }
                 expected = endpoint;
                 ts = endpoint.tailscale;
@@ -4578,7 +4587,13 @@
         }
         try {
             if (directProfileId) {
+                const snapshotKey = this._sessionSnapshotKeys?.().get(
+                    this._shellInfo?.profile?.id === directProfileId ? '' : directProfileId,
+                );
                 await this._hostInvoke('local_direct_device_remove', { id: directProfileId });
+                if (snapshotKey) {
+                    try { localStorage.removeItem(snapshotKey); } catch (_) {}
+                }
                 if (this._shellInfo?.profile?.id === directProfileId) {
                     this._shellInfo = { ...this._shellInfo, profile: null };
                     this._workspacePrimaryUnavailable = true;

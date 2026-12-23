@@ -2982,11 +2982,100 @@ export class AcpSessionView {
         this.textarea.disabled = exited;
     }
 
+    async _readFileAsDataUrl(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(reader.error || new Error('read failed'));
+            reader.readAsDataURL(file);
+        });
+    }
+
+    async _createImageThumbnailDataUrl(file, maxDim = 96) {
+        if (!file || !this.doc || typeof this.doc.createElement !== 'function') return null;
+        const canvas = this.doc.createElement('canvas');
+        if (!canvas || typeof canvas.getContext !== 'function') return null;
+        let ctx = null;
+        try {
+            ctx = canvas.getContext('2d');
+        } catch (_) {
+            ctx = null;
+        }
+        if (!ctx || typeof ctx.drawImage !== 'function' || typeof canvas.toDataURL !== 'function') {
+            return null;
+        }
+
+        const outMime = String(file.type || '').toLowerCase() === 'image/png' ? 'image/png' : 'image/jpeg';
+        const encodeSource = (source, srcW, srcH) => {
+            if (!(srcW > 0) || !(srcH > 0)) return null;
+            const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+            const dstW = Math.max(1, Math.round(srcW * scale));
+            const dstH = Math.max(1, Math.round(srcH * scale));
+            canvas.width = dstW;
+            canvas.height = dstH;
+            ctx.drawImage(source, 0, 0, dstW, dstH);
+            const url = outMime === 'image/jpeg'
+                ? canvas.toDataURL('image/jpeg', 0.78)
+                : canvas.toDataURL('image/png');
+            return typeof url === 'string' && url.startsWith('data:image/') ? url : null;
+        };
+
+        try {
+            if (typeof createImageBitmap === 'function') {
+                let bitmap = null;
+                try {
+                    try {
+                        bitmap = await createImageBitmap(file, {
+                            resizeWidth: maxDim,
+                            resizeQuality: 'medium',
+                        });
+                    } catch (_) {
+                        bitmap = await createImageBitmap(file);
+                    }
+                    return encodeSource(bitmap, Number(bitmap?.width) || 0, Number(bitmap?.height) || 0);
+                } finally {
+                    try { bitmap?.close?.(); } catch (_) {}
+                }
+            }
+
+            if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Image === 'function') {
+                const objUrl = URL.createObjectURL(file);
+                try {
+                    const img = await new Promise((resolve, reject) => {
+                        const el = new Image();
+                        el.decoding = 'async';
+                        el.onload = () => resolve(el);
+                        el.onerror = () => reject(new Error('image decode failed'));
+                        el.src = objUrl;
+                    });
+                    return encodeSource(
+                        img,
+                        Number(img.naturalWidth || img.width) || 0,
+                        Number(img.naturalHeight || img.height) || 0,
+                    );
+                } finally {
+                    try { URL.revokeObjectURL(objUrl); } catch (_) {}
+                }
+            }
+            return null;
+        } catch (_) {
+            return null;
+        } finally {
+            try {
+                canvas.width = 0;
+                canvas.height = 0;
+            } catch (_) {}
+        }
+    }
+
     async _handlePickedFiles(files) {
         const list = files.slice(0, Math.max(0, 8 - this.pendingAttachments.length));
         if (!list.length) return;
         // Stage attachments locally first; remote upload runs only when the user sends.
-        // Mark `reading: true` for images while FileReader generates local preview data.
+        // Mark `reading: true` for images while generating a small local thumbnail (and
+        // inline base64 fallback only for small images <= 384 KiB). Never store full-size
+        // multi-megabyte data URLs in previewUrl — Android WebView decodes them into large
+        // GPU/RAM bitmaps that trigger lmkd kills when the system file picker opens again.
         const entries = list.map((file) => {
             const isImg = String(file.type || '').startsWith('image/');
             const item = {
@@ -2999,7 +3088,7 @@ export class AcpSessionView {
                 path: null,
                 data_b64: null,
                 previewUrl: null,
-                reading: isImg && file.size <= 8 * 1024 * 1024,
+                reading: isImg && file.size <= 16 * 1024 * 1024,
                 uploading: false,
             };
             this.pendingAttachments.push(item);
@@ -3011,27 +3100,31 @@ export class AcpSessionView {
         for (const { file, isImg, item } of entries) {
             if (!item.reading) continue;
             try {
+                if (this._destroyed || !this.pendingAttachments.some(a => a.id === item.id)) continue;
+                const thumbUrl = await this._createImageThumbnailDataUrl(file);
+                if (thumbUrl) {
+                    item.previewUrl = thumbUrl;
+                }
                 // Keep inline base64 strictly below the 2 MiB WS frame budget (384 KiB raw -> ~512 KiB b64).
                 // Used only as fallback when remote upload is unavailable; otherwise uploaded on Send.
                 const canInlineImage = isImg && file.size <= 384 * 1024;
-                const dataUrl = await new Promise((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(String(reader.result || ''));
-                    reader.onerror = () => reject(reader.error || new Error('read failed'));
-                    reader.readAsDataURL(file);
-                });
-                const comma = dataUrl.indexOf(',');
-                if (comma > 0) {
-                    item.previewUrl = dataUrl;
-                    if (canInlineImage) {
+                if (canInlineImage) {
+                    const dataUrl = await this._readFileAsDataUrl(file);
+                    const comma = dataUrl.indexOf(',');
+                    if (comma > 0) {
                         item.data_b64 = dataUrl.slice(comma + 1);
+                        if (!item.previewUrl) {
+                            item.previewUrl = dataUrl;
+                        }
                     }
                 }
             } catch (_) {
             } finally {
                 item.reading = false;
-                this._renderAttachmentPreview();
-                this._syncActionButton();
+                if (!this._destroyed) {
+                    this._renderAttachmentPreview();
+                    this._syncActionButton();
+                }
             }
         }
     }
@@ -3216,6 +3309,7 @@ export class AcpSessionView {
             openBtn.setAttribute('aria-label', `${att.name} — ${openBtn.title}`);
             if (att.previewUrl) {
                 const img = this._node('img', 'acp-attach-thumb');
+                img.decoding = 'async';
                 img.src = att.previewUrl;
                 img.alt = att.name;
                 openBtn.appendChild(img);
@@ -3279,6 +3373,11 @@ export class AcpSessionView {
         if (!att || !this._canPreviewLocally(att)) return;
         const key = (typeof att.path === 'string' && att.path.trim()) ? att.path.trim() : att.name;
         if (!key) return;
+        const existing = this._sentInlinePreviews.get(key);
+        if (existing?._thumbObjectUrl) {
+            try { URL.revokeObjectURL(existing._thumbObjectUrl); } catch (_) {}
+            existing._thumbObjectUrl = null;
+        }
         this._sentInlinePreviews.delete(key);
         this._sentInlinePreviews.set(key, {
             kind: att.kind || 'file',
@@ -3290,8 +3389,13 @@ export class AcpSessionView {
             path: att.path || null,
         });
         while (this._sentInlinePreviews.size > 24) {
-            const oldest = this._sentInlinePreviews.keys().next().value;
-            this._sentInlinePreviews.delete(oldest);
+            const oldestKey = this._sentInlinePreviews.keys().next().value;
+            const oldestVal = this._sentInlinePreviews.get(oldestKey);
+            if (oldestVal?._thumbObjectUrl) {
+                try { URL.revokeObjectURL(oldestVal._thumbObjectUrl); } catch (_) {}
+                oldestVal._thumbObjectUrl = null;
+            }
+            this._sentInlinePreviews.delete(oldestKey);
         }
     }
 
@@ -3362,10 +3466,20 @@ export class AcpSessionView {
         const isImg = att.kind === 'image' || mime.startsWith('image/');
 
         if (isImg) {
-            let src = att.previewUrl || '';
-            if (!src && att.file && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-                src = URL.createObjectURL(att.file);
-                this._attachPreviewObjectUrl = src;
+            // Prefer an on-demand object URL for the original file so the modal displays
+            // full resolution while keeping composer/bubble thumbnails downscaled; the URL
+            // is revoked in _closeLocalAttachmentPreview().
+            let src = '';
+            if (att.file && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+                try {
+                    src = URL.createObjectURL(att.file) || '';
+                    if (src) this._attachPreviewObjectUrl = src;
+                } catch (_) {
+                    src = '';
+                }
+            }
+            if (!src) {
+                src = att.previewUrl || '';
             }
             if (src) {
                 const img = this._node('img', 'acp-attach-modal-img');
@@ -10331,11 +10445,9 @@ export class AcpSessionView {
                 const canRemote = Boolean(remotePath && typeof this.openFilePath === 'function');
                 let thumbSrc = '';
                 if (isImg && canLocal) {
+                    // Only render small pre-generated thumbnails in chat bubbles; never bind a
+                    // raw full-resolution file via createObjectURL into a 40x40 bubble img.
                     thumbSrc = localCached.previewUrl || localCached._thumbObjectUrl || '';
-                    if (!thumbSrc && localCached.file && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-                        thumbSrc = URL.createObjectURL(localCached.file);
-                        localCached._thumbObjectUrl = thumbSrc;
-                    }
                 }
                 const btn = this._node(
                     'button',
@@ -10346,6 +10458,7 @@ export class AcpSessionView {
                 if (remotePath) btn.dataset.attachPath = remotePath;
                 if (thumbSrc) {
                     const thumb = this._node('img', 'acp-user-attach-thumb');
+                    thumb.decoding = 'async';
                     thumb.src = thumbSrc;
                     thumb.alt = att.name || 'image';
                     btn.appendChild(thumb);

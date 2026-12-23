@@ -274,6 +274,7 @@
                 'open-plan-tab': menuThen(() => this.openSettingsTab('plan')),
                 'open-admin-window': menuThen(() => this.openAdminWindow()),
                 'cycle-theme': menuThen(() => this.cycleTheme()),
+                'toggle-layout-mode': menuThen(() => this.toggleLayoutMode()),
                 'start-remote-debug': menuThen(() => this.startRemoteDebug()),
                 'open-version-modal': menuThen(() => this.openVersionModal()),
                 'open-help': menuThen(() => this.openHelp()),
@@ -3217,23 +3218,53 @@
     }
 
     // Layout predicate for sidebar decisions (omtn#1 bug 2): MUST stay in
-    // lockstep with the CSS drawer breakpoint (@media (max-width: 640px) in
+    // lockstep with the CSS drawer breakpoints (`@media (max-width: 640px)`
+    // and `@media (max-height: 500px) and (orientation: landscape)` in
     // styles.css). `isMobile` additionally covers wide touch shells (iPad /
     // Android tablets / foldables) whose sidebar is a side-by-side panel,
     // not a drawer — auto-collapse and drawer body-class bookkeeping key on
-    // THIS instead, leaving the wide-shell sidebar to the user. matchMedia
-    // shares the exact media query with the CSS, so scrollbar-width deltas
-    // that would skew an innerWidth compare cannot split JS from CSS.
+    // THIS instead, leaving the wide-shell sidebar to the user while ensuring
+    // phones in landscape also default to a hidden drawer toggled by the
+    // hamburger button. matchMedia shares the exact media query with the CSS,
+    // so scrollbar-width deltas that would skew an innerWidth compare cannot
+    // split JS from CSS.
     // Lives in app.js (the class root) so every test Harness that loads the
     // app source gets it for free.
-    isNarrowViewport() {
+    _narrowViewportQuery() {
+        return '(max-width: 640px), (max-height: 500px) and (orientation: landscape)';
+    }
+
+    _getLayoutModePref() {
         try {
-            const mq = window.matchMedia('(max-width: 640px)');
+            const val = localStorage.getItem('omt_layout_mode');
+            if (val === 'mobile' || val === 'desktop') return val;
+        } catch (_) {}
+        return null;
+    }
+
+    _setLayoutModePref(mode) {
+        try {
+            if (mode === 'mobile' || mode === 'desktop') localStorage.setItem('omt_layout_mode', mode);
+            else localStorage.removeItem('omt_layout_mode');
+        } catch (_) {}
+    }
+
+    _autoNarrowViewport() {
+        try {
+            const mq = window.matchMedia(this._narrowViewportQuery());
             if (mq && typeof mq.matches === 'boolean') return mq.matches;
-        } catch (_) { /* fall through to the width compare */ }
+        } catch (_) { /* fall through to the dimension compare */ }
         // Fallback for engines without matchMedia (and jsdom test rigs):
-        // the same breakpoint as an innerWidth compare.
-        return window.innerWidth <= 640;
+        // the same breakpoint as a width/height compare.
+        return window.innerWidth <= 640
+            || (window.innerHeight > 0 && window.innerHeight <= 500 && window.innerWidth > window.innerHeight);
+    }
+
+    isNarrowViewport() {
+        const pref = this._getLayoutModePref?.();
+        if (pref === 'mobile') return true;
+        if (pref === 'desktop') return false;
+        return this._autoNarrowViewport();
     }
 
     async _openProfileSetup(startWith) {
@@ -5717,6 +5748,7 @@
             window.visualViewport?.addEventListener('scroll', () => this._positionFloatingKeyboard());
             window.addEventListener('storage', event => {
                 if (event.key === 'omt_toolbar_position') this._syncToolbarPosition();
+                if (event.key === 'omt_layout_mode') this.applyLayoutMode?.({ syncSidebar: true });
                 if (event.key === 'omt_session_sort_recent'
                     || (event.key && event.key === this._recentSessionKey() && this._recentSessionSortEnabled())) {
                     this.renderSessionList();
@@ -5773,6 +5805,7 @@
             void this._fetchOmtsVersion().catch(() => {});
         }
         this.isMobile = (this._shellInfo && this._shellInfo.mobile_shell === true) || window.innerWidth <= 640;
+        this.applyLayoutMode?.();
         this._syncToolbarPosition?.();
         this._debugMode = false;
         this.applyTheme();
@@ -5939,15 +5972,20 @@
             // would pile up (codex review P3).
             if (!this._narrowMqListenerInstalled) {
                 this._narrowMqListenerInstalled = true;
-                const narrowMq = window.matchMedia('(max-width: 640px)');
+                const narrowMq = window.matchMedia(this._narrowViewportQuery());
                 const syncDrawerClass = () => {
-                    if (!narrowMq.matches && !this._splitView) {
+                    const narrow = this.isNarrowViewport();
+                    if (!narrow && !this._splitView) {
                         this.sidebarCollapsed = false;
                         document.getElementById('sidebar')?.classList.remove('collapsed');
                         this._loadSidebarWidth?.();
+                    } else if (narrow && !this._splitView && this.currentSessionId && !this.sidebarCollapsed) {
+                        this.sidebarCollapsed = true;
+                        document.getElementById('sidebar')?.classList.add('collapsed');
                     }
                     document.body.classList.toggle('mobile-sidebar-open',
-                        !this.sidebarCollapsed && narrowMq.matches);
+                        !this.sidebarCollapsed && narrow);
+                    this.applyLayoutMode?.();
                     this._syncSidebarDrawerOrder?.();
                     this._syncNormalWorkspaceTabs?.();
                 };

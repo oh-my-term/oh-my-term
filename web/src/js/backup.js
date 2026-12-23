@@ -29,8 +29,8 @@
             {
                 id: 'appearance',
                 keys: ['theme', 'omt_color_theme_v1', 'omt_lang', 'vibeMode', 'sidebar-width', 'files_panel_size',
-                    // Toolbar position (top/bottom) and session list recent-sort toggle.
-                    'omt_toolbar_position', 'omt_session_sort_recent',
+                    // Toolbar position (top/bottom), layout mode override, and session list recent-sort toggle.
+                    'omt_toolbar_position', 'omt_layout_mode', 'omt_session_sort_recent',
                     // ui-refine B1.5/B1.6: ambient glow level + terminal backdrop.
                     'omt_ambient_level', 'omt_terminal_backdrop',
                     // colour-scheme toggle: brighten low-contrast foregrounds

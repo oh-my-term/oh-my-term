@@ -55,7 +55,9 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionName = providers.environmentVariable("OMT_ANDROID_VERSION_NAME").orNull
+            ?.takeIf { it.isNotBlank() }
+            ?: tauriProperties.getProperty("tauri.android.versionName", "1.0")
         // #239 R8: DownloadsSink cleanup verification runs as an instrumented
         // test on a real MediaStore (API 29+ semantics) — see
         // src/androidTest/java/com/ohmyterm/mobile/DownloadsSinkCleanupTest.kt.

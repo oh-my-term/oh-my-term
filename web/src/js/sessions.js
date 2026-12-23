@@ -2084,9 +2084,11 @@
         }
         if (path === '/api/v1/user/prefs' || path.startsWith('/api/v1/user/prefs/')) return {};
         const target = this._deviceViewerTarget(device.id);
-        return method === 'GET' && path === '/api/v1/terminal/sessions'
-            ? this._listDeviceSessions(target, path)
-            : this._deviceSessionApi(target, method, path, body);
+        if (method === 'GET' && path === '/api/v1/terminal/sessions') {
+            this._syncDeviceCache?.([device]);
+            return this._listDeviceSessions(target, path);
+        }
+        return this._deviceSessionApi(target, method, path, body);
     }
 
     async _deviceSessionApi(target, method, path, body) {
@@ -2486,13 +2488,24 @@
         if (primary && primary.server === this._serverUrl && primary.token === this._jwtToken
             && primary.profile === this._shellInfo?.profile?.id && !this._workspacePrimaryAuthExpired) {
             keys.set('', primary.key);
+        } else if (this._shellInfo?.profile?.direct) {
+            keys.set('', 'omt.catalog.v1.' + JSON.stringify([
+                'direct',
+                this._shellInfo.profile.id || '',
+                this._shellInfo.profile.direct.fingerprint || '',
+            ]));
         } else if (!this._hasTauriHost && this._userId != null && !this._workspacePrimaryUnavailable) {
             keys.set('', 'omt.catalog.v1.' + JSON.stringify([this._serverUrl || location.origin, this._userId]));
         }
         for (const p of this._workspaceProfiles || []) {
+            if (p.needs_sign_in) continue;
+            if (p.direct_device) {
+                keys.set(p.id, 'omt.catalog.v1.' + JSON.stringify(['direct', p.id, p.direct_device.fingerprint || '']));
+                continue;
+            }
             // Mobile account IDs are unique per server/user. Desktop profile
             // partitions can be reused by another login.
-            if (p.needs_sign_in || p.direct_device || (!this._shellInfo?.mobile_workspace_accounts && p.user_id == null)) continue;
+            if (!this._shellInfo?.mobile_workspace_accounts && p.user_id == null) continue;
             keys.set(p.id, 'omt.catalog.v1.' + JSON.stringify([p.web_base_url, p.id, p.user_id]));
         }
         return keys;
@@ -2532,15 +2545,32 @@
                 if (!profile && this._primarySnapshot?.key === key) {
                     this._primarySnapshot.layoutUserId = data.layoutUserId;
                 }
+                const directProfile = profile
+                    ? this._workspaceProfiles?.find(p => p.id === profile && p.direct_device)
+                    : (this._shellInfo?.profile?.direct ? this._shellInfo.profile : null);
                 const ids = new Set();
                 for (const d of data.devices) {
                     if (!d?.id || typeof d.id !== 'string' || (d.profile_id || '') !== profile || !Number.isFinite(d.at)) continue;
                     ids.add(d.id);
-                    devices.push({ ...this._snapshotFields(d, true), connected: false, _cachedAt: d.at });
+                    if (directProfile) {
+                        devices.push({
+                            ...this._snapshotFields(d, true),
+                            connected: false,
+                            direct_profile: true,
+                            ...(directProfile.local_mobile ? { local_direct_device: true } : {}),
+                            ...(directProfile.direct_device ? { wire_id: this._directEndpointWireId(directProfile.direct_device) } : {}),
+                        });
+                    } else {
+                        devices.push({ ...this._snapshotFields(d, true), connected: false, _cachedAt: d.at });
+                    }
                 }
                 for (const s of data.sessions) {
                     if (!s?.id || typeof s.id !== 'string' || (s.profile_id || '') !== profile || !ids.has(s.device_id) || !Number.isFinite(s.at)) continue;
-                    sessions.push({ ...this._snapshotFields(s, false), _cachedAt: s.at, _cachedAccount: true });
+                    sessions.push({
+                        ...this._snapshotFields(s, false),
+                        _cachedAt: s.at,
+                        ...(directProfile ? {} : { _cachedAccount: true }),
+                    });
                 }
             } catch (_) { /* Corrupt or unavailable local storage. */ }
         }
@@ -5251,6 +5281,64 @@
         }, 0);
     }
 
+    _renderNavSessionActions(container, sessionId, { includeColors = false } = {}) {
+        if (!container || !sessionId) return 0;
+        const entry = this.terminals?.[sessionId];
+        const isAttached = Boolean(entry && entry.ws && entry.ws.readyState === WebSocket.OPEN);
+        const listed = (this.sessions || []).find(s => s.id === sessionId);
+        const session = this._sessionWithMetadata?.(listed) || listed;
+        let html = '';
+        html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-rename-session">${this._sessionTHtml('session_context_rename')}</button>`;
+        if (session) {
+            const pendingLabel = session.pending === true
+                ? this._sessionTHtml('session_context_unmark_pending')
+                : this._sessionTHtml('session_context_mark_pending');
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-toggle-pending">${pendingLabel}</button>`;
+            const devAttr = this.escAttr ? this.escAttr(session.device_id) : String(session.device_id || '');
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-new-session-same-device">${this._sessionTHtml('session_context_new_terminal_on_device')}</button>`;
+            html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-new-agent-submenu" data-arg-device="${devAttr}" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_new_agent_on_device')}<span aria-hidden="true">›</span></button>`;
+        }
+        if (this.canOpenTerminalWindow?.() || this._splitView) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-open-in-normal-view">${this._sessionTHtml('session_context_open_in_normal_view')}</button>`;
+        }
+        if (this._canEnterSplitView?.()) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-open-in-split-view">${this._sessionTHtml('session_context_open_in_split_view')}</button>`;
+        }
+        html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-move-to-group" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_move_to_group')}<span aria-hidden="true">›</span></button>`;
+        if (includeColors && session) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-session-colors" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('settings_colors_tab')}<span aria-hidden="true">›</span></button>`;
+        }
+        if (session && session.session_kind === 'acp' && !['exited', 'lost', 'error'].includes(session.status)) {
+            const pinned = Boolean(session.keep_alive);
+            const iconKey = pinned ? 'ctx-toggle-acp-keep-alive-pin' : 'ctx-toggle-acp-keep-alive-unpin';
+            const labelKey = pinned ? 'acp_keep_alive_menu_label' : 'acp_keep_alive_unpin_menu_label';
+            const titleKey = pinned ? 'acp_keep_alive_on_hint' : 'acp_keep_alive_off_hint';
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-toggle-acp-keep-alive" data-icon-key="${iconKey}" title="${this.escAttr(this._sessionT(titleKey))}" role="menuitemcheckbox" aria-checked="${pinned}">${this._sessionTHtml(labelKey)}${pinned ? '<span class="ctx-item-check" aria-hidden="true">✓</span>' : ''}</button>`;
+        }
+        if (isAttached) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-detach">${this._sessionTHtml('session_context_detach')}</button>`;
+        }
+        if (session?.device_id) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-locate-device" data-arg-device="${this.escAttr(session.device_id)}">${this._sessionTHtml('session_locate_device')}</button>`;
+        }
+        html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-session-info">${this._sessionTHtml('session_context_info')}</button>`;
+        if (session && !['exited', 'lost', 'error'].includes(session.status)) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item danger" data-act="ctx-close-session">${this._sessionTHtml('session_context_close')}</button>`;
+        } else {
+            html += `<button type="button" class="nav-dropdown-item ctx-item danger" data-act="ctx-delete-session">${this._sessionTHtml('session_context_delete')}</button>`;
+        }
+        container.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        const icons = document.getElementById('sessionContextIcons')?.content;
+        for (const item of container.children) {
+            const iconKey = item.dataset.iconKey || item.dataset.act;
+            const icon = icons?.querySelector(`[data-icon="${iconKey}"]`);
+            if (icon) item.prepend(icon.cloneNode(true));
+        }
+        this._showSnapshotMenuState?.(container, session?.device_id);
+        this._bindContextMenuHoverSubmenus?.(container, 'session');
+        return container.children.length;
+    }
+
     hideContextMenu() {
         const anchor = this._sessionMenuKeyboardAnchor;
         const menuFocused = document.activeElement?.closest('#contextMenu, #moveGroupMenu');
@@ -5293,6 +5381,7 @@
     // tip shows, plus the device and group the session lives in.
     showSessionInfo() {
         this.hideContextMenu();
+        this.closeNavDropdown?.();
         const sessionId = this.contextSessionId;
         const session = this.sessions.find(s => s.id === sessionId);
         if (!session) return;
@@ -5750,11 +5839,12 @@
             if (!item || item.parentElement !== menu) return;
             const act = item.dataset.act || '';
             if (kind === 'session') {
+                const anchorMenu = menu.closest('#navDropdown, #contextMenu') || menu;
                 if (act === 'ctx-new-agent-submenu') {
                     const devId = item.getAttribute('data-arg-device') || '';
-                    this._showCtxAgentSubmenu(devId, item, menu, { forceOpen: true });
+                    this._showCtxAgentSubmenu(devId, item, anchorMenu, { forceOpen: true });
                 } else if (act === 'ctx-move-to-group') {
-                    this.showMoveToGroupMenu({ forceOpen: true });
+                    this.showMoveToGroupMenu({ forceOpen: true, anchorMenu, trigger: item });
                 } else if (act === 'ctx-session-colors') {
                     this._showSessionColorMenu(item, { forceOpen: true });
                 } else {
@@ -5826,6 +5916,7 @@
                 item.addEventListener('click', () => {
                     this.hideContextMenu?.();
                     this.hideDeviceContextMenu?.();
+                    this.closeNavDropdown?.();
                     void this.openNewSessionDialog?.(deviceId, {
                         sessionKind: 'acp',
                         agentId: agent.id,
@@ -5841,10 +5932,10 @@
         this._positionSubmenu(menu, parentRect || triggerRect, triggerRect);
     }
 
-    showMoveToGroupMenu({ forceOpen = false, keyboard = false } = {}) {
+    showMoveToGroupMenu({ forceOpen = false, keyboard = false, anchorMenu = null, trigger = null } = {}) {
         this._hideSessionColorMenu();
         this._hideCtxAgentSubmenu();
-        const ctxMenu = document.getElementById('contextMenu');
+        const ctxMenu = anchorMenu || document.getElementById('contextMenu');
         const rect = ctxMenu.getBoundingClientRect();
         const menu = document.getElementById('moveGroupMenu');
         if (forceOpen && menu && menu.style.display === 'block') return;
@@ -5869,15 +5960,15 @@
         add.classList.add('ctx-divider');
         menu.setAttribute('role', 'menu');
         menu.replaceChildren(...groups, add);
-        const trigger = ctxMenu.querySelector('[data-act="ctx-move-to-group"]');
-        trigger?.setAttribute('aria-expanded', 'true');
-        const triggerRect = trigger?.getBoundingClientRect();
+        const resolvedTrigger = trigger || ctxMenu.querySelector('[data-act="ctx-move-to-group"]');
+        resolvedTrigger?.setAttribute('aria-expanded', 'true');
+        const triggerRect = resolvedTrigger?.getBoundingClientRect();
         this._positionSubmenu(menu, rect, triggerRect);
         if (keyboard) {
             this._moveGroupEscape?.();
             this._moveGroupEscape = this._registerPopupEscape?.(menu, () => {
                 this._hideMoveGroupMenu();
-                trigger?.focus({ preventScroll: true });
+                resolvedTrigger?.focus({ preventScroll: true });
             });
             menu.onkeydown = event => {
                 if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -5895,7 +5986,9 @@
         this._moveGroupEscape = null;
         const menu = document.getElementById('moveGroupMenu');
         if (menu) menu.style.display = 'none';
-        document.querySelector('#contextMenu [data-act="ctx-move-to-group"]')?.setAttribute('aria-expanded', 'false');
+        document.querySelectorAll('#contextMenu [data-act="ctx-move-to-group"], #navDropdown [data-act="ctx-move-to-group"]').forEach((el) => {
+            el.setAttribute('aria-expanded', 'false');
+        });
     }
 
     _showSessionColorMenu(trigger, { forceOpen = false } = {}) {
@@ -6237,36 +6330,70 @@
                 },
                 'ctx-rename-session': (el, event) => {
                     const rect = el.getBoundingClientRect();
+                    this.closeNavDropdown?.();
                     return this.renameSession({
                         x: event?.detail ? event.clientX : rect.left,
                         y: event?.detail ? event.clientY : rect.bottom,
                     });
                 },
-                'ctx-toggle-pending': (_, event) => this._toggleSessionPending(this.contextSessionId, event?.detail === 0),
+                'ctx-toggle-pending': (_, event) => {
+                    this.closeNavDropdown?.();
+                    return this._toggleSessionPending(this.contextSessionId, event?.detail === 0);
+                },
                 'ctx-new-session-same-device': (el, event) => {
                     const rect = el.getBoundingClientRect();
                     const anchor = { x: event.clientX || rect.left, y: event.clientY || rect.top };
+                    this.closeNavDropdown?.();
                     void this.createSessionOnDeviceOf(this.contextSessionId, anchor);
                 },
                 'ctx-new-agent-submenu': (el) => {
                     const devId = el.getAttribute('data-arg-device') || '';
-                    this._showCtxAgentSubmenu(devId, el, document.getElementById('contextMenu'));
+                    this._showCtxAgentSubmenu(devId, el, el.closest('#navDropdown, #contextMenu') || document.getElementById('contextMenu'));
                 },
-                'ctx-open-in-normal-view': () => this.openSessionInNormalView(),
+                'ctx-open-in-normal-view': () => {
+                    this.closeNavDropdown?.();
+                    return this.openSessionInNormalView();
+                },
                 'ctx-open-in-split-view': () => {
                     this.hideContextMenu();
+                    this.closeNavDropdown?.();
                     if (this.contextSessionId) return this._openSplitView(this.contextSessionId);
                 },
-                'ctx-move-to-group': (_, event) => this.showMoveToGroupMenu({ keyboard: event?.detail === 0 }),
-                'ctx-detach': () => this.detachSession(),
-                'ctx-close-session': () => this.closeSessionConfirm(),
-                'ctx-delete-session': () => this.deleteSessionConfirm(),
-                'ctx-locate-device': el => this._locateSessionDevice(el.dataset.argDevice),
+                'ctx-move-to-group': (el, event) => this.showMoveToGroupMenu({
+                    keyboard: event?.detail === 0,
+                    anchorMenu: el.closest('#navDropdown, #contextMenu') || document.getElementById('contextMenu'),
+                    trigger: el,
+                }),
+                'ctx-detach': () => {
+                    this.closeNavDropdown?.();
+                    return this.detachSession();
+                },
+                'ctx-close-session': () => {
+                    this.closeNavDropdown?.();
+                    return this.closeSessionConfirm();
+                },
+                'ctx-delete-session': () => {
+                    this.closeNavDropdown?.();
+                    return this.deleteSessionConfirm();
+                },
+                'ctx-locate-device': el => {
+                    this.closeNavDropdown?.();
+                    return this._locateSessionDevice(el.dataset.argDevice);
+                },
                 'ctx-session-info': () => this.showSessionInfo(),
-                'ctx-toggle-acp-keep-alive': () => { void this.toggleAcpSessionKeepAlive(this.contextSessionId); },
+                'ctx-toggle-acp-keep-alive': () => {
+                    this.closeNavDropdown?.();
+                    void this.toggleAcpSessionKeepAlive(this.contextSessionId);
+                },
                 'ctx-session-colors': el => this._showSessionColorMenu(el),
-                'move-to-group': (el, event) => this.moveContextSessionToGroup(el.getAttribute('data-arg-name'), event?.detail === 0),
-                'move-to-new-group': (_, event) => this.moveContextSessionToNewGroup(event?.detail === 0),
+                'move-to-group': (el, event) => {
+                    this.closeNavDropdown?.();
+                    return this.moveContextSessionToGroup(el.getAttribute('data-arg-name'), event?.detail === 0);
+                },
+                'move-to-new-group': (_, event) => {
+                    this.closeNavDropdown?.();
+                    return this.moveContextSessionToNewGroup(event?.detail === 0);
+                },
                 // group-move-up/down, group-rename, group-delete are shared
                 // with body.html's static menu — registered in _dataActBody.
             },

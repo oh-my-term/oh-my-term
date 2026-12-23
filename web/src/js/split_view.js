@@ -1019,6 +1019,11 @@
         normal.visible = false;
         normal.viewsToggle.hidden = true;
         normal.closeControlPopup?.();
+        const root = document.getElementById('terminal');
+        const parkedEntry = this.terminals?.[normal.activeSessionId];
+        if (parkedEntry?.el && parkedEntry.el.parentNode === root) {
+            parkedEntry.el.style.display = 'none';
+        }
         this._saveInputboxDraft?.(normal.activeSessionId);
         this._saveInputboxState?.(normal.activeSessionId);
         if (this._filesPanelOpen) this._hideFilesPanelForSessionSwitch();
@@ -2143,10 +2148,12 @@
             pane.retry.hidden = !conflict;
             pane.transfer.hidden = conflict;
             pane.transfer.disabled = !!view.connection.transferring;
-            pane.freeze.disabled = preview || conflict || !entry;
-            this._syncFreezeButton(pane.freeze, !!entry?.splitFrozen);
+            const isAcp = !!this._isAcpSession?.(pane.sid);
+            pane.freeze.hidden = isAcp;
+            pane.freeze.disabled = isAcp || preview || conflict || !entry;
+            if (!isAcp) this._syncFreezeButton(pane.freeze, !!entry?.splitFrozen);
             const cached = entry?.frozenView?.state === 'done';
-            pane.frozenBadge.hidden = !entry?.splitFrozen && !cached;
+            pane.frozenBadge.hidden = isAcp || (!entry?.splitFrozen && !cached);
             pane.frozenBadge.title = this.t(cached ? 'overlay_session_frozen_title' : 'split_frozen_hint');
             pane.nav.disabled = preview || conflict || !entry;
             pane.files.disabled = preview || entry?.ws?.readyState !== WebSocket.OPEN;
@@ -2427,6 +2434,7 @@
                 view.toolbar.parentElement.append(layer);
                 pane.element.style.removeProperty('grid-area');
                 layer.append(pane.element);
+                this._splitMountExpandedResizeHandles(view, pane);
                 view.grid.inert = true;
                 view.toolbar.inert = true;
                 pane.expand.setAttribute('aria-expanded', 'true');
@@ -2439,6 +2447,106 @@
         pane.expand.focus({ preventScroll: true });
     }
 
+    _splitMountExpandedResizeHandles(view, pane) {
+        this._splitUnmountExpandedResizeHandles(pane);
+        const handles = [];
+        for (const edge of ['e', 'w', 'n', 's', 'se', 'sw']) {
+            const handle = this._splitElement('div', `split-expanded-resize-handle split-expanded-resize-${edge}`);
+            handle.dataset.expandResize = edge;
+            handle.setAttribute('aria-hidden', 'true');
+            handle.addEventListener('pointerdown', event => this._splitDragExpandedResize(event, view, pane, edge));
+            handle.addEventListener('dblclick', event => {
+                event.preventDefault();
+                event.stopPropagation();
+                pane.element.style.removeProperty('width');
+                pane.element.style.removeProperty('height');
+                this._requestTerminalFit?.(pane.sid, 'split-pane-expand-resize');
+            });
+            pane.element.append(handle);
+            handles.push(handle);
+        }
+        pane.expandedResizeHandles = handles;
+    }
+
+    _splitUnmountExpandedResizeHandles(pane) {
+        pane.cancelExpandedResize?.();
+        pane.cancelExpandedResize = null;
+        if (Array.isArray(pane.expandedResizeHandles)) {
+            for (const h of pane.expandedResizeHandles) h.remove();
+            pane.expandedResizeHandles = null;
+        }
+        pane.element?.style.removeProperty('width');
+        pane.element?.style.removeProperty('height');
+        pane.element?.classList.remove('is-expanded-resizing');
+    }
+
+    _splitDragExpandedResize(event, view, pane, edge) {
+        if (event.button !== 0 || view.expandedPane !== pane || !view.expandedLayer) return;
+        event.preventDefault();
+        event.stopPropagation();
+        pane.cancelExpandedResize?.();
+        const layerRect = view.expandedLayer.getBoundingClientRect();
+        const startRect = pane.element.getBoundingClientRect();
+        const startX = event.clientX;
+        const startY = event.clientY;
+        const startW = startRect.width;
+        const startH = startRect.height;
+        const maxW = Math.max(360, Math.floor(layerRect.width - 16));
+        const maxH = Math.max(260, Math.floor(layerRect.height - 16));
+        const minW = Math.min(360, maxW);
+        const minH = Math.min(260, maxH);
+        const horizontal = edge.includes('e') ? 1 : edge.includes('w') ? -1 : 0;
+        const vertical = edge.includes('s') ? 1 : edge.includes('n') ? -1 : 0;
+        const badge = this._splitElement('div', 'split-expanded-size-badge');
+        const updateBadge = (w, h) => { badge.textContent = `${Math.round(w)} × ${Math.round(h)}`; };
+        updateBadge(startW, startH);
+        pane.element.classList.add('is-expanded-resizing');
+        pane.element.append(badge);
+        let fitRaf = 0;
+        const onMove = moveEvent => {
+            // Because .split-expanded-layer centers the pane horizontally and vertically,
+            // changing width/height by 2 * delta keeps the dragged edge locked to the
+            // pointer while the window stays symmetrically centered.
+            let nextW = startW;
+            let nextH = startH;
+            if (horizontal) {
+                const dx = (moveEvent.clientX - startX) * horizontal;
+                nextW = Math.min(maxW, Math.max(minW, Math.round(startW + dx * 2)));
+                pane.element.style.width = `${nextW}px`;
+            }
+            if (vertical) {
+                const dy = (moveEvent.clientY - startY) * vertical;
+                nextH = Math.min(maxH, Math.max(minH, Math.round(startH + dy * 2)));
+                pane.element.style.height = `${nextH}px`;
+            }
+            updateBadge(nextW, nextH);
+            if (!fitRaf) {
+                fitRaf = requestAnimationFrame(() => {
+                    fitRaf = 0;
+                    this._requestTerminalFit?.(pane.sid, 'split-pane-expand-resize');
+                });
+            }
+        };
+        const cleanup = (refit = true) => {
+            window.removeEventListener('pointermove', onMove, true);
+            window.removeEventListener('pointerup', onUp, true);
+            window.removeEventListener('pointercancel', onUp, true);
+            if (fitRaf) {
+                cancelAnimationFrame(fitRaf);
+                fitRaf = 0;
+            }
+            badge.remove();
+            pane.element.classList.remove('is-expanded-resizing');
+            pane.cancelExpandedResize = null;
+            if (refit) this._requestTerminalFit?.(pane.sid, 'split-pane-expand-resize');
+        };
+        const onUp = () => cleanup(true);
+        pane.cancelExpandedResize = () => cleanup(false);
+        window.addEventListener('pointermove', onMove, true);
+        window.addEventListener('pointerup', onUp, true);
+        window.addEventListener('pointercancel', onUp, true);
+    }
+
     _splitEndPaneExpansion(view, fit = true) {
         const pane = view.expandedPane;
         if (!pane) return;
@@ -2446,6 +2554,7 @@
         if (this._navSessionId === pane.sid) this.closeNavDropdown();
         this._splitPreserveReadingPosition(pane, () => {
             view.expandedPane = null;
+            this._splitUnmountExpandedResizeHandles(pane);
             this._splitPlace(pane.element, pane);
             view.grid.append(pane.element);
             view.expandedLayer.remove();

@@ -629,9 +629,31 @@ class MainActivity : TauriActivity() {
       insets.getInsets(WindowInsetsCompat.Type.displayCutout()).top,
     ))
     val systemBarsInsets = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+    val navBarsIgnoring = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
     val cutoutInsets = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
-    val safeLeft = cssPxFromPhysicalPx(maxOf(systemBarsInsets.left, cutoutInsets.left))
-    val safeRight = cssPxFromPhysicalPx(maxOf(systemBarsInsets.right, cutoutInsets.right))
+    val gestureInsets = insets.getInsets(WindowInsetsCompat.Type.systemGestures())
+    // In immersive landscape we hide systemBars(), which zeroes out systemBarsInsets
+    // on the non-cutout side. Preserve the navigation/gesture safe area (equivalent to
+    // the portrait bottom inset) on both horizontal edges so right-side controls stay
+    // clear of rounded corners and edge-back swipe zones.
+    val landscapeEdgeFloor = if (isLandscape) {
+      maxOf(
+        cssPxFromPhysicalPx(navBarsIgnoring.bottom),
+        cssPxFromPhysicalPx(navBarsIgnoring.left),
+        cssPxFromPhysicalPx(navBarsIgnoring.right),
+        16,
+      )
+    } else {
+      0
+    }
+    val safeLeft = maxOf(
+      cssPxFromPhysicalPx(maxOf(systemBarsInsets.left, navBarsIgnoring.left, cutoutInsets.left)),
+      if (isLandscape) maxOf(landscapeEdgeFloor, minOf(cssPxFromPhysicalPx(gestureInsets.left), 28)) else 0,
+    )
+    val safeRight = maxOf(
+      cssPxFromPhysicalPx(maxOf(systemBarsInsets.right, navBarsIgnoring.right, cutoutInsets.right)),
+      if (isLandscape) maxOf(landscapeEdgeFloor, minOf(cssPxFromPhysicalPx(gestureInsets.right), 28)) else 0,
+    )
     val safeBottom = cssPxFromPhysicalPx(systemBarsInsets.bottom)
     val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
     val imeBottom = if (imeVisible) {
@@ -705,15 +727,17 @@ class MainActivity : TauriActivity() {
         const styleId = 'omt-android-shell-overrides';
         const styleText = payload.immersiveLandscape ? `
 html[data-omt-immersive-landscape="1"] #app { padding-bottom: 0 !important; }
-html[data-omt-immersive-landscape="1"] #header { display:flex!important; padding-top:0!important; padding-right:calc(8px + var(--omt-safe-right, 0px))!important; padding-bottom:4px!important; padding-left:calc(8px + var(--omt-safe-left, 0px))!important; min-height:38px!important; }
-html[data-omt-immersive-landscape="1"] #header h1 { display:none!important; }
-html[data-omt-immersive-landscape="1"] #headerControls { display:flex!important; }
-html[data-omt-immersive-landscape="1"] #sessionLabel { display:none!important; }
-html[data-omt-immersive-landscape="1"] #sessionLabelMobile { display:inline-block!important; max-width:32vw!important; }
-html[data-omt-immersive-landscape="1"] #desktopChordShortcuts { display:none!important; }
-html[data-omt-immersive-landscape="1"] #sidebar { width:calc(var(--sidebar-width, 260px) + var(--omt-safe-left, 0px))!important; min-width:calc(150px + var(--omt-safe-left, 0px))!important; max-width:40vw!important; padding-left:var(--omt-safe-left, 0px)!important; }
-html[data-omt-immersive-landscape="1"] #sidebar.collapsed { width:calc(44px + var(--omt-safe-left, 0px))!important; min-width:calc(44px + var(--omt-safe-left, 0px))!important; }
-html[data-omt-immersive-landscape="1"] #softKeyboard { position:fixed!important; left:var(--omt-terminal-area-left, 0px)!important; width:var(--omt-terminal-area-width, 100%)!important; bottom:0!important; z-index:45!important; }
+html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #header { display:flex!important; padding-top:0!important; padding-right:calc(12px + var(--omt-safe-right, 0px))!important; padding-bottom:4px!important; padding-left:calc(12px + var(--omt-safe-left, 0px))!important; min-height:38px!important; }
+html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #header h1 { display:none!important; }
+html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #headerControls { display:flex!important; }
+html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #sessionLabel { display:none!important; }
+html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #sessionLabelMobile { display:inline-block!important; max-width:32vw!important; }
+html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #desktopChordShortcuts { display:none!important; }
+@media (min-width: 641px) and (min-height: 501px) {
+  html[data-omt-immersive-landscape="1"] body:not(.omt-split-active):not(.omt-layout-mobile) #sidebar { width:calc(var(--sidebar-width, 260px) + var(--omt-safe-left, 0px))!important; min-width:calc(150px + var(--omt-safe-left, 0px))!important; max-width:40vw!important; padding-left:var(--omt-safe-left, 0px)!important; }
+  html[data-omt-immersive-landscape="1"] body:not(.omt-split-active):not(.omt-layout-mobile) #sidebar.collapsed { width:calc(44px + var(--omt-safe-left, 0px))!important; min-width:calc(44px + var(--omt-safe-left, 0px))!important; }
+}
+html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #softKeyboard { position:fixed!important; left:var(--omt-terminal-area-left, 0px)!important; width:var(--omt-terminal-area-width, 100%)!important; bottom:0!important; z-index:45!important; }
         ` : '';
         let styleEl = document.getElementById(styleId);
         if (!styleEl) {
