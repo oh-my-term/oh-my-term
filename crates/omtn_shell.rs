@@ -767,10 +767,18 @@ impl OmtaRuntime {
             .as_deref()
             .ok_or_else(|| "omta manifest URL is not configured".to_string())?;
         let tagged;
+        let mut fallback_manifest_url: Option<&str> = None;
         let manifest_url = if let Some(version) = target.as_deref() {
             let (base, file) = manifest_url.rsplit_once('/').ok_or("invalid omta manifest URL")?;
             let channel = omt_common::metainfo::release_channel_for_version(base, version)?;
-            tagged = format!("{channel}/{file}");
+            if channel == base && file == "omta-update.json" {
+                // Flat omtd mirror: omta-update.json tracks latest stable while
+                // individual releases/pre-releases live at omta-v<version>.manifest.json.
+                tagged = format!("{base}/omta-v{version}.manifest.json");
+                fallback_manifest_url = Some(manifest_url);
+            } else {
+                tagged = format!("{channel}/{file}");
+            }
             &tagged
         } else {
             manifest_url
@@ -791,7 +799,7 @@ impl OmtaRuntime {
             .state
             .lock()
             .map_err(|_| "omta updater state lock poisoned".to_string())?;
-        omta_updater::install_update_target(
+        let attempt = omta_updater::install_update_target(
             &omta_updater::InstallInput {
                 manifest_url,
                 omtn_contract: Some(omt_common::version::OMTN_CONTRACT),
@@ -802,8 +810,27 @@ impl OmtaRuntime {
             &mut rs.persisted,
             &http,
             target.as_deref(),
-        )
-        .map_err(|error| error.to_string())
+        );
+        match attempt {
+            Err(omta_updater::WebUpdaterError::Http(ref msg))
+                if msg.contains("404 Not Found") && fallback_manifest_url.is_some() =>
+            {
+                omta_updater::install_update_target(
+                    &omta_updater::InstallInput {
+                        manifest_url: fallback_manifest_url.unwrap(),
+                        omtn_contract: Some(omt_common::version::OMTN_CONTRACT),
+                        pinned_pubkey: &pinned_pubkey,
+                        allow_http: config.allow_http,
+                    },
+                    &store,
+                    &mut rs.persisted,
+                    &http,
+                    target.as_deref(),
+                )
+                .map_err(|error| error.to_string())
+            }
+            other => other.map_err(|error| error.to_string()),
+        }
     }
 
     /// Probe the signed channel without downloading or staging. Returns the
@@ -3056,17 +3083,25 @@ connect-src 'self' https://mirror.example.com wss: https:; base-uri 'self'\">";
                     let Ok(n) = stream.read(&mut buf) else { continue };
                     let request = String::from_utf8_lossy(&buf[..n]).to_string();
                     let Some(path) = request.split(' ').nth(1) else { continue };
-                    let body = if path.ends_with("omta-update.json") {
-                        manifest.clone()
+                    let response = if path.ends_with("omta-update.json") {
+                        Some(manifest.clone())
+                    } else if path.ends_with(".tar.gz") {
+                        Some(bundle.clone())
                     } else {
-                        bundle.clone()
+                        None
                     };
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&body);
+                    if let Some(body) = response {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
                     let _ = stream.flush();
                 }
             });
@@ -3127,6 +3162,99 @@ connect-src 'self' https://mirror.example.com wss: https:; base-uri 'self'\">";
             check(Some(beta)).unwrap();
             assert_eq!(runtime.snapshot().unwrap().pending_version.as_deref(), Some(beta));
             assert!(check(Some("9.9.9")).is_err());
+        }
+
+        #[test]
+        fn flat_omtd_mirror_serves_stable_latest_and_targeted_beta() {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[43; 32]);
+            let pin = base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
+            let stable_ver = "9.9.9";
+            let beta_ver = "9.10.0-beta";
+            let bundle = build_bundle(NEW_HTML);
+            let stable_manifest = signed_version(&key, &bundle, stable_ver);
+            let beta_manifest = signed_version(&key, &bundle, beta_ver);
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            listener.set_nonblocking(true).expect("listener nonblocking");
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let timeout = Some(std::time::Duration::from_secs(5));
+                    let _ = stream.set_read_timeout(timeout);
+                    let _ = stream.set_write_timeout(timeout);
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf) else { continue };
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let Some(path) = request.split(' ').nth(1) else { continue };
+                    let body = match path {
+                        "/dist/omta-update.json" => Some(stable_manifest.clone()),
+                        "/dist/omta-v9.10.0-beta.manifest.json" => Some(beta_manifest.clone()),
+                        "/dist/omta-v9.9.9.tar.gz" => Some(bundle.clone()),
+                        _ => None,
+                    };
+                    if let Some(body) = body {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    let _ = stream.flush();
+                }
+            });
+            let _guard = ChannelGuard {
+                stop,
+                handle: Some(handle),
+            };
+            let base = format!("http://127.0.0.1:{port}/dist");
+            let dir_stable = tempfile::tempdir().unwrap();
+            let runtime_stable =
+                OmtaRuntime::initialize(dir_stable.path(), OLD_VERSION, None, None).unwrap();
+            runtime_stable
+                .check_for_version(
+                    &channel_view(&base, &pin),
+                    omta_updater::http::EgressProxy::Direct,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                runtime_stable.snapshot().unwrap().pending_version.as_deref(),
+                Some(stable_ver)
+            );
+
+            let dir_beta = tempfile::tempdir().unwrap();
+            let runtime_beta =
+                OmtaRuntime::initialize(dir_beta.path(), OLD_VERSION, None, None).unwrap();
+            assert!(runtime_beta
+                .check_for_version(
+                    &channel_view(&base, &pin),
+                    omta_updater::http::EgressProxy::Direct,
+                    Some("v9.10.0-missing"),
+                )
+                .is_err());
+            runtime_beta
+                .check_for_version(
+                    &channel_view(&base, &pin),
+                    omta_updater::http::EgressProxy::Direct,
+                    Some("v9.10.0-beta"),
+                )
+                .unwrap();
+            assert_eq!(
+                runtime_beta.snapshot().unwrap().pending_version.as_deref(),
+                Some(beta_ver)
+            );
         }
 
         #[test]

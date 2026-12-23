@@ -43,7 +43,9 @@ EXPECTED_TOP_LEVEL = {
     "signature",
 }
 EXPECTED_BUNDLE_FIELDS = {"url", "sha256", "size"}
-SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+SEMVER = re.compile(
+    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -150,7 +152,7 @@ def validate(dist_dir: Path, pubkey_b64: str) -> dict:
         raise ValidationError("manifest schema_version must be 1")
     version = manifest["version"]
     if not isinstance(version, str) or SEMVER.fullmatch(version) is None:
-        raise ValidationError("manifest version must be strict X.Y.Z semver")
+        raise ValidationError("manifest version must be strict X.Y.Z or X.Y.Z-prerelease semver")
     if not isinstance(manifest["built_at"], int) or manifest["built_at"] <= 0:
         raise ValidationError("manifest built_at must be a positive integer")
     if manifest["bundle_format"] != 1:

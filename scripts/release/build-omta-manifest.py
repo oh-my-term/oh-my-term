@@ -15,7 +15,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+SEMVER = re.compile(
+    r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+)
 
 
 def default_built_at() -> int:
@@ -43,7 +45,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if not SEMVER.fullmatch(args.version):
-        print(f"version must be strict X.Y.Z semver, got {args.version!r}", file=sys.stderr)
+        print(f"version must be strict X.Y.Z or X.Y.Z-prerelease semver, got {args.version!r}", file=sys.stderr)
         return 2
     if args.built_at <= 0:
         print("built_at must be a positive Unix timestamp", file=sys.stderr)
