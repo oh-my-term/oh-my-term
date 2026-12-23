@@ -3399,7 +3399,7 @@ export const OMT_I18N_DICTIONARIES = {
         add_device_direct_probing: { en: 'Probing port…', zh: '正在探测端口…' },
         add_device_direct_probed_port_hint: { en: 'Found omtc listening on port :{port}.', zh: '已自动发现 omtc 监听在端口 :{port}。' },
         add_device_direct_pubkey_loading: { en: 'Loading app public key…', zh: '正在读取本应用公钥…' },
-        add_device_direct_pubkey_missing: { en: 'No local identity key yet. It will be created automatically on first connection.', zh: '尚未生成本地连接密钥，首次连接或切换至账号模式时会自动创建。' },
+        add_device_direct_pubkey_missing: { en: 'Could not load your public key. Retry or choose Later to import the device and authorize it later.', zh: '未能读取本机公钥。请重试，或点「稍后」先导入设备，再完成授权。' },
         add_device_direct_submitting: { en: 'Adding…', zh: '正在添加…' },
         add_device_mode_account_hint: { en: 'Registers the device to your account with automatic discovery and relay.', zh: '绑定到账号，自动注册并支持打洞与加密中继。' },
         add_device_mode_direct_hint: { en: 'Connect straight to IP:port without creating an account.', zh: '无需账号，直接通过 IP 和端口连接目标机器。' },

@@ -3901,7 +3901,6 @@
             }
             this._renderDirectSetupPane();
             await this._loadDirectPublicKey();
-            this._renderDirectInstallCommands();
             return;
         }
 
@@ -4394,6 +4393,9 @@
     }
 
     async _loadDirectPublicKey() {
+        const generation = this._setupGeneration;
+        const retryBtn = document.querySelector('[data-act="direct-guide-retry"]');
+        let failure = '';
         const statusEl = document.getElementById('setupDirectAuthPubkeyStatus');
         const row = document.getElementById('setupDirectAuthPubkeyRow');
         const code = document.getElementById('setupDirectAuthPubkey');
@@ -4403,7 +4405,11 @@
         if (!publicKey) {
             if (row) row.hidden = true;
             if (copyBtn) copyBtn.hidden = true;
-            if (nextBtn) nextBtn.disabled = true;
+            if (retryBtn) retryBtn.hidden = true;
+            if (nextBtn) {
+                nextBtn.hidden = false;
+                nextBtn.disabled = true;
+            }
             if (statusEl) {
                 statusEl.textContent = this.t('add_device_direct_pubkey_loading');
                 statusEl.hidden = false;
@@ -4411,26 +4417,33 @@
             if (this._nativeIdentityBridge || this._isTauri) {
                 try {
                     publicKey = await this._getIdentityPublicKeySSH({ global: true }, { key: 'unlock_identity_action_add_device' }) || '';
-                } catch (_) {
-                    publicKey = '';
+                } catch (e) {
+                    failure = this._isIdentityUnlockError?.(e) ? e.message
+                        : this.t('add_device_key_failed', { message: String(e?.message || e) });
                 }
             } else if (this.cryptoReady && this._identity) {
                 publicKey = this._identityPublicKeyWithClientName() || '';
             }
+            if (!this._isActiveSetupWizardGeneration(generation)) return '';
             this._directAuthPubkey = String(publicKey || '').trim();
         }
         if (code) code.textContent = this._directAuthPubkey;
         if (row) row.hidden = !this._directAuthPubkey;
         if (copyBtn) copyBtn.hidden = !this._directAuthPubkey;
-        if (nextBtn) nextBtn.disabled = !this._directAuthPubkey;
+        if (retryBtn) retryBtn.hidden = !!this._directAuthPubkey;
+        if (nextBtn) {
+            nextBtn.disabled = !this._directAuthPubkey;
+            nextBtn.hidden = !this._directAuthPubkey;
+        }
         if (statusEl) {
             if (this._directAuthPubkey) {
                 statusEl.hidden = true;
             } else {
-                statusEl.textContent = this.t('add_device_direct_pubkey_missing');
+                statusEl.textContent = failure || this.t('add_device_direct_pubkey_missing');
                 statusEl.hidden = false;
             }
         }
+        this._renderDirectInstallCommands();
         return this._directAuthPubkey;
     }
 
@@ -6486,6 +6499,7 @@
                 'setup-direct-go-connect': () => this._goDirectConnectFromInstall(),
                 'setup-add-local-omtc': (el) => { void this._setupAddLocalOmtc(el); },
                 'setup-direct-paste-parse': () => { void this._pasteAndParseDirectBox(); },
+                'direct-guide-retry': () => this._loadDirectPublicKey(),
                 'direct-guide-next': () => {
                     this._directAuthDeferred = false;
                     this._showDirectGuideStep('import');
