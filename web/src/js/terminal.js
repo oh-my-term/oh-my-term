@@ -5229,6 +5229,7 @@
                         this.recordDeviceAcpLastSelection?.(devId, agId, change);
                     }
                 },
+                onSyncStalled: () => this._recoverStalledAcpSession?.(sessionId) === true,
                 registerPopupEscape: (el, onEscape) => this._registerPopupEscape?.(el, onEscape),
                 isFrozen: () => false,
                 sendCommand: (cmd) => {
@@ -8629,6 +8630,34 @@
             return false;
         }
         return true;
+    }
+
+    /** Tear down and trigger standard reconnect when an ACP session's sync
+     * watchdog gets repeated zero replies over a silent transport. */
+    _recoverStalledAcpSession(sessionId) {
+        const entry = this.terminals?.[sessionId];
+        if (!entry || !entry.isAcp || entry.ended || entry.userDetached) return false;
+        const now = Date.now();
+        if (entry._lastAcpSyncStallRecoveryAt && now - entry._lastAcpSyncStallRecoveryAt < 15000) {
+            return false;
+        }
+        entry._lastAcpSyncStallRecoveryAt = now;
+        let recovered = false;
+        if (this._p2p?.isActive?.(sessionId)) {
+            this._p2p.close?.(sessionId);
+            recovered = true;
+        }
+        const sess = (this.sessions || []).find(s => s && s.id === sessionId);
+        const deviceId = entry.deviceViewerTarget?.deviceId || sess?.device_id || '';
+        if (deviceId && this._recoverStalledDeviceMux?.(deviceId, 'acp_sync_stalled')) {
+            return true;
+        }
+        const ws = entry.ws;
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+            try { ws.close(4003, 'acp sync stalled'); } catch (_) {}
+            return true;
+        }
+        return recovered;
     }
 
     /** Reconnect any live Tailscale DERP device mux whose P2P policy changed

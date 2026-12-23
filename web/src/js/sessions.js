@@ -345,6 +345,19 @@
         return Boolean(mux && mux.state === 'open' && (mux.catalogAuthed || mux.hasTerminalChannels?.()));
     }
 
+    _recoverStalledDeviceMux(deviceId, reason = 'sync_stalled') {
+        if (!deviceId) return false;
+        const mux = this._deviceMuxMap?.get?.(deviceId);
+        if (!mux || mux.state === 'closed') return false;
+        const error = new Error(this.t('direct_device_timeout'));
+        error.omtBeforeOpen = !mux.opened;
+        error.omtSilentPath = true;
+        error.omtRecoveryReason = reason;
+        (this._stalledDeviceSockets ||= new Set()).add(deviceId);
+        mux.destroy(error);
+        return true;
+    }
+
     _markDeviceLive(deviceId) {
         if (!deviceId) return false;
         (this._deviceCatalogOnline ||= new Set()).add(deviceId);
@@ -843,6 +856,7 @@
             catalogRxSeq: -1,
             receivedFrames: 0,
             silentCatalogTimeouts: 0,
+            catalogTimeouts: 0,
             catalogAuthPromise: null,
             catalogAuthResolve: null,
             catalogAuthReject: null,
@@ -896,6 +910,7 @@
                 mux.catalogAuthGen += 1;
                 mux.catalogRxSeq = -1;
                 mux.catalogAuthed = false;
+                mux.catalogTimeouts = 0;
                 const error = err || new Error(app.t('direct_device_unavailable'));
                 if (mux.catalogAuthReject) {
                     const rej = mux.catalogAuthReject;
@@ -1016,6 +1031,7 @@
                 mux.channels.clear();
                 mux.catalogChannel = null;
                 mux.catalogAuthed = false;
+                mux.catalogTimeouts = 0;
                 for (const ch of chans) {
                     if (ch.readyState === 3) continue;
                     ch.readyState = 3;
@@ -1423,6 +1439,7 @@
                             return;
                         }
                         if (hasSeq) mux.catalogRxSeq = seq;
+                        mux.catalogTimeouts = 0;
                         const catalog = JSON.parse(new TextDecoder().decode(data));
                         if (header.reqId === '__push__') {
                             this._applyDeviceCatalogPush(mux, catalog);
@@ -1511,16 +1528,10 @@
                         }
                     }
                 }).catch(err => {
-                    if (!mux.catalogAuthed) {
-                        failCatalog(err);
-                    } else {
-                        for (const [reqId, pending] of Array.from(mux.catalogPendingRpc.entries())) {
-                            mux.catalogPendingRpc.delete(reqId);
-                            clearTimeout(pending.timer);
-                            clearTimeout(pending.userWaitTimer);
-                            pending.reject(err);
-                        }
-                    }
+                    // Any decrypt/protocol failure on the catalog channel means its
+                    // E2E state is out of sync; reset the control channel so the next
+                    // poll re-authenticates instead of failing forever on a broken key.
+                    failCatalog(err);
                 });
             };
         });
@@ -1560,7 +1571,12 @@
                         error.omtSilentPath = !operation && mux.receivedFrames === received;
                         mux.destroy(error);
                     } else if (!operation) {
-                        mux.detectSilentSocket(received, error);
+                        const destroyed = mux.detectSilentSocket(received, error);
+                        // Other channels may still receive frames while only the catalog
+                        // control channel is wedged; reset catalog after 2 consecutive timeouts.
+                        if (!destroyed && mux.receivedFrames !== received && ++mux.catalogTimeouts >= 2) {
+                            mux.resetCatalog(error);
+                        }
                     }
                 }
                 reject(error);
@@ -1572,8 +1588,12 @@
                 clearTimeout(pending.timer);
                 const error = new Error(this.t('direct_device_unavailable'));
                 error.omtBeforeOpen = false;
-                if (!mux.hasTerminalChannels() && mux.catalogPendingRpc.size === 0) {
-                    mux.destroy(error);
+                if (mux.catalogPendingRpc.size === 0) {
+                    if (mux.hasTerminalChannels()) {
+                        mux.resetCatalog(error);
+                    } else {
+                        mux.destroy(error);
+                    }
                 }
                 reject(error);
             }

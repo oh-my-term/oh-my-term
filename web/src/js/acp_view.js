@@ -1645,6 +1645,7 @@ export class AcpSessionView {
         this.onSelectionContextMenu = options.onSelectionContextMenu || null;
         this.onImageContextMenu = options.onImageContextMenu || null;
         this.onAgentSelectionChange = typeof options.onAgentSelectionChange === 'function' ? options.onAgentSelectionChange : null;
+        this.onSyncStalled = typeof options.onSyncStalled === 'function' ? options.onSyncStalled : null;
         this.registerPopupEscape = typeof options.registerPopupEscape === 'function' ? options.registerPopupEscape : null;
         this.copyText = options.copyText || null;
         this.isMobile = !!options.isMobile;
@@ -1693,6 +1694,9 @@ export class AcpSessionView {
         this._syncWatchdogTimer = null;
         this._syncWatchdogAttempt = 0;
         this._snapshotStallTimer = null;
+        this._snapshotStallCount = 0;
+        this._transientProbeTimer = null;
+        this._transientProbeAttempt = 0;
         this._syncingFromCachePreview = false;
         this._omtcCapabilitiesKnown = false;
         this._snapshotCache = null;
@@ -1829,7 +1833,9 @@ export class AcpSessionView {
             this._pendingHistorySync = null;
             this._clearSyncWatchdog();
             this._clearSnapshotStallWatchdog();
+            this._clearTransientStateProbe();
             this._syncWatchdogAttempt = 0;
+            this._snapshotStallCount = 0;
             this._history.disconnect();
             this._ignoreSnapshot = false;
             this._discardIncompleteSnapshot();
@@ -1850,6 +1856,9 @@ export class AcpSessionView {
             this._renderComposerFooter();
         }
         this._renderReconnectBar();
+        if (!state && this._historyAttached && (this.agentState === 'starting' || this.agentState === 'resuming')) {
+            this._armTransientStateProbe();
+        }
     }
 
     scrollToTop(smooth = true) {
@@ -4340,6 +4349,33 @@ export class AcpSessionView {
         return Boolean(this._history?.waiting || this._historyRecovering || this._pendingHistorySync);
     }
 
+    _clearTransientStateProbe() {
+        if (this._transientProbeTimer) {
+            clearTimeout(this._transientProbeTimer);
+            this._transientProbeTimer = null;
+        }
+    }
+
+    _armTransientStateProbe() {
+        this._clearTransientStateProbe();
+        if (this._destroyed || this.inSnapshot || this.reconnectState
+            || this._pendingHistorySync || this._resyncTimer
+            || (this.agentState !== 'starting' && this.agentState !== 'resuming')) {
+            return;
+        }
+        const delayMs = Math.min(Math.round(12000 * Math.pow(1.5, this._transientProbeAttempt)), 30000);
+        this._transientProbeTimer = setTimeout(() => {
+            this._transientProbeTimer = null;
+            if (this._destroyed || this.inSnapshot || this.reconnectState
+                || this._pendingHistorySync || this._resyncTimer
+                || (this.agentState !== 'starting' && this.agentState !== 'resuming')) {
+                return;
+            }
+            this._transientProbeAttempt = Math.min(this._transientProbeAttempt + 1, 4);
+            this.scheduleHistorySync(0);
+        }, delayMs);
+    }
+
     _clearSyncWatchdog() {
         if (this._syncWatchdogTimer) {
             clearTimeout(this._syncWatchdogTimer);
@@ -4357,6 +4393,10 @@ export class AcpSessionView {
             }
             this._syncWatchdogAttempt = Math.min(this._syncWatchdogAttempt + 1, 5);
             this._pendingHistorySync = null;
+            if ((this._syncWatchdogAttempt === 2 || this._syncWatchdogAttempt === 5)
+                && this.onSyncStalled?.() === true) {
+                return;
+            }
             this.scheduleHistorySync(0);
         }, delayMs);
     }
@@ -4379,6 +4419,11 @@ export class AcpSessionView {
             this._snapshotGapDetected = false;
             this._discardIncompleteSnapshot();
             this._scheduleCacheFlush(true);
+            this._snapshotStallCount = Math.min(this._snapshotStallCount + 1, 5);
+            if ((this._snapshotStallCount === 2 || this._snapshotStallCount === 5)
+                && this.onSyncStalled?.() === true) {
+                return;
+            }
             this.scheduleHistorySync(250);
         }, 10000);
     }
@@ -5137,6 +5182,7 @@ export class AcpSessionView {
             this._ignoreSnapshot = false;
             this._pendingHistorySync = null;
             this._clearSyncWatchdog();
+            this._clearTransientStateProbe();
             this._syncWatchdogAttempt = 0;
             this._syncingFromCachePreview = false;
             this._discardIncompleteSnapshot();
@@ -5271,7 +5317,12 @@ export class AcpSessionView {
             if (ev.prompt_capabilities && typeof ev.prompt_capabilities === 'object') {
                 this.promptCapabilities = ev.prompt_capabilities;
             }
-            if (ev.state) this.agentState = ev.state;
+            if (ev.state) {
+                this.agentState = ev.state;
+                if (ev.state !== 'resuming' && ev.state !== 'sleeping') {
+                    this.stateReason = '';
+                }
+            }
             if ((this.agentState === 'starting' || this.agentState === 'resuming') && this.startupPhase === 'connect') {
                 this.startupPhase = 'spawning';
             }
@@ -5283,6 +5334,7 @@ export class AcpSessionView {
             return;
         }
         if (ev.type === 'resync_required') {
+            this._clearTransientStateProbe();
             this.scheduleHistorySync();
             return;
         }
@@ -5290,6 +5342,7 @@ export class AcpSessionView {
         if (ev.type === 'snapshot_end') {
             if (!this.inSnapshot) return;
             this._clearSnapshotStallWatchdog();
+            this._snapshotStallCount = 0;
             const snapshot = this._snapshotCache;
             const continued = this._snapshotContinuesHistory;
             const snapSeq = Number(ev.latest_seq || 0);
@@ -5327,7 +5380,12 @@ export class AcpSessionView {
                 this._legacyPermissions.clear();
             }
             if (snapSeq >= this.lastSeq) {
-                if (ev.state) this.agentState = ev.state;
+                if (ev.state) {
+                    this.agentState = ev.state;
+                    if (ev.state !== 'resuming' && ev.state !== 'sleeping') {
+                        this.stateReason = '';
+                    }
+                }
                 if (Array.isArray(ev.pending_permission_ids)) {
                     const pending = new Set(ev.pending_permission_ids);
                     for (const [id, item] of this.pendingPerms) {
@@ -5345,6 +5403,14 @@ export class AcpSessionView {
             this._preserveHistoryAnchor = continued;
             if (!fromCache && this._loginResumable) this._resumeLogin();
             if (!fromCache) this._onLiveState?.(this.agentState, this.exitCode);
+            if (!fromCache) {
+                if (this.agentState === 'starting' || this.agentState === 'resuming') {
+                    this._armTransientStateProbe();
+                } else {
+                    this._clearTransientStateProbe();
+                    this._transientProbeAttempt = 0;
+                }
+            }
             this._scheduleRender();
             return;
         }
@@ -5419,6 +5485,10 @@ export class AcpSessionView {
                 if (typeof ev.detail === 'string') {
                     this.startupDetail = ev.detail;
                 }
+                if (!fromCache && !this.inSnapshot && (this.agentState === 'starting' || this.agentState === 'resuming')) {
+                    this._transientProbeAttempt = 0;
+                    this._armTransientStateProbe();
+                }
                 break;
 
             case 'response_model':
@@ -5476,7 +5546,12 @@ export class AcpSessionView {
                 }
                 if (this.agentState === 'resuming' || this.agentState === 'exited') {
                     this.agentState = 'idle';
+                    this.stateReason = '';
                     this.exitCode = null;
+                }
+                if (!fromCache) {
+                    this._clearTransientStateProbe();
+                    this._transientProbeAttempt = 0;
                 }
                 if (typeof ev.current_mode === 'string' && ev.current_mode) this.currentMode = ev.current_mode;
                 if (Array.isArray(ev.config_options)) this._applyConfigOptions(ev.config_options);
@@ -5492,7 +5567,16 @@ export class AcpSessionView {
                     this.exitCode = ev.state === 'exited' && typeof ev.exit_code === 'number'
                         ? ev.exit_code
                         : null;
-                    if (!fromCache && !this.inSnapshot) this._onLiveState?.(ev.state, this.exitCode);
+                    if (!fromCache && !this.inSnapshot) {
+                        this._onLiveState?.(ev.state, this.exitCode);
+                        if (ev.state === 'starting' || ev.state === 'resuming') {
+                            this._transientProbeAttempt = 0;
+                            this._armTransientStateProbe();
+                        } else {
+                            this._clearTransientStateProbe();
+                            this._transientProbeAttempt = 0;
+                        }
+                    }
                 }
                 if (ev.agent_id && ev.agent_id !== this.agentId) this._setComposerAgent(ev.agent_id);
                 if (ev.agent_name) this.agentName = ev.agent_name;
@@ -10748,6 +10832,7 @@ export class AcpSessionView {
         this._history.cancel();
         this._clearSyncWatchdog();
         this._clearSnapshotStallWatchdog();
+        this._clearTransientStateProbe();
         this._clearAutoAgentReload();
         _liveAcpViews.delete(this);
         this._stopStartupTimer();
