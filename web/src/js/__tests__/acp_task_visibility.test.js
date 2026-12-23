@@ -28,15 +28,17 @@ it('keeps a long-running agy call visible across messages and shorter calls', ()
         raw_input:{CommandLine:'python3 /tools/cast.py run',WaitMsBeforeAsync:5000,toolSummary:'Delegate the fix'}});
     emit({type:'agent_status',state:'running_tool'});
     emit({type:'agent_message_chunk',text:'waiting'});
-    expect(v.statusPill.textContent).toBe('cast.py');
+    expect(v.statusPill.textContent).toBe('In progress');
+    expect(v.statusPill.title).toContain('cast.py');
     const working = () => host.querySelector('.acp-working-indicator');
     expect(working().textContent).toContain('Delegate the fix');
     expect(working().querySelector('time').textContent).toContain('1m');
     emit({type:'tool_call',tool_call_id:'b',kind:'read',title:'File index.html'});
-    expect(v.statusPill.textContent).toContain('+1');
+    expect(v.statusPill.textContent).toBe('In progress · 2');
     emit({type:'tool_call_update',tool_call_id:'b',status:'completed'});
     emit({type:'agent_status',state:'thinking'});
-    expect(v.statusPill.textContent).toBe('cast.py');
+    expect(v.statusPill.textContent).toBe('In progress');
+    expect(v.statusPill.title).toContain('cast.py');
     expect(v._taskRecords()[0]).toMatchObject({type:'background',state:'progress'});
     working().click();
     expect(document.querySelector('.ar-task[open]').dataset.key).toBe('a');
@@ -55,7 +57,8 @@ it('restores deferred tool details and purpose after reconnect', async () => {
     v._history.details = vi.fn(async parts => { parts.at(-1).event = event; });
     await v._restoreRunningTools();
     v.render();
-    expect(v.statusPill.textContent).toBe('npm');
+    expect(v.statusPill.textContent).toBe('In progress');
+    expect(v.statusPill.title).toContain('npm');
 });
 
 it('keeps Claude tasks visible after the turn and stops only the confirmed live ID', () => {
@@ -269,8 +272,14 @@ it('separates subagents and background tasks into two tabs with orthogonal statu
         ],
     }, true);
 
-    // Status pill distinguishes subagents from background commands.
+    // Status pill distinguishes subagents from background commands and never leaks raw shell keywords.
     expect(v.statusPill.textContent).toBe('子 Agent 1 · 后台 1');
+    emit({ type: 'tool_call', tool_call_id: 'shell-set', kind: 'execute', title: 'Bash', status: 'in_progress', raw_input: { command: 'set -euo pipefail\nsleep 5', description: 'Wait for server' } });
+    emit({ type: 'agent_status', state: 'running_tool' });
+    expect(v.statusPill.textContent).toBe('子 Agent 1 · 后台 1 · 执行中');
+    expect(v._toolLabel(v.transcript.toolMap.get('shell-set'))).toBe('Wait for server');
+    emit({ type: 'tool_call_update', tool_call_id: 'shell-set', status: 'completed' });
+    emit({ type: 'agent_status', state: 'idle' });
 
     v.statusPill.click();
     const req = sent.at(-1);
@@ -289,7 +298,7 @@ it('separates subagents and background tasks into two tabs with orthogonal statu
     expect(tabs.map(b => b.dataset.tab)).toEqual(['subagents', 'background']);
     expect(tabs[0].classList.contains('is-active')).toBe(true);
     expect(tabs[0].querySelector('.ar-tab-count').textContent).toBe('2');
-    expect(tabs[1].querySelector('.ar-tab-count').textContent).toBe('2');
+    expect(tabs[1].querySelector('.ar-tab-count').textContent).toBe('3');
 
     // Orthogonal "Active only" toggle filters subagents without touching tabs.
     const activeToggle = document.querySelector('.ar-active-toggle');
@@ -303,8 +312,8 @@ it('separates subagents and background tasks into two tabs with orthogonal statu
     tabs[1].click();
     expect(tabs[1].classList.contains('is-active')).toBe(true);
     const kindPills = [...document.querySelectorAll('.ar-filter-pill')].map(p => p.dataset.kind);
-    expect(kindPills).toEqual(['all', 'background', 'tool']);
-    expect(document.querySelectorAll('.ar-task')).toHaveLength(2);
+    expect(kindPills).toEqual(['all', 'background', 'command', 'tool']);
+    expect(document.querySelectorAll('.ar-task')).toHaveLength(3);
     document.querySelector('.ar-filter-pill[data-kind="tool"]').click();
     expect(document.querySelectorAll('.ar-task')).toHaveLength(1);
 

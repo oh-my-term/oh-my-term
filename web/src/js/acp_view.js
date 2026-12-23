@@ -6177,20 +6177,40 @@ export class AcpSessionView {
         this._activeTools = this._currentTools();
         const [first] = this._activeTools;
         this.statusPill.className = 'acp-status-pill state-' + (first ? 'running_tool' : this.agentState || 'idle');
-        this.statusPill.textContent = (this.agentState === 'sleeping' && this.stateReason === 'memory_pressure')
-            ? this._tr('acp_state_sleeping_memory', 'Sleeping (RAM)')
-            : first ? this._toolLabel(first, true) : status;
-        const liveBackground = this.backgroundTasks.filter(task => ['started','running'].includes(task.state));
-        if (first && this._activeTools.length > 1) this.statusPill.textContent += ' +' + (this._activeTools.length - 1);
-        if (liveBackground.length) {
-            const liveChildren = liveBackground.filter(task => task.kind === 'child');
-            const liveBg = liveBackground.filter(task => task.kind !== 'child');
-            const parts = [];
-            if (liveChildren.length) parts.push(this._tr('ar_liveSubagents', '{n} subagent(s)', { n: liveChildren.length }));
-            if (liveBg.length) parts.push(this._tr('ar_liveBackground', '{n} in background', { n: liveBg.length }));
-            const badge = parts.join(' · ');
-            this.statusPill.textContent = this.agentState === 'idle' ? badge : badge + ' · ' + this.statusPill.textContent;
+        const liveBackground = this.backgroundTasks.filter(task => ['started', 'running'].includes(task.state));
+        const liveChildren = liveBackground.filter(task => task.kind === 'child');
+        const liveBg = liveBackground.filter(task => task.kind !== 'child');
+        const liveBgToolIds = new Set(liveBackground.map(t => t.tool_call_id).filter(Boolean));
+        const isChildTool = item => {
+            const input = item.rawInput || {};
+            const output = item.rawOutput || {};
+            const tool = String(input.tool_name || item.title || '');
+            return Boolean(
+                input.subagent_type || input.agent_type || output.agent_id || output.agentId
+                || /^(?:Run )?(?:invoke_subagent|spawn_agent|subagent|task|agent|delegate_task|launch_agent)(?:\b|:)/i.test(tool)
+            );
+        };
+        const activeChildTools = this._activeTools.filter(it => !liveBgToolIds.has(it.toolCallId) && isChildTool(it));
+        const activeFgTools = this._activeTools.filter(it => !liveBgToolIds.has(it.toolCallId) && !isChildTool(it));
+        const activeChildCount = liveChildren.length + activeChildTools.length;
+        const activeBgCount = liveBg.length;
+
+        const pillParts = [];
+        if (activeChildCount > 0) {
+            pillParts.push(this._tr('ar_liveSubagents', '{n} subagent(s)', { n: activeChildCount }));
         }
+        if (activeBgCount > 0) {
+            pillParts.push(this._tr('ar_liveBackground', '{n} in background', { n: activeBgCount }));
+        }
+        if (this.agentState === 'sleeping' && this.stateReason === 'memory_pressure') {
+            pillParts.push(this._tr('acp_state_sleeping_memory', 'Sleeping (RAM)'));
+        } else if (activeFgTools.length > 0) {
+            const runningLabel = this._tr('ar_progress', 'In progress');
+            pillParts.push(activeFgTools.length > 1 ? `${runningLabel} · ${activeFgTools.length}` : runningLabel);
+        } else if (!pillParts.length || (this.agentState && !['idle', 'running_tool'].includes(this.agentState))) {
+            pillParts.push(status);
+        }
+        this.statusPill.textContent = pillParts.join(' · ');
         this.statusPill.title = [this._tr('ar_tasks', 'Session tasks'), ...this._activeTools.map(item => this._toolLabel(item))].join('\n');
         this.statusPill.setAttribute('aria-label', this.statusPill.textContent + ' · ' + this.statusPill.title);
         if (this.keepAliveBtn) {
@@ -6330,13 +6350,16 @@ export class AcpSessionView {
         const file = input.Path || input.file_path || input.path || item.locations?.[0]?.path;
         const title = String(item.title || item.toolKind || 'Tool').replace(/^Run /, '');
         const words = typeof command === 'string' ? command.trim().split(/\s+/, 2) : [];
-        const program = words[0]?.split('/').pop();
+        const rawProgram = words[0]?.split('/').pop();
+        const shellBoilerplate = /^(?:set|cd|export|if|for|while|env|true|false|sleep|\{|\()$/.test(rawProgram || '');
+        const program = shellBoilerplate && summary ? '' : rawProgram;
         const script = /^(?:python[\d.]*|node|bash|sh|ruby)$/.test(program) && words[1] && !words[1].startsWith('-');
         const executable = script ? words[1].split('/').pop() : program;
-        const label = executable || (file ? item.toolKind : title);
+        const label = executable || (file ? item.toolKind : (shellBoilerplate && summary ? '' : title));
         const detail = summary || file || command;
         if (title === 'invoke_subagent') return [title,input.Role,input.TypeName].filter(Boolean).join(' · ');
         if (input.Action && ['manage_task','manage_subagents'].includes(title)) return [title, input.Action, input.TaskId].filter(Boolean).join(' · ');
+        if (!label && detail) return String(detail).replace(/\s+/g, ' ').trim().slice(0, 160);
         if (!detail || detail === label) return String(label).slice(0, 160);
         const short = String(detail).replace(/\s+/g, ' ').trim().slice(0, 160);
         if (compact && executable) return executable;
