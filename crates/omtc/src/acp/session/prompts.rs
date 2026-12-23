@@ -1051,7 +1051,21 @@ impl AcpSession {
                 return;
             }
             st.turn_cancelled = true;
-            (st.acp_session_id.clone(), std::mem::take(&mut st.pending_permissions))
+            let pending = if st.has_tool_background_work() {
+                let fg_ids: Vec<String> = st
+                    .pending_permissions
+                    .iter()
+                    .filter(|(_, p)| !p.is_background)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                fg_ids
+                    .into_iter()
+                    .filter_map(|id| st.pending_permissions.remove(&id).map(|p| (id, p)))
+                    .collect()
+            } else {
+                std::mem::take(&mut st.pending_permissions)
+            };
+            (st.acp_session_id.clone(), pending)
         };
         for (_, perm) in pending {
             let _ = perm.tx.send(PermissionDecision::Cancelled);

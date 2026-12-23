@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 // Real 0.16.2 signals:
 //   - launch (background bash): type=user, tool_use_result.backgroundTaskId
 //   - launch (async subagent): type=user, tool_use_result.{status:"async_launched",isAsync:true,agentId}
+//   - resume (async subagent): type=user, tool_use_result.{success:true,resumedAgentId|revivedAgentId}
 //   - end: system.task_notification {task_id, status: completed|failed|stopped}
 // Replayed user messages and unrelated results are ignored.
 function cleanTaskId(value) {
@@ -38,6 +39,11 @@ function backgroundTaskIdentity(message) {
         const agentId = cleanTaskId(result.agentId);
         if (agentId) return { task_id: agentId, state: "started", kind: "child",
             ...((result.description || result.prompt) && {description: result.description || result.prompt}) };
+    }
+    if (result.success !== false) {
+        const resumedAgentId = cleanTaskId(result.resumedAgentId || result.revivedAgentId);
+        if (resumedAgentId) return { task_id: resumedAgentId, state: "started", kind: "child",
+            ...((result.description || result.message) && {description: result.description || result.message}) };
     }
     return null;
 }
@@ -119,7 +125,19 @@ export function install(Agent, ask) {
             session.asking = false;
         }
     };
-    const { createSession, prompt } = Agent.prototype;
+    const { createSession, prompt, canUseTool } = Agent.prototype;
+    if (typeof canUseTool === "function") {
+        Agent.prototype.canUseTool = function (sessionId, ...rest) {
+            const check = canUseTool.call(this, sessionId, ...rest);
+            return async (...args) => {
+                const session = this.sessions?.[sessionId];
+                if (session && !session.promptBusy) {
+                    await session.ensureBackgroundTurn?.();
+                }
+                return await check(...args);
+            };
+        };
+    }
     Agent.prototype.createSession = async function (params, ...rest) {
         const options = ((params._meta ??= {}).claudeCode ??= {}).options ??= {};
         options.extraArgs = { ...options.extraArgs, "replay-user-messages": null };
@@ -169,6 +187,52 @@ export function install(Agent, ask) {
         session.currentQuestion = () => pending?.text;
         session.finishPrompt = () => { pending = undefined; };
 
+        let backgroundTurnId = null;
+        let backgroundTurnStart = null;
+        let awaitingBackgroundTurn = false;
+        const startBackgroundTurn = () => {
+            if (backgroundTurnStart) return backgroundTurnStart;
+            const id = randomUUID();
+            backgroundTurnId = id;
+            awaitingBackgroundTurn = false;
+            backgroundTurnStart = Promise.resolve(this.client.sessionUpdate({ sessionId, update: {
+                sessionUpdate: "session_info_update",
+                _meta: { omtBackgroundTurn: { turn_id: id, state: "started" } },
+            } })).then(() => id, error => {
+                if (backgroundTurnId === id) {
+                    backgroundTurnId = null;
+                    backgroundTurnStart = null;
+                }
+                throw error;
+            });
+            return backgroundTurnStart;
+        };
+        const endBackgroundTurn = async () => {
+            awaitingBackgroundTurn = false;
+            if (!backgroundTurnId) return;
+            const endedId = backgroundTurnId;
+            const pendingStart = backgroundTurnStart;
+            backgroundTurnId = null;
+            backgroundTurnStart = null;
+            if (pendingStart) {
+                await pendingStart.catch(() => {});
+            }
+            await this.client.sessionUpdate({ sessionId, update: {
+                sessionUpdate: "session_info_update",
+                _meta: { omtBackgroundTurn: { turn_id: endedId, state: "completed" } },
+            } });
+        };
+        session.ensureBackgroundTurn = async () => {
+            if (backgroundTurnStart) {
+                await backgroundTurnStart;
+                return;
+            }
+            if (session.activeTasks.size > 0) return;
+            if (awaitingBackgroundTurn) {
+                await startBackgroundTurn();
+            }
+        };
+
         const consume = async () => {
             for (;;) {
                 const { value: m, done } = await read();
@@ -184,6 +248,10 @@ export function install(Agent, ask) {
                         if (tool?.tool_use_id) backgroundTask.tool_call_id = tool.tool_use_id;
                     } else {
                         session.activeTasks.delete(backgroundTask.task_id);
+                        if ((backgroundTask.state === "completed" || backgroundTask.state === "failed")
+                            && (!pending || pending.finished) && !backgroundTurnId) {
+                            awaitingBackgroundTurn = true;
+                        }
                     }
                     await this.client.sessionUpdate({ sessionId, update: {
                         sessionUpdate: "session_info_update",
@@ -205,6 +273,9 @@ export function install(Agent, ask) {
                     if (m.type === "result" && turn.text.startsWith("/") &&
                         /^(Unknown skill|Unknown command):/.test(m.result)) turn.matched = true;
                     if (turn.matched || session.cancelled) {
+                        if (backgroundTurnId || awaitingBackgroundTurn) {
+                            await endBackgroundTurn();
+                        }
                         // Report the actual foreground model independently of the
                         // selection alias. Ignore tool children and synthetic errors.
                         for (const event of [...turn.buffer, m]) {
@@ -231,11 +302,18 @@ export function install(Agent, ask) {
                     }
                     turn.buffer.length = 0;
                 }
-                if (m.type === "result" && (m.result || m.errors?.length)) {
-                    await this.client.sessionUpdate({ sessionId, update: {
-                        sessionUpdate: "agent_message_chunk", content: { type: "text", text: m.result || m.errors.join("\n") },
-                        _meta: { omtBackground: randomUUID() },
-                    } });
+                if (!m.isReplay && (m.type === "assistant" || m.type === "stream_event"
+                    || (m.type === "system" && m.subtype === "init"))) {
+                    await startBackgroundTurn();
+                }
+                if (m.type === "result") {
+                    if (m.result || m.errors?.length) {
+                        await this.client.sessionUpdate({ sessionId, update: {
+                            sessionUpdate: "agent_message_chunk", content: { type: "text", text: m.result || m.errors.join("\n") },
+                            _meta: { omtBackground: backgroundTurnId || randomUUID() },
+                        } });
+                    }
+                    await endBackgroundTurn();
                 }
             }
         };

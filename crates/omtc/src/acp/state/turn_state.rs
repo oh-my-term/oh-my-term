@@ -26,7 +26,21 @@ impl SessionState {
         self.active_turn_id = None;
         self.activity_completed_unread = true;
         self.last_activity_ms = completed_at_ms;
-        let leftover_perms = std::mem::take(&mut self.pending_permissions);
+        let keep_background = self.has_tool_background_work();
+        let leftover_perms = if keep_background {
+            let fg_ids: Vec<String> = self
+                .pending_permissions
+                .iter()
+                .filter(|(_, p)| !p.is_background)
+                .map(|(id, _)| id.clone())
+                .collect();
+            fg_ids
+                .into_iter()
+                .filter_map(|id| self.pending_permissions.remove(&id).map(|p| (id, p)))
+                .collect()
+        } else {
+            std::mem::take(&mut self.pending_permissions)
+        };
         match res {
             Ok(val) => {
                 let stop_reason = val
@@ -90,6 +104,8 @@ impl SessionState {
             "starting"
         } else if self.sleeping {
             "sleeping"
+        } else if !self.pending_permissions.is_empty() {
+            "awaiting_permission"
         } else {
             "idle"
         };

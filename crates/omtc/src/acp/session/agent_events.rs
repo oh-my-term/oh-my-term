@@ -164,16 +164,15 @@ impl AcpSession {
                 .to_string();
             let id = msg.get("id").cloned().unwrap_or(Value::Null);
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
-            let captured_turn_id = self
+            let perm_scope = self
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .active_turn_id
-                .clone();
+                .permission_scope_for_request(my_gen);
             let session = self.clone();
             tokio::spawn(async move {
                 session
-                    .handle_reverse_rpc(id, &method, params, my_gen, captured_turn_id)
+                    .handle_reverse_rpc(id, &method, params, my_gen, perm_scope)
                     .await;
             });
         }
@@ -246,6 +245,35 @@ impl AcpSession {
         // Internal task lifecycle from the Claude preload, carried on a legal
         // ACP sessionUpdate type plus `_meta`. Intercept before history
         // replay/emission so it never pollutes conversation history.
+        if let Some(bg_turn) = update.pointer("/_meta/omtBackgroundTurn") {
+            if self.agent_id == "claude"
+                && let (Some(turn_id), Some(state)) = (
+                    bg_turn.get("turn_id").and_then(Value::as_str),
+                    bg_turn.get("state").and_then(Value::as_str),
+                )
+            {
+                let orphaned = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.child_gen == my_gen
+                        && st.running
+                        && !st.sleeping
+                        && !st.resuming
+                        && !st.deleted
+                        && !st.suppress_replay_updates
+                        && !st.replaying_history
+                        && session_update_matches_locked(&params, &st)
+                    {
+                        st.update_claude_background_turn(my_gen, turn_id, state)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for perm in orphaned {
+                    let _ = perm.tx.send(PermissionDecision::Cancelled);
+                }
+            }
+            return;
+        }
         if let Some(task) = update.pointer("/_meta/omtBackgroundTask") {
             if self.agent_id == "claude"
                 && let (Some(task_id), Some(state)) = (
@@ -253,17 +281,24 @@ impl AcpSession {
                     task.get("state").and_then(Value::as_str),
                 )
             {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.child_gen == my_gen
-                    && st.running
-                    && !st.sleeping
-                    && !st.resuming
-                    && !st.deleted
-                    && !st.suppress_replay_updates
-                    && !st.replaying_history
-                    && session_update_matches_locked(&params, &st)
-                {
-                    st.update_claude_task(my_gen, task, task_id, state);
+                let orphaned = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.child_gen == my_gen
+                        && st.running
+                        && !st.sleeping
+                        && !st.resuming
+                        && !st.deleted
+                        && !st.suppress_replay_updates
+                        && !st.replaying_history
+                        && session_update_matches_locked(&params, &st)
+                    {
+                        st.update_claude_task(my_gen, task, task_id, state)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for perm in orphaned {
+                    let _ = perm.tx.send(PermissionDecision::Cancelled);
                 }
             }
             return;
@@ -402,14 +437,18 @@ impl AcpSession {
                 .collect();
             Value::Array(commands)
         });
-        let turn_id = {
+        let (turn_id, orphaned_perms) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(turn_id) = st.record_session_update(my_gen, commands) else {
                 return;
             };
-            if matches!(kind, "tool_call" | "tool_call_update") {
-                st.record_tool_lifecycle(my_gen, update);
-            }
+            let orphaned_perms = if matches!(kind, "tool_call" | "tool_call_update")
+                && st.record_tool_lifecycle(my_gen, update)
+            {
+                st.drain_orphaned_background_permissions()
+            } else {
+                Vec::new()
+            };
             match kind {
                 "agent_message_chunk" | "agent_thought_chunk" => {
                     let kind = if kind == "agent_message_chunk" {
@@ -422,8 +461,11 @@ impl AcpSession {
                 }
                 _ => st.flush_text(),
             }
-            turn_id
+            (turn_id, orphaned_perms)
         };
+        for perm in orphaned_perms {
+            let _ = perm.tx.send(PermissionDecision::Cancelled);
+        }
 
         match kind {
             "user_message_chunk" => {}

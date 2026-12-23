@@ -278,3 +278,114 @@ test("only the foreground assistant reports a resolved model once per turn", asy
     await result;
     assert.deepEqual(agent.background.map(e => e._meta.omtResponseModel), ["claude-opus-4-6"]);
 });
+
+test("resumed async subagents via SendMessage are tracked as active tasks", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+    // Replayed or failed resumes must be ignored.
+    agent.sdk.push({
+        type: "user",
+        isReplay: true,
+        tool_use_result: { success: true, message: "Resuming old", resumedAgentId: "old-agent" },
+    });
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: { success: false, message: "Not found", resumedAgentId: "missing-agent" },
+    });
+    agent.sdk.push({
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "call-resume" }] },
+        tool_use_result: {
+            success: true,
+            message: "Resuming agent a701221",
+            resumedAgentId: "a7012213817af8484",
+            revivedAgentId: "a7012213817af8484",
+        },
+    });
+    await setImmediate();
+    assert.deepEqual(
+        agent.background.map(u => u._meta?.omtBackgroundTask).filter(Boolean),
+        [{
+            task_id: "a7012213817af8484",
+            state: "started",
+            kind: "child",
+            description: "Resuming agent a701221",
+            tool_call_id: "call-resume",
+        }],
+    );
+    assert.ok(agent.sessions.s.activeTasks.has("a7012213817af8484"));
+
+    agent.sdk.push({ type: "system", subtype: "task_notification", task_id: "a7012213817af8484", status: "completed" });
+    await setImmediate();
+    assert.equal(agent.sessions.s.activeTasks.size, 0);
+});
+
+test("autonomous background turn emits start/end and canUseTool closes post-notification race", async () => {
+    const events = [];
+    class PermAgent {
+        client = {
+            sessionUpdate: async ({ update }) => {
+                events.push(["update", update]);
+            },
+        };
+        sdk = new Stream();
+        canUseTool(sessionId) {
+            return async (toolName) => {
+                events.push(["perm", sessionId, toolName]);
+                return { behavior: "allow" };
+            };
+        }
+        async createSession(params) {
+            this.options = params._meta.claudeCode.options;
+            this.toolCheck = this.canUseTool("s");
+            this.sessions = { s: { input: new Stream(), query: this.sdk[Symbol.asyncIterator]() } };
+            return { sessionId: "s" };
+        }
+        async prompt({ sessionId, text }) {
+            const { input, query } = this.sessions[sessionId];
+            input.push({ message: { content: [{ type: "text", text }] } });
+            for (;;) {
+                const { value } = await query.next();
+                if (value.type === "result") return value.result;
+            }
+        }
+    }
+    install(PermAgent);
+    const agent = new PermAgent();
+    await agent.createSession({});
+
+    // Purely idle session: canUseTool must NOT forge a background turn.
+    await agent.toolCheck("Bash");
+    assert.deepEqual(events, [["perm", "s", "Bash"]]);
+    events.length = 0;
+
+    // Stopped task does NOT arm awaitingBackgroundTurn either.
+    agent.sdk.push({ type: "system", subtype: "task_notification", task_id: "t-stop", status: "stopped" });
+    await setImmediate();
+    events.length = 0;
+    await agent.toolCheck("Bash");
+    assert.deepEqual(events, [["perm", "s", "Bash"]]);
+    events.length = 0;
+
+    // Completed task while idle: canUseTool racing ahead of assistant emits omtBackgroundTurn: started first.
+    agent.sdk.push({ type: "system", subtype: "task_notification", task_id: "t-done", status: "completed" });
+    await setImmediate();
+    events.length = 0;
+    await agent.toolCheck("Bash");
+    assert.equal(events.length, 2);
+    assert.equal(events[0][0], "update");
+    const started = events[0][1]._meta?.omtBackgroundTurn;
+    assert.equal(started?.state, "started");
+    assert.match(started?.turn_id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(events[1], ["perm", "s", "Bash"]);
+
+    // Subsequent assistant/result reuse the same background turn id and close it on result.
+    events.length = 0;
+    agent.sdk.push({ type: "assistant", message: { content: [{ type: "text", text: "checking" }] } });
+    agent.sdk.push({ type: "result", result: "all done" });
+    await setImmediate();
+    assert.equal(events.length, 2);
+    assert.equal(events[0][1].sessionUpdate, "agent_message_chunk");
+    assert.equal(events[0][1]._meta.omtBackground, started.turn_id);
+    assert.deepEqual(events[1][1]._meta.omtBackgroundTurn, { turn_id: started.turn_id, state: "completed" });
+});

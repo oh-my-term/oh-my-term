@@ -1122,3 +1122,329 @@ async fn claude_live_task_survives_resubscribe_and_stop_is_scoped() {
     }
     sess.kill().await;
 }
+
+#[test]
+fn background_permission_scope_enforces_work_and_session_guards() {
+    let mut st = ready_state();
+    // Completely idle: no permission scope.
+    assert_eq!(st.permission_scope_for_request(1), None);
+
+    // Side question (/btw) is read-only and must not authorize tool permissions.
+    assert!(st.record_background_task(1, "side", "btw", "started"));
+    assert!(st.has_active_background_tasks());
+    assert!(!st.has_tool_background_work());
+    assert_eq!(st.permission_scope_for_request(1), None);
+    assert!(st.record_background_task(1, "side", "btw", "completed"));
+    assert!(st.background_reap_eligible());
+
+    // Active Claude background task authorizes background permissions.
+    let task = json!({"kind": "child"});
+    st.update_claude_task(1, &task, "agent-1", "started");
+    let bg_scope = st.permission_scope_for_request(1).unwrap();
+    assert_eq!(bg_scope, PermissionScope::Background("background".into()));
+    assert!(st.permission_scope_still_valid(1, &bg_scope));
+
+    // Stale generation, replay, sleeping, or deleted must fail closed.
+    assert_eq!(st.permission_scope_for_request(2), None);
+    assert!(!st.permission_scope_still_valid(2, &bg_scope));
+    st.replaying_history = true;
+    assert_eq!(st.permission_scope_for_request(1), None);
+    assert!(!st.permission_scope_still_valid(1, &bg_scope));
+    st.replaying_history = false;
+
+    // Task completes, autonomous continuation turn starts -> still authorized under its turn id.
+    st.update_claude_task(1, &task, "agent-1", "completed");
+    assert_eq!(st.permission_scope_for_request(1), None);
+    let bg_turn_id = "11111111-2222-3333-4444-555555555555";
+    st.update_claude_background_turn(1, bg_turn_id, "started");
+    assert!(!st.background_reap_eligible());
+    assert_eq!(
+        st.permission_scope_for_request(1),
+        Some(PermissionScope::Background(format!("background-{bg_turn_id}"))),
+    );
+    st.update_claude_background_turn(1, bg_turn_id, "completed");
+    assert!(st.background_reap_eligible());
+    assert_eq!(st.permission_scope_for_request(1), None);
+
+    // Foreground turn cancelled fails closed for foreground requests.
+    st.turn_active = true;
+    st.active_turn_id = Some("t-1".into());
+    assert_eq!(
+        st.permission_scope_for_request(1),
+        Some(PermissionScope::Foreground("t-1".into())),
+    );
+    st.turn_cancelled = true;
+    assert_eq!(st.permission_scope_for_request(1), None);
+}
+
+const MOCK_CLAUDE_BG_PERM_SCRIPT: &str = r#"import json, os, sys, threading, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid = "claude-bg-perm-sid"
+gate = os.environ["BG_GATE"]
+mode = os.environ.get("TEST_CASE", "yolo")
+rpc_replies = {}
+reply_cv = threading.Condition()
+
+def request_perm(rpc_id, tool_call_id, title):
+    send({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": sid,
+            "toolCall": {"toolCallId": tool_call_id, "title": title, "kind": "execute"},
+            "options": [
+                {"optionId": "allow_always", "name": "Always Allow", "kind": "allow_always"},
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    })
+    with reply_cv:
+        while rpc_id not in rpc_replies:
+            reply_cv.wait()
+        return rpc_replies.pop(rpc_id)["result"]["outcome"]
+
+def bg_worker():
+    while not os.path.exists(gate):
+        time.sleep(0.01)
+    if mode == "yolo":
+        # Phase A: background subagent runs while foreground turn is already idle.
+        out_subagent = request_perm(101, "tc-subagent", "subagent bash")
+        # Subagent finishes and autonomous continuation turn starts.
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "session_info_update", "_meta": {
+                "omtBackgroundTask": {"task_id": "agent-1", "state": "completed"}
+            }}
+        }})
+        bg_turn = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "session_info_update", "_meta": {
+                "omtBackgroundTurn": {"turn_id": bg_turn, "state": "started"}
+            }}
+        }})
+        # Phase B: main Claude runs verification bash during autonomous continuation turn.
+        out_cont = request_perm(102, "tc-cont", "continuation bash")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"sub={out_subagent.get('outcome')}:{out_subagent.get('optionId')} cont={out_cont.get('outcome')}:{out_cont.get('optionId')}"},
+                "_meta": {"omtBackground": bg_turn}
+            }
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "session_info_update", "_meta": {
+                "omtBackgroundTurn": {"turn_id": bg_turn, "state": "completed"}
+            }}
+        }})
+        # Phase C: completely idle now -> unsolicited permission MUST be cancelled.
+        out_idle = request_perm(103, "tc-idle", "unsolicited idle bash")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"idle={out_idle.get('outcome')}"},
+                "_meta": {"omtBackground": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"}
+            }
+        }})
+    elif mode == "ask":
+        out_manual = request_perm(201, "tc-manual", "manual bg bash")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"manual={out_manual.get('outcome')}:{out_manual.get('optionId')}"},
+                "_meta": {"omtBackground": "cccccccc-dddd-eeee-ffff-000000000000"}
+            }
+        }})
+        # Send a second permission request, then stop the background task while it is pending.
+        def stop_soon():
+            time.sleep(0.05)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "session_info_update", "_meta": {
+                    "omtBackgroundTask": {"task_id": "agent-1", "state": "stopped"}
+                }}
+            }})
+        threading.Thread(target=stop_soon, daemon=True).start()
+        out_orphan = request_perm(202, "tc-orphan", "orphan bg bash")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"orphan={out_orphan.get('outcome')}"},
+                "_meta": {"omtBackground": "dddddddd-eeee-ffff-0000-111111111111"}
+            }
+        }})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg and "id" in msg:
+        with reply_cv:
+            rpc_replies[msg["id"]] = msg
+            reply_cv.notify_all()
+        continue
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "MockClaudePerm", "version": "0.16.2"},
+            "agentCapabilities": {"loadSession": True},
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "sessionId": sid,
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "bypassPermissions", "name": "Bypass Permissions"},
+                ],
+            },
+        }})
+    elif m == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "session_info_update", "_meta": {
+                "omtBackgroundTask": {"task_id": "agent-1", "state": "started", "kind": "child"}
+            }}
+        }})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        threading.Thread(target=bg_worker, daemon=True).start()
+"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_background_subagent_and_continuation_turn_permissions_in_yolo_and_idle_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_bg_perm.py", MOCK_CLAUDE_BG_PERM_SCRIPT);
+    let gate = dir.path().join("go");
+    let mgr = Arc::new(AcpManager::new(None));
+    let mut desc = python_agent("claude", "Claude", &script);
+    desc.env.insert("BG_GATE".into(), gate.to_string_lossy().into_owned());
+    desc.env.insert("TEST_CASE".into(), "yolo".into());
+    let (tx, mut rx) = mpsc::channel(256);
+    let (sess, _) = mgr
+        .create_session_with_descriptor_checked(
+            "acp-bg-perm-yolo".into(),
+            "Claude BG YOLO".into(),
+            dir.path().to_string_lossy().into_owned(),
+            desc,
+            String::new(),
+            AcpPermissionMode::Yolo,
+            None,
+            None,
+            HashMap::new(),
+            Some((tx.clone(), 0)),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    wait_test_acp_idle(&sess).await;
+
+    sess.submit_prompt("start".into(), vec![], None, None).await;
+    while recv_event(&mut rx).await["event"]["type"] != "turn_done" {}
+    assert_eq!(sess.state.lock().unwrap().agent_state, "idle");
+    assert!(sess.state.lock().unwrap().has_tool_background_work());
+
+    std::fs::write(&gate, "1").unwrap();
+    let mut saw_work = None;
+    let mut saw_idle = None;
+    let mut saw_cont_perm_turn = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && (saw_work.is_none() || saw_idle.is_none()) {
+        let ev = recv_event(&mut rx).await;
+        let event = &ev["event"];
+        if event["type"] == "permission_request" && event["tool_call_id"] == "tc-cont" {
+            saw_cont_perm_turn = event["turn_id"].as_str().map(str::to_string);
+        }
+        if event["type"] == "agent_message_chunk" {
+            if let Some(t) = event["text"].as_str() {
+                if t.starts_with("sub=") {
+                    saw_work = Some(t.to_string());
+                } else if t.starts_with("idle=") {
+                    saw_idle = Some(t.to_string());
+                }
+            }
+        }
+    }
+    assert_eq!(saw_work.as_deref(), Some("sub=selected:allow cont=selected:allow"));
+    assert_eq!(
+        saw_cont_perm_turn.as_deref(),
+        Some("background-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+    );
+    assert_eq!(saw_idle.as_deref(), Some("idle=cancelled"));
+    assert!(sess.state.lock().unwrap().background_reap_eligible());
+    sess.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_background_permission_prompts_in_ask_mode_and_cancels_when_task_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_bg_perm_ask.py", MOCK_CLAUDE_BG_PERM_SCRIPT);
+    let gate = dir.path().join("go-ask");
+    let mgr = Arc::new(AcpManager::new(None));
+    let mut desc = python_agent("claude", "Claude", &script);
+    desc.env.insert("BG_GATE".into(), gate.to_string_lossy().into_owned());
+    desc.env.insert("TEST_CASE".into(), "ask".into());
+    let (sess, tx, mut rx) = spawn_test_acp_ready(
+        &mgr,
+        "acp-bg-perm-ask",
+        &dir.path().to_string_lossy(),
+        desc,
+    )
+    .await;
+    wait_test_acp_idle(&sess).await;
+
+    sess.submit_prompt("start".into(), vec![], None, None).await;
+    while recv_event(&mut rx).await["event"]["type"] != "turn_done" {}
+
+    std::fs::write(&gate, "1").unwrap();
+    // First background permission arrives and prompts the user in Ask mode.
+    let req_id = loop {
+        let ev = recv_event(&mut rx).await;
+        if ev["event"]["type"] == "permission_request" && ev["event"]["tool_call_id"] == "tc-manual" {
+            assert_eq!(ev["event"]["turn_id"], "background");
+            break ev["event"]["request_id"].as_str().unwrap().to_string();
+        }
+    };
+    let reply = json!({
+        "op": "permission",
+        "request_id": req_id,
+        "option_id": "allow",
+    });
+    assert!(mgr.handle_input("acp-bg-perm-ask", &reply.to_string(), &tx).await);
+
+    let mut saw_manual = None;
+    let mut saw_orphan = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && (saw_manual.is_none() || saw_orphan.is_none()) {
+        let ev = recv_event(&mut rx).await;
+        let event = &ev["event"];
+        if event["type"] == "agent_message_chunk" {
+            if let Some(t) = event["text"].as_str() {
+                if t.starts_with("manual=") {
+                    saw_manual = Some(t.to_string());
+                } else if t.starts_with("orphan=") {
+                    saw_orphan = Some(t.to_string());
+                }
+            }
+        }
+    }
+    assert_eq!(saw_manual.as_deref(), Some("manual=selected:allow"));
+    assert_eq!(saw_orphan.as_deref(), Some("orphan=cancelled"));
+    wait_test_acp_idle(&sess).await;
+    assert!(sess.state.lock().unwrap().pending_permissions.is_empty());
+    assert!(sess.state.lock().unwrap().background_reap_eligible());
+    sess.kill().await;
+}

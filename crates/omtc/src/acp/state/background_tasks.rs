@@ -81,6 +81,7 @@ impl SessionState {
     fn sync_background_tasks_gen(&mut self) {
         if self.background_tasks_gen != self.child_gen {
             self.background_tasks.clear();
+            self.active_background_turn_id = None;
             self.claude_tasks.clear();
             self.background_tasks_gen = self.child_gen;
         }
@@ -88,6 +89,87 @@ impl SessionState {
 
     pub(in crate::acp) fn has_active_background_tasks(&self) -> bool {
         self.background_tasks_gen == self.child_gen && !self.background_tasks.is_empty()
+    }
+
+    /// True while non-side-question background work (async subagents, background
+    /// bash, generic ACP background tools, or a Claude autonomous continuation
+    /// turn) is active on the current child generation.
+    pub(in crate::acp) fn has_tool_background_work(&self) -> bool {
+        self.background_tasks_gen == self.child_gen
+            && self.background_tasks.iter().any(|k| !k.starts_with("side:"))
+    }
+
+    pub(in crate::acp) fn permission_scope_for_request(&self, my_gen: u64) -> Option<PermissionScope> {
+        if !self.running
+            || self.sleeping
+            || self.resuming
+            || self.deleted
+            || self.replaying_history
+            || self.suppress_replay_updates
+            || self.child_gen != my_gen
+        {
+            return None;
+        }
+        if self.turn_active {
+            if self.turn_cancelled {
+                return None;
+            }
+            return self
+                .active_turn_id
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| PermissionScope::Foreground(t.to_string()));
+        }
+        if self.has_tool_background_work() {
+            let label = self
+                .active_background_turn_id
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|id| format!("background-{id}"))
+                .unwrap_or_else(|| "background".to_string());
+            return Some(PermissionScope::Background(label));
+        }
+        None
+    }
+
+    pub(in crate::acp) fn permission_scope_still_valid(
+        &self,
+        my_gen: u64,
+        scope: &PermissionScope,
+    ) -> bool {
+        if !self.running
+            || self.sleeping
+            || self.resuming
+            || self.deleted
+            || self.replaying_history
+            || self.suppress_replay_updates
+            || self.child_gen != my_gen
+        {
+            return false;
+        }
+        match scope {
+            PermissionScope::Foreground(expected_turn_id) => {
+                self.turn_active
+                    && !self.turn_cancelled
+                    && self.active_turn_id.as_deref() == Some(expected_turn_id.as_str())
+            }
+            PermissionScope::Background(_) => self.has_tool_background_work(),
+        }
+    }
+
+    pub(in crate::acp) fn drain_orphaned_background_permissions(&mut self) -> Vec<PendingPermission> {
+        if self.has_tool_background_work() {
+            return Vec::new();
+        }
+        let ids: Vec<String> = self
+            .pending_permissions
+            .iter()
+            .filter(|(_, p)| p.is_background)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.pending_permissions.remove(&id))
+            .collect()
     }
 
     #[cfg(test)]
@@ -101,6 +183,7 @@ impl SessionState {
 
     pub(in crate::acp) fn clear_background_tasks(&mut self) {
         self.background_tasks.clear();
+        self.active_background_turn_id = None;
         self.running_tool_ids.clear();
         self.subagents.clear();
         if !self.claude_tasks.is_empty() {
@@ -116,9 +199,38 @@ impl SessionState {
         self.broadcast_event(AcpWireEvent::new(0, event).encode());
     }
 
-    pub(in crate::acp) fn update_claude_task(&mut self, generation: u64, task: &Value, id: &str, state: &str) {
+    pub(in crate::acp) fn update_claude_background_turn(
+        &mut self,
+        generation: u64,
+        turn_id: &str,
+        state: &str,
+    ) -> Vec<PendingPermission> {
+        let state_norm = state.trim().to_ascii_lowercase();
+        let mapped_state = if state_norm == "ended" { "completed" } else { state_norm.as_str() };
+        if !self.record_background_task(generation, "bg_turn", turn_id, mapped_state) {
+            return Vec::new();
+        }
+        let clean = turn_id.trim();
+        if matches!(mapped_state, "started" | "running") {
+            self.active_background_turn_id = Some(clean.to_string());
+            Vec::new()
+        } else {
+            if self.active_background_turn_id.as_deref() == Some(clean) {
+                self.active_background_turn_id = None;
+            }
+            self.drain_orphaned_background_permissions()
+        }
+    }
+
+    pub(in crate::acp) fn update_claude_task(
+        &mut self,
+        generation: u64,
+        task: &Value,
+        id: &str,
+        state: &str,
+    ) -> Vec<PendingPermission> {
         if !self.record_background_task(generation, "claude", id, state) {
-            return;
+            return Vec::new();
         }
         let mut row = self.claude_tasks.iter().position(|v| v["id"] == id)
             .and_then(|i| self.claude_tasks.remove(i))
@@ -143,6 +255,7 @@ impl SessionState {
             self.claude_tasks.remove(oldest);
         }
         self.publish_claude_tasks();
+        self.drain_orphaned_background_permissions()
     }
 
     pub(in crate::acp) fn check_stop_task(&self, sid: &str, id: &str) -> Result<(), String> {

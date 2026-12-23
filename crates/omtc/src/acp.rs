@@ -730,7 +730,26 @@ struct PendingPermission {
     tool_kind: String,
     raw_tool_call: Value,
     event: Value,
+    is_background: bool,
     tx: oneshot::Sender<PermissionDecision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::acp) enum PermissionScope {
+    Foreground(String),
+    Background(String),
+}
+
+impl PermissionScope {
+    pub(in crate::acp) fn turn_id(&self) -> &str {
+        match self {
+            Self::Foreground(id) | Self::Background(id) => id.as_str(),
+        }
+    }
+
+    pub(in crate::acp) fn is_background(&self) -> bool {
+        matches!(self, Self::Background(_))
+    }
 }
 
 enum PermissionDecision {
@@ -858,6 +877,7 @@ struct SessionState {
     last_activity_ms: u64,
     background_tasks_gen: u64,
     background_tasks: HashSet<String>,
+    active_background_turn_id: Option<String>,
     claude_tasks: VecDeque<Value>,
     subagents: VecDeque<Value>,
     running_tool_ids: HashSet<String>,

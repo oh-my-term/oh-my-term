@@ -27,7 +27,7 @@ impl AcpSession {
         method: &str,
         params: Value,
         my_gen: u64,
-        captured_turn_id: Option<String>,
+        perm_scope: Option<PermissionScope>,
     ) {
         if let Err((code, msg)) = self.verify_reverse_rpc_session_id(&params) {
             self.send_rpc_error_checked(id, code, &msg, |st| {
@@ -41,7 +41,7 @@ impl AcpSession {
         }
         match method {
             "session/request_permission" => {
-                self.handle_permission_request(id, params, my_gen, captured_turn_id)
+                self.handle_permission_request(id, params, my_gen, perm_scope)
                     .await;
             }
             "fs/read_text_file" => {
@@ -172,7 +172,7 @@ impl AcpSession {
         rpc_id: Value,
         params: Value,
         my_gen: u64,
-        captured_turn_id: Option<String>,
+        perm_scope: Option<PermissionScope>,
     ) {
         let request_id = format!(
             "perm-{}-{}",
@@ -234,8 +234,10 @@ impl AcpSession {
             }
         }
 
-        // Require an active non-empty turn for any permission approval (YOLO or manual).
-        let Some(expected_turn_id) = captured_turn_id.filter(|t| !t.is_empty()) else {
+        // Require either an active foreground turn or active background work
+        // (async subagent, background bash, or Claude background continuation
+        // turn) on this child generation for any permission approval.
+        let Some(scope) = perm_scope else {
             let _ = self
                 .send_rpc_result_checked(
                     rpc_id,
@@ -250,6 +252,8 @@ impl AcpSession {
                 .await;
             return;
         };
+        let expected_turn_id = scope.turn_id().to_string();
+        let is_background = scope.is_background();
 
         // Auto-approval policy (v5.4.1):
         // - `yolo`: auto-approve all permission requests on an active turn.
@@ -301,12 +305,7 @@ impl AcpSession {
                             }
                         }),
                         |st| {
-                            if !st.running
-                                || !st.turn_active
-                                || st.turn_cancelled
-                                || st.child_gen != my_gen
-                                || st.active_turn_id.as_deref() != Some(expected_turn_id.as_str())
-                            {
+                            if !st.permission_scope_still_valid(my_gen, &scope) {
                                 return Err("permission turn no longer active".into());
                             }
                             if st.effective_local_mode() != perm_mode {
@@ -318,6 +317,9 @@ impl AcpSession {
                     .await;
                 match send_res {
                     Ok(()) => {
+                        if is_background {
+                            self.state.lock().unwrap_or_else(|e| e.into_inner()).note_background_activity();
+                        }
                         let req_ev = enforce_wire_event_budget(
                             json!({
                                 "type": "permission_request",
@@ -378,14 +380,12 @@ impl AcpSession {
         let (tx, rx) = oneshot::channel();
         let maybe_event = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.running
-                || !st.turn_active
-                || st.turn_cancelled
-                || st.child_gen != my_gen
-                || st.active_turn_id.as_deref() != Some(expected_turn_id.as_str())
-            {
+            if !st.permission_scope_still_valid(my_gen, &scope) {
                 None
             } else {
+                if is_background {
+                    st.note_background_activity();
+                }
                 let turn_id = expected_turn_id.clone();
                 let ev = enforce_wire_event_budget(
                     json!({
@@ -410,6 +410,7 @@ impl AcpSession {
                         tool_kind: kind.clone(),
                         raw_tool_call: tool_call.clone(),
                         event: ev.clone(),
+                        is_background,
                         tx,
                     },
                 );
@@ -460,12 +461,7 @@ impl AcpSession {
                                 }
                             }),
                             |st| {
-                                if !st.running
-                                    || !st.turn_active
-                                    || st.turn_cancelled
-                                    || st.child_gen != my_gen
-                                    || st.active_turn_id.as_deref() != Some(expected_turn_id.as_str())
-                                {
+                                if !st.permission_scope_still_valid(my_gen, &scope) {
                                     return Err("permission turn no longer active".into());
                                 }
                                 if let Some((req_mode, req_rev)) = auto_mode_rev
@@ -483,12 +479,7 @@ impl AcpSession {
                         let (new_tx, new_rx) = oneshot::channel();
                         let still_valid = {
                             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            if st.running
-                                && st.turn_active
-                                && !st.turn_cancelled
-                                && st.child_gen == my_gen
-                                && st.active_turn_id.as_deref() == Some(expected_turn_id.as_str())
-                            {
+                            if st.permission_scope_still_valid(my_gen, &scope) {
                                 st.pending_permissions.insert(
                                     request_id.clone(),
                                     PendingPermission {
@@ -497,6 +488,7 @@ impl AcpSession {
                                         tool_kind: kind.clone(),
                                         raw_tool_call: tool_call.clone(),
                                         event: event.clone(),
+                                        is_background,
                                         tx: new_tx,
                                     },
                                 );
