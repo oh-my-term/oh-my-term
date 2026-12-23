@@ -79,6 +79,17 @@ describe('shared omta UI foundation', () => {
             expect(contrast(tokens['accent-ink'], tokens.accent)).toBeGreaterThanOrEqual(4.5);
         }
     });
+    it('uses the accent ink, not literal white, for text on accent fills', () => {
+        // Dark-theme --omt-accent is a light mint: white on it is about 1.6:1.
+        const white = /(?:^|[;\s])color:\s*(?:#fff(?:fff)?|white)\b/i;
+        const offenders = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+            .filter(m => /background(?:-color)?:\s*var\(--omt-accent\)/.test(m[2]) && white.test(m[2]))
+            .map(m => m[1].trim());
+        expect(offenders).toEqual([]);
+        // The file-list checkmark sets its ink on the base rule and the fill on .is-checked.
+        const check = css.slice(css.indexOf('.fi-check {')).split('}')[0];
+        expect(check).toContain('color: var(--omt-accent-ink)');
+    });
     it('embeds standalone styles once before overrides without external requests', () => {
         const script = `import importlib.util
 spec = importlib.util.spec_from_file_location('foundation', 'scripts/inject-ui-foundation.py')

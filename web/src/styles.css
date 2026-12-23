@@ -13745,7 +13745,7 @@ body.theme-light #addClientModal .setup-target-tabs {
     padding: 1px 5px;
     border-radius: 999px;
     background: var(--omt-accent);
-    color: #fff;
+    color: var(--omt-accent-ink);
     flex-shrink: 0;
 }
 .acp-history-item-time {
@@ -18141,11 +18141,11 @@ select:not([hidden]) {
 .acp-quota-banked-use-btn.is-primary {
     background: var(--omt-accent);
     border-color: var(--omt-accent);
-    color: #fff;
+    color: var(--omt-accent-ink);
 }
 .acp-quota-banked-use-btn.is-primary:hover:not(:disabled) {
     filter: brightness(1.06);
-    color: #fff;
+    color: var(--omt-accent-ink);
 }
 .acp-quota-banked-feedback {
     font-size: 10.5px;
@@ -19816,7 +19816,7 @@ select:not([hidden]) {
     border-radius: 4px;
     border: 1.5px solid var(--omt-border-strong);
     background: var(--omt-input-bg);
-    color: #fff;
+    color: var(--omt-accent-ink);
     margin-right: 6px;
     flex-shrink: 0;
 }
