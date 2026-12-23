@@ -1,5 +1,51 @@
 use omt_common::models::{AccountDirectDevice, DirectDevice};
 
+pub(crate) fn format_endpoint_display(endpoint: &DirectDevice, zh: bool) -> String {
+    let mut addr_parts = Vec::new();
+    if endpoint.has_direct_address() {
+        addr_parts.push(endpoint.address.to_string());
+    }
+    if let Some(ts) = &endpoint.tailscale {
+        if let Some(ip) = &ts.tailscale_ip {
+            addr_parts.push(format!("Tailscale IP: {ip}"));
+        }
+        let relays: Vec<String> = ts
+            .derp_servers
+            .iter()
+            .map(|s| {
+                let tls = if s.txt_discovery_domain().is_some() {
+                    "DNS TXT"
+                } else if s.url.starts_with("http://") {
+                    if zh { "明文 HTTP" } else { "plaintext HTTP" }
+                } else if s.cert_sha256.is_some() {
+                    if zh { "IP-DERP 证书固定" } else { "IP-DERP cert-pinned" }
+                } else if s.ip_derp {
+                    if zh { "IP-DERP 无证书校验" } else { "IP-DERP unverified TLS" }
+                } else if zh {
+                    "HTTPS CA 校验"
+                } else {
+                    "HTTPS CA"
+                };
+                let mut display = format!("{} ({tls})", s.url);
+                if let Some(port) = s.stun_port {
+                    display.push_str(&format!(" STUN={port}"));
+                }
+                for (key, val) in [
+                    ("pin", &s.cert_sha256), ("SNI", &s.sni), ("Host", &s.host_header),
+                    ("cert", &s.cert_name), ("IPv4", &s.ipv4), ("IPv6", &s.ipv6),
+                ] {
+                    if let Some(value) = val {
+                        display.push_str(&format!(" {key}={value}"));
+                    }
+                }
+                display
+            })
+            .collect();
+        addr_parts.push(format!("DERP [{}]: {}", ts.node_key, relays.join(", ")));
+    }
+    addr_parts.join(" + ")
+}
+
 pub async fn fetch_account_direct_endpoint(
     server_url: &str,
     token: &str,

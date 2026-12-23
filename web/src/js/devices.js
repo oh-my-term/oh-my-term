@@ -2839,6 +2839,164 @@
         if (overlay.isConnected) pollState.timer = setTimeout(poll, 1500);
     }
 
+    _bindDirectEditor(section, d, details, markDirty) {
+        const profileId = this._directDeviceProfileId(d);
+        const profile = this._workspaceProfiles?.find(p => p.id === (d.profile_id || profileId));
+        const own = !d.profile_id && this._shellInfo?.profile?.direct;
+        let expected = d.direct_endpoint || profile?.direct_device || (own && {
+            address: own.ws_url.includes('derp.omt.invalid/') ? '0.0.0.0:0' : details.address,
+            fingerprint: own.fingerprint || '',
+            tailscale: own.tailscale,
+        });
+        if (!expected || (!d.direct_endpoint && !profileId) || (d.profile_id && !profile)) return;
+        const t = key => this._deviceT(key);
+        const add = (parent, tag, text, cls) => {
+            const el = document.createElement(tag);
+            if (text) el.textContent = text;
+            if (cls) el.className = cls;
+            parent.append(el);
+            return el;
+        };
+        const slot = section.querySelector('[data-direct-edit]');
+        slot.replaceChildren();
+        const form = add(slot, 'fieldset', '', 'ds-direct-editor');
+        const input = (parent, key, value, tag = 'input') => {
+            const label = add(parent, 'label', t(key), 'st-row-title');
+            const el = add(label, tag, '', 'setup-text-input');
+            el.value = value || '';
+            el.spellcheck = false;
+            return el;
+        };
+        const button = (parent, key, click) => {
+            const el = add(parent, 'button', t(key), 'modal-btn');
+            el.type = 'button';
+            el.onclick = click;
+            return el;
+        };
+        const addr = input(form, 'account_direct_address', this._directEndpointHasAddress(expected) ? expected.address : '');
+        let ts = expected.tailscale;
+        const node = input(form, 'add_device_ts_node_key_label', ts?.node_key);
+        const rows = add(form, 'div', '', 'ds-direct-rows');
+        const error = add(slot, 'div', '', 'ds-direct-error');
+        error.setAttribute('role', 'alert');
+        const changed = () => {
+            error.textContent = '';
+            markDirty('direct');
+        };
+        const addServer = (server = {}) => {
+            const row = add(rows, 'div', '', 'ds-direct-server');
+            const url = input(row, 'device_settings_direct_server', server.url);
+            url.placeholder = 'txt://stun.ohmyterm.com';
+            const port = input(row, 'device_settings_direct_port', server.stun_port?.toString());
+            port.inputMode = 'numeric';
+            port.placeholder = '3478';
+            const syncPort = () => {
+                port.disabled = /^txt:\/\//i.test(url.value.trim());
+                port.placeholder = port.disabled ? 'DNS' : '3478';
+            };
+            url.oninput = syncPort;
+            syncPort();
+            button(row, 'remove', () => { row.remove(); changed(); });
+        };
+        const renderServers = () => {
+            rows.replaceChildren();
+            for (const server of ts?.derp_servers || []) addServer(server);
+        };
+        renderServers();
+        button(form, 'device_settings_direct_add', () => addServer());
+        const paste = add(form, 'details');
+        add(paste, 'summary', t('device_settings_direct_paste'));
+        const yaml = input(paste, 'device_settings_direct_config', '', 'textarea');
+        yaml.rows = 4;
+        button(paste, 'apply', () => {
+            const parsed = this._parseDirectConfigPaste(yaml.value);
+            const fp = expected.fingerprint || this._knownHostsLoad?.()?.[d.id]?.fingerprint;
+            if (parsed.fpInvalid || (fp && parsed.fp && parsed.fp !== fp)) {
+                error.textContent = t('device_settings_direct_mismatch');
+                return;
+            }
+            if (!parsed.isYaml || !(parsed.addr || parsed.tailscale?.node_key)) {
+                error.textContent = t('device_settings_direct_invalid');
+                return;
+            }
+            if (parsed.addr && !parsed.addrs.includes(addr.value)) addr.value = parsed.addr;
+            if (parsed.tailscale) {
+                ts = parsed.tailscale;
+                node.value = ts.node_key;
+                renderServers();
+            }
+            yaml.value = '';
+            paste.open = false;
+            changed();
+        });
+        form.oninput = e => { if (e.target !== yaml) changed(); };
+        return async () => {
+            if (form.disabled) return false;
+            try {
+                const address = this._normalizeDirectAddress(addr.value).addr;
+                const endpoint = { address: address || '0.0.0.0:0', fingerprint: expected.fingerprint };
+                const node_key = node.value.trim();
+                const derp_servers = Array.from(rows.children, row => {
+                    const [host, port] = row.querySelectorAll('input');
+                    const url = host.value.trim();
+                    if (!url) throw Error(t('add_device_ts_derp_url_required'));
+                    const server = { ...ts?.derp_servers.find(s => s.url === url), url };
+                    if (!port.disabled) {
+                        if (!port.value.trim()) delete server.stun_port;
+                        else if (/^\d+$/.test(port.value.trim()) && Number(port.value) <= 65535) server.stun_port = Number(port.value);
+                        else throw Error(t('device_settings_direct_bad_port'));
+                    }
+                    return server;
+                });
+                if (node_key || derp_servers.length) {
+                    if (!node_key) throw Error(t('add_device_ts_node_key_required'));
+                    if (!derp_servers.length) throw Error(t('add_device_ts_derp_url_required'));
+                    endpoint.tailscale = { ...ts, node_key, derp_servers };
+                    if (!endpoint.tailscale.tailscale_ip) delete endpoint.tailscale.tailscale_ip;
+                } else if (!address) throw Error(t('add_device_direct_addr_required'));
+                if (this._directEndpointWireId(endpoint) !== this._directEndpointWireId(expected)) {
+                    throw Error(t('device_settings_direct_identity'));
+                }
+                form.disabled = true;
+                if (d.direct_endpoint) {
+                    const path = '/api/v1/devices/direct/' + encodeURIComponent(d.wire_id || d.id);
+                    if (profile) await this._workspaceServerRequest(profile, 'PUT', path, { expected, endpoint });
+                    else await this._serverApi('PUT', path, { expected, endpoint });
+                    for (const device of [d, ...this.devices || [], ...this.allDevices || []]) {
+                        if (device.id === d.id) device.direct_endpoint = endpoint;
+                    }
+                } else {
+                    await this._hostInvoke('local_direct_device_update', { id: profileId, expected, endpoint });
+                    if (profile) profile.direct_device = endpoint;
+                    if (own) Object.assign(own, { ws_url: this._directEndpointWsUrl(endpoint), tailscale: endpoint.tailscale });
+                }
+                expected = endpoint;
+                ts = endpoint.tailscale;
+                error.textContent = '';
+            } catch (err) {
+                error.textContent = err.message || String(err);
+                if (section.style.display === 'none') this.showToast?.(error.textContent);
+                return false;
+            } finally {
+                form.disabled = false;
+            }
+            for (const cache of [this._deviceCatalogCache, this._deviceCatalogBackoff, this._deviceCatalogFailed]) cache?.delete(d.id);
+            this._deviceMuxMap?.get(d.id)?.destroy(null, { code: 4000, reason: 'direct_endpoint_changed', wasClean: false });
+            try {
+                if (!d.direct_endpoint) {
+                    if (own) await this._syncOwnShellProfile?.();
+                    await this._loadWorkspaceProfiles?.();
+                }
+                await this.fetchDevices(false);
+                await this.fetchAllDevices();
+                await this.fetchSessions();
+            } catch (err) {
+                this.showToast?.(String(err));
+            }
+            return true;
+        };
+    }
+
     showDeviceSettingsModal(deviceId) {
         this.hideDeviceContextMenu();
         const d = (this.allDevices || []).find(x => x.id === deviceId);
@@ -2871,7 +3029,7 @@
                         <div class="settings-section-desc">
                             ${this.escHtml(this._deviceT('device_settings_direct_desc'))}
                         </div>
-                        <div class="st-row-wide">
+                        <div class="st-row-wide" data-direct-edit>
                             <div class="st-row-text">
                                 <div class="st-row-title">${this.escHtml(this._deviceT('account_direct_address'))}</div>
                                 <div class="st-row-desc" style="font-family:var(--omt-mono-font,monospace);word-break:break-all">${this.escHtml(directDetails.address)}</div>
@@ -2879,7 +3037,7 @@
                         </div>
                         <div class="st-row-wide">
                             <div class="st-row-text">
-                                <div class="st-row-title">${this.escHtml(this._deviceT('account_direct_fingerprint'))}</div>
+                                <div class="st-row-title">${this.escHtml(this._deviceT('device_settings_direct_fp'))}</div>
                                 <div class="st-row-desc" style="font-family:var(--omt-mono-font,monospace);word-break:break-all">${this.escHtml(directDetails.fingerprint)}</div>
                             </div>
                         </div>
@@ -3380,6 +3538,10 @@
             else dirtySections.delete(sectionKey);
             syncFooterSaveState();
         };
+        if (directDetails) {
+            const save = this._bindDirectEditor(overlay.querySelector('[data-ds-section="direct"]'), d, directDetails, markDirty);
+            if (save) saveHandlers.set('direct', save);
+        }
         const saveAllDirty = async () => {
             const targets = new Set(dirtySections);
             if (!targets.size) {

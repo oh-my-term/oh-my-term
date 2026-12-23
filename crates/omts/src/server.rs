@@ -1645,7 +1645,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/devices", get(handler_devices::handle_list_devices))
         .route("/api/v1/devices/direct", post(handler_devices::handle_add_direct_device))
         .route("/api/v1/devices/direct/{id}",
-            get(handler_devices::handle_get_direct_device).delete(handler_devices::handle_delete_direct_device))
+            get(handler_devices::handle_get_direct_device)
+                .put(handler_devices::handle_update_direct_device)
+                .delete(handler_devices::handle_delete_direct_device))
         .route(
             "/api/v1/devices/create",
             post(handler_devices::handle_create_pending_device),

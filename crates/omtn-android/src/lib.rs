@@ -893,6 +893,7 @@ pub fn run() {
             import_identity_private_jwk,
             local_devices::local_direct_device_list,
             local_devices::local_direct_device_add,
+            local_devices::local_direct_device_update,
             local_devices::local_direct_device_probe,
             local_devices::local_direct_device_remove,
             local_devices::tailscale_probe_derp,

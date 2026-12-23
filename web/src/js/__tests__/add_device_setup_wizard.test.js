@@ -882,6 +882,30 @@ describe('Unified Add Device single-modal flow', () => {
         expect(box.value).toBe('');
     });
 
+    it('offers retry instead of a disabled Added button when the public key is unavailable', async () => {
+        app._nativeIdentityBridge = true;
+        app._getIdentityPublicKeySSH = vi.fn().mockRejectedValueOnce(new Error('Unlock cancelled'))
+            .mockResolvedValueOnce(null).mockResolvedValueOnce('ssh-ed25519 TESTKEY');
+        await app.openAddClient();
+        const next = document.querySelector('[data-act="direct-guide-next"]');
+        const retry = document.querySelector('[data-act="direct-guide-retry"]');
+        const actions = app._dataActDialog().click;
+        expect(byId('setupDirectAuthPubkeyStatus').textContent).toContain('Unlock cancelled');
+        expect(next.hidden).toBe(true);
+        expect(retry.hidden).toBe(false);
+        await actions['direct-guide-retry']();
+        expect(byId('setupDirectAuthPubkeyStatus').textContent).toContain('Later');
+        expect(next.disabled).toBe(true);
+        await actions['direct-guide-retry']();
+        expect(byId('setupDirectAuthPubkey').textContent).toBe('ssh-ed25519 TESTKEY');
+        expect(byId('setupDirectCopyPubkeyBtn').hidden).toBe(false);
+        expect(retry.hidden).toBe(true);
+        expect(next.hidden).toBe(false);
+        expect(next.disabled).toBe(false);
+        actions['direct-guide-next']();
+        expect(app._directGuideStep).toBe('import');
+    });
+
     it('defers authorization and clears stale results before manual entry', async () => {
         await app.openAddClient();
         const actions = app._dataActDialog().click;

@@ -719,6 +719,48 @@ pub(crate) async fn handle_get_direct_device(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct UpdateDirectDevice {
+    expected: DirectDevice,
+    endpoint: DirectDevice,
+}
+
+pub(crate) async fn handle_update_direct_device(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthUser>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateDirectDevice>,
+) -> impl IntoResponse {
+    if let Err(error) = body.endpoint.validate() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": error})));
+    }
+    if body.endpoint.fingerprint != body.expected.fingerprint {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "cannot change direct device fingerprint"})));
+    }
+    if body.endpoint.device_id() != body.expected.device_id() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "cannot change direct device identity"})));
+    }
+    match state
+        .store
+        .update_account_direct_device(&user.user_id, &id, &body.expected, &body.endpoint)
+        .await
+    {
+        Ok(omts_storage::AccountDirectDeviceUpdate::Updated(device)) => {
+            (StatusCode::OK, Json(serde_json::json!(device)))
+        }
+        Ok(omts_storage::AccountDirectDeviceUpdate::NotFound) => {
+            (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "unknown direct device"})))
+        }
+        Ok(omts_storage::AccountDirectDeviceUpdate::Conflict) => {
+            (StatusCode::CONFLICT, Json(serde_json::json!({"error": "direct device endpoint changed"})))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "updating account direct device");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "failed to update direct device"})))
+        }
+    }
+}
+
 pub(crate) async fn handle_delete_direct_device(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthUser>,
@@ -739,6 +781,124 @@ mod list_devices_metadata_tests {
     use crate::test_utils::{api_get, test_cookie, test_server};
     use chrono::Utc;
     use omt_common::models::Device;
+
+    #[tokio::test]
+    async fn direct_device_update_compares_expected_and_preserves_identity() {
+        use crate::test_utils::{api_request, create_user_and_cookie};
+        let server = test_server().await;
+        let owner = create_user_and_cookie(&server, "direct-update-owner", "direct-update-owner", "user").await;
+        let other = create_user_and_cookie(&server, "direct-update-other", "direct-update-other", "user").await;
+        let original = serde_json::json!({
+            "address": "127.0.0.1:42042",
+            "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        });
+        let created = api_request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/devices/direct",
+            &owner,
+            Some(&serde_json::json!({
+                "name": "Direct update",
+                "direct_endpoint": original.clone()
+            })),
+        )
+        .await;
+        assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+        let device: serde_json::Value = created.json().await.unwrap();
+        let path = format!("/api/v1/devices/direct/{}", device["id"].as_str().unwrap());
+        let updated_endpoint = serde_json::json!({
+            "address": "127.0.0.1:42043",
+            "fingerprint": original["fingerprint"].clone(),
+            "tailscale": {
+                "node_key": "a".repeat(64),
+                "derp_servers": [{"url": "https://relay.example", "ip_derp": false, "stun_port": 3479}]
+            }
+        });
+        let update_body = serde_json::json!({
+            "expected": original.clone(),
+            "endpoint": updated_endpoint.clone()
+        });
+
+        assert_eq!(
+            api_request(&server, reqwest::Method::PUT, &path, &other, Some(&update_body)).await.status(),
+            reqwest::StatusCode::NOT_FOUND,
+        );
+        let fingerprint_body = serde_json::json!({
+            "expected": original.clone(),
+            "endpoint": {
+                "address": "127.0.0.1:42043",
+                "fingerprint": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+            }
+        });
+        assert_eq!(
+            api_request(&server, reqwest::Method::PUT, &path, &owner, Some(&fingerprint_body)).await.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+        );
+        let invalid_body = serde_json::json!({
+            "expected": original.clone(),
+            "endpoint": {
+                "address": "127.0.0.1:0",
+                "fingerprint": original["fingerprint"].clone()
+            }
+        });
+        assert_eq!(
+            api_request(&server, reqwest::Method::PUT, &path, &owner, Some(&invalid_body)).await.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+        );
+
+        let updated = api_request(&server, reqwest::Method::PUT, &path, &owner, Some(&update_body)).await;
+        assert_eq!(updated.status(), reqwest::StatusCode::OK);
+        let updated_device: serde_json::Value = updated.json().await.unwrap();
+        assert_eq!(updated_device["id"], device["id"]);
+        assert_eq!(updated_device["name"], device["name"]);
+        assert_eq!(updated_device["direct_endpoint"], updated_endpoint);
+        let fetched: serde_json::Value = api_get(&server, &path, &owner).await.json().await.unwrap();
+        assert_eq!(fetched, updated_device);
+
+        let stale = api_request(&server, reqwest::Method::PUT, &path, &owner, Some(&update_body)).await;
+        assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+
+        // A second update must compare against the persisted relay settings.
+        let mut next = updated_endpoint.clone();
+        next["tailscale"]["derp_servers"][0]["stun_port"] = serde_json::json!(3480);
+        let change_port = serde_json::json!({"expected": updated_endpoint, "endpoint": next});
+        let changed = api_request(&server, reqwest::Method::PUT, &path, &owner, Some(&change_port)).await;
+        assert_eq!(changed.status(), reqwest::StatusCode::OK);
+        let stale = api_request(&server, reqwest::Method::PUT, &path, &owner, Some(&change_port)).await;
+        assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+
+        let tofu_created = api_request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/devices/direct",
+            &owner,
+            Some(&serde_json::json!({
+                "name": "Direct tofu",
+                "direct_endpoint": {
+                    "address": "127.0.0.1:42044",
+                    "fingerprint": ""
+                }
+            })),
+        )
+        .await;
+        assert_eq!(tofu_created.status(), reqwest::StatusCode::CREATED);
+        let tofu: serde_json::Value = tofu_created.json().await.unwrap();
+        let tofu_path = format!("/api/v1/devices/direct/{}", tofu["id"].as_str().unwrap());
+        let identity_body = serde_json::json!({
+            "expected": {
+                "address": "127.0.0.1:42044",
+                "fingerprint": ""
+            },
+            "endpoint": {
+                "address": "127.0.0.1:42045",
+                "fingerprint": ""
+            }
+        });
+        assert_eq!(
+            api_request(&server, reqwest::Method::PUT, &tofu_path, &owner, Some(&identity_body)).await.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+        );
+    }
 
     #[tokio::test]
     async fn direct_device_directory_is_shared_within_the_account() {

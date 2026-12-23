@@ -76,6 +76,7 @@ pub(crate) fn allowed_request(method: &str, path: &str) -> bool {
                 true
             }
             ("PATCH", _) if trusted_device_id.is_some_and(is_sid) => true,
+            ("PUT", _) if direct_entry.is_some_and(is_sid) => true,
             ("PUT", _) => account_device
                 .and_then(|tail| {
                     tail.strip_suffix("/revoke")
@@ -600,6 +601,7 @@ mod tests {
             ("GET", "/api/v1/user/oauth-links"),
             ("DELETE", "/api/v1/user/oauth-links/link-123"),
             ("GET", "/api/v1/user/trusted-devices"),
+            ("PUT", "/api/v1/devices/direct/d_0123456789abcdef0123456789abcdef"),
             ("PATCH", "/api/v1/user/trusted-devices/td_99"),
             ("DELETE", "/api/v1/user/trusted-devices/td_99"),
         ] {
@@ -607,6 +609,7 @@ mod tests {
         }
         for (method, path) in [
             ("DELETE", "/api/v1/user/oauth-links/../admin"),
+            ("PUT", "/api/v1/devices/direct/a/b"),
             ("PATCH", "/api/v1/user/trusted-devices/a/b"),
             ("GET", "/api/v1/admin/users"),
             ("POST", "/api/v1/version"),
