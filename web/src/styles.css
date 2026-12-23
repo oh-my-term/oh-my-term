@@ -15974,15 +15974,41 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
 .ns-acp-agent-notice.is-error {
     color: var(--omt-danger);
 }
-.ns-acp-install-box {
+.ns-acp-install-box,
+.ns-acp-panel > .acp-runtime-install {
     margin: -4px 0 12px;
     padding: 10px 12px;
     border-radius: 9px;
     border: 1px solid color-mix(in srgb, var(--omt-accent) 40%, var(--omt-border));
     background: color-mix(in srgb, var(--omt-accent) 6%, var(--omt-surface-soft));
     display: flex;
-    flex-direction: column;
     gap: 8px;
+}
+.ns-acp-install-box {
+    flex-direction: column;
+}
+.ns-acp-panel .acp-runtime-install {
+    max-height: none;
+    justify-content: flex-start;
+}
+.ns-acp-install-box > .acp-runtime-install {
+    padding: 8px 0 0;
+    background: transparent;
+    border-top: 1px solid var(--omt-border);
+    border-bottom: 0;
+}
+.ns-acp-panel .acp-runtime-install > [role="status"] {
+    flex: 1 1 140px;
+    min-width: 0;
+    line-height: 1.45;
+}
+.ns-acp-panel .acp-runtime-install details {
+    min-width: 0;
+    color: var(--omt-muted);
+}
+.ns-acp-panel .acp-runtime-install pre {
+    max-height: 10em;
+    overflow: auto;
 }
 .ns-acp-install-box[hidden] {
     display: none;

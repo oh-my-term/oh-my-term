@@ -1675,7 +1675,13 @@
             if (prev.dataset.deviceId === deviceId && prev.dataset.agentId === agentId) prev.remove();
             else prev.hidden = true;
         }
-        host.prepend(panel);
+        const installBox = host.querySelector('#newAcpInstallBox');
+        if (installBox) {
+            if (installBox.hidden) installBox.after(panel);
+            else installBox.append(panel);
+        } else {
+            host.prepend(panel);
+        }
         const action = (label, fn) => {
             const btn = document.createElement('button');
             btn.type = 'button';
@@ -1944,6 +1950,10 @@
         const missing = Boolean(deviceId && selectedOpt && selectedOpt.dataset?.available === '0');
         for (const progress of document.querySelectorAll('#newAcpPanel .acp-runtime-install')) {
             progress.hidden = progress.dataset.deviceId !== deviceId || progress.dataset.agentId !== select?.value;
+            if (progress.hidden) continue;
+            // Rechecking after installation can hide the prompt while the result is still useful.
+            if (missing && progress.parentElement !== box) box.append(progress);
+            if (!missing && progress.parentElement === box) box.after(progress);
         }
         const upgrade = document.getElementById('newAcpUpgradeBtn');
         if (upgrade) upgrade.hidden = missing || !this._deviceAcpAgents?.has(deviceId) || !selectedOpt || !this._acpAgentInstallCommand(select.value, this._selectedNewSessionClientOs());
