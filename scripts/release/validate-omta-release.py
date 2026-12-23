@@ -43,6 +43,7 @@ EXPECTED_TOP_LEVEL = {
     "signature",
 }
 EXPECTED_BUNDLE_FIELDS = {"url", "sha256", "size"}
+STABLE_SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 SEMVER = re.compile(
     r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
 )
@@ -133,17 +134,28 @@ def verify_inline_signature(manifest: dict, pubkey_b64: str, label: str) -> None
         raise ValidationError(f"{label}: manifest signature verification failed") from error
 
 
-def validate(dist_dir: Path, pubkey_b64: str) -> dict:
-    stable_path = dist_dir / "omta-update.json"
-    if not stable_path.is_file():
-        raise ValidationError(f"{stable_path} does not exist")
+def validate(dist_dir: Path, pubkey_b64: str, target_version: str | None = None) -> dict:
+    if target_version is not None:
+        target_version = target_version.strip().lstrip("v")
+        if SEMVER.fullmatch(target_version) is None:
+            raise ValidationError(
+                f"--version must be strict X.Y.Z or X.Y.Z-prerelease semver, got {target_version!r}"
+            )
+        entry_path = dist_dir / f"omta-v{target_version}.manifest.json"
+        entry_label = entry_path.name
+    else:
+        entry_path = dist_dir / "omta-update.json"
+        entry_label = "omta-update.json"
+
+    if not entry_path.is_file():
+        raise ValidationError(f"{entry_path} does not exist")
     try:
-        stable_bytes = stable_path.read_bytes()
-        manifest = json.loads(stable_bytes)
+        entry_bytes = entry_path.read_bytes()
+        manifest = json.loads(entry_bytes)
     except (OSError, json.JSONDecodeError) as error:
-        raise ValidationError(f"omta-update.json is not valid JSON: {error}") from error
+        raise ValidationError(f"{entry_label} is not valid JSON: {error}") from error
     if not isinstance(manifest, dict):
-        raise ValidationError("omta-update.json must be a JSON object")
+        raise ValidationError(f"{entry_label} must be a JSON object")
     require_exact_fields(manifest, EXPECTED_TOP_LEVEL, "manifest")
 
     if manifest["artifact"] != "omta":
@@ -151,8 +163,18 @@ def validate(dist_dir: Path, pubkey_b64: str) -> dict:
     if manifest["schema_version"] != 1:
         raise ValidationError("manifest schema_version must be 1")
     version = manifest["version"]
-    if not isinstance(version, str) or SEMVER.fullmatch(version) is None:
-        raise ValidationError("manifest version must be strict X.Y.Z or X.Y.Z-prerelease semver")
+    if target_version is not None:
+        if not isinstance(version, str) or SEMVER.fullmatch(version) is None:
+            raise ValidationError("manifest version must be strict X.Y.Z or X.Y.Z-prerelease semver")
+        if version != target_version:
+            raise ValidationError(
+                f"{entry_label} version mismatch: expected {target_version}, got {version}"
+            )
+    else:
+        if not isinstance(version, str) or STABLE_SEMVER.fullmatch(version) is None:
+            raise ValidationError(
+                "omta-update.json (latest) must point to a stable X.Y.Z version, not a pre-release"
+            )
     if not isinstance(manifest["built_at"], int) or manifest["built_at"] <= 0:
         raise ValidationError("manifest built_at must be a positive integer")
     if manifest["bundle_format"] != 1:
@@ -199,7 +221,7 @@ def validate(dist_dir: Path, pubkey_b64: str) -> dict:
     version_path = dist_dir / f"omta-v{version}.manifest.json"
     if not version_path.is_file():
         raise ValidationError(f"version manifest missing: {version_path.name}")
-    if version_path.read_bytes() != stable_bytes:
+    if target_version is None and version_path.read_bytes() != entry_bytes:
         raise ValidationError("omta-update.json differs from the signed version manifest")
 
     verify_inline_signature(manifest, pubkey_b64, "manifest")
@@ -212,12 +234,17 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist-dir", default="dist")
     parser.add_argument("--pubkey-b64", default=os.environ.get("OMT_RELEASE_PUBKEY_B64", ""))
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="validate a specific omta-v<version>.manifest.json (including pre-releases) without requiring omta-update.json",
+    )
     args = parser.parse_args()
     if not args.pubkey_b64:
         print("FAIL: release pubkey is required via --pubkey-b64 or OMT_RELEASE_PUBKEY_B64", file=sys.stderr)
         return 1
     try:
-        manifest = validate(Path(args.dist_dir), args.pubkey_b64)
+        manifest = validate(Path(args.dist_dir), args.pubkey_b64, target_version=args.version)
         # NOTE: the host-relative bundle.url form (release#3) is not a flag —
         # validate() itself has always required bundle.url to be the bare
         # bundle filename and omta-update.json to equal the version manifest.

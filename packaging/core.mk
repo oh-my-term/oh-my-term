@@ -239,8 +239,11 @@ sign-omta:
 		scripts/release/sign-manifest.sh \
 			"$(OMT_RELEASE_KEY_PATH)" \
 			dist/omta-v$(WEB_ASSETS_VERSION).manifest.json; \
-		cp dist/omta-v$(WEB_ASSETS_VERSION).manifest.json dist/omta-update.json; \
-		chmod 0644 dist/omta-update.json
+		case "$(WEB_ASSETS_VERSION)" in \
+			*-*) echo "sign-omta: pre-release v$(WEB_ASSETS_VERSION) — keeping dist/omta-update.json (latest) untouched" ;; \
+			*) cp dist/omta-v$(WEB_ASSETS_VERSION).manifest.json dist/omta-update.json; \
+			   chmod 0644 dist/omta-update.json ;; \
+		esac
 	@echo "sign-omta: omta v$(WEB_ASSETS_VERSION) version + host-relative stable manifest signed"
 
 sign-release-darwin-arm64:
@@ -285,7 +288,10 @@ validate-metainfo:
 	python3 scripts/release/validate-metainfo.py $(OMT_METAINFO_FLAGS)
 
 validate-omta:
-	python3 scripts/release/validate-omta-release.py
+	@case "$(WEB_ASSETS_VERSION)" in \
+		*-*) python3 scripts/release/validate-omta-release.py --version "$(WEB_ASSETS_VERSION)" ;; \
+		*) python3 scripts/release/validate-omta-release.py ;; \
+	esac
 
 # Distribution gates
 .PHONY: dist-full dist-notes check-web-assets-drift validate-deploy-prebuilt publish-github-release test-packaging

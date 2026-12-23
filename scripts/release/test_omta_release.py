@@ -276,6 +276,60 @@ def test_manifest_and_validator_roundtrip() -> None:
     print("  PASS: omta manifest signing and validation roundtrip")
 
 
+def test_prerelease_manifest_and_stable_latest_gate() -> None:
+    with tempfile.TemporaryDirectory() as tmpstr:
+        tmp = Path(tmpstr)
+        static = tmp / "static"
+        dist = tmp / "dist"
+        dist.mkdir()
+        prepare_static(static)
+        key_path, next_key_path, pubkey_b64 = write_keypair(tmp)
+
+        stable_ver = "5.9.0"
+        stable_bundle = dist / f"omta-v{stable_ver}.tar.gz"
+        assert build_bundle(static, stable_bundle).returncode == 0
+        stable_manifest = dist / f"omta-v{stable_ver}.manifest.json"
+        assert run(
+            sys.executable, MANIFEST_SCRIPT,
+            "--bundle", stable_bundle, "--version", stable_ver,
+            "--built-at", "1785580800", "--min-omtn-contract", "2",
+            "--next-pubkey-path", next_key_path, "--output", stable_manifest,
+        ).returncode == 0
+        assert run(SIGN_SCRIPT, key_path, stable_manifest).returncode == 0
+        (dist / "omta-update.json").write_bytes(stable_manifest.read_bytes())
+
+        beta_ver = "5.11.4-beta.1"
+        beta_bundle = dist / f"omta-v{beta_ver}.tar.gz"
+        assert build_bundle(static, beta_bundle).returncode == 0
+        beta_manifest = dist / f"omta-v{beta_ver}.manifest.json"
+        cp = run(
+            sys.executable, MANIFEST_SCRIPT,
+            "--bundle", beta_bundle, "--version", beta_ver,
+            "--built-at", "1785580801", "--min-omtn-contract", "2",
+            "--next-pubkey-path", next_key_path, "--output", beta_manifest,
+        )
+        assert cp.returncode == 0, cp.stderr
+        assert run(SIGN_SCRIPT, key_path, beta_manifest).returncode == 0
+
+        # Stable latest and pre-release coexist in one dist/: both validate cleanly.
+        cp = run(sys.executable, VALIDATOR_SCRIPT, "--dist-dir", dist, "--pubkey-b64", pubkey_b64)
+        assert cp.returncode == 0, cp.stderr
+        cp = run(
+            sys.executable, VALIDATOR_SCRIPT,
+            "--dist-dir", dist, "--pubkey-b64", pubkey_b64, "--version", f"v{beta_ver}",
+        )
+        assert cp.returncode == 0, cp.stderr
+        assert beta_ver in cp.stdout
+
+        # Putting a pre-release into omta-update.json (latest) MUST fail closed.
+        (dist / "omta-update.json").write_bytes(beta_manifest.read_bytes())
+        cp = run(sys.executable, VALIDATOR_SCRIPT, "--dist-dir", dist, "--pubkey-b64", pubkey_b64)
+        assert cp.returncode != 0
+        assert "stable" in cp.stderr
+
+    print("  PASS: pre-release manifest coexists with stable latest and cannot hijack omta-update.json")
+
+
 def test_makefile_release_inventory() -> None:
     makefile = (REPO_ROOT / "packaging/core.mk").read_text()
     for required in (
@@ -318,6 +372,7 @@ def main() -> None:
     test_bundle_is_strict_and_deterministic()
     test_bundle_requires_every_allowlisted_asset()
     test_manifest_and_validator_roundtrip()
+    test_prerelease_manifest_and_stable_latest_gate()
     test_makefile_release_inventory()
     print("test_omta_release: all tests passed")
 
