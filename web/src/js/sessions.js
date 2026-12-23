@@ -841,6 +841,7 @@
                 if (mux.receivedFrames !== received || mux.catalogPendingRpc.size || !mux.opened) return false;
                 if (++mux.silentCatalogTimeouts < 2) return false;
                 (app._stalledDeviceSockets ||= new Set()).add(mux.deviceId);
+                error.omtSilentPath = true;
                 mux.destroy(error);
                 return true;
             },
@@ -953,7 +954,12 @@
                 mux.ws = null;
                 if (rawWs) {
                     rawWs.onopen = rawWs.onmessage = rawWs.onerror = rawWs.onclose = null;
-                    try { rawWs.close(); } catch (_) {}
+                    // Catalog deadlines expire well before the native socket's idle timer.
+                    // Only report a silent path, never an idle close or slow agent operation.
+                    try {
+                        if (mux.target.derp && err?.omtSilentPath) rawWs.close(4003, 'relay path recovery');
+                        else rawWs.close();
+                    } catch (_) {}
                 }
                 if (app.terminals?.[controlSid]?.ws === mux.catalogChannel) {
                     app._e2eCleanup?.(controlSid);
@@ -1303,6 +1309,7 @@
                 const error = new Error(this.t('direct_device_timeout'));
                 error.omtBeforeOpen = !mux.opened;
                 if (mux.hasTerminalChannels() && mux.detectSilentSocket(received, error)) return;
+                error.omtSilentPath = mux.opened && mux.receivedFrames === received;
                 failCatalog(error);
             }, ms);
         };
@@ -1520,6 +1527,7 @@
                 // Count only non-overlapping list reads with no incoming frames.
                 if (mux.catalogPendingRpc.size === 0) {
                     if (!mux.hasTerminalChannels()) {
+                        error.omtSilentPath = !operation && mux.receivedFrames === received;
                         mux.destroy(error);
                     } else if (!operation) {
                         mux.detectSilentSocket(received, error);

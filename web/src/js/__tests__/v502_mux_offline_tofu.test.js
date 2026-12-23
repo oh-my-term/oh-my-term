@@ -147,7 +147,7 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         app._markDeviceLive = vi.fn();
         app._ensureDeviceMuxCatalog = async () => ({});
         app._sendFrame = () => true;
-        const target = { deviceId: 'd', wsUrl: 'ws://localhost/ws/device' };
+        const target = { deviceId: 'd', wsUrl: 'ws://localhost/ws/device', derp: true };
         const mux = app._getOrCreateDeviceMux(target);
         const ch = mux.attachChannel('term');
         sockets[0].onopen();
@@ -164,6 +164,7 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         expect(ch.readyState).toBe(1);
         await miss();
         expect(ch.readyState).toBe(3);
+        expect(sockets[0].close).toHaveBeenCalledWith(4003, 'relay path recovery');
         const next = app._getOrCreateDeviceMux(target);
         expect(sockets.map(s => s.pooled)).toEqual([true, false]);
         sockets[1].onopen();

@@ -56,6 +56,7 @@ pub(super) struct Member {
     socket: Arc<Socket>,
     key: String,
     inbox: mpsc::Receiver<Event>,
+    close: Option<Outbound>,
 }
 
 pub(super) struct Events(Arc<Mutex<State>>);
@@ -105,6 +106,7 @@ pub(super) fn join(
                 socket,
                 key: key.into(),
                 inbox,
+                close: None,
             },
             None,
         );
@@ -124,6 +126,7 @@ pub(super) fn join(
             socket,
             key: key.into(),
             inbox,
+            close: None,
         },
         start,
     )
@@ -135,10 +138,13 @@ impl Drop for Member {
         s.peers.remove(&self.key);
         if s.peers.is_empty() {
             s.closed = true;
-            let _ = self.socket.out.send(Outbound::Close {
-                code: 1000,
-                reason: String::new(),
-            });
+            let _ = self
+                .socket
+                .out
+                .send(self.close.take().unwrap_or_else(|| Outbound::Close {
+                    code: 1000,
+                    reason: String::new(),
+                }));
         }
     }
 }
@@ -182,7 +188,13 @@ impl Member {
                     None => return events.proxy_close(id, 1006, "shared device disconnected"),
                 },
                 command = rx.recv() => match command {
-                    Some(Outbound::Close { code, reason }) => return events.proxy_close(id, code, &reason),
+                    Some(Outbound::Close { code, reason }) => {
+                        // Only the last member closing can report a physical path failure.
+                        if code == 4003 && reason == "relay path recovery" {
+                            self.close = Some(Outbound::Close { code, reason: reason.clone() });
+                        }
+                        return events.proxy_close(id, code, &reason);
+                    }
                     Some(Outbound::Binary(data)) => {
                         let Ok((header, _)) = decode_frame(&data) else {
                             return events.proxy_close(id, 1002, "invalid device frame");
@@ -360,8 +372,8 @@ mod tests {
             let (tx, rx) = mpsc::unbounded_channel();
             tx.send(Outbound::Binary(frame("sid2", "request"))).unwrap();
             tx.send(Outbound::Close {
-                code: 1000,
-                reason: String::new(),
+                code: 4003,
+                reason: "relay path recovery".into(),
             })
             .unwrap();
             let sink = Events(Default::default());
@@ -371,7 +383,7 @@ mod tests {
                 frame("sid2", "request")
             );
             drop(b);
-            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 4003));
             task.await.unwrap();
         })
         .await

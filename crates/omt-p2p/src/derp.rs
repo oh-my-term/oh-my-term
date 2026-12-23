@@ -128,6 +128,15 @@ pub struct DerpTunnel {
     pub stream: DuplexStream,
     pub path: DerpTunnelPath,
     pub path_rx: tokio::sync::watch::Receiver<DerpTunnelPath>,
+    health: tunnel::DerpTunnelHealth,
+}
+
+impl DerpTunnel {
+    /// Handle for reporting relay-path unresponsiveness observed above the tunnel
+    /// (for example WebSocket idle or send timeouts).
+    pub fn health_handle(&self) -> DerpTunnelHealth {
+        self.health.clone()
+    }
 }
 
 /// Normalize a DERP URL to its canonical `scheme://host:port` origin key for
@@ -797,7 +806,10 @@ mod tunnel;
 pub use discovery::{parse_derp_txt_records, resolve_derp_servers};
 pub use listener::{IncomingDerpStream, spawn_derp_listeners, spawn_derp_listeners_with_options, spawn_derp_listeners_with_ready};
 pub use transport::{probe_derp_server, probe_derp_server_with_token};
-pub use tunnel::{connect_derp_tunnel, connect_derp_tunnel_with_options, connect_derp_tunnel_with_setup};
+pub use tunnel::{
+    connect_derp_tunnel, connect_derp_tunnel_with_options, connect_derp_tunnel_with_setup,
+    DerpTunnelHealth,
+};
 
 use discovery::*;
 use transport::*;
@@ -1344,6 +1356,19 @@ mod tests {
         spec: DerpServerSpec,
         p2p_enabled: bool,
     ) -> (DerpTunnel, IncomingDerpStream, tokio_util::sync::CancellationToken) {
+        let (viewer, incoming, cancel, _) = open_test_tunnel_with_key(spec, p2p_enabled).await;
+        (viewer, incoming, cancel)
+    }
+
+    async fn open_test_tunnel_with_key(
+        spec: DerpServerSpec,
+        p2p_enabled: bool,
+    ) -> (
+        DerpTunnel,
+        IncomingDerpStream,
+        tokio_util::sync::CancellationToken,
+        DerpKeypair,
+    ) {
         let key = DerpKeypair::generate();
         let cancel = tokio_util::sync::CancellationToken::new();
         let options = DerpTunnelOptions { p2p_enabled, ..Default::default() };
@@ -1362,8 +1387,83 @@ mod tests {
                 connect_derp_tunnel_with_options(&endpoint, options),
                 incoming.recv(),
             );
-            (viewer.unwrap(), device.unwrap(), cancel)
+            (viewer.unwrap(), device.unwrap(), cancel, key)
         }).await.expect("DERP connect timed out")
+    }
+
+    #[tokio::test]
+    async fn relay_fault_reconnect() {
+        let (a, pin_a, ca, _a) = spawn_in_memory_ip_derp_server().await;
+        let (b, pin_b, cb, _b) = spawn_in_memory_ip_derp_server().await;
+        let key = DerpKeypair::generate();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let options = DerpTunnelOptions {
+            p2p_enabled: false,
+            ..Default::default()
+        };
+        let primary = test_relay(&a, Some(pin_a.clone()));
+        let backup = test_relay(&b, Some(pin_b));
+        let mut incoming = spawn_derp_listeners_with_options(
+            vec![primary, backup.clone()],
+            key.clone(),
+            stop.clone(),
+            16,
+            None,
+            options.clone(),
+        );
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = format!("https://{}", proxy.local_addr().unwrap());
+        let (tx, mut cuts) = mpsc::channel(10);
+        tokio::spawn(async move {
+            while let Ok((mut down, _)) = proxy.accept().await {
+                let mut up = tokio::net::TcpStream::connect(a.trim_start_matches("https://"))
+                    .await
+                    .unwrap();
+                let (cut, mut rx) = oneshot::channel::<()>();
+                tx.send(cut).await.unwrap();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = &mut rx => (),
+                        _ = tokio::io::copy_bidirectional(&mut down,&mut up) => (),
+                    }
+                });
+            }
+        });
+        let endpoint = TailscaleEndpoint {
+            node_key: key.node_key_string(),
+            derp_servers: vec![test_relay(&front, Some(pin_a)), backup],
+            tailscale_ip: None,
+        };
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for i in 1..=3 {
+                let mut viewer = connect_derp_tunnel_with_options(&endpoint, options.clone())
+                    .await
+                    .unwrap();
+                let mut dev = incoming.recv().await.unwrap();
+                viewer.stream.write_all(b"probe").await.unwrap();
+                let mut buf = [0; 5];
+                dev.stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"probe");
+                dev.stream.write_all(b"reply").await.unwrap();
+                viewer.stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"reply");
+                println!("attempt {i} path {:?}", viewer.path);
+                if viewer.path == DerpTunnelPath::DerpRelay(b.clone()) {
+                    assert_eq!(i, 3);
+                    ca.cancel();
+                    cb.cancel();
+                    stop.cancel();
+                    return;
+                }
+                cuts.recv().await.unwrap().send(()).unwrap();
+                assert_eq!(viewer.stream.read(&mut buf).await.unwrap(), 0);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("repeatedly picked the broken relay");
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1408,7 +1508,12 @@ mod tests {
     async fn ip_derp_upgrades_to_direct_p2p_after_auth_and_survives_derp_shutdown() {
         let (url, cert_sha256, srv_cancel, srv_handle) = spawn_in_memory_ip_derp_server().await;
         let spec = test_relay(&url, Some(cert_sha256));
-        let (mut viewer, mut server_in, dev_cancel) = open_test_tunnel(spec, true).await;
+        let (mut viewer, mut server_in, dev_cancel, key) =
+            open_test_tunnel_with_key(spec, true).await;
+        let target = *key.public_bytes();
+        let relay = derp_upgrade_url(&url).unwrap().to_string();
+        tunnel::relay_health().record_failure(target, &relay, tokio::time::Instant::now());
+        assert_eq!(tunnel::test_relay_failure_count(target, &relay), 1);
 
         // 1. Before visitor auth, stream MUST be on DERP relay (zero pre-auth P2P!).
         assert!(!viewer.path_rx.borrow().is_direct_p2p());
@@ -1442,6 +1547,7 @@ mod tests {
         })
         .await
         .expect("both sides must upgrade to direct P2P after auth");
+        assert_eq!(tunnel::test_relay_failure_count(target, &relay), 0);
 
         // 3. COMPLETELY kill the IP-DERP relay AND await all server TLS tasks exiting!
         srv_cancel.cancel();
@@ -1464,6 +1570,7 @@ mod tests {
         })
         .await
         .expect("post-DERP-shutdown P2P exchange timed out");
+        assert_eq!(tunnel::test_relay_failure_count(target, &relay), 0);
 
         dev_cancel.cancel();
     }
@@ -1684,5 +1791,164 @@ mod tests {
         assert_eq!(decoded, vec![String::from_utf8(txt_val.to_vec()).unwrap()]);
         // Mismatched domain must be rejected!
         assert!(decode_dns_txt_response(&resp, 0x4242, "other.example.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn short_abnormal_relay_disconnect_is_recorded_for_that_target_only() {
+        let (url, cert_sha256, srv_cancel, srv_handle) = spawn_in_memory_ip_derp_server().await;
+        let spec = test_relay(&url, Some(cert_sha256));
+        let (viewer, _server_in, dev_cancel, key) =
+            open_test_tunnel_with_key(spec.clone(), false).await;
+        let target = *key.public_bytes();
+        let relay = derp_upgrade_url(&spec.url).unwrap().to_string();
+        assert_eq!(tunnel::test_relay_failure_count(target, &relay), 0);
+
+        // Sever the relay connection without a peer CLOSE: this is a short abnormal failure.
+        srv_cancel.cancel();
+        let _ = srv_handle.await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if tunnel::test_relay_failure_count(target, &relay) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("short abnormal relay disconnect was not recorded");
+        assert_eq!(tunnel::test_relay_failure_count([0xAB; 32], &relay), 0);
+
+        dev_cancel.cancel();
+        drop(viewer);
+    }
+
+    #[tokio::test]
+    async fn normal_close_does_not_mark_relay_failed() {
+        let (url, cert_sha256, srv_cancel, srv_handle) = spawn_in_memory_ip_derp_server().await;
+        let spec = test_relay(&url, Some(cert_sha256));
+        let (mut viewer, server_in, dev_cancel, key) =
+            open_test_tunnel_with_key(spec.clone(), false).await;
+        let target = *key.public_bytes();
+        let relay = derp_upgrade_url(&spec.url).unwrap().to_string();
+
+        // Dropping the device stream sends a normal OMTD_CLOSE to the viewer.
+        drop(server_in);
+        let mut buf = [0u8; 8];
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), viewer.stream.read(&mut buf)).await.unwrap().unwrap(), 0);
+        assert_eq!(tunnel::test_relay_failure_count(target, &relay), 0);
+
+        dev_cancel.cancel();
+        srv_cancel.cancel();
+        let _ = srv_handle.await;
+    }
+
+    #[tokio::test]
+    async fn cooled_relay_is_still_used_when_backup_relay_fails() {
+        let (url_a, cert_sha256_a, srv_cancel_a, srv_handle_a) =
+            spawn_in_memory_ip_derp_server().await;
+        let spec_a = test_relay(&url_a, Some(cert_sha256_a));
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let spec_b = test_relay(&format!("https://{dead_addr}"), Some("0".repeat(64)));
+
+        let key = DerpKeypair::generate();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let options = DerpTunnelOptions { p2p_enabled: false, ..Default::default() };
+        let (ready, started) = oneshot::channel();
+        let mut incoming = spawn_derp_listeners_with_options(
+            vec![spec_a.clone()],
+            key.clone(),
+            cancel.clone(),
+            16,
+            Some(ready),
+            options.clone(),
+        );
+        let target = *key.public_bytes();
+        let relay_a = derp_upgrade_url(&spec_a.url).unwrap().to_string();
+        let now = tokio::time::Instant::now();
+        tunnel::relay_health().record_failure(target, &relay_a, now);
+        tunnel::relay_health().record_failure(target, &relay_a, now);
+        assert!(tunnel::relay_health().is_cooling(target, &relay_a, now));
+
+        let endpoint = TailscaleEndpoint {
+            node_key: key.node_key_string(),
+            derp_servers: vec![spec_a.clone(), spec_b],
+            tailscale_ip: None,
+        };
+        let (viewer, device) = tokio::time::timeout(Duration::from_secs(10), async {
+            started.await.unwrap();
+            let (viewer, device) = tokio::join!(
+                connect_derp_tunnel_with_options(&endpoint, options),
+                incoming.recv(),
+            );
+            (viewer.unwrap(), device.unwrap())
+        })
+        .await
+        .expect("fallback to cooling relay timed out");
+        assert_eq!(viewer.path, DerpTunnelPath::DerpRelay(spec_a.url.clone()));
+        assert_eq!(device.path, DerpTunnelPath::DerpRelay(spec_a.url.clone()));
+
+        drop((viewer, device));
+        cancel.cancel();
+        srv_cancel_a.cancel();
+        let _ = srv_handle_a.await;
+    }
+
+    #[tokio::test]
+    async fn losing_race_candidate_is_not_marked_failed() {
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        let stalled_task = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            loop {
+                match stalled.accept().await {
+                    Ok((socket, _)) => sockets.push(socket),
+                    Err(_) => break,
+                }
+            }
+        });
+        let spec_stalled = test_relay(&format!("https://{stalled_addr}"), Some("0".repeat(64)));
+
+        let (url_b, cert_sha256_b, srv_cancel_b, srv_handle_b) =
+            spawn_in_memory_ip_derp_server().await;
+        let spec_b = test_relay(&url_b, Some(cert_sha256_b));
+        let key = DerpKeypair::generate();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let options = DerpTunnelOptions { p2p_enabled: false, ..Default::default() };
+        let (ready, started) = oneshot::channel();
+        let mut incoming = spawn_derp_listeners_with_options(
+            vec![spec_b.clone()],
+            key.clone(),
+            cancel.clone(),
+            16,
+            Some(ready),
+            options.clone(),
+        );
+        let target = *key.public_bytes();
+        let stalled_key = derp_upgrade_url(&spec_stalled.url).unwrap().to_string();
+        let endpoint = TailscaleEndpoint {
+            node_key: key.node_key_string(),
+            derp_servers: vec![spec_stalled, spec_b.clone()],
+            tailscale_ip: None,
+        };
+        let (viewer, device) = tokio::time::timeout(Duration::from_secs(10), async {
+            started.await.unwrap();
+            let (viewer, device) = tokio::join!(
+                connect_derp_tunnel_with_options(&endpoint, options),
+                incoming.recv(),
+            );
+            (viewer.unwrap(), device.unwrap())
+        })
+        .await
+        .expect("connect with stalled race candidate timed out");
+        assert_eq!(viewer.path, DerpTunnelPath::DerpRelay(spec_b.url.clone()));
+        assert_eq!(tunnel::test_relay_failure_count(target, &stalled_key), 0);
+
+        drop((viewer, device));
+        cancel.cancel();
+        srv_cancel_b.cancel();
+        let _ = srv_handle_b.await;
+        stalled_task.abort();
     }
 }

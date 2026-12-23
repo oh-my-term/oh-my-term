@@ -1,5 +1,135 @@
 use super::*;
 
+const RELAY_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+const RELAY_COOLDOWN: Duration = Duration::from_secs(120);
+const RELAY_STABLE_LIFETIME: Duration = Duration::from_secs(90);
+const RELAY_HEALTH_MAX_ENTRIES: usize = 256;
+const REMOTE_CLOSED_BEFORE_OPEN: &str = "remote device rejected or closed DERP stream";
+
+type RelayHealthKey = ([u8; 32], String);
+
+// One short failure is a warning. A second one in the window demotes
+// this mount only for this device. Failed fallback attempts do not extend it.
+#[derive(Clone, Copy)]
+enum RelayHealthEntry {
+    Failed(tokio::time::Instant),
+    Cooling(tokio::time::Instant),
+}
+
+#[derive(Default)]
+pub(super) struct RelayHealthState {
+    entries: HashMap<RelayHealthKey, RelayHealthEntry>,
+}
+
+impl RelayHealthState {
+    pub(super) fn record_failure(&mut self, target: [u8; 32], relay: &str, now: tokio::time::Instant) {
+        use RelayHealthEntry::*;
+        let key = (target, relay.to_owned());
+        let next = match self.entries.get(&key) {
+            Some(Cooling(at)) if now.saturating_duration_since(*at) < RELAY_COOLDOWN => return,
+            Some(Failed(at)) if now.saturating_duration_since(*at) <= RELAY_FAILURE_WINDOW => {
+                tracing::warn!("repeated DERP path failures, preferring alternative relay");
+                Cooling(now)
+            }
+            _ => Failed(now),
+        };
+        if self.entries.len() >= RELAY_HEALTH_MAX_ENTRIES && !self.entries.contains_key(&key) {
+            if let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| match entry {
+                Failed(at) | Cooling(at) => *at,
+            }).map(|(key, _)| key.clone()) {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, next);
+    }
+
+    fn record_success(&mut self, target: [u8; 32], relay: &str) {
+        self.entries.remove(&(target, relay.to_owned()));
+    }
+
+    pub(super) fn is_cooling(&self, target: [u8; 32], relay: &str, now: tokio::time::Instant) -> bool {
+        matches!(self.entries.get(&(target, relay.to_owned())),
+            Some(RelayHealthEntry::Cooling(at)) if now.saturating_duration_since(*at) < RELAY_COOLDOWN)
+    }
+}
+
+pub(super) fn relay_health() -> std::sync::MutexGuard<'static, RelayHealthState> {
+    static HEALTH: std::sync::LazyLock<std::sync::Mutex<RelayHealthState>> =
+        std::sync::LazyLock::new(Default::default);
+    HEALTH.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
+pub(super) fn test_relay_failure_count(target: [u8; 32], relay: &str) -> u32 {
+    match relay_health().entries.get(&(target, relay.to_owned())) {
+        Some(RelayHealthEntry::Failed(_)) => 1,
+        Some(RelayHealthEntry::Cooling(_)) => 2,
+        None => 0,
+    }
+}
+
+/// Reports the outcome of an established DERP tunnel without penalizing the
+/// relay for normal closes, race losers or P2P upgrades.
+#[derive(Clone)]
+pub struct DerpTunnelHealth {
+    inner: Arc<DerpTunnelHealthInner>,
+}
+
+struct DerpTunnelHealthInner {
+    target_key: [u8; 32],
+    relay_key: String,
+    started_at: tokio::time::Instant,
+    settled: std::sync::atomic::AtomicBool,
+}
+
+impl DerpTunnelHealth {
+    fn new(target_key: [u8; 32], relay_key: String) -> Self {
+        Self {
+            inner: Arc::new(DerpTunnelHealthInner {
+                target_key,
+                relay_key,
+                started_at: tokio::time::Instant::now(),
+                settled: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn settle(&self) -> bool {
+        !self
+            .inner
+            .settled
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Called by the WebSocket layer when an idle or send timeout indicates
+    /// that the relay path stopped responding.
+    pub fn report_unresponsive(&self) {
+        self.report_abnormal();
+    }
+
+    fn report_abnormal(&self) {
+        if !self.settle() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now.saturating_duration_since(self.inner.started_at) < RELAY_STABLE_LIFETIME {
+            relay_health().record_failure(self.inner.target_key, &self.inner.relay_key, now);
+        } else {
+            relay_health().record_success(self.inner.target_key, &self.inner.relay_key);
+        }
+    }
+
+    fn report_normal(&self) {
+        let _ = self.settle();
+    }
+
+    fn report_success(&self) {
+        if self.settle() {
+            relay_health().record_success(self.inner.target_key, &self.inner.relay_key);
+        }
+    }
+}
+
 /// Client-side (`omtn`) connect to a remote `omtc` node over Tailscale DERP /
 /// IP-DERP, automatically attempting STUN + Direct-TCP / WebRTC UDP P2P upgrade
 /// over encrypted DERP signaling with zero-reconnect fallback to DERP relay.
@@ -26,36 +156,51 @@ pub async fn connect_derp_tunnel_with_setup<T, F: Future<Output = T>>(
 ) -> Result<(DerpTunnel, T), String> {
     endpoint.validate()?;
     let target_key = endpoint.node_key_bytes()?;
-    let dial = |server: DerpServerSpec| {
+    let dial = |relay_key: String, server: DerpServerSpec| {
         let setup = &setup;
         let options = options.clone();
         async move {
-            let keypair = options.client_keypair.clone().unwrap_or_else(DerpKeypair::generate);
-            let setup = setup(&server, *keypair.public_bytes());
-            let (transport, registration) = prepare_derp_transport(&server, setup).await?;
-            let tunnel =
-                connect_derp_tunnel_single(&server, target_key, options, keypair, transport).await?;
-            Ok((tunnel, registration))
+            let outcome = async {
+                let keypair = options.client_keypair.clone().unwrap_or_else(DerpKeypair::generate);
+                let setup = setup(&server, *keypair.public_bytes());
+                let (transport, registration) = prepare_derp_transport(&server, setup).await?;
+                let tunnel = connect_derp_tunnel_single(
+                    &server,
+                    relay_key.clone(),
+                    target_key,
+                    options,
+                    keypair,
+                    transport,
+                )
+                .await?;
+                Ok((tunnel, registration))
+            }
+            .await;
+            if let Err(err) = &outcome {
+                // A peer-initiated close during open is a normal close, not a relay fault.
+                if err != REMOTE_CLOSED_BEFORE_OPEN {
+                    relay_health().record_failure(target_key, &relay_key, tokio::time::Instant::now());
+                }
+            }
+            outcome
         }
     };
-    let servers = &endpoint.derp_servers;
-    let connected = if servers.iter().any(DerpServerSpec::is_txt_discovery) {
-        first_discovered_connection(servers, dial).await
-    } else {
-        let attempts = derp_candidates(servers).map(|candidate| {
-            let dial = &dial;
-            async move { dial(candidate?.1).await }
-        });
-        first_connected(attempts, "no DERP servers configured".into()).await
-    };
-    connected.map_err(|err| format!("Tailscale DERP connection failed: {err}"))
+    first_discovered_connection(target_key, &endpoint.derp_servers, dial)
+        .await
+        .map_err(|err| format!("Tailscale DERP connection failed: {err}"))
 }
 
-async fn first_discovered_connection<T, F: Future<Output = Result<T, String>>>(
+async fn first_discovered_connection<T, F, D>(
+    target_key: [u8; 32],
     servers: &[DerpServerSpec],
-    dial: impl Fn(DerpServerSpec) -> F,
-) -> Result<T, String> {
+    dial: D,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+    D: Fn(String, DerpServerSpec) -> F,
+{
     let mut ready = BTreeMap::new();
+    let mut deferred = std::collections::VecDeque::new();
     let mut resolving = BTreeSet::new();
     let mut lookups = Vec::new();
     for (index, (spec, domain)) in derp_sources(servers).enumerate() {
@@ -72,7 +217,14 @@ async fn first_discovered_connection<T, F: Future<Output = Result<T, String>>>(
     let mut error = "no DERP servers configured".into();
     let mut next_at = tokio::time::Instant::now();
     let mut prefer_earlier_until = next_at + DERP_DIAL_STAGGER;
+    // A slow alternative must not consume the whole WebSocket connect budget.
+    // Give it a head start, but keep a previously unreliable route reachable.
+    let mut retry_at = next_at;
     loop {
+        let exhausted = ready.is_empty() && pending.is_empty() && resolving.is_empty();
+        if exhausted && !deferred.is_empty() {
+            retry_at = tokio::time::Instant::now();
+        }
         // One grace period for discovery, shared by all lower-priority relays.
         // Pick from current results at launch time, including during staggering.
         let earlier_pending = resolving.first().zip(ready.first_key_value())
@@ -82,7 +234,9 @@ async fn first_discovered_connection<T, F: Future<Output = Result<T, String>>>(
         } else {
             next_at
         };
-        let dial_first = !ready.is_empty() && !earlier_pending && dial_at <= tokio::time::Instant::now();
+        let dial_first = !ready.is_empty()
+            && !earlier_pending
+            && dial_at <= tokio::time::Instant::now();
         tokio::select! {
             biased;
             Some(result) = pending.next(), if !pending.is_empty() => match result {
@@ -109,9 +263,17 @@ async fn first_discovered_connection<T, F: Future<Output = Result<T, String>>>(
             }, if !ready.is_empty() => {
                 let (_, spec) = ready.pop_first().unwrap();
                 match candidates.include(spec) {
-                    Ok(Some((_, spec))) => {
-                        pending.push(dial(spec));
-                        next_at = tokio::time::Instant::now() + DERP_DIAL_STAGGER;
+                    Ok(Some((url, spec))) => {
+                        let key = url.to_string();
+                        if relay_health().is_cooling(target_key, &key, tokio::time::Instant::now()) {
+                            if deferred.is_empty() {
+                                retry_at = tokio::time::Instant::now() + Duration::from_secs(2);
+                            }
+                            deferred.push_back((key, spec));
+                        } else {
+                            pending.push(dial(key, spec));
+                            next_at = tokio::time::Instant::now() + DERP_DIAL_STAGGER;
+                        }
                         if candidates.full() {
                             ready.clear();
                             resolving.clear();
@@ -122,6 +284,11 @@ async fn first_discovered_connection<T, F: Future<Output = Result<T, String>>>(
                     Err(reason) => error = reason,
                 }
             }
+            _ = tokio::time::sleep_until(retry_at), if !deferred.is_empty() => {
+                let (key, spec) = deferred.pop_front().unwrap();
+                pending.push(dial(key, spec));
+                retry_at = tokio::time::Instant::now() + DERP_DIAL_STAGGER;
+            }
             else => return Err(error),
         }
     }
@@ -129,6 +296,7 @@ async fn first_discovered_connection<T, F: Future<Output = Result<T, String>>>(
 
 async fn connect_derp_tunnel_single(
     server: &DerpServerSpec,
+    relay_key: String,
     target_key: [u8; 32],
     options: DerpTunnelOptions,
     keypair: DerpKeypair,
@@ -210,7 +378,7 @@ async fn connect_derp_tunnel_single(
                                             };
                                         }
                                         OMTD_KIND_CLOSE => {
-                                            return Err("remote device rejected or closed DERP stream".into());
+                                            return Err(REMOTE_CLOSED_BEFORE_OPEN.into());
                                         }
                                         _ => {}
                                     }
@@ -260,6 +428,7 @@ async fn connect_derp_tunnel_single(
         (None, None)
     };
 
+    let health = DerpTunnelHealth::new(target_key, relay_key);
     tokio::spawn(drive_client_derp_tunnel(
         server.url.clone(),
         target_key,
@@ -273,12 +442,14 @@ async fn connect_derp_tunnel_single(
         conn_stop,
         reader_task,
         writer_task,
+        health.clone(),
     ));
 
     Ok(DerpTunnel {
         stream: client_end,
         path: initial_path,
         path_rx,
+        health,
     })
 }
 
@@ -465,6 +636,25 @@ async fn negotiate_client_p2p_after_ready(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+enum ClientInboundStop {
+    NormalClose,
+    LocalStop,
+    LocalPipeClosed,
+    ConnectionFailed,
+    PeerGone,
+    Restarting,
+    PeerSwitched,
+}
+
+#[derive(Clone, Copy)]
+enum ClientOutboundStop {
+    LocalStop,
+    LocalPipeClosed,
+    ConnectionFailed,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive_client_derp_tunnel(
     server_url: String,
     target_key: [u8; 32],
@@ -478,6 +668,7 @@ async fn drive_client_derp_tunnel(
     conn_stop: tokio_util::sync::CancellationToken,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
+    health: DerpTunnelHealth,
 ) {
     let (mut pipe_read, mut pipe_write) = tokio::io::split(pipe);
     let out_stop = tokio_util::sync::CancellationToken::new();
@@ -491,14 +682,13 @@ async fn drive_client_derp_tunnel(
     let mut out_task = tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_PACKET_PAYLOAD];
         let mut out_seq = 1u32;
-        let mut healthy = true;
-        loop {
+        let stop = loop {
             let n = tokio::select! {
                 biased;
-                _ = out_stop_child.cancelled() => break,
-                _ = out_conn_stop.cancelled() => { healthy = false; break; }
+                _ = out_stop_child.cancelled() => break ClientOutboundStop::LocalStop,
+                _ = out_conn_stop.cancelled() => break ClientOutboundStop::ConnectionFailed,
                 res = pipe_read.read(&mut buf) => match res {
-                    Ok(0) | Err(_) => { healthy = false; break; }
+                    Ok(0) | Err(_) => break ClientOutboundStop::LocalPipeClosed,
                     Ok(n) => n,
                 }
             };
@@ -508,16 +698,15 @@ async fn drive_client_derp_tunnel(
             );
             out_seq = out_seq.wrapping_add(1);
             let sent = tokio::select! {
-                _ = out_stop_child.cancelled() => { break; }
+                _ = out_stop_child.cancelled() => break ClientOutboundStop::LocalStop,
                 _ = out_conn_stop.cancelled() => false,
                 res = out_tx.send(DerpOutMsg::Frame(FRAME_SEND_PACKET, pkt)) => res.is_ok(),
             };
             if !sent {
-                healthy = false;
-                break;
+                break ClientOutboundStop::ConnectionFailed;
             }
-        }
-        (pipe_read, out_seq, healthy)
+        };
+        (pipe_read, out_seq, stop)
     });
 
     // Independent inbound task: reads DERP frames -> writes `pipe_write`, never blocked by outbound.
@@ -530,12 +719,12 @@ async fn drive_client_derp_tunnel(
         let mut sig_tx = sig_tx;
         let stop_reason = loop {
             let frame_msg = tokio::select! {
-                _ = in_stop_child.cancelled() => break InboundStop::Closed,
-                _ = in_conn_stop.cancelled() => break InboundStop::Closed,
+                _ = in_stop_child.cancelled() => break ClientInboundStop::LocalStop,
+                _ = in_conn_stop.cancelled() => break ClientInboundStop::ConnectionFailed,
                 msg = rx_frames.recv() => msg,
             };
             let Some(Ok((ftype, payload))) = frame_msg else {
-                break InboundStop::Closed;
+                break ClientInboundStop::ConnectionFailed;
             };
             match ftype {
                 FRAME_RECV_PACKET if payload.len() >= 32 + OMTD_HEADER_LEN => {
@@ -557,28 +746,28 @@ async fn drive_client_derp_tunnel(
                                     got = seq,
                                     "DERP packet loss/reorder detected; closing stream"
                                 );
-                                break InboundStop::Closed;
+                                break ClientInboundStop::ConnectionFailed;
                             }
                             expected_rx_seq = expected_rx_seq.wrapping_add(1);
                             let wrote = tokio::select! {
-                                _ = in_stop_child.cancelled() => false,
-                                _ = in_conn_stop.cancelled() => false,
+                                _ = in_stop_child.cancelled() => break ClientInboundStop::LocalStop,
+                                _ = in_conn_stop.cancelled() => break ClientInboundStop::ConnectionFailed,
                                 r = pipe_write.write_all(body) => r.is_ok(),
                             };
                             if !wrote {
-                                break InboundStop::Closed;
+                                break ClientInboundStop::LocalPipeClosed;
                             }
                         }
                         OMTD_KIND_SWITCH_P2P => {
                             if seq != expected_rx_seq {
                                 tracing::warn!(stream_id, "out-of-order SWITCH_P2P; closing stream");
-                                break InboundStop::Closed;
+                                break ClientInboundStop::ConnectionFailed;
                             }
                             if in_declined.load(std::sync::atomic::Ordering::Acquire) {
                                 tracing::warn!(stream_id, "late SWITCH_P2P after P2P declined; closing stream");
-                                break InboundStop::Closed;
+                                break ClientInboundStop::ConnectionFailed;
                             }
-                            break InboundStop::PeerSwitched;
+                            break ClientInboundStop::PeerSwitched;
                         }
                         OMTD_KIND_P2P_SIGNAL => {
                             if !in_declined.load(std::sync::atomic::Ordering::Acquire)
@@ -591,18 +780,18 @@ async fn drive_client_derp_tunnel(
                                 sig_tx = None;
                             }
                         }
-                        OMTD_KIND_CLOSE => break InboundStop::Closed,
+                        OMTD_KIND_CLOSE => break ClientInboundStop::NormalClose,
                         _ => {}
                     }
                 }
                 FRAME_PEER_GONE if payload.len() >= 32 && payload[0..32] == target_key => {
-                    break InboundStop::Closed;
+                    break ClientInboundStop::PeerGone;
                 }
                 FRAME_PING => {
                     let _ = in_tx.try_send(DerpOutMsg::Frame(FRAME_PONG, payload));
                 }
                 FRAME_KEEP_ALIVE | FRAME_HEALTH | FRAME_PONG => {}
-                FRAME_RESTARTING => break InboundStop::Closed,
+                FRAME_RESTARTING => break ClientInboundStop::Restarting,
                 _ => {}
             }
         };
@@ -610,9 +799,13 @@ async fn drive_client_derp_tunnel(
     });
 
     // Coordinate Phase 1: wait for P2P cutover trigger OR either direction exiting.
-    let mut in_done: Option<(tokio::io::WriteHalf<DuplexStream>, InboundStop)> = None;
-    let mut out_done: Option<(tokio::io::ReadHalf<DuplexStream>, u32, bool)> = None;
+    let mut in_done: Option<(tokio::io::WriteHalf<DuplexStream>, ClientInboundStop)> = None;
+    let mut out_done: Option<(tokio::io::ReadHalf<DuplexStream>, u32, ClientOutboundStop)> =
+        None;
     let mut upgrade_target: Option<(Endpoint, PathHandle, TransportKind)> = None;
+    let mut in_task_failed = false;
+    let mut out_task_failed = false;
+    let mut outbound_stop: Option<ClientOutboundStop> = None;
 
     loop {
         let p2p_ready_fut = async {
@@ -636,22 +829,32 @@ async fn drive_client_derp_tunnel(
             }
             res = &mut in_task, if in_done.is_none() => {
                 match res {
-                    Ok((pw, InboundStop::PeerSwitched)) => {
-                        in_done = Some((pw, InboundStop::PeerSwitched));
+                    Ok((pw, ClientInboundStop::PeerSwitched)) => {
+                        in_done = Some((pw, ClientInboundStop::PeerSwitched));
                         if p2p_declined.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
                     }
-                    Ok((pw, InboundStop::Closed)) => {
-                        in_done = Some((pw, InboundStop::Closed));
+                    Ok((pw, stop)) => {
+                        in_done = Some((pw, stop));
                         break;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        in_task_failed = true;
+                        break;
+                    }
                 }
             }
             res = &mut out_task, if out_done.is_none() => {
-                if let Ok(v) = res {
-                    out_done = Some(v);
+                match res {
+                    Ok((pipe_read, seq, stop)) => {
+                        outbound_stop = Some(stop);
+                        out_done = Some((pipe_read, seq, stop));
+                    }
+                    Err(_) => {
+                        outbound_stop = Some(ClientOutboundStop::ConnectionFailed);
+                        out_task_failed = true;
+                    }
                 }
                 break;
             }
@@ -663,10 +866,11 @@ async fn drive_client_derp_tunnel(
     let in_abort = in_task.abort_handle();
     let mut out_task_opt = Some(out_task);
     let mut in_task_opt = Some(in_task);
+    let had_upgrade_target = upgrade_target.is_some();
     if let Some((endpoint, path, kind)) = upgrade_target {
         out_stop.cancel();
         let cutover_res = tokio::time::timeout(DERP_P2P_SWITCH_DRAIN_TIMEOUT, async {
-            let (pipe_read, out_seq, out_healthy) = match out_done.take() {
+            let (pipe_read, out_seq, out_stop_reason) = match out_done.take() {
                 Some(v) => v,
                 None => out_task_opt
                     .take()
@@ -674,7 +878,7 @@ async fn drive_client_derp_tunnel(
                     .await
                     .map_err(|_| "out_task panicked".to_string())?,
             };
-            if !out_healthy {
+            if !matches!(out_stop_reason, ClientOutboundStop::LocalStop) {
                 return Err("outbound DERP failed before switch".to_string());
             }
             // Send SWITCH_P2P and require explicit writer flush confirmation so
@@ -707,7 +911,7 @@ async fn drive_client_derp_tunnel(
             let (in_res, flush_res) = tokio::join!(in_fut, flush_fut);
             flush_res?;
             let (pipe_write, stop_reason) = in_res?;
-            if !matches!(stop_reason, InboundStop::PeerSwitched) {
+            if !matches!(stop_reason, ClientInboundStop::PeerSwitched) {
                 return Err("peer closed before SWITCH_P2P".to_string());
             }
             Ok::<DuplexStream, String>(pipe_read.unsplit(pipe_write))
@@ -716,6 +920,7 @@ async fn drive_client_derp_tunnel(
 
         match cutover_res {
             Ok(Ok(reunited_pipe)) => {
+                health.report_success();
                 conn_stop.cancel();
                 reader_task.abort();
                 writer_task.abort();
@@ -741,10 +946,27 @@ async fn drive_client_derp_tunnel(
     }
 
     // Normal or failed close on DERP relay path: always notify peer with CLOSE.
+    let abnormal = !had_upgrade_target
+        && (in_task_failed
+            || matches!(outbound_stop, Some(ClientOutboundStop::ConnectionFailed))
+            || matches!(
+                in_done.as_ref().map(|(_, stop)| *stop),
+                Some(
+                    ClientInboundStop::ConnectionFailed
+                        | ClientInboundStop::PeerGone
+                        | ClientInboundStop::Restarting
+                )
+            ));
+    if abnormal {
+        health.report_abnormal();
+    } else {
+        health.report_normal();
+    }
     out_stop.cancel();
     in_stop.cancel();
     let final_seq = match out_done {
         Some((_, seq, _)) => seq,
+        None if out_task_failed => 0,
         None => match out_task_opt.take() {
             Some(t) => match tokio::time::timeout(Duration::from_millis(200), t).await {
                 Ok(Ok((_, seq, _))) => seq,
@@ -776,5 +998,175 @@ async fn drive_client_derp_tunnel(
         if let Ok(Ok((mut pw, _))) = tokio::time::timeout(Duration::from_millis(200), t).await {
             let _ = pw.shutdown().await;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_id() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn unique_target() -> [u8; 32] {
+        let id = unique_id();
+        let mut target = [0u8; 32];
+        target[..8].copy_from_slice(&id.to_le_bytes());
+        target
+    }
+
+    fn health_spec(url: &str) -> DerpServerSpec {
+        DerpServerSpec { url: url.to_string(), ..DerpServerSpec::default_public() }
+    }
+
+    #[test]
+    fn relay_health_isolates_targets_relays_and_recovers_after_cooldown() {
+        let mut state = RelayHealthState::default();
+        let now = tokio::time::Instant::now();
+        let (target_a, target_b) = (unique_target(), unique_target());
+        let relay_a = "https://relay-a.example/derp";
+        let relay_b = "https://relay-b.example/derp";
+
+        state.record_failure(target_a, relay_a, now);
+        assert!(!state.is_cooling(target_a, relay_a, now));
+        state.record_failure(target_a, relay_a, now);
+        assert!(state.is_cooling(target_a, relay_a, now));
+        assert!(!state.is_cooling(target_b, relay_a, now));
+        assert!(!state.is_cooling(target_a, relay_b, now));
+
+        assert!(state.is_cooling(
+            target_a,
+            relay_a,
+            now + RELAY_COOLDOWN - Duration::from_millis(1)
+        ));
+        assert!(!state.is_cooling(target_a, relay_a, now + RELAY_COOLDOWN));
+
+        // After cooldown, one failure is not enough to trigger another cooldown.
+        let after = now + RELAY_COOLDOWN;
+        state.record_failure(target_a, relay_a, after);
+        assert!(!state.is_cooling(target_a, relay_a, after));
+        state.record_failure(target_a, relay_a, after);
+        assert!(state.is_cooling(target_a, relay_a, after));
+
+        state.record_success(target_a, relay_a);
+        assert!(!state.is_cooling(target_a, relay_a, after));
+    }
+
+    #[test]
+    fn relay_health_window_expires_without_cooldown_and_map_is_bounded() {
+        let mut state = RelayHealthState::default();
+        let now = tokio::time::Instant::now();
+        let target = unique_target();
+        let relay = "https://window.example/derp";
+        state.record_failure(target, relay, now);
+        state.record_failure(target, relay, now + RELAY_FAILURE_WINDOW + Duration::from_secs(1));
+        assert!(!state.is_cooling(target, relay, now + RELAY_FAILURE_WINDOW + Duration::from_secs(1)));
+
+        let mut state = RelayHealthState::default();
+        for index in 0..(RELAY_HEALTH_MAX_ENTRIES as u64 * 3) {
+            let target = unique_target();
+            let relay = format!("https://relay-{index}.example/derp");
+            state.record_failure(target, &relay, now);
+        }
+        assert!(state.entries.len() <= RELAY_HEALTH_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn a_timeout_and_transport_loss_count_once_and_p2p_ignores_later_timeouts() {
+        let target = unique_target();
+        let relay = "https://shared.test/derp";
+        let h = DerpTunnelHealth::new(target, relay.into());
+        h.clone().report_unresponsive();
+        h.report_abnormal();
+        assert_eq!(test_relay_failure_count(target, relay), 1);
+        let direct = DerpTunnelHealth::new(target, relay.into());
+        direct.report_success();
+        direct.report_unresponsive();
+        assert_eq!(test_relay_failure_count(target, relay), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooling_is_not_a_ban_when_the_backup_stalls() {
+        let target = unique_target();
+        let relay = "https://cold.example/derp";
+        let now = tokio::time::Instant::now();
+        relay_health().record_failure(target, relay, now);
+        relay_health().record_failure(target, relay, now);
+        for count in [1, 2] {
+            let servers = [health_spec(relay), health_spec("https://slow.example/derp")];
+            let start = tokio::time::Instant::now();
+            let winner = first_discovered_connection(target, &servers[..count], |key, _| async move {
+                if key == relay { Ok(key) } else { std::future::pending().await }
+            }).await.unwrap();
+            assert_eq!(winner, relay);
+            assert_eq!(start.elapsed(), Duration::from_secs(if count == 1 { 0 } else { 2 }));
+        }
+        relay_health().record_success(target, relay);
+    }
+
+    #[tokio::test]
+    async fn txt_discovery_skips_cooling_relay_and_uses_it_only_as_fallback() {
+        let target = unique_target();
+        let id = unique_id();
+        let domain = format!("relay-health-{id}.test");
+        let a_key = format!("https://txt-a-{id}.example/derp");
+        let b_key = format!("https://txt-b-{id}.example/derp");
+        let spec_a = health_spec(&a_key);
+        let spec_b = health_spec(&b_key);
+        let now = tokio::time::Instant::now();
+        relay_health().record_failure(target, &a_key, now);
+        relay_health().record_failure(target, &a_key, now);
+        txt_discovery_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(domain.clone(), (Instant::now(), vec![spec_a.clone(), spec_b.clone()]));
+        let txt_spec = DerpServerSpec {
+            url: format!("txt://{domain}"),
+            ..DerpServerSpec::default_public()
+        };
+
+        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dialed_handle = dialed.clone();
+        let result = first_discovered_connection(target, &[txt_spec.clone()], |key, _spec| {
+            let dialed = dialed_handle.clone();
+            async move {
+                dialed.lock().unwrap().push(key.clone());
+                Ok::<String, String>(key)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, b_key);
+        assert_eq!(*dialed.lock().unwrap(), vec![b_key.clone()]);
+
+        let dialed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dialed_handle = dialed.clone();
+        let b_for_dial = b_key.clone();
+        let result = first_discovered_connection(target, &[txt_spec], move |key, _spec| {
+            let dialed = dialed_handle.clone();
+            let is_backup = key == b_for_dial;
+            async move {
+                dialed.lock().unwrap().push(key.clone());
+                if is_backup {
+                    Err("backup failed".into())
+                } else {
+                    Ok(key)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, a_key);
+        assert_eq!(*dialed.lock().unwrap(), vec![b_key, a_key.clone()]);
+
+        txt_discovery_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&domain);
+        relay_health().record_success(target, &a_key);
     }
 }

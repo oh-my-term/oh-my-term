@@ -6,7 +6,10 @@ use base64::Engine as _;
 use futures_util::{SinkExt, Stream, StreamExt};
 use omt_common::models::{DirectDevice, TailscaleEndpoint};
 use omt_common::proxy_tunnels::{tunnel_stream, ProxyUrl};
-use omt_p2p::derp::{connect_derp_tunnel_with_setup, derp_upgrade_url, DerpTunnel, DerpTunnelOptions};
+use omt_p2p::derp::{
+    connect_derp_tunnel_with_setup, derp_upgrade_url, DerpTunnel, DerpTunnelHealth,
+    DerpTunnelOptions,
+};
 use omta_updater::http::EgressProxy;
 use std::future::Future;
 use std::time::Duration;
@@ -237,6 +240,7 @@ impl Dial {
                 drive_ws(events, id, *ws, rx).await;
             }
             Route::Relay(tunnel, registered, public_key) => {
+                let relay_health = tunnel.health_handle();
                 let mut paths = tunnel.path_rx;
                 let ws = WebSocketStream::from_raw_socket(tunnel.stream, Role::Client, None).await;
                 events.proxy_path(id, paths.borrow_and_update().label());
@@ -255,7 +259,7 @@ impl Dial {
                     }
                 };
                 // Both observers belong to this connection, including cancellation during removal.
-                let session = drive_ws(events, id, ws, rx);
+                let session = drive_ws_with_health(events, id, ws, rx, Some(relay_health));
                 tokio::pin!(session);
                 tokio::select! {
                     () = &mut session => {},
@@ -420,8 +424,20 @@ fn commands(mut rx: UnboundedReceiver<Outbound>) -> impl Stream<Item = Outbound>
 async fn drive_ws<S>(
     events: &dyn ProxyEvents,
     id: &str,
+    ws: WebSocketStream<S>,
+    rx: impl Stream<Item = Outbound> + Unpin,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    drive_ws_with_health(events, id, ws, rx, None).await
+}
+
+async fn drive_ws_with_health<S>(
+    events: &dyn ProxyEvents,
+    id: &str,
     mut ws: WebSocketStream<S>,
     mut rx: impl Stream<Item = Outbound> + Unpin,
+    relay_health: Option<DerpTunnelHealth>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -429,7 +445,12 @@ async fn drive_ws<S>(
     tokio::pin!(idle);
     loop {
         let message = tokio::select! {
-            () = &mut idle => return fail(events, id, "read idle timeout (half-open connection)"),
+            () = &mut idle => {
+                if let Some(health) = relay_health.as_ref() {
+                    health.report_unresponsive();
+                }
+                return fail(events, id, "read idle timeout (half-open connection)");
+            }
             inbound = ws.next() => {
                 idle.as_mut().reset(tokio::time::Instant::now() + WS_READ_IDLE_TIMEOUT);
                 match inbound {
@@ -456,6 +477,11 @@ async fn drive_ws<S>(
                 Some(Outbound::Text(t)) => Message::Text(t.into()),
                 Some(Outbound::Binary(b)) => Message::Binary(b.into()),
                 Some(Outbound::Close { code, reason }) => {
+                    if code == 4003 && reason == "relay path recovery" {
+                        if let Some(health) = &relay_health {
+                            health.report_unresponsive();
+                        }
+                    }
                     let frame = CloseFrame { code: code.into(), reason: reason.clone().into() };
                     let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws.close(Some(frame))).await;
                     return events.proxy_close(id, code, &reason);
@@ -470,11 +496,14 @@ async fn drive_ws<S>(
             Ok(Ok(())) => {}
             Ok(Err(error)) => return fail(events, id, &format!("send: {error}")),
             Err(_) => {
+                if let Some(health) = relay_health.as_ref() {
+                    health.report_unresponsive();
+                }
                 return fail(
                     events,
                     id,
                     &format!("send timed out after {WS_SEND_TIMEOUT:?} (half-open socket)"),
-                )
+                );
             }
         }
     }
