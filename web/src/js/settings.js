@@ -3131,7 +3131,7 @@
                 <h4 class="settings-block-title">${this.tHtml('settings_totp')}</h4>
                 <div id="settTotpArea"><span style="color:var(--omt-subtle);font-size:12px">${this.tHtml('loading')}</span></div>
             </div>` : `
-            <div class="settings-section-desc" style="margin-bottom:16px">${this.tHtml('settings_account_unavailable_desc')}</div>`;
+            <div class="settings-section-desc" style="margin-bottom:16px">${this.tHtml('settings_account_unavailable_workspace')}</div>`;
         el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <h3 class="settings-section-title">${this.tHtml('security')}</h3>
             ${accountBlocksHtml}
