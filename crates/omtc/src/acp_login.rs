@@ -22,6 +22,47 @@ pub(super) fn login_command(agent: &str) -> Option<(&'static str, &'static [&'st
     }
 }
 
+fn configure_login_path(command: &mut Command, bin: &str, cwd: &Path, path: &std::ffi::OsStr) {
+    command.env("PATH", path);
+    if bin == "pi-acp" {
+        // OpenMA resolves project dependencies relative to the process directory.
+        command.current_dir(cwd);
+        crate::acp_registry::configure_pi_sdk(command.as_std_mut(), cwd);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn pi_login_uses_global_sdk_unless_project_has_one() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let package = "node_modules/@earendil-works/pi-coding-agent";
+    let sdk = root.path().join("lib").join(package);
+    let cli = sdk.join("dist/bundle/cli.js");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    std::fs::write(sdk.join("package.json"), "{}").unwrap();
+    std::fs::write(&cli, "").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&cli, root.path().join("pi")).unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let login = || {
+        let mut command = Command::new("openma-pi-acp");
+        configure_login_path(&mut command, login_command("pi").unwrap().0, &cwd, root.path().as_os_str());
+        assert_eq!(command.as_std().get_current_dir(), Some(cwd.as_path()));
+        command.as_std().get_envs()
+            .find(|(k, _)| *k == "PI_ACP_PI_PACKAGE_DIR")
+            .and_then(|(_, v)| v.map(PathBuf::from))
+    };
+    if std::env::var_os("PI_ACP_PI_PACKAGE_DIR").is_none() {
+        assert_eq!(login(), Some(sdk.canonicalize().unwrap()));
+    }
+    let local = cwd.join(package);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("package.json"), "{}").unwrap();
+    assert_eq!(login(), None);
+}
+
 // Login messages must never reach the session transcript, snapshots or other viewers.
 async fn send(viewer: &Viewer, sid: &str, state: &str, text: &str) -> Result<(), ()> {
     let wire = AcpWireEvent::new(0, json!({"type":"agent_login","state":state,"text":text}));
@@ -286,8 +327,8 @@ impl AcpSession {
                     command.args(["--provider", id]);
                 }
                 crate::agent_proxy::apply(command.as_std_mut(), &self.agent_id);
+                configure_login_path(&mut command, bin, Path::new(&cwd), &crate::acp_registry::effective_agent_path());
                 let child = command
-                    .env("PATH", crate::acp_registry::effective_agent_path())
                     .env("NO_COLOR", "1")
                     .env("BROWSER", "false")
                     .stdin(Stdio::piped())
