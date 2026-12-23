@@ -4810,13 +4810,13 @@
             invoke('save_file_open', { handle }).catch((err) => {
                 const raw = typeof err === 'string' ? err : String((err && err.message) || err);
                 const blocked = String(raw || '').startsWith('save_file_open_blocked');
-                this.showToast(this.tHtml(blocked ? 'files_saved_open_blocked' : 'files_saved_action_failed'));
+                this.showToast(this.t(blocked ? 'files_saved_open_blocked' : 'files_saved_action_failed'));
             });
             close();
         });
         overlay.querySelector('[data-file-saved-reveal]').addEventListener('click', () => {
             if (!invoke) return;
-            invoke('save_file_reveal', { handle }).catch(() => this.showToast(this.tHtml('files_saved_action_failed')));
+            invoke('save_file_reveal', { handle }).catch(() => this.showToast(this.t('files_saved_action_failed')));
             close();
         });
     }

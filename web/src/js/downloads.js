@@ -262,7 +262,7 @@
             } else {
                 // Neither the native pipeline nor the browser handoff
                 // exists — a silent no-op here reads as a dead button.
-                this.showToast(this.tHtml('download_handoff_unavailable'));
+                this.showToast(this.t('download_handoff_unavailable'));
             }
         });
     }
@@ -312,7 +312,7 @@
                 if (p.artifact_key !== card.binaryKey) return;
                 this._updateInstallerProgress(progress, p);
                 if (!finished && (p.state === 'failed' || p.state === 'cancelled')) {
-                    this.showToast(this.tHtml(p.state === 'failed'
+                    this.showToast(this.t(p.state === 'failed'
                         ? 'download_native_failed'
                         : 'download_native_cancelled', { message: p.error || '' }));
                     finish();
@@ -346,7 +346,7 @@
             const saved = await invoke('installer_download_save', { downloadId });
             if (finished) return;
             if (saved === 'cancelled') {
-                this.showToast(this.tHtml('download_native_cancelled'));
+                this.showToast(this.t('download_native_cancelled'));
             } else {
                 this._showDownloadCompleteModal(card, entry, saved, downloadId);
             }
@@ -370,7 +370,7 @@
             if (!finished) {
                 // Native refusals carry a stable code: show the translated
                 // sentence (issue #16, codex round 3).
-                this.showToast(this.tHtml('download_native_failed', {
+                this.showToast(this.t('download_native_failed', {
                     message: this._nativeErrorText(err),
                 }));
                 finish();
@@ -383,7 +383,7 @@
         if (bridge && typeof bridge.openExternalUrl === 'function') {
             bridge.openExternalUrl(window, this._shellInfo, { url: card.url });
         } else {
-            this.showToast(this.tHtml('download_handoff_unavailable'));
+            this.showToast(this.t('download_handoff_unavailable'));
         }
     }
 
@@ -427,7 +427,7 @@
                 try {
                     await invoke('installer_download_reveal', { downloadId });
                 } catch (_) {
-                    this.showToast(this.tHtml('download_native_saved', { path: savedPath }));
+                    this.showToast(this.t('download_native_saved', { path: savedPath }));
                 }
                 close();
             });
@@ -466,17 +466,17 @@
         if (!text) return;
         if (p.state === 'downloading') {
             const mb = (n) => ((n || 0) / (1024 * 1024)).toFixed(1);
-            text.textContent = this.tHtml('download_progress_label', {
+            text.textContent = this.t('download_progress_label', {
                 received: mb(p.received),
                 total: mb(p.total),
                 percent: Math.round(p.percent || 0),
-            }) + (p.speed_bps ? ' · ' + this.tHtml('download_progress_speed', { speed: mb(p.speed_bps) }) : '');
+            }) + (p.speed_bps ? ' · ' + this.t('download_progress_speed', { speed: mb(p.speed_bps) }) : '');
         } else if (p.state === 'done') {
-            text.textContent = this.tHtml('download_native_save_prompt');
+            text.textContent = this.t('download_native_save_prompt');
         } else if (p.state === 'failed') {
-            text.textContent = this.tHtml('download_native_failed', { message: p.error || '' });
+            text.textContent = this.t('download_native_failed', { message: p.error || '' });
         } else if (p.state === 'cancelled') {
-            text.textContent = this.tHtml('download_native_cancelled');
+            text.textContent = this.t('download_native_cancelled');
         }
     }
 
