@@ -135,9 +135,10 @@ describe('shell save bridge routing (oh-my-term#30)', () => {
     function bridgeHarness(capabilities, onWrite) {
         const app = loadApp();
         app.showToast = vi.fn();
-        // tHtml comes from the i18n bootstrap, not the class fragments — the
-        // saved-modal render only needs key echo in these tests.
+        // t/tHtml come from the i18n bootstrap, not the class fragments — the
+        // saved-modal render and its toasts only need key echo in these tests.
         app.tHtml = (key) => key;
+        app.t = (key) => key;
         app._shellInfo = { ...(capabilities || {}) };
         const calls = [];
         app._shellDownloadInvoke = () => (cmd, args) => {
