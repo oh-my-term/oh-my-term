@@ -40,6 +40,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+mod allowlist;
 mod tls;
 use tls::build_self_signed_ip_derp_tls;
 
@@ -241,6 +242,7 @@ pub struct DerpHub {
     store: std::sync::OnceLock<Arc<omts_storage::Store>>,
     peers: DashMap<[u8; 32], PeerHandle>,
     allowed_nodes: DashMap<[u8; 32], AllowedNode>,
+    relay_allowlist: std::sync::OnceLock<allowlist::Allowlist>,
     /// Per-stream handshake budget tracker when `config.no_relay == true`.
     /// Keyed by `(min(a,b), max(a,b), stream_id)` with global + per-peer caps.
     punch_budgets: std::sync::Mutex<PunchBudgetTable>,
@@ -286,12 +288,32 @@ impl DerpHub {
             store: std::sync::OnceLock::new(),
             peers: DashMap::new(),
             allowed_nodes: DashMap::new(),
+            relay_allowlist: std::sync::OnceLock::new(),
             punch_budgets: std::sync::Mutex::new(PunchBudgetTable::new()),
             register_lock: std::sync::Mutex::new(()),
             ip_counts: DashMap::new(),
             total_conns: AtomicUsize::new(0),
             next_conn_id: AtomicU64::new(1),
         }))
+    }
+
+    pub fn watch_relay_allowlist(self: &Arc<Self>, path: std::path::PathBuf) {
+        self.relay_allowlist.get_or_init(Default::default);
+        tokio::spawn(allowlist::watch(Arc::downgrade(self), path));
+    }
+
+    async fn check_forward(&self, src: [u8; 32], dst: [u8; 32], pkt: &[u8]) -> Result<bool, u32> {
+        let Some(list) = self.relay_allowlist.get() else {
+            return self.check_punch_only_packet(src, dst, pkt);
+        };
+        if pkt.len() >= OMTD_HEADER_LEN
+            && pkt.starts_with(OMTD_MAGIC)
+            && matches!(pkt[4], OMTD_KIND_OPEN..=OMTD_KIND_SWITCH_P2P)
+            && list.admit(src, dst, pkt.len()).await
+        {
+            return Ok(true);
+        }
+        self.check_punch_only_packet(src, dst, pkt)
     }
 
     pub fn attach_store(&self, store: Arc<omts_storage::Store>) {
@@ -1258,7 +1280,7 @@ where
                                 continue;
                             }
                         }
-                        match hub.check_punch_only_packet(client_pub, dst, pkt) {
+                        match hub.check_forward(client_pub, dst, pkt).await {
                             Ok(true) => {
                                 let mut recv_payload = Vec::with_capacity(32 + pkt.len());
                                 recv_payload.extend_from_slice(&client_pub);

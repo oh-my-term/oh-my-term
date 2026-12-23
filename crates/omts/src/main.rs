@@ -575,6 +575,10 @@ struct ServeArgs {
     /// traffic relay and non-OMTD traffic.
     #[arg(long, env = "OMT_DERP_NO_RELAY", default_value_t = false)]
     derp_no_relay: bool,
+
+    /// Public punch-only node exceptions. One DERP node key and byte rate per line.
+    #[arg(long, env = "OMT_DERP_RELAY_ALLOWLIST", requires_all = ["derp_only", "derp_no_relay"])]
+    derp_relay_allowlist: Option<std::path::PathBuf>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1433,6 +1437,14 @@ async fn run_derp_only_server(serve: &ServeArgs, url_prefix: &str) {
         eprintln!("DERP server config error: {e}");
         std::process::exit(1);
     });
+
+    if let Some(path) = &serve.derp_relay_allowlist {
+        if !serve.derp_no_relay || effective_policy != derp_server::DerpAccessPolicy::Public {
+            eprintln!("--derp-relay-allowlist requires public punch-only mode");
+            std::process::exit(2);
+        }
+        derp_hub.watch_relay_allowlist(path.clone());
+    }
 
     if let Err(e) = derp_hub.clone().spawn_standalone_listener().await {
         eprintln!("DERP standalone listener failed: {e}");
