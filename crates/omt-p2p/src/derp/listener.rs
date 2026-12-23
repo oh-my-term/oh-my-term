@@ -155,6 +155,22 @@ pub(super) async fn refresh_derp_listeners(
     *active = next;
 }
 
+/// A session that stayed connected this long was healthy, so its loss starts a
+/// new incident instead of continuing the outage that grew the backoff.
+const DERP_BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
+const DERP_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const DERP_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Backoff to wait before the next dial. `session_uptime` is `None` when the
+/// attempt never connected. Short-lived sessions keep the grown value so a
+/// server that accepts and then drops is not redialled every second.
+pub(super) fn derp_retry_backoff(backoff: Duration, session_uptime: Option<Duration>) -> Duration {
+    match session_uptime {
+        Some(uptime) if uptime >= DERP_BACKOFF_RESET_AFTER => DERP_BACKOFF_MIN,
+        _ => backoff,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_single_derp_listener(
     spec: DerpServerSpec,
@@ -169,12 +185,15 @@ pub(super) fn spawn_single_derp_listener(
     let cancel = token.clone();
     let stun_port = spec.stun_port;
     let task = tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(1);
+        let mut backoff = DERP_BACKOFF_MIN;
         loop {
             if cancel.is_cancelled() {
                 return;
             }
-            match run_derp_listener_once(
+            // Every disconnect of an established session is an `Err`, so the
+            // session's own uptime decides whether the backoff starts over.
+            let mut connected_at = None;
+            let result = run_derp_listener_once(
                 &spec,
                 &kp,
                 preferred,
@@ -183,11 +202,13 @@ pub(super) fn spawn_single_derp_listener(
                 &permits,
                 &ready_slot,
                 &cancel,
+                &mut connected_at,
             )
-            .await
-            {
+            .await;
+            backoff = derp_retry_backoff(backoff, connected_at.map(|at| at.elapsed()));
+            match result {
                 Ok(()) => {
-                    backoff = Duration::from_secs(1);
+                    backoff = DERP_BACKOFF_MIN;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -202,7 +223,7 @@ pub(super) fn spawn_single_derp_listener(
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(backoff) => {}
             }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
         }
     });
     DerpListener { stun_port, cancel: token, task }
@@ -711,6 +732,7 @@ async fn run_derp_listener_once(
     permits: &Arc<tokio::sync::Semaphore>,
     ready_slot: &Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
     cancel: &tokio_util::sync::CancellationToken,
+    connected_at: &mut Option<tokio::time::Instant>,
 ) -> Result<(), String> {
     if let Some(ref notify) = options.reconnect_notify {
         notify.notify_one();
@@ -721,6 +743,7 @@ async fn run_derp_listener_once(
         _ = cancel.cancelled() => return Ok(()),
         conn = connect_derp_client(spec, keypair, preferred, matched_token) => conn?,
     };
+    *connected_at = Some(tokio::time::Instant::now());
     let peer_ip = conn.peer_ip;
     if let Some(tx) = ready_slot.lock().unwrap().take() {
         let _ = tx.send(());

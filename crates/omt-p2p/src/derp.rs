@@ -814,7 +814,7 @@ pub use tunnel::{
 use discovery::*;
 use transport::*;
 #[cfg(test)]
-use listener::{refresh_derp_listeners, spawn_single_derp_listener};
+use listener::{derp_retry_backoff, refresh_derp_listeners, spawn_single_derp_listener};
 
 #[cfg(test)]
 mod tests {
@@ -1389,6 +1389,19 @@ mod tests {
             );
             (viewer.unwrap(), device.unwrap(), cancel, key)
         }).await.expect("DERP connect timed out")
+    }
+
+    #[test]
+    fn listener_backoff_restarts_only_after_a_healthy_session() {
+        let grown = Duration::from_secs(30);
+        // The dial never connected: the outage continues.
+        assert_eq!(derp_retry_backoff(grown, None), grown);
+        // Accepted and dropped at once: still the same incident.
+        assert_eq!(derp_retry_backoff(grown, Some(Duration::from_secs(2))), grown);
+        assert_eq!(derp_retry_backoff(grown, Some(Duration::from_millis(29_999))), grown);
+        // A long-lived session ended (idle timeout, server restart): redial quickly.
+        assert_eq!(derp_retry_backoff(grown, Some(Duration::from_secs(30))), Duration::from_secs(1));
+        assert_eq!(derp_retry_backoff(grown, Some(Duration::from_secs(3600))), Duration::from_secs(1));
     }
 
     #[tokio::test]
