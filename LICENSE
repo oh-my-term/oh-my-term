@@ -13,12 +13,13 @@ and/or sell copies of the Work, and to permit persons to whom the Work
 is furnished to do so, subject to the following conditions:
 
 1. NOTICE AND FLOW-DOWN.
-   The above copyright notice, this permission notice, and Section 2
-   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
+   The above copyright notice, this permission notice, Section 2
+   (NO CLAUDE EXCLUSION), and Section 3 (NAME, ICON, AND TRADEMARK
+   RESTRICTIONS) shall be included in all copies or substantial
    portions of the Work. Any redistribution, sublicense, or derivative
    work (including trained weights, datasets, or benchmarks derived from
-   the Work) must remain subject to Section 2. Any purported license or
-   sublicense to an Excluded Party is void.
+   the Work) must remain subject to Sections 2 and 3. Any purported
+   license or sublicense to an Excluded Party is void.
 
 2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
    This Section 2 is a limitation on the scope of the license grant and
@@ -78,7 +79,31 @@ is furnished to do so, subject to the following conditions:
        is granted to any Excluded Party to the maximum extent permitted by
        law, and all remaining provisions remain in full effect.
 
-3. DISCLAIMER.
+3. NAME, ICON, AND TRADEMARK RESTRICTIONS.
+   This license does not grant any trademark, service mark, trade name,
+   or branding rights to the names "Oh My Term" or "oh-my-term", or to
+   the Oh My Term icons, logos, or brand artwork (collectively, the
+   "Project Marks"), which are reserved to the Oh My Term maintainers.
+
+   (a) Publicly Distributed Forks. If you publicly distribute a fork,
+       modified version, or repackaged build of the Work (whether as
+       source releases, binaries, installers, app store packages, or
+       publicly hosted services), you may not use the Project Marks —
+       including the "Oh My Term" / "oh-my-term" name or the Oh My Term
+       icon/logo — or any confusingly similar name or icon. A publicly
+       distributed fork must use a distinct name and icon of its own.
+
+   (b) Permitted Factual Reference. Nothing in this Section 3 prohibits
+       you from retaining the required copyright and license notices, or
+       from making truthful, descriptive statements of origin or
+       compatibility (such as "based on Oh My Term", "a fork of
+       oh-my-term", or "compatible with Oh My Term"), provided that you
+       do not imply official endorsement, sponsorship, or affiliation.
+
+   (c) Private Use. Building, modifying, or running the Work for private
+       or internal non-public use without rebranding is permitted.
+
+4. DISCLAIMER.
    THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
    OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
