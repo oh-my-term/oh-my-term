@@ -2447,6 +2447,7 @@ async fn run_terminal_link(
         const COALESCE_THRESHOLD: usize = 32 * 1024;
         let subscriptions = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
         let catalog_view = Arc::new(std::sync::Mutex::new(None::<String>));
+        let mut first_attempt = is_viewer;
 
         loop {
             if holder_cancel.is_cancelled() {
@@ -2960,6 +2961,15 @@ async fn run_terminal_link(
                 .await,
                 Err(e) => Err(e),
             };
+            // Idle holders exit normally. Only a new viewer's first failed dial
+            // may skip the delay. Even a holder that accepts then repeatedly
+            // crashes must follow the usual backoff.
+            let cold_start = std::mem::take(&mut first_attempt)
+                && connected.is_err()
+                && holder_confirmed_absent(
+                    crate::runtime::running_holder_standing(),
+                    crate::runtime::probe_holder_endpoint(),
+                );
             match connected {
                 Ok((sender, read_handle)) => {
                     if is_viewer {
@@ -3101,6 +3111,7 @@ async fn run_terminal_link(
                         }
                     }
                 }
+                Err(_) if cold_start => tracing::debug!("starting idle holder for viewer"),
                 Err(e) => {
                     tracing::warn!("holder connect failed: {}", e);
                 }
@@ -3111,10 +3122,11 @@ async fn run_terminal_link(
             // carry a stale success into a world where the PTY died with
             // the holder).
             relay_create_receipt_book.fail_all();
-            // Reconnect delay
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
-                _ = holder_cancel.cancelled() => return,
+            if !cold_start {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
+                    _ = holder_cancel.cancelled() => return,
+                }
             }
             // Ensure holder is running before reconnecting. #28: on a
             // resumed start the destructive ensure may SIGKILL a merely
@@ -5932,8 +5944,55 @@ impl CatalogSlotLimiter {
     }
 }
 
+/// Whether a failed holder connection may skip the reconnect backoff: the
+/// holder is confirmed absent — its record names no live holder and its IPC
+/// endpoint has no listener. That is the normal state after the holder exits
+/// on its idle timer. A live holder that is not answering, an unreadable
+/// record, or an inconclusive probe is not absence and keeps the backoff.
+fn holder_confirmed_absent(
+    standing: crate::runtime::HolderStanding,
+    probe: crate::runtime::HolderProbe,
+) -> bool {
+    standing == crate::runtime::HolderStanding::Absent
+        && probe == crate::runtime::HolderProbe::ListenerGone
+}
+
 #[cfg(test)]
 mod holder_policy_tests {
+    use super::holder_confirmed_absent;
+    use crate::runtime::{HolderProbe, HolderStanding};
+
+    #[test]
+    fn only_a_confirmed_absent_holder_skips_the_reconnect_backoff() {
+        assert!(holder_confirmed_absent(
+            HolderStanding::Absent,
+            HolderProbe::ListenerGone
+        ));
+        for probe in [HolderProbe::Ready, HolderProbe::NoAnswer] {
+            assert!(
+                !holder_confirmed_absent(HolderStanding::Absent, probe),
+                "an inconclusive probe is not confirmed absence: {probe:?}"
+            );
+        }
+        for standing in [
+            HolderStanding::Current,
+            HolderStanding::Kept,
+            HolderStanding::LeftAlone,
+            HolderStanding::Unverified,
+        ] {
+            for probe in [
+                HolderProbe::Ready,
+                HolderProbe::ListenerGone,
+                HolderProbe::NoAnswer,
+            ] {
+                assert!(
+                    !holder_confirmed_absent(standing, probe),
+                    "a holder that may still own sessions keeps the backoff: {standing:?}/{probe:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_holder_is_ensured_by_policy_at_start_and_on_every_reconnect() {
         let src = include_str!("cmd_terminal.rs");

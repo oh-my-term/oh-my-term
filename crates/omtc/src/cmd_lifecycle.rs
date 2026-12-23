@@ -44,7 +44,12 @@ use crate::runtime::HolderStanding;
 ///
 /// * no holder, or one this build can use (`Absent`/`Current`/`Kept`): a
 ///   transport that is not healthy is taken over, keeping the holder; none
-///   at all starts in the foreground;
+///   at all starts in the foreground. A transport of THIS build with no
+///   holder is healthy: the holder exits on its own after a normal idle
+///   period, and taking the transport over for that would churn it on every
+///   periodic autostart (launchd KeepAlive). Only a transport whose version
+///   stamp is stale is taken over while the holder is absent — that one may
+///   still host ACP itself;
 /// * a holder this build left alone with its transport (`LeftAlone`), or
 ///   one it cannot tell about (`Unverified`): the running transport is
 ///   left alone too, even when its version stamp is the previous omtc's —
@@ -63,7 +68,12 @@ pub(crate) fn start_decision(
 ) -> StartDecision {
     match running_pid {
         None => StartDecision::RunForeground,
-        Some(pid) if holder_answers && runtime_version_matches => StartDecision::AlreadyRunning(pid),
+        Some(pid)
+            if runtime_version_matches
+                && (holder_answers || standing == HolderStanding::Absent) =>
+        {
+            StartDecision::AlreadyRunning(pid)
+        }
         Some(pid)
             if matches!(
                 standing,
@@ -588,6 +598,19 @@ mod tests {
             start_decision(Some(1234), true, false, baseline),
             StartDecision::TakeoverRunning(1234)
         );
+        // A same-version transport whose holder normally exited while idle:
+        // the holder is absent, but the transport is healthy and nothing
+        // needs recovering.
+        assert_eq!(
+            start_decision(Some(1234), false, true, HolderStanding::Absent),
+            StartDecision::AlreadyRunning(1234)
+        );
+        // A stale transport with no holder is still taken over: it may be
+        // the previous omtc and host ACP itself without a holder.
+        assert_eq!(
+            start_decision(Some(1234), false, false, HolderStanding::Absent),
+            StartDecision::TakeoverRunning(1234)
+        );
     }
 
     /// issue #16, codex round 7 (P1): the autostart recovery — `omtc
@@ -639,17 +662,28 @@ mod tests {
         let taken_over = StartDecision::TakeoverRunning(7);
         // A holder this build can use — none, its own, or a kept older one:
         // the transport moves over (keeping it), and with none at all the
-        // foreground start keeps whatever it finds.
+        // foreground start keeps whatever it finds. A holder that exited
+        // normally while idle (Absent) leaves a healthy same-version
+        // transport alone: only a stale stamp is taken over then, because
+        // that transport may still host ACP without a holder.
         for standing in [HolderStanding::Absent, HolderStanding::Current, HolderStanding::Kept] {
             assert_eq!(run(None, true, true, standing), StartDecision::RunForeground, "{standing:?}: nothing runs");
             assert_eq!(run(Some(7), true, true, standing), StartDecision::AlreadyRunning(7), "{standing:?}: healthy, nothing to do");
             assert_eq!(run(Some(7), true, false, standing), taken_over, "{standing:?}: old version stamp — the takeover keeps the holder");
-            // issue #16, codex round 8 (P1): the Current holder that lost
-            // its listener, one minute after the upgrade. This used to be
-            // the ORDINARY takeover, whose ensure ends a holder that is
-            // verifiably this installation's and has no endpoint — its
-            // sessions with it.
-            assert_eq!(run(Some(7), false, true, standing), taken_over, "{standing:?}: the endpoint does not answer — kept all the same");
+            if standing == HolderStanding::Absent {
+                assert_eq!(
+                    run(Some(7), false, true, standing),
+                    StartDecision::AlreadyRunning(7),
+                    "{standing:?}: holder exited while idle — healthy, no takeover"
+                );
+            } else {
+                // issue #16, codex round 8 (P1): the Current holder that lost
+                // its listener, one minute after the upgrade. This used to be
+                // the ORDINARY takeover, whose ensure ends a holder that is
+                // verifiably this installation's and has no endpoint — its
+                // sessions with it.
+                assert_eq!(run(Some(7), false, true, standing), taken_over, "{standing:?}: the endpoint does not answer — kept all the same");
+            }
             assert_eq!(run(Some(7), false, false, standing), taken_over, "{standing:?}: kept all the same");
         }
         // A holder LEFT ALONE with its transport (TooOld / Unknown), or one
