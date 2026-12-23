@@ -1610,6 +1610,7 @@ export class AcpSessionView {
         this.hostEl = hostEl;
         this.doc = hostEl.ownerDocument || document;
         this.sessionId = options.sessionId || '';
+        this._loginStorageKey = 'omt:login:' + this.sessionId;
         this.session = options.session || {};
         this._draftKey = options.draftKey;
         this._onLiveState = options.onLiveState;
@@ -5080,6 +5081,9 @@ export class AcpSessionView {
             this.backgroundTasks = [];
             if (this._childReturn?.id !== ev.acp_session_id) this._childReturn = null;
         }
+        if (!fromCache && !this.inSnapshot && ev.inline_login && ev.login_resume === true) {
+            this._loginResumable = true;
+        }
         if (ev.type === 'agent_login') {
             if (!seq && !fromCache) this._loginEvent(ev);
             return;
@@ -5195,6 +5199,7 @@ export class AcpSessionView {
             }
             this.backgroundTasks = !fromCache && Array.isArray(ev.background_tasks) ? ev.background_tasks : [];
             if (this._taskPanel) this._taskPanel.dirty = true;
+            if (!fromCache) this._loginResumable = ev.capabilities?.login_resume === true;
             this.previousConversation = ev.previous_conversation?.session_id
                 && ev.previous_conversation.session_id !== this.acpSessionId ? ev.previous_conversation : null;
             if (ev.session_capabilities && typeof ev.session_capabilities === 'object') {
@@ -5303,6 +5308,7 @@ export class AcpSessionView {
             this._omtcCapabilitiesKnown = true;
             this._clearAutoAgentReload();
             this._preserveHistoryAnchor = continued;
+            if (!fromCache && this._loginResumable) this._resumeLogin();
             if (!fromCache) this._onLiveState?.(this.agentState, this.exitCode);
             this._scheduleRender();
             return;
@@ -5377,8 +5383,11 @@ export class AcpSessionView {
                 break;
 
             case 'session_ready':
-                this._loginEvent({ state: 'ready' });
-                this.loginPanel.hidden = true;
+                if (!fromCache && !this.inSnapshot) {
+                    this._loginResumable ||= ev.capabilities?.login_resume === true;
+                    this._loginEvent({ state: 'ready' });
+                    this.loginPanel.hidden = true;
+                }
                 this.streamStage.querySelectorAll('.acp-auth-guidance').forEach(el => { el.hidden = true; });
                 this.startupPhase = 'ready';
                 this.startupDetail = '';
@@ -7367,7 +7376,8 @@ export class AcpSessionView {
             return;
         }
         const d = this.doc;
-        if (this._loginActive) this._loginEvent({ state: 'cancelled' });
+        if (this._loginActive && !this._loginTicket) this._loginEvent({ state: 'cancelled' });
+        if (this._loginTicket) this.loginPanel.hidden = true;
         this.reconnectBar.hidden = false;
         this.reconnectBar.textContent = '';
         const left = this._node('span', 'acp-reconnect-left');
@@ -9173,6 +9183,17 @@ export class AcpSessionView {
         btn.type = 'button';
         btn.addEventListener('click', () => this._beginLogin());
         if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
+        if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && this._loginResumable) {
+            const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
+            retry.type = 'button';
+            retry.onclick = () => {
+                if (this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                this._loginActive = true;
+                this._loginEvent({state:'restarting'});
+                this._loginCommand('retry');
+            };
+            el.appendChild(retry);
+        }
         if (item.loginResolved) el.hidden = true;
     }
 
@@ -9194,9 +9215,45 @@ export class AcpSessionView {
         }
     }
 
+    // Only the random recovery key and UI phase survive a reload in this tab.
+    // Neither CLI output nor user input belongs in history or browser storage.
+    _saveLoginTicket(ticket) {
+        this._loginTicket = ticket;
+        try {
+            const storage = this.doc.defaultView.sessionStorage;
+            if (ticket) storage.setItem(this._loginStorageKey, JSON.stringify(ticket));
+            else storage.removeItem(this._loginStorageKey);
+        } catch { /* In-memory reconnect still works when storage is disabled. */ }
+    }
+
+    _resumeLogin() {
+        let ticket = this._loginTicket;
+        if (!ticket) {
+            try { ticket = JSON.parse(this.doc.defaultView.sessionStorage.getItem(this._loginStorageKey)); }
+            catch { return; }
+        }
+        if (!ticket) return;
+        if (ticket.agent !== this.agentId || !/^[a-f0-9]{64}$/.test(ticket.key) || !(ticket.until > Date.now())) {
+            this._saveLoginTicket(null);
+            return;
+        }
+        if (this._loginActive && !this.loginPanel.hidden) return;
+        this._loginTicket = ticket;
+        this._loginActive = true;
+        this._loginStep = ticket.step;
+        clearTimeout(this._loginTimer);
+        this._loginTimer = setTimeout(() => this._loginEvent({state:'timeout'}), ticket.until - Date.now());
+        this._loginCommand('resume');
+    }
+
     _startLogin(provider) {
         this._loginStep = this.agentId === 'pi' ? 'pi-list' : '';
         this._loginEvent({ state: 'starting' });
+        if (this._loginResumable && this.sessionId && globalThis.crypto?.getRandomValues) {
+            const bytes = globalThis.crypto.getRandomValues(new Uint8Array(32));
+            const key = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+            this._saveLoginTicket({key, agent:this.agentId, step:this._loginStep, until:Date.now() + 610000});
+        }
         this._loginTimer = setTimeout(() => this._loginEvent({ state: 'timeout' }), 610000);
         this._loginCommand('start', provider);
     }
@@ -9274,6 +9331,10 @@ export class AcpSessionView {
 
     _loginCommand(action, reply) {
         const cmd = { op: 'agent_login', action };
+        if (this._loginTicket) {
+            if (action === 'start' || action === 'resume') cmd.resume_key = this._loginTicket.key;
+            if (action === 'reply' || action === 'choose') this._saveLoginTicket({...this._loginTicket, step:this._loginStep});
+        }
         if (reply !== undefined) cmd.reply = reply;
         Promise.resolve(this.sendCommand(cmd)).catch(() => false).then(ok => {
             if (ok === false && this._loginActive) this._loginEvent({ state: 'failed' });
@@ -9347,6 +9408,14 @@ export class AcpSessionView {
         if (this._destroyed || !panel || !this._loginActive) return;
         const state = ev.state;
         const agy = this.agentId === 'antigravity';
+        if (state === 'resumed') {
+            if (!this._loginTicket) return;
+            panel.replaceChildren();
+            this._loginOutput = '';
+            this._loginEvent({state:'starting'});
+            if (ev.text) this._loginEvent({state:'output', text:ev.text});
+            return;
+        }
         if (state === 'starting' && panel.querySelector('pre, .acp-login-link')) return;
         if (state === 'output') {
             this._loginOutput = (this._loginOutput + String(ev.text || '')).slice(-65536);
@@ -9392,7 +9461,9 @@ export class AcpSessionView {
         };
         if (state !== 'starting') {
             const reason = agy && state === 'failed' && this._antigravityFailure();
+            const expired = state === 'unavailable' && this._loginTicket;
             this._loginOutput = '';
+            if (this._loginTicket) this._saveLoginTicket(null);
             if (state !== 'restarting') clearTimeout(this._loginTimer);
             this._loginActive = state === 'restarting';
             if (state === 'cancelled' || state === 'ready') {
@@ -9404,7 +9475,7 @@ export class AcpSessionView {
                 reopen_failed: this._tr('acp_login_reopen_failed', 'Sign-in completed, but the agent could not reopen the session. Start a new session.'),
                 timeout: this._tr('acp_login_timeout', 'Sign-in timed out. Try again.'),
                 busy: this._tr('acp_login_busy', 'Sign-in already started.'),
-                unavailable: this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
+                unavailable: expired ? this._tr('acp_login_timeout', 'Sign-in timed out. Try again.') : this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
             panel.appendChild(this._node('span', '', reason || message));
             if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
@@ -10482,7 +10553,7 @@ export class AcpSessionView {
     destroy() {
         this._closeSidePanel();
         this._goalObserver?.disconnect();
-        if (this._loginActive) this._loginCommand('cancel');
+        if (this._loginActive && !this._loginTicket) this._loginCommand('cancel');
         clearTimeout(this._loginTimer);
         this._loginOutput = '';
         this.loginPanel.replaceChildren();

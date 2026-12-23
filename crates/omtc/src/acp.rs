@@ -567,6 +567,8 @@ impl PersistedAcpSession {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum ViewerCommand {
     AgentLogin {
+        #[serde(default)]
+        resume_key: String,
         action: String,
         #[serde(default)]
         reply: String,

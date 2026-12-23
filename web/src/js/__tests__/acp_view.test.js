@@ -392,6 +392,39 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.textContent).not.toContain('abc123');
     });
 
+    it('reopens Claude after an external login only on explicit retry', () => {
+        view.session.agent_id = view.agentId = 'claude';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, {type:'turn_error',auth_issue:'agent_login',inline_login:true,login_resume:true});
+        view.render();
+        const retry = host.querySelector('.acp-auth-guidance button:not(.primary)');
+        expect(view.sendCommand).not.toHaveBeenCalled();
+        retry.click();
+        expect(view.sendCommand).toHaveBeenCalledWith({op:'agent_login',action:'retry'});
+    });
+
+    it('restores a private login after a reconnect and historical ready event', () => {
+        view.session.agent_id = view.agentId = 'claude';
+        view.sendCommand = vi.fn(() => true);
+        view._loginResumable = true;
+        view._beginLogin();
+        const start = view.sendCommand.mock.calls.at(-1)[0];
+        expect(start.resume_key).toMatch(/^[0-9a-f]{64}$/);
+        emit(0, {type:'agent_login',state:'output',text:'private link'});
+        expect(sessionStorage.getItem(view._loginStorageKey)).not.toContain('private link');
+        view.setReconnectState({attempt:1});
+        view.setReconnectState(null);
+        emit(0, {type:'snapshot_begin',after_seq:0,first_seq:1,latest_seq:1,agent_id:'claude',capabilities:{login_resume:true}});
+        emit(1, {type:'session_ready',acp_session_id:'current'});
+        emit(0, {type:'snapshot_end',latest_seq:1,state:'starting'});
+        expect(view.sendCommand).toHaveBeenCalledWith({op:'agent_login',action:'resume',resume_key:start.resume_key});
+        emit(0,{type:'agent_login',state:'resumed',text:'private link'});
+        expect(view.loginPanel.hidden).toBe(false);
+        expect(view.loginPanel.querySelector('input')).not.toBeNull();
+        emit(0,{type:'agent_login',state:'cancelled'});
+        expect(sessionStorage.getItem(view._loginStorageKey)).toBeNull();
+    });
+
     it('keeps the Codex device code above folded CLI output across chunks', () => {
         view.session.agent_id = view.agentId = 'codex';
         view.sendCommand = vi.fn(() => true);

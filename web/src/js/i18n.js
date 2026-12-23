@@ -2006,6 +2006,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_auth_qoder_with_provider: { en: 'Qoder requires sign-in even when using a custom provider.', zh: '即使使用自定义 Provider，也需要先登录 Qoder。' },
         acp_auth_required: { en: 'Sign in to {name} to continue.', zh: '请先登录 {name}。' },
         acp_auth_upgrade: { en: 'Update omtc and start a new session to sign in here.', zh: '请更新设备上的 omtc 并新建会话，即可在会话内登录。' },
+        acp_login_external: { en: 'Already signed in on device · Retry', zh: '已在设备上登录，重试' },
         acp_auth_login_action: { en: 'Sign in', zh: '登录' },
         acp_login_provider_action: { en: 'Sign in to a provider', zh: '登录模型服务商' },
         acp_login_provider: { en: 'Choose a provider', zh: '选择模型服务商' },

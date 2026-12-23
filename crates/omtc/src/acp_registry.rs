@@ -498,7 +498,18 @@ fn find_executable_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
                 .map(|ext| candidate.with_extension(ext))
                 .find(|p| is_executable_file(p));
         }
-        is_executable_file(&candidate).then_some(candidate)
+        if !is_executable_file(&candidate) {
+            return None;
+        }
+        // The macOS IDE installs an agy alias for its Electron launcher.
+        // Keep searching PATH: a real ACP CLI may follow that alias.
+        if program == "agy" && candidate.canonicalize().is_ok_and(|path|
+            path.ends_with("Contents/Resources/app/bin/antigravity")
+            || path.ends_with("Contents/Resources/app/bin/agy"))
+        {
+            return None;
+        }
+        Some(candidate)
     };
     if path.components().count() > 1 {
         return resolve(path.to_owned());
@@ -953,6 +964,24 @@ pub(crate) fn resolve_agent_with_config_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_skips_ide_alias_and_finds_cli() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("Editor.app/Contents/Resources/app/bin/antigravity");
+        let cli = dir.path().join("bin/agy");
+        for path in [&launcher, &cli] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(launcher, dir.path().join("agy")).unwrap();
+        assert!(find_executable_in_path("agy",dir.path().as_os_str()).is_none());
+        let path = std::env::join_paths([dir.path(),cli.parent().unwrap()]).unwrap();
+        assert_eq!(find_executable_in_path("agy",&path),Some(cli));
+    }
 
     #[cfg(windows)]
     #[test]

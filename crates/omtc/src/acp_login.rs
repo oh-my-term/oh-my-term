@@ -5,6 +5,7 @@ type Viewer = mpsc::Sender<TerminalMessage>;
 
 pub(super) struct Request {
     viewer: Viewer,
+    resume_key: String,
     action: String,
     reply: String,
 }
@@ -39,7 +40,8 @@ async fn interact(
     mut child: Child,
     opencode: bool,
     sid: &str,
-    viewer: &Viewer,
+    viewer: &mut Viewer,
+    resume_key: &str,
     rx: &mut mpsc::Receiver<Request>,
 ) -> Result<bool, ()> {
     let mut out = child.stdout.take().ok_or(())?;
@@ -48,18 +50,26 @@ async fn interact(
     let (mut a, mut b) = ([0; 2048], [0; 2048]);
     let (mut stdout, mut stderr) = (true, true);
     let mut total = 0;
+    let resumable = resume_key.len() == 64 && resume_key.bytes().all(|c| c.is_ascii_hexdigit());
+    let mut output = String::new();
     loop {
         let bytes = tokio::select! {
-            _ = viewer.closed() => return Ok(false),
+            _ = viewer.closed(), if !resumable => return Ok(false),
             req = rx.recv() => {
                 let Some(req) = req else { return Ok(false) };
-                if !viewer.same_channel(&req.viewer) || req.action == "start" {
+                if req.action == "resume" && resumable && req.resume_key == resume_key {
+                    *viewer = req.viewer;
+                    let _ = send(viewer, sid, "resumed", &output).await;
+                    continue;
+                }
+                if !viewer.same_channel(&req.viewer) || matches!(req.action.as_str(), "start" | "resume" | "retry") {
                     let _ = send(&req.viewer,sid,"busy","").await;
                     continue;
                 }
                 if req.action == "cancel" {return Ok(false)}
                 if opencode && req.action == "choose" {
                     if let Ok(index @ 0..=32) = req.reply.parse::<usize>() {
+                        output.clear();
                         for _ in 0..index {
                             input.write_all(b"\x1b[B").await.map_err(|_| ())?;
                         }
@@ -68,6 +78,7 @@ async fn interact(
                     continue;
                 }
                 if req.action=="reply" && req.reply.len() <= 4096 && !req.reply.contains(['\r','\n','\0']) {
+                    output.clear();
                     input.write_all(req.reply.as_bytes()).await.map_err(|_| ())?;
                     input.write_all(if opencode { b"\r" } else { b"\n" }).await.map_err(|_| ())?;
                 }
@@ -92,7 +103,13 @@ async fn interact(
         if total > 65536 {
             return Err(());
         }
-        send(viewer, sid, "output", &String::from_utf8_lossy(bytes)).await?;
+        let text = String::from_utf8_lossy(bytes);
+        if resumable {
+            output.push_str(&text);
+        }
+        if send(viewer, sid, "output", &text).await.is_err() && !resumable {
+            return Err(());
+        }
     }
 }
 
@@ -102,9 +119,11 @@ impl AcpSession {
         viewer: &Viewer,
         action: String,
         reply: String,
+        resume_key: String,
     ) {
         let req = Request {
             viewer: viewer.clone(),
+            resume_key,
             action,
             reply,
         };
@@ -199,16 +218,25 @@ impl AcpSession {
             if manual {
                 st.emit_event(json!({"type":"agent_status","state":"starting"}));
             } else {
-                st.emit_event(json!({"type":"turn_error","auth_issue":issue,"inline_login":true,"message":"Sign-in required"}));
+                st.emit_event(json!({"type":"turn_error","auth_issue":issue,"inline_login":true,"login_resume":true,"message":"Sign-in required"}));
             }
         }
         // No login process until the user explicitly asks for it.
         while let Some(req) = rx.recv().await {
-            if req.action != "start" {
+            let external = !manual && self.agent_id == "claude" && req.action == "retry";
+            if !external && req.action != "start" {
+                if req.action == "resume" {
+                    let _ = send(&req.viewer, &self.id, "unavailable", "").await;
+                }
                 continue;
             }
-            let viewer = req.viewer;
+            let mut viewer = req.viewer;
             let run = async {
+                // Explicit retry after signing in outside OMT. Reopen the
+                // adapter to reload credentials; never request the token.
+                if external {
+                    return Ok(true);
+                }
                 send(&viewer, &self.id, "starting", "").await?;
                 #[cfg(test)]
                 let test_cli = self
@@ -268,7 +296,7 @@ impl AcpSession {
                     .kill_on_drop(true)
                     .spawn()
                     .map_err(|_| ())?;
-                interact(child, bin == "opencode", &self.id, &viewer, &mut rx).await
+                interact(child, bin == "opencode", &self.id, &mut viewer, &req.resume_key, &mut rx).await
             };
             match tokio::time::timeout(Duration::from_secs(600), run).await {
                 Ok(Ok(true)) => (),

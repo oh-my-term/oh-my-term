@@ -317,6 +317,8 @@ impl AcpSession {
             "capabilities": {
                 "attachments": true,
                 "queue": true,
+                "login_resume": true,
+                "subagents": true,
                 "new_session": true,
                 "load_session": supports_load,
                 "list_sessions": supports_list,

@@ -71,7 +71,12 @@ fn enforce_wire_event_budget_keeps_oversized_tool_event_under_512k() {
             if agent == "pi" {
                 cases.extend(["manual-empty", "manual-existing"]);
             }
-            for auth_at in cases {
+            if agent == "claude" {
+                cases.push("external");
+            }
+            for case in cases {
+                let external = case == "external";
+                let auth_at = if external { "session/prompt" } else { case };
                 let dir = tempfile::tempdir().unwrap();
                 let script = dir.path().join("adapter.py");
                 let cli = dir.path().join("login");
@@ -139,15 +144,22 @@ for line in sys.stdin:
                     recv_lifecycle_through(&sess, &mut rx, "login", |ev| ev["inline_login"] == true).await;
                 }
                 for cancel in [true, false] {
+                    if external {
+                        std::fs::write(dir.path().join("done"), "").unwrap();
+                        mgr.handle_input("login-test", r#"{"op":"agent_login","action":"retry"}"#, &tx).await;
+                        break;
+                    }
                     if manual && cancel {
                         continue;
                     }
+                    let (owner, mut owner_rx) = mpsc::channel(8);
                     mgr.dispatch_input(
                         "login-test".into(),
-                        r#"{"op":"agent_login","action":"start","reply":"openai"}"#.into(),
-                        tx.clone(),
+                        json!({"op":"agent_login","action":"start","reply":"openai",
+                            "resume_key":"a".repeat(64)}).to_string(),
+                        owner.clone(),
                     );
-                    let events = recv_lifecycle_through(&sess, &mut rx, "login output", |ev| {
+                    let events = recv_lifecycle_through(&sess, &mut owner_rx, "login output", |ev| {
                         ev["state"] == "output"
                     })
                     .await;
@@ -163,25 +175,37 @@ for line in sys.stdin:
                     })
                     .await;
                     assert!(!format!("{rejected:?}").contains("private-flow"));
+                    if !cancel {
+                        owner_rx.close();
+                        for (key, state) in [("b", "busy"), ("a", "resumed")] {
+                            mgr.handle_input("login-test",
+                                &json!({"op":"agent_login","action":"resume","resume_key":key.repeat(64)}).to_string(),
+                                &other).await;
+                            let events = recv_lifecycle_through(&sess, &mut other_rx, state, |ev| ev["state"] == state).await;
+                            assert_eq!(format!("{events:?}").contains("private-flow"), state == "resumed");
+                        }
+                    }
                     if cancel {
                         mgr.handle_input(
                             "login-test",
                             r#"{"op":"agent_login","action":"cancel"}"#,
-                            &tx,
+                            &owner,
                         )
                         .await;
-                        recv_lifecycle_through(&sess, &mut rx, "cancel", |ev| {
+                        recv_lifecycle_through(&sess, &mut owner_rx, "cancel", |ev| {
                             ev["state"] == "cancelled"
                         })
                         .await;
                     }
                 }
-                mgr.handle_input(
-                    "login-test",
-                    r#"{"op":"agent_login","action":"reply","reply":"ok"}"#,
-                    &tx,
-                )
-                .await;
+                if !external {
+                    mgr.handle_input(
+                        "login-test",
+                        r#"{"op":"agent_login","action":"reply","reply":"ok"}"#,
+                        &other,
+                    )
+                    .await;
+                }
                 recv_lifecycle_through(&sess, &mut rx, "ready", |ev| ev["type"] == "session_ready")
                     .await;
                 if auth_at == "session/new" || manual {

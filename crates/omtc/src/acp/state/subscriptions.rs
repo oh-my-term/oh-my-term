@@ -576,6 +576,7 @@ impl SessionState {
             "attachments": true,
             "queue": true,
             "subagents": true,
+            "login_resume": true,
             "new_session": true,
             "load_session": self.supports_load_session,
             "list_sessions": self.supports_list_sessions,

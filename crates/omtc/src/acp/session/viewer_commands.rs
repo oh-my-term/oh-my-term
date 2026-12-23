@@ -98,8 +98,8 @@ impl AcpSession {
         viewer_tx: &mpsc::Sender<TerminalMessage>,
     ) {
         match cmd {
-            ViewerCommand::AgentLogin { action, reply } => {
-                self.login_request(viewer_tx, action, reply).await;
+            ViewerCommand::AgentLogin { action, reply, resume_key } => {
+                self.login_request(viewer_tx, action, reply, resume_key).await;
             }
             ViewerCommand::Prompt {
                 text,
