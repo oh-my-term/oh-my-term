@@ -2,7 +2,7 @@
   "$schema": "../../node_modules/@tauri-apps/cli/schema.json",
   "productName": "Oh My Term",
 
-  "version": "5.10.0",
+  "version": "5.11.0",
   "identifier": "com.ohmyterm.mobile",
   "build": {
     "frontendDist": "../omta-loader",
