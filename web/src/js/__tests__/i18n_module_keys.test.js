@@ -40,7 +40,7 @@ const WRAPPER_NAMES = [
     '_helpT', '_helpTHtml',
     '_agentT',
     '_peerT',
-    't',
+    't', 'tHtml',
 ];
 
 function centralKeys() {
