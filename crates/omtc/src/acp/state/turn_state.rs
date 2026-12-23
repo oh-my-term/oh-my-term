@@ -20,6 +20,7 @@ impl SessionState {
         if self.child_gen != active_gen || self.active_turn_id.as_deref() != Some(turn_id) {
             return None;
         }
+        self.running_tool_ids.clear();
         self.turn_active = false;
         self.turn_cancelled = false;
         self.active_turn_id = None;

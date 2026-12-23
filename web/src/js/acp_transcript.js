@@ -215,6 +215,8 @@ export class AcpTranscript {
                 if (ev.type === 'tool_call') item.missingStart = false;
                 if (ev.title) item.title = ev.title;
                 if (ev.kind) item.toolKind = ev.kind;
+                if (ev.tool_summary) item.toolSummary = ev.tool_summary;
+                if (['completed', 'failed', 'cancelled', 'canceled', 'error', 'rejected'].includes(ev.status)) item.endedAt = ts;
                 if (ev.status) item.status = ev.status;
                 this._appendDetail(item, envelope);
                 if (!item.parts && !item.userToggled && (item.status === 'failed' || item.content.some(c => c.type === 'diff'))) {

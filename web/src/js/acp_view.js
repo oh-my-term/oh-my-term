@@ -2516,7 +2516,10 @@ export class AcpSessionView {
             );
         });
 
-        this.statusPill = this._node('span', 'acp-status-pill');
+        this.backgroundTasks = [];
+        this.statusPill = this._node('button', 'acp-status-pill');
+        this.statusPill.type = 'button';
+        this.statusPill.onclick = () => this._openTasks(true);
         const read = this._node('button', 'acp-read-only');
         read.title = this._tr('acp_read_only', 'Read conversation');
         read.setAttribute('aria-label', read.title);
@@ -2821,7 +2824,7 @@ export class AcpSessionView {
         this.returnPreviousBtn.type = 'button';
         this.returnPreviousBtn.hidden = true;
         this.returnPreviousBtn.addEventListener('click', () => {
-            const previous = this.previousConversation;
+            const previous = this._childReturn || this.previousConversation;
             if (previous && this._canStartNewSession() && this.sessionCapabilities.load) {
                 this._triggerLoadExternalSession(previous.session_id, previous.cwd, false);
             }
@@ -5051,11 +5054,32 @@ export class AcpSessionView {
         const ev = envelope.event;
         if (!ev || typeof ev !== 'object') return;
 
+        if (ev.type === 'subagents') {
+            if (!seq && !fromCache && ev.session_id === this.acpSessionId) this._taskPanel?.receive(ev);
+            return;
+        }
+        if (ev.type === 'background_tasks' || ev.type === 'task_stop_result') {
+            if (seq || fromCache || ev.session_id !== this.acpSessionId) return;
+            if (ev.type === 'task_stop_result') {
+                this.showToast?.(ev.ok ? this._tr('ar_stopSent', 'Stop requested')
+                    : this._tr('ar_stopFailed', 'Could not stop this task. Check its status.'));
+            } else {
+                this.backgroundTasks = Array.isArray(ev.tasks) ? ev.tasks : [];
+                if (this._taskPanel) this._taskPanel.dirty = true;
+                this._scheduleRender();
+            }
+            return;
+        }
         if (ev.type === 'side_answer') {
             if (!seq && !fromCache) this._sideAnswer(ev);
             return;
         }
-        if ((ev.type === 'session_ready' || ev.type === 'snapshot_begin') && ev.acp_session_id && ev.acp_session_id !== this.acpSessionId) this._closeSidePanel();
+        if ((ev.type === 'session_ready' || ev.type === 'snapshot_begin') && ev.acp_session_id && ev.acp_session_id !== this.acpSessionId) {
+            this._closeSidePanel();
+            this._taskPanel?.dismiss();
+            this.backgroundTasks = [];
+            if (this._childReturn?.id !== ev.acp_session_id) this._childReturn = null;
+        }
         if (ev.type === 'agent_login') {
             if (!seq && !fromCache) this._loginEvent(ev);
             return;
@@ -5157,6 +5181,7 @@ export class AcpSessionView {
                 this.omtcCapabilities = {
                     attachments: Boolean(ev.capabilities.attachments),
                     queue: Boolean(ev.capabilities.queue),
+                    subagents: ev.capabilities.subagents === true,
                     newSession: ev.capabilities.new_session === true,
                 };
                 this._omtcCapabilitiesKnown = true;
@@ -5168,6 +5193,8 @@ export class AcpSessionView {
                     };
                 }
             }
+            this.backgroundTasks = !fromCache && Array.isArray(ev.background_tasks) ? ev.background_tasks : [];
+            if (this._taskPanel) this._taskPanel.dirty = true;
             this.previousConversation = ev.previous_conversation?.session_id
                 && ev.previous_conversation.session_id !== this.acpSessionId ? ev.previous_conversation : null;
             if (ev.session_capabilities && typeof ev.session_capabilities === 'object') {
@@ -5270,6 +5297,7 @@ export class AcpSessionView {
                 }
             }
             this._historyAttached = true;
+            if (!fromCache) void this._restoreRunningTools();
             this._historyRecovering = false;
             this._syncingFromCachePreview = false;
             this._omtcCapabilitiesKnown = true;
@@ -5380,6 +5408,7 @@ export class AcpSessionView {
                     this.omtcCapabilities = {
                         attachments: Boolean(ev.capabilities.attachments),
                         queue: Boolean(ev.capabilities.queue),
+                        subagents: ev.capabilities.subagents === true,
                         newSession: ev.capabilities.new_session ?? this.omtcCapabilities.newSession,
                     };
                     this._omtcCapabilitiesKnown = true;
@@ -5401,6 +5430,7 @@ export class AcpSessionView {
                 break;
 
             case 'agent_status':
+                if (ev.state === 'exited' || ev.state === 'sleeping') this.backgroundTasks = [];
                 if (ev.state) {
                     this.agentState = ev.state;
                     if (['idle', 'error', 'exited', 'sleeping'].includes(ev.state)) this._clearInsertChoice();
@@ -5759,9 +5789,9 @@ export class AcpSessionView {
 
     render() {
         this._renderHeader();
-        this.returnPreviousBtn.hidden = !this.previousConversation || !this.sessionCapabilities.load
+        this.returnPreviousBtn.hidden = !(this._childReturn || this.previousConversation) || !this.sessionCapabilities.load
             || !this._canStartNewSession();
-        this.returnPreviousBtn.textContent = this._tr('acp_return_previous', 'Resume previous conversation');
+        this.returnPreviousBtn.textContent = this._childReturn ? this._tr('ar_parent', 'Back to parent') : this._tr('acp_return_previous', 'Resume previous conversation');
         this._renderReconnectBar();
         this._renderRestartBar();
         if (!this.autoFollow) {
@@ -5775,6 +5805,7 @@ export class AcpSessionView {
             this._renderHistoryButton();
             this._renderStream();
         }
+        this._updateTaskClock();
         this._preserveHistoryAnchor = false;
         this._renderPermTray();
         this._renderExitedBar();
@@ -5788,6 +5819,17 @@ export class AcpSessionView {
             this._previousScrollTop = this.streamWrap.scrollTop;
             this._primeHistory();
         }
+    }
+
+    _updateTaskClock() {
+        const clock = this.stream.querySelector('.acp-task-clock');
+        if (!clock) {
+            clearInterval(this._taskClock);
+            this._taskClock = null;
+            return;
+        }
+        clock.textContent = formatAcpDuration(Math.max(0, Date.now() - Number(clock.dataset.start)));
+        if (!this._taskClock) this._taskClock = setInterval(() => this._updateTaskClock(), 1000);
     }
 
     _stateLabel(state) {
@@ -5857,10 +5899,20 @@ export class AcpSessionView {
         if (!this.historyPopover.hidden) this._renderHistoryPopover();
         this.providerBadge.textContent = this.providerId || '';
         this.providerBadge.hidden = !this.providerId;
-        this.statusPill.className = `acp-status-pill state-${this.agentState || 'idle'}`;
+        this._activeTools = this._currentTools();
+        const [first] = this._activeTools;
+        this.statusPill.className = 'acp-status-pill state-' + (first ? 'running_tool' : this.agentState || 'idle');
         this.statusPill.textContent = (this.agentState === 'sleeping' && this.stateReason === 'memory_pressure')
             ? this._tr('acp_state_sleeping_memory', 'Sleeping (RAM)')
-            : status;
+            : first ? this._toolLabel(first, true) : status;
+        const liveBackground = this.backgroundTasks.filter(task => ['started','running'].includes(task.state));
+        if (first && this._activeTools.length > 1) this.statusPill.textContent += ' +' + (this._activeTools.length - 1);
+        if (liveBackground.length) {
+            const badge = this._tr('ar_liveBackground', '{n} in background', {n:liveBackground.length});
+            this.statusPill.textContent = this.agentState === 'idle' ? badge : badge + ' · ' + this.statusPill.textContent;
+        }
+        this.statusPill.title = [this._tr('ar_tasks', 'Session tasks'), ...this._activeTools.map(item => this._toolLabel(item))].join('\n');
+        this.statusPill.setAttribute('aria-label', this.statusPill.textContent + ' · ' + this.statusPill.title);
         if (this.keepAliveBtn) {
             this.keepAliveBtn.hidden = Boolean(this.isMobile);
             this.keepAliveBtn.classList.toggle('is-active', Boolean(this.keepAlive));
@@ -5991,34 +6043,111 @@ export class AcpSessionView {
         }
     }
 
+    _toolLabel(item, compact = false) {
+        const input = item.rawInput || {};
+        const command = input.CommandLine || input.command || input.cmd;
+        const summary = input.toolSummary || input.description || item.toolSummary;
+        const file = input.Path || input.file_path || input.path || item.locations?.[0]?.path;
+        const title = String(item.title || item.toolKind || 'Tool').replace(/^Run /, '');
+        const words = typeof command === 'string' ? command.trim().split(/\s+/, 2) : [];
+        const program = words[0]?.split('/').pop();
+        const script = /^(?:python[\d.]*|node|bash|sh|ruby)$/.test(program) && words[1] && !words[1].startsWith('-');
+        const executable = script ? words[1].split('/').pop() : program;
+        const label = executable || (file ? item.toolKind : title);
+        const detail = summary || file || command;
+        if (title === 'invoke_subagent') return [title,input.Role,input.TypeName].filter(Boolean).join(' · ');
+        if (input.Action && ['manage_task','manage_subagents'].includes(title)) return [title, input.Action, input.TaskId].filter(Boolean).join(' · ');
+        if (!detail || detail === label) return String(label).slice(0, 160);
+        const short = String(detail).replace(/\s+/g, ' ').trim().slice(0, 160);
+        if (compact && executable) return executable;
+        return label + ' · ' + short;
+    }
+
+    async _restoreRunningTools() {
+        const transcript = this.transcript;
+        const tools = this._currentTools().filter(item => item.parts);
+        if (!tools.length) return;
+        try {
+            await this._history.details(tools.flatMap(item => item.parts));
+            if (this._destroyed || transcript !== this.transcript) return;
+            for (const item of tools) if (item.parts) transcript.restoreDetails(item);
+            if (this._taskPanel) this._taskPanel.dirty = true;
+            this._scheduleRender();
+        } catch {
+            // The title remains available offline. Opening the task retries detail loading.
+        }
+    }
+
+    _currentTools() {
+        if (!['thinking', 'running_tool'].includes(this.agentState)) return [];
+        const result = [];
+        for (let i = this.items.length - 1; i >= 0; --i) {
+            const item = this.items[i];
+            if ((item.kind === 'user' && !item.steering) || item.kind === 'history_gap') break;
+            if (item.kind === 'tool' && ['pending', 'in_progress'].includes(item.status)) result.push(item);
+        }
+        return result;
+    }
+
+    _taskState(state) {
+        return ({started:'progress', running:'progress', completed:'ended', idle:'idle',
+            cancelled:'taskCancelled', stopped:'taskCancelled', failed:'failed'})[state] || 'unknown';
+    }
+
     _taskRecords() {
         const rows = [];
-        const current = this.items.findLast(item => item.kind === 'user');
-        for (const item of this.transcript.toolMap.values()) {
+        const active = new Set(this._currentTools());
+        const unmatched = new Set(this.backgroundTasks);
+        const managed = new Set();
+        for (const item of Array.from(this.transcript.toolMap.values()).reverse()) {
             const input = item.rawInput || {};
             const output = item.rawOutput || {};
             const tool = String(input.tool_name || item.title || '');
+            if (this.agentId === 'antigravity' && /^(Run )?manage_task$/.test(tool)
+                && typeof input.TaskId === 'string' && /^[a-zA-Z0-9_./-]{1,256}$/.test(input.TaskId)
+                && !active.has(item)) {
+                if (!managed.has(input.TaskId)) {
+                    managed.add(input.TaskId);
+                    rows.push({item,id:input.TaskId,type:'background',state:'unknown',managed:true});
+                }
+                continue;
+            }
             const child = input.subagent_type || input.agent_type || output.agent_id || output.agentId
-                || /^(?:spawn_agent|subagent|task|agent|delegate_task|launch_agent)(?:\b|:)/i.test(tool);
+                || /^(?:Run )?(?:invoke_subagent|spawn_agent|subagent|task|agent|delegate_task|launch_agent)(?:\b|:)/i.test(tool);
             const background = input.run_in_background === true || input.background === true
                 || output.backgroundTaskId || output.background_task_id || output.shell_id
                 || /^(?:background_task|background command|run_in_background)\b/i.test(tool);
-            if (!child && !background && item.toolKind !== 'execute' && !input.command) continue;
-            const id = output.agent_id || output.agentId || output.backgroundTaskId || output.background_task_id || output.task_id || output.shell_id;
-            const detached = background || (child && (id || /^spawn_agent\b/i.test(tool)));
+            const id = output.agent_id || output.agentId || output.backgroundTaskId || output.background_task_id
+                || output.task_id || output.taskId || output.shell_id;
+            const task = this.backgroundTasks.find(task => task.tool_call_id
+                ? task.tool_call_id === item.toolCallId : id && task.id === id);
+            if (task) unmatched.delete(task);
+            const command = item.toolKind === 'execute' || input.command || input.CommandLine;
+            const asyncCommand = this.agentId === 'antigravity' && input.CommandLine
+                && Number.isFinite(input.WaitMsBeforeAsync) && input.WaitMsBeforeAsync >= 0
+                && (item.endedAt || Date.now()) - item.ts > input.WaitMsBeforeAsync;
+            const type = child || task?.kind === 'child' ? 'child' : background || asyncCommand || task ? 'background' : command ? 'command' : 'tool';
+            const detached = background || (child && (id || /^(?:Run )?(?:invoke_subagent|spawn_agent)\b/i.test(tool)));
             let state = ({ completed: detached ? 'submitted' : 'ended', failed: 'failed', pending: 'taskPending',
                 cancelled: 'taskCancelled', canceled: 'taskCancelled', in_progress: 'progress' })[item.status] || 'unknown';
-            const currentTurn = current?.turnId && current.turnId === item.turnId;
-            if (['progress', 'taskPending'].includes(state) && (!currentTurn || !this._isTurnBusy())) state = 'unknown';
-            rows.push({item, id, type:child ? 'child' : background ? 'background' : 'command', state});
+            if (['progress', 'taskPending'].includes(state) && !active.has(item)) state = 'unknown';
+            rows.push({item, id: task?.id || id, type, state, task});
         }
-        return rows.reverse();
+        for (const task of unmatched) {
+            const item = {toolCallId: 'task:' + task.id, title: task.id, ts: task.ts};
+            rows.push({item, id: task.id, type: task.kind === 'child' ? 'child' : 'background', task});
+        }
+        for (const row of rows) {
+            if (row.task) row.state = this._taskState(row.task.state);
+        }
+        const rank = row => ['progress','taskPending'].includes(row.state) ? 0 : 1;
+        return rows.sort((a,b) => rank(a) - rank(b) || b.item.ts - a.item.ts);
     }
 
-    _openTasks() {
+    _openTasks(focusActive = false) {
         this._closePopup();
         if (this._taskPanel) return;
-        const t = key => this._tr(`ar_${key}`, key);
+        const t = (key, vars) => this._tr(`ar_${key}`, key, vars);
         const overlay = this._node('div', 'modal-overlay ar-overlay');
         const panel = this._node('div', 'modal-content ar-panel ar-tasks-panel');
         panel.setAttribute('role', 'dialog');
@@ -6042,12 +6171,28 @@ export class AcpSessionView {
         const bar = this._node('div', 'ar-line');
         const filter = this._node('select', 'ar-grow');
         filter.setAttribute('aria-label', t('tasks'));
-        for (const type of ['all','child','background','command']) {
+        for (const type of ['all','active','child','background','command','tool']) {
             const opt = this._node('option', '', t(type === 'all' ? 'allTasks' : type));
             opt.value = type;
             filter.appendChild(opt);
         }
         bar.append(filter);
+        const draftAction = (label, prompt) => {
+            const ask = this._node('button', 'modal-btn', t(label));
+            ask.title = t('askTasksHint');
+            ask.onclick = () => {
+                if (this.isFrozen() || this.editingLastMessage || this.textarea.value || this.pendingAttachments.length) {
+                    this.showToast?.(t('taskDraftBusy'));
+                    return;
+                }
+                dismiss();
+                this.textarea.value = prompt;
+                this.textarea.dispatchEvent(new this.doc.defaultView.Event('input', {bubbles:true}));
+                this.textarea.focus();
+            };
+            return ask;
+        };
+        if (this.agentId === 'antigravity') bar.appendChild(draftAction('askTasks', t('taskListPrompt')));
         const body = this._node('div', 'ar-body');
         const stop = this._node('button', 'modal-btn danger', t('taskCancel'));
         const footer = this._node('div', 'ar-line ar-footer');
@@ -6058,34 +6203,269 @@ export class AcpSessionView {
         back.onclick = reset;
         reset();
         footer.append(warning, back, stop);
-        const hint = this._node('div', 'ar-note', t('taskHint'));
-        panel.append(header, bar, body, hint, footer);
+        const hint = this._node('div', 'ar-note', this.agentId === 'antigravity' ? t('agyHint') : t('taskHint'));
+        const sid = this.acpSessionId;
+        const agent = this.agentId;
+        const childBar = this._node('div', 'ar-line');
+        const up = this._node('button', 'modal-btn', t('back'));
+        const picker = this._node('select', 'ar-grow');
+        picker.setAttribute('aria-label', t('child'));
+        childBar.append(up, picker);
+        const composer = this._node('div', 'ar-controls');
+        const message = this._node('textarea', 'ar-child-input');
+        message.placeholder = t('childMessage');
+        message.setAttribute('aria-label', message.placeholder);
+        const actions = this._node('div','ar-line');
+        const relay = this._node('button','modal-btn', t('relay'));
+        const terminate = this._node('button','modal-btn danger',t('childStop'));
+        const enter = this._node('button','modal-btn',t('enterChild'));
+        const notice = this._node('div','ar-note');
+        actions.append(relay, enter, terminate);
+        composer.append(message, actions, notice);
+        panel.append(header, bar, childBar, body, hint, footer, composer);
+        const drafts = new Map();
+        let selected = '', requestId, timer, confirmId, pending, unavailable;
+        let children = [];
+        const valid = () => overlay.isConnected && sid === this.acpSessionId && !this.isFrozen();
+        const query = () => {
+            if (!valid() || !sid || !this.omtcCapabilities.subagents || !['codex','antigravity','opencode','claude','qoder'].includes(agent)) return;
+            clearTimeout(timer);
+            requestId = Math.random().toString(36).slice(2);
+            timer = setTimeout(query, 10000);
+            void this.sendCommand({op:'list_subagents', session_id:sid, request_id:requestId, child_id:selected || null});
+        };
+        const receive = ev => {
+            if (ev.request_id !== requestId || !requestId || !valid()) return;
+            clearTimeout(timer);
+            unavailable = !Array.isArray(ev.rows);
+            const next = ev.rows || [];
+            if (JSON.stringify(children) !== JSON.stringify(next) || unavailable || hint.textContent === t('childMissing')) {
+                children = next;
+                render();
+            }
+            timer = setTimeout(query, selected ? 3000 : 6000);
+        };
+        const switchChild = id => {
+            if (selected) drafts.set(selected, message.value);
+            selected = id;
+            message.value = drafts.get(id) || '';
+            notice.textContent = '';
+            confirmId = null;
+            render();
+            body.scrollTop = id ? body.scrollHeight : 0;
+            query();
+        };
+        up.onclick = () => switchChild('');
+        picker.onchange = () => switchChild(picker.value);
+        const childTitle = task => [task.teammate || task.role || task.description || t('child'), task.id.slice(0,12)].join(' · ');
+        const childTasks = () => {
+            const byId = new Map(children.map(row => [row.id,row]));
+            for (const task of this.backgroundTasks) {
+                if (task.kind === 'child') byId.set(task.id, {...byId.get(task.id), ...task});
+            }
+            return [...byId.values()];
+        };
+        const current = () => childTasks().find(task => task.id === selected);
+        const operate = async stopChild => {
+            const task = current();
+            const id = selected;
+            if (!valid() || !task || pending || !id || (!stopChild && !message.value.trim())) return;
+            if (stopChild ? terminate.hidden : relay.hidden) return;
+            if (stopChild && confirmId !== id) {
+                confirmId = id;
+                notice.textContent = (agent === 'antigravity' ? t('killWarning') : t('confirmStopTask')) + ' · ' + id;
+                terminate.textContent = t('confirmStopTask');
+                return;
+            }
+            const text = message.value;
+            const direct = stopChild && task.can_stop;
+            const target = id.replace(/:generation:\d+$/, '');
+            let command;
+            if (agent === 'antigravity') {
+                command = stopChild ? 'manage_subagents ' + JSON.stringify({Action:'kill',ConversationIds:[id]})
+                    : 'send_message ' + JSON.stringify({Recipient:id,Message:text});
+            } else if (agent === 'codex') {
+                command = stopChild ? 'interrupt_agent ' + JSON.stringify({target})
+                    : (task.state === 'completed' ? 'followup_task ' : 'send_message ') + JSON.stringify({target,message:text});
+            } else if (agent === 'qoder' && task.teammate) {
+                command = 'SendMessage ' + JSON.stringify({to:task.teammate,
+                    message:stopChild ? {type:'shutdown_request'} : text});
+            } else if (agent === 'claude' && !stopChild) {
+                command = 'SendMessage ' + JSON.stringify({to:id,message:text});
+            }
+            if (!direct && !command) return;
+            pending = id;
+            confirmId = null;
+            render();
+            try {
+                const ok = direct
+                    ? await this.sendCommand({op:'stop_background_task',session_id:sid,task_id:id})
+                    : await this._submitPrompt(t('relayPrompt') + ' ' + command);
+                if (ok !== false && !stopChild) {
+                    if (drafts.get(id) === text) drafts.delete(id);
+                    if (selected === id && message.value === text) message.value = '';
+                }
+                if (selected === id) notice.textContent = ok === false ? t('childFailed') : direct ? '' : t('relayQueued');
+            } finally {
+                pending = null;
+                if (valid()) render();
+            }
+        };
+        relay.onclick = () => operate(false);
+        terminate.onclick = () => operate(true);
+        enter.onclick = () => {
+            if (!valid() || !current() || !this._canStartNewSession()) return;
+            this._childReturn = {id:selected,session_id:sid,cwd:this.cwd};
+            dismiss();
+            this._triggerLoadExternalSession(selected,this.cwd,false);
+        };
+        const renderChild = tasks => {
+            const task = current();
+            const bottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
+            const scroll = body.scrollTop;
+            picker.replaceChildren();
+            for (const row of tasks) {
+                const opt = this._node('option','',childTitle(row));
+                opt.value = row.id;
+                picker.appendChild(opt);
+            }
+            picker.value = selected;
+            body.replaceChildren();
+            if (!task) {
+                composer.hidden = true;
+                body.appendChild(this._node('p','ar-muted',t('childMissing')));
+                return;
+            }
+            const state = this._taskState(task.state);
+            if (confirmId && !['progress','idle'].includes(state)) {
+                confirmId = null;
+                notice.textContent = '';
+            }
+            const active = state === 'progress';
+            const writable = valid() && !['taskCancelled','failed'].includes(state);
+            const mediated = writable && (agent === 'antigravity' && ['idle','progress'].includes(state) || (agent === 'codex' && ['ended','progress'].includes(state))
+                || (agent === 'claude' && active) || (agent === 'qoder' && Boolean(task.teammate)));
+            message.hidden = relay.hidden = !mediated;
+            enter.hidden = agent !== 'opencode' || !this.sessionCapabilities.load || !this._canStartNewSession();
+            terminate.hidden = !writable || !(task.can_stop && active || agent === 'antigravity' && ['idle','progress'].includes(state)
+                || agent === 'codex' && active || agent === 'qoder' && task.teammate);
+            relay.disabled = terminate.disabled = Boolean(pending);
+            terminate.textContent = confirmId ? t('confirmStopTask') : task.can_stop ? t('childStop')
+                : agent === 'qoder' ? t('shutdownRequest') : t('relayStop');
+            composer.hidden = relay.hidden && enter.hidden && terminate.hidden;
+            hint.textContent = mediated ? t('relayHint') : t('childRead');
+            body.appendChild(this._node('p','ar-muted',t(state) + ' · ' + task.id));
+            for (const msg of task.messages || []) {
+                body.appendChild(this._node('div','ar-child-msg ar-child-' + msg.role,msg.text));
+            }
+            if (task.summary) body.appendChild(this._node('div','ar-child-msg',task.summary));
+            if (task.messages === null || (!task.messages?.length && !task.summary)) {
+                body.appendChild(this._node('p','ar-muted',task.messages === null ? t('childMissing') : task.description || t('childMissing')));
+            }
+            body.scrollTop = bottom ? body.scrollHeight : scroll;
+        };
         const render = () => {
+            const tasks = childTasks();
+            childBar.hidden = !selected;
+            bar.hidden = Boolean(selected);
+            if (selected) {
+                footer.hidden = true;
+                count.textContent = tasks.length;
+                renderChild(tasks);
+                return;
+            }
+            composer.hidden = true;
+            hint.textContent = unavailable ? t('childMissing') : agent === 'antigravity' ? t('agyHint') : t('taskHint');
             const expanded = new Set(Array.from(body.querySelectorAll('details[open]'), el => el.dataset.key));
             const scroll = body.scrollTop;
             body.replaceChildren();
-            for (const {item,id,type,state} of this._taskRecords()) {
-                if (filter.value !== 'all' && filter.value !== type) continue;
+            const rows = tasks.map(task => ({task, type:'child', state:this._taskState(task.state), id:task.id,
+                item:{toolCallId:'child:' + task.id, ts:task.ts}})).concat(this._taskRecords());
+            for (const {item,id,type,state,task,managed} of rows) {
+                if (type === 'child' && !tasks.includes(task) &&
+                    (task?.kind === 'child' || tasks.some(row => row.tool_call_id === item.toolCallId || row.id === id))) continue;
+                if (children.length && /^(Run )?invoke_subagent$/.test(item.title) && state === 'submitted'
+                    && filter.value === 'child') continue;
+                const active = ['progress','taskPending'].includes(state);
+                if (filter.value === 'active' ? !active : filter.value !== 'all' && filter.value !== type) continue;
                 const row = this._node('details', 'ar-task');
                 row.dataset.key = item.toolCallId;
                 const summary = this._node('summary', '');
                 const meta = this._node('span', 'ar-task-meta');
                 meta.append(this._node('strong', '', t(type)), this._node('span', 'ar-state ar-' + state, t(state)));
                 if (item.ts) meta.appendChild(this._node('time', '', new Date(item.ts).toLocaleTimeString()));
-                const title = item.title || item.rawInput?.command || '';
+                if (type === 'child' && tasks.includes(task)) {
+                    const open = this._node('button', 'ar-task ar-child-open');
+                    open.append(meta, this._node('span', 'ar-task-title', childTitle(task)));
+                    open.onclick = () => switchChild(id);
+                    body.appendChild(open);
+                    continue;
+                }
+                const title = this._toolLabel(item);
                 summary.append(meta, this._node('span', 'ar-task-title', title));
                 row.appendChild(summary);
-                if (item.ts) row.appendChild(this._node('div', 'ar-muted', new Date(item.ts).toLocaleString()));
+                if (item.ts && item.endedAt >= item.ts) {
+                    meta.lastElementChild.textContent += ' · ' + formatAcpDuration(item.endedAt - item.ts);
+                }
                 if (id) row.appendChild(this._node('div', 'ar-muted', t('taskId') + ' ' + id));
-                row.ontoggle = () => {
+                const command = item.rawInput?.CommandLine || item.rawInput?.command;
+                if (typeof command === 'string' || id) {
+                    const copy = this._node('button', 'modal-btn', t(command ? 'copyCommand' : 'copyTaskId'));
+                    copy.onclick = () => this._copyWithFeedback(command || id, copy);
+                    row.appendChild(copy);
+                }
+                if (managed) {
+                    row.appendChild(draftAction('askStatus', t('taskStatusPrompt', {id})));
+                    if (item.rawInput.Action !== 'kill') {
+                        row.appendChild(draftAction('askStop', t('taskStopPrompt', {id})));
+                    }
+                }
+                if (task?.can_stop && active && !this.isFrozen()) {
+                    const sid = this.acpSessionId;
+                    const cancel = this._node('button', 'modal-btn danger', t('stopTask'));
+                    cancel.onclick = async () => {
+                        if (sid !== this.acpSessionId || !this.backgroundTasks.includes(task) || this.isFrozen()) return;
+                        if (!cancel.dataset.confirm) {
+                            cancel.dataset.confirm = '1';
+                            cancel.textContent = t('confirmStopTask');
+                            return;
+                        }
+                        cancel.disabled = true;
+                        const sent = await this.sendCommand({ op:'stop_background_task', session_id:sid, task_id:id });
+                        if (sent === false) this.showToast?.(t('stopFailed'));
+                        cancel.disabled = false;
+                        delete cancel.dataset.confirm;
+                        cancel.textContent = t('stopTask');
+                    };
+                    row.appendChild(cancel);
+                }
+                row.ontoggle = async () => {
                     if (!row.open || row.querySelector('pre')) return;
-                    for (const val of [item.rawInput, ...(item.content || []).map(c => c.text), item.rawOutput]) {
+                    row.querySelector('.ar-detail-error')?.remove();
+                    if (item.parts) {
+                        const parts = item.parts;
+                        try {
+                            await this._history.details(parts);
+                            if (item.parts === parts && this.transcript.restoreDetails(item)) {
+                                if (row.isConnected) render();
+                                return;
+                            }
+                        } catch {
+                            row.appendChild(this._node('p','ar-muted ar-detail-error',t('detailFailed')));
+                            return;
+                        }
+                    }
+                    const input = item.rawInput;
+                    const command = input?.CommandLine || input?.command;
+                    const output = (item.content || []).map(c => c.text).filter(Boolean);
+                    for (const val of [command || input, ...output, item.rawOutput]) {
                         if (val != null) row.appendChild(this._node('pre', 'ar-preview', typeof val === 'string' ? val : JSON.stringify(val, null, 2)));
                     }
                 };
-                row.open = expanded.has(item.toolCallId);
+                row.open = expanded.has(item.toolCallId) || (focusActive && active && !body.childElementCount);
                 body.appendChild(row);
             }
+            focusActive = false;
             count.textContent = body.childElementCount;
             if (!body.childElementCount) body.appendChild(this._node('p', 'ar-muted', t('taskEmpty')));
             body.scrollTop = scroll;
@@ -6096,6 +6476,7 @@ export class AcpSessionView {
         const dismiss = () => {
             unregister?.();
             overlay.remove();
+            clearTimeout(timer);
             this._taskPanel = null;
         };
         const unregister = this.registerTaskPopup?.(overlay, dismiss);
@@ -6113,14 +6494,17 @@ export class AcpSessionView {
             this.stopBtn.click();
             dismiss();
         };
-        refresh.onclick = filter.onchange = render;
-        this._taskPanel = { render, dismiss };
+        refresh.onclick = () => { if (!selected) this.scheduleHistorySync(0); query(); render(); };
+        filter.onchange = render;
+        this._taskPanel = { render, dismiss, receive };
+        query();
         render();
         close.focus();
     }
 
     _canStartNewSession() {
         return this.omtcCapabilities.newSession && !this.isFrozen() && !this.inSnapshot
+            && !this.backgroundTasks.some(task => ['started','running'].includes(task.state))
             && !this._historyRecovering && !this._syncingFromCachePreview
             && ['idle', 'sleeping'].includes(this.agentState) && !this.queuedPrompts.length;
     }
@@ -8553,13 +8937,24 @@ export class AcpSessionView {
             place(el);
         }
         if (this._isRunningTurn() && this.pendingPerms.size === 0) {
-            const typing = this._node('div', 'acp-working-indicator');
+            const typing = this._node('button', 'acp-working-indicator');
+            typing.type = 'button';
+            typing.onclick = () => this._openTasks(true);
+            const [first] = this._activeTools || [];
             const label = this.agentState === 'resuming'
                 ? this._stateLabel('resuming')
                 : this.agentState === 'running_tool'
                     ? this._tr('acp_working_tool', 'Executing tool…')
                     : this._tr('acp_working_thinking', 'Agent is thinking…');
-            typing.append(this._node('span', 'acp-pulse-dot'), this._node('span', '', label));
+            const description = first ? this._toolLabel(first) : label;
+            const extra = this._activeTools?.length > 1 ? ' +' + (this._activeTools.length - 1) : '';
+            typing.append(this._node('span', 'acp-pulse-dot'), this._node('span', 'acp-working-label', description + extra));
+            typing.title = this.statusPill.title;
+            if (first?.ts) {
+                const clock = this._node('time', 'acp-task-clock');
+                clock.dataset.start = first.ts;
+                typing.appendChild(clock);
+            }
             place(typing);
         }
         while (cursor) {
@@ -10091,6 +10486,7 @@ export class AcpSessionView {
         clearTimeout(this._loginTimer);
         this._loginOutput = '';
         this.loginPanel.replaceChildren();
+        clearInterval(this._taskClock);
         this._taskPanel?.dismiss();
         this._destroyed = true;
         this._clearInsertChoice();

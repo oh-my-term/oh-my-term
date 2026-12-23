@@ -171,6 +171,7 @@ impl SessionState {
             turn_id: claim.turn_id.clone(),
             journaled,
         });
+        self.running_tool_ids.clear();
         self.turn_active = true;
         self.turn_cancelled = false;
         self.steer_waiters = Some(Vec::new());

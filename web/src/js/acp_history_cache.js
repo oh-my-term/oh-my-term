@@ -45,6 +45,8 @@ export function acpHistorySummary(envelope) {
     }
     // 提问卡直接用输入生成选项，不能等展开详情后才显示。
     const input = event.raw_input;
+    const purpose = event.tool_summary || input?.toolSummary || input?.description;
+    if (typeof purpose === 'string') summary.tool_summary = purpose.slice(0, 256);
     if (Array.isArray(input?.questions)
         || (typeof input?.question === 'string' && Array.isArray(input.options))) {
         summary.interactive = true;

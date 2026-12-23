@@ -11,6 +11,7 @@ name = "omtc"
 path = "src/main.rs"
 
 [dependencies]
+rusqlite = { version = "0.39", features = ["bundled"] }
 omt-p2p = { workspace = true }
 tokio-tungstenite = "0.30"
 omt-common = { path = "../omt-common" }

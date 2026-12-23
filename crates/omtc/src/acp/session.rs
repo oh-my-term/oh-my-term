@@ -7,6 +7,7 @@ mod initialization;
 mod agent_events;
 mod reverse_rpc;
 mod viewer_commands;
+mod subagents;
 mod session_metadata;
 mod session_switch;
 mod provider_switch;

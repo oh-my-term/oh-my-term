@@ -27,7 +27,7 @@ function backgroundTaskIdentity(message) {
         if (!taskId) return null;
         const status = typeof message.status === "string" ? message.status.trim().toLowerCase() : "";
         if (status !== "completed" && status !== "failed" && status !== "stopped") return null;
-        return { task_id: taskId, state: status };
+        return { task_id: taskId, state: status, ...(message.summary && {summary: message.summary}) };
     }
     if (message.type !== "user" || message.isReplay === true) return null;
     const result = message.tool_use_result;
@@ -36,7 +36,8 @@ function backgroundTaskIdentity(message) {
     if (backgroundTaskId) return { task_id: backgroundTaskId, state: "started" };
     if (result.status === "async_launched" && result.isAsync === true) {
         const agentId = cleanTaskId(result.agentId);
-        if (agentId) return { task_id: agentId, state: "started" };
+        if (agentId) return { task_id: agentId, state: "started", kind: "child",
+            ...((result.description || result.prompt) && {description: result.description || result.prompt}) };
     }
     return null;
 }
@@ -44,6 +45,22 @@ function backgroundTaskIdentity(message) {
 export function install(Agent, ask) {
     const extension = Agent.prototype.extMethod;
     Agent.prototype.extMethod = async function (method, params) {
+        if (method === "_omt/stop_task") {
+            const session = this.sessions[params.sessionId];
+            if (!session?.activeTasks?.has(params.taskId) || typeof session.query.stopTask !== "function") {
+                throw new Error("Task unavailable");
+            }
+            await session.query.stopTask(params.taskId);
+            // SDK stopTask can complete without a subsequent task_notification.
+            // A terminal event received during the RPC already removed this ID.
+            if (session.activeTasks.delete(params.taskId)) {
+                await this.client.sessionUpdate({sessionId: params.sessionId, update: {
+                    sessionUpdate: "session_info_update",
+                    _meta: {omtBackgroundTask: {task_id: params.taskId, state: "stopped"}},
+                }});
+            }
+            return {};
+        }
         if (method !== "_omt/btw" || !ask) {
             if (extension) return extension.call(this, method, params);
             throw new Error("Unsupported extension");
@@ -130,6 +147,7 @@ export function install(Agent, ask) {
                 ...(await supported()).filter(c => c.name !== "btw"),
             ];
         }
+        session.activeTasks = new Set();
         const read = query.next.bind(query);
         const push = input.push.bind(input);
         let closed;
@@ -158,6 +176,15 @@ export function install(Agent, ask) {
                 // Capture task lifecycle before routing the event to a foreground prompt.
                 const backgroundTask = backgroundTaskIdentity(m);
                 if (backgroundTask) {
+                    if (backgroundTask.state === "started") {
+                        session.activeTasks.add(backgroundTask.task_id);
+                        if (typeof query.stopTask === "function") backgroundTask.can_stop = true;
+                        const result = m.message?.content;
+                        const tool = Array.isArray(result) && result.find(c => c.type === "tool_result");
+                        if (tool?.tool_use_id) backgroundTask.tool_call_id = tool.tool_use_id;
+                    } else {
+                        session.activeTasks.delete(backgroundTask.task_id);
+                    }
                     await this.client.sessionUpdate({ sessionId, update: {
                         sessionUpdate: "session_info_update",
                         _meta: { omtBackgroundTask: backgroundTask },

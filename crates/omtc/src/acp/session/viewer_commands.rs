@@ -539,6 +539,39 @@ impl AcpSession {
                     self.spawn_refresh_subscription_quota(false);
                 }
             }
+            ViewerCommand::ListSubagents { session_id, child_id, request_id } => {
+                let rows = self.list_subagents(&session_id, child_id).await;
+                let reply = json!({"type":"subagents", "session_id":session_id,
+                    "request_id":request_id, "rows":rows});
+                let _ = viewer_tx.send(TerminalMessage {
+                    msg_type: "output".into(),
+                    session_id: self.id.clone(),
+                    data: BASE64.encode(AcpWireEvent::new(0, reply).encode()),
+                    ..Default::default()
+                }).await;
+            }
+            ViewerCommand::StopBackgroundTask { session_id, task_id } => {
+                let guard = |st: &SessionState| st.check_stop_task(&session_id, &task_id);
+                let generation = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard(&st).map(|_| st.child_gen)
+                };
+                let stopped = match generation {
+                    Ok(generation) if self.is_claude_agent() => self.send_rpc_request_checked(
+                        "_omt/stop_task", json!({"sessionId": session_id, "taskId": task_id}),
+                        Some(Duration::from_secs(10)), generation, guard,
+                    ).await.is_ok(),
+                    _ => false,
+                };
+                let reply = json!({"type":"task_stop_result", "session_id":session_id,
+                    "task_id":task_id, "ok":stopped});
+                let _ = viewer_tx.send(TerminalMessage {
+                    msg_type: "output".into(),
+                    session_id: self.id.clone(),
+                    data: BASE64.encode(AcpWireEvent::new(0, reply).encode()),
+                    ..Default::default()
+                }).await;
+            }
             ViewerCommand::SideQuestion { request_id, session_id, question } => {
                 let answer = self.side_question(&session_id, question.trim()).await;
                 let event = match answer {

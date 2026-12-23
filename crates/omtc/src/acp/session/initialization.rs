@@ -381,7 +381,7 @@ impl AcpSession {
             // Codex ACP v1 supports terminal failure tags and cursor-based `_session/rewind`.
             capabilities["session"] = json!({ "cursors": {} });
             capabilities["_meta"] = json!({
-                "jetbrains": { "air": { "version": 1, "capabilities": ["sessionFailure", "sessionRewind"] } },
+                "jetbrains": { "air": { "version": 1, "capabilities": ["sessionFailure", "sessionRewind", "nativeSubagentSessions"] } },
             });
         }
         json!({

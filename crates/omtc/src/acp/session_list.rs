@@ -416,7 +416,7 @@ pub(crate) async fn list_agent_sessions_ephemeral(
     Ok(finalize_session_list_page(page).await)
 }
 
-fn claude_config_dir() -> Option<PathBuf> {
+pub(super) fn claude_config_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -434,7 +434,7 @@ fn is_safe_claude_session_id(sid: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-fn find_claude_session_jsonl(projects_dir: &Path, acp_session_id: &str) -> Option<PathBuf> {
+pub(super) fn find_claude_session_jsonl(projects_dir: &Path, acp_session_id: &str) -> Option<PathBuf> {
     if !is_safe_claude_session_id(acp_session_id) {
         return None;
     }

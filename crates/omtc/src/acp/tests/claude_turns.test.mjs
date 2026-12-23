@@ -134,7 +134,7 @@ test("real SDK 0.16.2 task lifecycle uses structured launch and notification fie
     const starts = agent.background.map(u => u._meta?.omtBackgroundTask).filter(Boolean);
     assert.deepEqual(starts, [
         { task_id: "bg-123", state: "started" },
-        { task_id: "agent-9", state: "started" },
+        { task_id: "agent-9", state: "started", kind: "child", description: "background work" },
     ]);
     assert.ok(agent.background.every(u => u.sessionUpdate === "session_info_update"));
 
@@ -147,7 +147,7 @@ test("real SDK 0.16.2 task lifecycle uses structured launch and notification fie
         agent.background.map(u => u._meta?.omtBackgroundTask).filter(Boolean),
         [
             { task_id: "bg-123", state: "started" },
-            { task_id: "agent-9", state: "started" },
+            { task_id: "agent-9", state: "started", kind: "child", description: "background work" },
             { task_id: "bg-123", state: "completed" },
             { task_id: "agent-9", state: "failed" },
             { task_id: "other", state: "stopped" },
@@ -243,4 +243,25 @@ test("proxied /btw uses current progress without replaying tools and retries DSM
         assert.deepEqual(options.tools, []);
     }
     assert.equal(agent.sessions.s.asking, false);
+});
+
+test("stop targets a live SDK task in its own session only", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+    const stopped = [];
+    agent.sessions.s.query.stopTask = async id => stopped.push(id);
+    agent.sdk.push({type:"user", message:{content:[{type:"tool_result",tool_use_id:"call1"}]},
+        tool_use_result:{backgroundTaskId:"worker"}});
+    await setImmediate();
+    assert.deepEqual(agent.background[0]._meta.omtBackgroundTask,
+        {task_id:"worker", state:"started", can_stop:true, tool_call_id:"call1"});
+    const stop = sessionId => agent.extMethod("_omt/stop_task", {sessionId, taskId:"worker"});
+    await assert.rejects(stop("other"), /unavailable/);
+    await stop("s");
+    assert.deepEqual(agent.background.at(-1)._meta.omtBackgroundTask, {task_id:"worker", state:"stopped"});
+    await assert.rejects(stop("s"), /unavailable/);
+    agent.sdk.push({type:"system", subtype:"task_notification", task_id:"worker", status:"stopped"});
+    await setImmediate();
+    await assert.rejects(stop("s"), /unavailable/);
+    assert.deepEqual(stopped, ["worker"]);
 });

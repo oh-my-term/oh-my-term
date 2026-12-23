@@ -249,7 +249,11 @@ impl SessionState {
         self.turn_active = false;
         self.active_turn_id = None;
         self.prompt_dispatch = None;
+        // AIR may have sent the new session's children during session/load.
+        let mut children = std::mem::take(&mut self.subagents);
+        children.retain(|row| row["root"] == resolved_sid);
         self.clear_background_tasks();
+        self.subagents = children;
         self.running = true;
         self.exit_emitted = false;
         self.exit_code = None;

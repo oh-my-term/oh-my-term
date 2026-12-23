@@ -375,6 +375,9 @@ impl AcpWireEvent {
         }
         // 提问的标题和选项可能在同一工具的不同更新里。
         let input = &src["raw_input"];
+        if let Some(text) = input["toolSummary"].as_str().or_else(|| input["description"].as_str()) {
+            summary["tool_summary"] = truncate_str(text, 256).into();
+        }
         if input["questions"].is_array()
             || (input["question"].is_string() && input["options"].is_array())
         {
@@ -644,6 +647,8 @@ enum ViewerCommand {
         request_id: String,
         seqs: Vec<u64>,
     },
+    ListSubagents { session_id: String, child_id: Option<String>, request_id: String },
+    StopBackgroundTask { session_id: String, task_id: String },
     SideQuestion { request_id: String, session_id: String, question: String },
     ListSessions {
         #[serde(default)]
@@ -840,6 +845,9 @@ struct SessionState {
     last_activity_ms: u64,
     background_tasks_gen: u64,
     background_tasks: HashSet<String>,
+    claude_tasks: VecDeque<Value>,
+    subagents: VecDeque<Value>,
+    running_tool_ids: HashSet<String>,
     auto_retry_token: u64,
     auto_retry_pending: bool,
     auto_retry_status: Option<Value>,

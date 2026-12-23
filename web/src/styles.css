@@ -14662,6 +14662,13 @@ body.theme-light #addClientModal .setup-target-tabs {
     color: var(--omt-accent);
     font-weight: 600;
 }
+.acp-header-right > .acp-status-pill {
+    max-width: min(24cqi, 200px);
+    text-overflow: ellipsis;
+    overflow: hidden;
+    cursor: pointer;
+    border: 0;
+}
 .acp-status-pill {
     font-size: 11px;
     font-weight: 600;
@@ -15217,6 +15224,12 @@ code.acp-dependency-hint { display: block; user-select: text; }
     margin-top: 6px;
 }
 .acp-working-indicator {
+    background: transparent;
+    border: 0;
+    text-align: start;
+    max-width: 100%;
+    cursor: pointer;
+    font-family: inherit;
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -15224,7 +15237,17 @@ code.acp-dependency-hint { display: block; user-select: text; }
     color: var(--omt-muted);
     padding: 4px 2px;
 }
+.acp-working-label {
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.acp-task-clock { flex: none; font-variant-numeric: tabular-nums; }
+.acp-working-indicator:hover, .acp-status-pill:hover { color: var(--omt-accent); }
 .acp-pulse-dot {
+    flex: none;
     width: 8px;
     height: 8px;
     border-radius: 50%;
@@ -19931,6 +19954,12 @@ select:not([hidden]) {
         .ar-tasks-panel .ar-note { color: var(--omt-muted); line-height: 1.5; }
         .ar-tasks-panel .ar-body { gap: 0; }
         .ar-task { border-bottom: 1px solid var(--omt-border-soft); min-width: 0; }
+        .ar-child-open { text-align: start; background: transparent; border: 0; border-bottom: 1px solid var(--omt-border-soft); padding: 12px 0; cursor: pointer; color: inherit; }
+        .ar-child-open:hover { color: var(--omt-accent); }
+        .ar-tasks-panel textarea.ar-child-input { min-height: 64px; max-height: 18dvh; }
+        .ar-child-msg { padding: 8px 10px; border-radius: 9px; margin: 4px 0; white-space: pre-wrap; line-height: 1.5; background: var(--omt-surface-raised); }
+        .ar-child-user { align-self: end; background: var(--omt-accent-soft); }
+        .ar-child-tool { color: var(--omt-muted); font: 12px/1.5 var(--omt-mono-font); }
         .ar-task summary { cursor: pointer; list-style: none; padding-block: 12px; }
         .ar-task summary::-webkit-details-marker { display: none; }
         .ar-task-meta { display: flex; align-items: center; gap: 7px; font-size: 13px; }

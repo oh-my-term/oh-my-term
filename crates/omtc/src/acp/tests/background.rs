@@ -363,13 +363,18 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
     elif method == "session/load":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "_omt/stop_task":
+        assert params == {"sessionId": sid, "taskId": "bg-" + tag}
+        update({"sessionUpdate":"session_info_update", "_meta":{"omtBackgroundTask":{
+            "task_id": "bg-" + tag, "state":"stopped"}}})
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
     elif method == "session/prompt":
         blocks = params.get("prompt") or []
         text = blocks[0].get("text", "") if blocks else ""
         if text == "start":
             update({
                 "sessionUpdate": "session_info_update",
-                "_meta": {"omtBackgroundTask": {"task_id": "bg-" + tag, "state": "started"}}
+                "_meta": {"omtBackgroundTask": {"task_id": "bg-" + tag, "state": "started", "can_stop":True, "tool_call_id":"tc-"+tag}}
             })
             # The tool call is already completed while the real background task keeps running.
             update({
@@ -1043,4 +1048,77 @@ fn side_question_keeps_plan_and_text_but_not_raw_tool_calls() {
     assert_eq!(snapshot["messages"], json!([["user","progress?"],["assistant","ready"]]));
     st.history.clear();
     assert_eq!(st.side_question_context()["plan"], json!([["completed","verified"]]));
+}
+
+#[test]
+fn background_controls_are_bound_to_the_live_task_session_and_generation() {
+    let mut st = ready_state();
+    st.acp_session_id = Some("current".into());
+    let task = json!({"can_stop":true,"tool_call_id":"call1"});
+    st.update_claude_task(st.child_gen, &task, "worker", "started");
+    assert!(st.check_stop_task("current", "worker").is_ok());
+    assert!(st.check_stop_task("other", "worker").is_err());
+    assert!(st.check_stop_task("current", "call1").is_err());
+    assert_eq!(st.claude_tasks[0]["tool_call_id"], "call1");
+    st.update_claude_task(st.child_gen, &task, "worker", "completed");
+    assert!(st.check_stop_task("current", "worker").is_err());
+    assert_eq!(st.claude_tasks.len(), 1);
+    st.update_claude_task(st.child_gen, &task, "other", "started");
+    st.child_gen += 1;
+    assert!(st.check_stop_task("current", "other").is_err());
+    st.clear_background_tasks();
+    assert!(st.claude_tasks.is_empty());
+}
+
+#[test]
+fn parallel_tools_finish_independently_even_for_non_background_calls() {
+    let mut st = ready_state();
+    st.turn_active = true;
+    for (id, status, remaining) in [
+        ("long", "in_progress", 1), ("short", "pending", 2),
+        ("short", "completed", 1), ("long", "cancelled", 0),
+    ] {
+        st.record_tool_lifecycle(st.child_gen, &json!({"toolCallId":id,"status":status}));
+        assert_eq!(st.running_tool_ids.len(), remaining);
+        assert!(!st.has_active_background_tasks());
+    }
+}
+
+#[tokio::test]
+async fn claude_live_task_survives_resubscribe_and_stop_is_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(&dir, "claude_bg.py", MOCK_CLAUDE_BG_SCRIPT);
+    let mgr = Arc::new(AcpManager::new(None));
+    let (sess, _, _rx) = spawn_test_acp_ready(
+        &mgr, "tasks", dir.path().to_str().unwrap(), python_agent("claude", "Claude", &script),
+    ).await;
+    wait_test_acp_idle(&sess).await;
+    sess.submit_prompt("start".into(), vec![], None, None).await;
+    wait_test_acp_idle(&sess).await;
+    let (tx, mut rx) = mpsc::channel(128);
+    assert!(mgr.subscribe_and_replay("tasks", tx.clone(), 0));
+    let begin = recv_event(&mut rx).await;
+    let task = &begin["event"]["background_tasks"][0];
+    assert_eq!(task["id"], "bg-t");
+    assert_eq!(task["can_stop"], true);
+    while recv_event(&mut rx).await["event"]["type"] != "snapshot_end" {}
+    let sid = &begin["event"]["acp_session_id"];
+    for id in ["wrong", "bg-t"] {
+        let cmd = json!({"op":"stop_background_task","session_id":sid,"task_id":id});
+        assert!(mgr.handle_input("tasks", &cmd.to_string(), &tx).await);
+        loop {
+            let event = recv_event(&mut rx).await;
+            if event["event"]["type"] == "task_stop_result" {
+                assert_eq!(event["event"]["ok"], id == "bg-t");
+                break;
+            }
+        }
+    }
+    {
+        let st = sess.state.lock().unwrap();
+        assert!(!st.has_active_background_tasks());
+        assert_eq!(st.claude_tasks[0]["state"], "stopped");
+        assert_eq!(st.agent_state, "idle");
+    }
+    sess.kill().await;
 }

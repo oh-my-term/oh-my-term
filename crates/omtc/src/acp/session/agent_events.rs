@@ -225,6 +225,13 @@ impl AcpSession {
             .and_then(Value::as_str)
             .unwrap_or("");
 
+        if self.agent_id == "codex" {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.child_gen != my_gen || st.route_subagent(&params, update, kind) {
+                return;
+            }
+        }
+
         // Internal task lifecycle from the Claude preload, carried on a legal
         // ACP sessionUpdate type plus `_meta`. Intercept before history
         // replay/emission so it never pollutes conversation history.
@@ -245,7 +252,7 @@ impl AcpSession {
                     && !st.replaying_history
                     && session_update_matches_locked(&params, &st)
                 {
-                    st.record_background_task(my_gen, "claude", task_id, state);
+                    st.update_claude_task(my_gen, task, task_id, state);
                 }
             }
             return;
@@ -409,31 +416,25 @@ impl AcpSession {
 
         match kind {
             "user_message_chunk" => {}
-            "tool_call" => {
-                let ev = normalize_tool_call_event("tool_call", &turn_id, update);
+            "tool_call" | "tool_call_update" => {
+                let ev = normalize_tool_call_event(kind, &turn_id, update);
                 self.emit_event(ev);
-                self.set_agent_state("running_tool");
-            }
-            "tool_call_update" => {
-                let ev = normalize_tool_call_event("tool_call_update", &turn_id, update);
-                let status = ev
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                self.emit_event(ev);
-                if matches!(status.as_str(), "completed" | "failed") {
-                    let is_active = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .turn_active;
-                    if is_active {
-                        self.set_agent_state("thinking");
+                let changed = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.turn_active || st.child_gen != my_gen || !st.pending_permissions.is_empty() {
+                        return;
                     }
-                } else if !status.is_empty() {
-                    self.set_agent_state("running_tool");
-                }
+                    // A tool finishing does not imply all parallel calls are done.
+                    let next = if st.running_tool_ids.is_empty() { "thinking" } else { "running_tool" };
+                    if st.agent_state == next {
+                        false
+                    } else {
+                        st.agent_state = next.into();
+                        st.emit_event(json!({"type":"agent_status", "state":next}));
+                        true
+                    }
+                };
+                if changed { self.notify_catalog(); }
             }
             "plan" => {
                 let entries = update

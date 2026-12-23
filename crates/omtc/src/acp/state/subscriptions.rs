@@ -82,6 +82,9 @@ impl SessionState {
             "active_goal": self.active_goal,
             "state": self.agent_state,
         });
+        if !self.claude_tasks.is_empty() {
+            begin["background_tasks"] = json!(self.claude_tasks);
+        }
         if paged {
             begin["history_paged"] = true.into();
             begin["history_floor"] = floor.into();
@@ -375,6 +378,11 @@ impl SessionState {
             let _ = serde_json::to_writer(&mut bytes, &self.history_epoch);
             bytes.push(b'}');
         }
+        self.broadcast_event(bytes);
+        seq
+    }
+
+    pub(in crate::acp) fn broadcast_event(&mut self, bytes: Vec<u8>) {
         let bytes = Arc::new(bytes);
         self.subscribers.retain(|entry| {
             if !entry.viewer_tx.is_closed() {
@@ -391,7 +399,6 @@ impl SessionState {
             entry.abort_handle.abort();
             false
         });
-        seq
     }
 
     pub(in crate::acp) fn queue_update(&self) -> Value {
@@ -568,6 +575,7 @@ impl SessionState {
         json!({
             "attachments": true,
             "queue": true,
+            "subagents": true,
             "new_session": true,
             "load_session": self.supports_load_session,
             "list_sessions": self.supports_list_sessions,

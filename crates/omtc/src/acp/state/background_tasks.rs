@@ -81,6 +81,7 @@ impl SessionState {
     fn sync_background_tasks_gen(&mut self) {
         if self.background_tasks_gen != self.child_gen {
             self.background_tasks.clear();
+            self.claude_tasks.clear();
             self.background_tasks_gen = self.child_gen;
         }
     }
@@ -100,7 +101,60 @@ impl SessionState {
 
     pub(in crate::acp) fn clear_background_tasks(&mut self) {
         self.background_tasks.clear();
+        self.running_tool_ids.clear();
+        self.subagents.clear();
+        if !self.claude_tasks.is_empty() {
+            self.claude_tasks.clear();
+            self.publish_claude_tasks();
+        }
         self.background_tasks_gen = self.child_gen;
+    }
+
+    fn publish_claude_tasks(&mut self) {
+        let event = json!({"type":"background_tasks", "session_id":self.acp_session_id,
+            "tasks":self.claude_tasks});
+        self.broadcast_event(AcpWireEvent::new(0, event).encode());
+    }
+
+    pub(in crate::acp) fn update_claude_task(&mut self, generation: u64, task: &Value, id: &str, state: &str) {
+        if !self.record_background_task(generation, "claude", id, state) {
+            return;
+        }
+        let mut row = self.claude_tasks.iter().position(|v| v["id"] == id)
+            .and_then(|i| self.claude_tasks.remove(i))
+            .unwrap_or_else(|| json!({"id":id, "ts":now_ms()}));
+        for key in ["kind", "description", "summary"] {
+            if let Some(value) = task[key].as_str() {
+                row[key] = json!(truncate_str(value, 1024));
+            }
+        }
+        row["state"] = json!(state);
+        if state == "started" {
+            row["can_stop"] = json!(task["can_stop"] == true);
+            row["tool_call_id"] = json!(clean_task_id(task.get("tool_call_id")));
+        } else {
+            row["can_stop"] = false.into();
+        }
+        self.claude_tasks.push_front(row);
+        // The adapter owns task state. Never put transient controls in chat history.
+        if self.claude_tasks.len() > 128 {
+            let oldest = self.claude_tasks.iter().rposition(|row| row["can_stop"] != true)
+                .unwrap_or(self.claude_tasks.len() - 1);
+            self.claude_tasks.remove(oldest);
+        }
+        self.publish_claude_tasks();
+    }
+
+    pub(in crate::acp) fn check_stop_task(&self, sid: &str, id: &str) -> Result<(), String> {
+        if self.running && !self.deleted && !self.sleeping && !self.resuming && !self.provider_switching
+            && self.acp_session_id.as_deref() == Some(sid)
+            && self.background_tasks_gen == self.child_gen
+            && self.background_tasks.contains(&format!("claude:{id}"))
+            && self.claude_tasks.iter().any(|row| row["id"] == id && row["can_stop"] == true)
+        {
+            return Ok(());
+        }
+        Err("Task unavailable".into())
     }
 
     pub(in crate::acp) fn note_background_activity(&mut self) {
@@ -175,6 +229,18 @@ impl SessionState {
             .trim()
             .to_ascii_lowercase();
         self.sync_background_tasks_gen();
+        if self.turn_active {
+            match status.as_str() {
+                "completed" | "failed" | "cancelled" | "canceled" | "error" | "rejected" => {
+                    self.running_tool_ids.remove(&tool_id);
+                }
+                "pending" | "in_progress" => { self.running_tool_ids.insert(tool_id.clone()); }
+                "" if update["sessionUpdate"] == "tool_call" || update["session_update"] == "tool_call" => {
+                    self.running_tool_ids.insert(tool_id.clone());
+                }
+                _ => {}
+            }
+        }
         if matches!(
             status.as_str(),
             "completed" | "failed" | "cancelled" | "canceled" | "error" | "rejected"
