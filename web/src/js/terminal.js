@@ -6774,6 +6774,9 @@
     }
 
     expandReconnectOverlay() {
+        // Hiding the focused capsule would drop keyboard focus to <body>.
+        const capsule = document.getElementById('reconnectCapsule');
+        const hadFocus = !!capsule && document.activeElement === capsule;
         this._hideReconnectCapsule();
         if (!this._reconnectOverlayCollapsed || !this.currentSessionId) return;
         const mode = this._reconnectOverlayCollapsed;
@@ -6782,6 +6785,7 @@
         if (!overlay) return;
         overlay.dataset.mode = mode;
         overlay.style.display = 'flex';
+        if (hadFocus) document.getElementById('overlayCollapseBtn')?.focus?.();
     }
 
     // Device-offline overlays (client_disconnected / status:offline) ride the

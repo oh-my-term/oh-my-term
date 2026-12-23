@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { terminal } from './helpers/terminal.js';
 
 // The 2026-09-19 lab live-fire: a deploy (server restart) drops the
@@ -192,5 +194,36 @@ describe('stale reconnect capsule (2026-09-19 live-fire)', () => {
         vi.advanceTimersByTime(0);
         expect(nodes.reconnectCapsule.style.display).toBe('none');
         expect(app._reconnectOverlayCollapsed).toBeNull();
+    });
+
+    it('is a real button so the keyboard can reach and activate it', () => {
+        // Action delegation dispatches click only; a <div> could be neither
+        // focused nor activated, leaving no way to re-open the overlay.
+        const html = readFileSync(fileURLToPath(new URL('../../body.html', import.meta.url)), 'utf8');
+        const tag = html.match(/<(\w+)[^>]*\bid="reconnectCapsule"[^>]*>/);
+        expect(tag[1]).toBe('button');
+        expect(tag[0]).toContain('type="button"');
+        expect(tag[0]).toContain('data-act="expand-reconnect-overlay"');
+    });
+
+    it('hands keyboard focus to the overlay when the focused capsule expands', () => {
+        const { app, nodes } = makeApp({
+            entry: { ended: false, wsConfirmed: false, reconnectAttemptActive: true },
+        });
+        app.connected = false;
+        showOverlay(nodes, 'loading');
+        app.collapseReconnectOverlay();
+        nodes.overlayCollapseBtn = { ...makeNode('overlayCollapseBtn'), focus: vi.fn() };
+
+        // Pointer activation without focus on the capsule: leave focus alone.
+        app.expandReconnectOverlay();
+        expect(nodes.disconnectedOverlay.style.display).toBe('flex');
+        expect(nodes.overlayCollapseBtn.focus).not.toHaveBeenCalled();
+
+        app.collapseReconnectOverlay();
+        globalThis.document.activeElement = nodes.reconnectCapsule;
+        app.expandReconnectOverlay();
+        expect(nodes.reconnectCapsule.style.display).toBe('none');
+        expect(nodes.overlayCollapseBtn.focus).toHaveBeenCalledTimes(1);
     });
 });

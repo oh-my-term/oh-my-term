@@ -552,10 +552,10 @@
                 <!-- Collapsed reconnect capsule: shown when the user collapses
                      the reconnect popup. The terminal area stays fully
                      interactive (view/copy); clicking expands the popup again. -->
-                <div id="reconnectCapsule" class="reconnect-capsule" style="display:none;position:absolute;top:8px;right:8px;z-index:55;align-items:center;gap:6px;cursor:pointer" data-act="expand-reconnect-overlay" data-i18n-title="reconnecting_title" title="Reconnecting — click for details">
+                <button type="button" id="reconnectCapsule" class="reconnect-capsule" style="display:none;position:absolute;top:8px;right:8px;z-index:55;align-items:center;gap:6px;cursor:pointer" data-act="expand-reconnect-overlay" data-i18n-title="reconnecting_title" title="Reconnecting — click for details">
                     <span class="reconnect-capsule-spinner" aria-hidden="true"></span>
                     <span data-i18n="reconnecting">Reconnecting</span><span class="reconnect-capsule-countdown" style="display:none"></span>
-                </div>
+                </button>
                 <div id="frozenBadge" style="display:none;position:absolute;top:8px;left:50%;transform:translateX(-50%);z-index:50;background:var(--omt-warm);color:var(--omt-bg);font-size:11px;font-weight:600;padding:2px 10px;border-radius:3px;letter-spacing:1px;pointer-events:none;align-items:center;gap:4px">
                     <span data-i18n="frozen">FROZEN</span>
                 </div>
