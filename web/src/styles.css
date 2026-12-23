@@ -17980,9 +17980,28 @@ select:not([hidden]) {
     border-radius: 4px;
     cursor: pointer;
 }
+.acp-quota-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.acp-quota-updated {
+    font-size: 10px;
+    color: var(--omt-muted);
+    font-variant-numeric: tabular-nums;
+}
 .acp-quota-refresh-btn:hover {
     color: var(--omt-text);
     background: var(--omt-surface-hover);
+}
+.acp-quota-refresh-btn.is-spinning {
+    opacity: 0.7;
+    cursor: wait;
+    animation: acp-quota-spin 0.9s linear infinite;
+}
+@keyframes acp-quota-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
 }
 .acp-quota-groups {
     display: flex;
@@ -18136,10 +18155,12 @@ select:not([hidden]) {
 }
 .acp-quota-banked-hint[hidden],
 .acp-quota-banked-confirm[hidden] { display: none; }
-.acp-quota-banked-confirm-actions {
+.acp-quota-banked-confirm-actions,
+.acp-quota-banked-hint-actions {
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
 }
 .acp-quota-banked-use-btn.is-primary {
     background: var(--omt-accent);

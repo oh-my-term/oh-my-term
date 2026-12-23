@@ -693,33 +693,44 @@ impl AcpSession {
         if spec.quota_probe == omt_common::acp_agents::AcpQuotaProbe::None {
             return;
         }
-        {
+        let session_cwd = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.provider_id.is_some() {
                 return;
             }
-        }
+            st.cwd.clone()
+        };
         let session = self.clone();
         let agent_id = self.agent_id.clone();
         tokio::spawn(async move {
             let agent_cmd = crate::acp_registry::resolve_agent(&agent_id)
                 .ok()
                 .map(|desc| desc.command);
-            let Some(quota) =
-                crate::acp_quota::fetch_subscription_quota(&agent_id, agent_cmd.as_deref(), force)
-                    .await
-            else {
+            let quota_opt = crate::acp_quota::fetch_subscription_quota(
+                &agent_id,
+                agent_cmd.as_deref(),
+                Some(session_cwd.as_str()),
+                force,
+            )
+            .await;
+            let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.provider_id.is_some() || st.deleted {
+                return;
+            }
+            let Some(quota) = quota_opt else {
+                if force {
+                    st.emit_event(json!({
+                        "type": "subscription_quota_refresh_done",
+                        "agent_id": agent_id,
+                    }));
+                }
                 return;
             };
             let ev = json!({
                 "type": "subscription_quota",
                 "quota": quota,
             });
-            let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.provider_id.is_some() || st.deleted {
-                return;
-            }
-            if st.latest_subscription_quota.as_ref() != Some(&ev) {
+            if force || st.latest_subscription_quota.as_ref() != Some(&ev) {
                 st.latest_subscription_quota = Some(ev.clone());
                 st.emit_event(ev);
             }

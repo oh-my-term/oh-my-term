@@ -1631,6 +1631,7 @@ export class AcpSessionView {
         this.listFiles = typeof options.listFiles === 'function' ? options.listFiles : null;
         this.openAgentResources = options.openAgentResources;
         this.openCodexHandoff = options.openCodexHandoff;
+        this.openResetTerminal = typeof options.openResetTerminal === 'function' ? options.openResetTerminal : null;
         this.registerTaskPopup = options.registerTaskPopup;
         this.repairAdapter = options.repairAdapter || null;
         this.installAdapter = typeof options.installAdapter === 'function' ? options.installAdapter : null;
@@ -1720,6 +1721,8 @@ export class AcpSessionView {
         this.models = null; // { currentModelId, availableModels }
         this.usage = null; // { used, size, cost }
         this.subscriptionQuota = null;
+        this._quotaRefreshing = false;
+        this._quotaRefreshTimer = null;
         this._bankedResetBusy = false;
         this._bankedResetFeedback = null;
         this.promptCapabilities = null;
@@ -5672,6 +5675,18 @@ export class AcpSessionView {
 
             case 'subscription_quota': {
                 this.subscriptionQuota = (ev.quota && typeof ev.quota === 'object') ? ev.quota : null;
+                this._quotaRefreshing = false;
+                clearTimeout(this._quotaRefreshTimer);
+                this._quotaRefreshTimer = null;
+                break;
+            }
+
+            case 'subscription_quota_refresh_done': {
+                this._quotaRefreshing = false;
+                clearTimeout(this._quotaRefreshTimer);
+                this._quotaRefreshTimer = null;
+                this._footerState = null;
+                this._renderComposerFooter();
                 break;
             }
 
@@ -5687,6 +5702,12 @@ export class AcpSessionView {
                     text = this._tr('acp_quota_banked_reset_nothing', 'No rate-limit window is currently eligible for reset.');
                 } else if (outcome === 'noCredit') {
                     text = this._tr('acp_quota_banked_reset_no_credit', 'No banked reset credits available.');
+                } else if (outcome === 'cooldown') {
+                    text = this._tr('acp_quota_banked_reset_cooldown', 'A reset was just used; please wait before trying again.');
+                } else if (outcome === 'rate_limited') {
+                    text = this._tr('acp_quota_banked_reset_rate_limited', 'Too many reset requests. Please try again in a moment.');
+                } else if (outcome === 'auth_error') {
+                    text = this._tr('acp_quota_banked_reset_auth_error', 'OAuth sign-in required or expired. Please sign in again.');
                 } else {
                     text = this._tr('acp_quota_banked_reset_failed', 'Failed to redeem reset: {msg}', {
                         msg: String(ev.message || outcome || 'error'),
@@ -8157,11 +8178,34 @@ export class AcpSessionView {
         return {
             agentId: String(q.agent_id || this.agentId || '').toLowerCase(),
             plan: q.plan || '',
+            updatedAtMs: typeof q.updated_at_ms === 'number' && Number.isFinite(q.updated_at_ms) ? q.updated_at_ms : 0,
             activeGroup,
             primaryWindow: activeGroup?.windows?.[0] || null,
             groups: orderedGroups,
             bankedResets,
         };
+    }
+
+    _formatQuotaUpdatedAt(updatedAtMs) {
+        if (!updatedAtMs || !Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return '';
+        const diffMs = Date.now() - updatedAtMs;
+        if (diffMs < 60_000) {
+            return this._tr('acp_quota_updated_just_now', 'Updated just now');
+        }
+        const mins = Math.floor(diffMs / 60_000);
+        if (mins < 60) {
+            return this._tr('acp_quota_updated_ago', 'Updated {time} ago', { time: `${mins}m` });
+        }
+        const hours = Math.floor(mins / 60);
+        if (hours < 24) {
+            const remMins = mins % 60;
+            const dur = remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+            return this._tr('acp_quota_updated_ago', 'Updated {time} ago', { time: dur });
+        }
+        const clock = this._formatShortLocalTime(updatedAtMs);
+        return clock
+            ? this._tr('acp_quota_updated_at', 'Updated {at}', { at: clock })
+            : '';
     }
 
     _renderQuotaRing(summary) {
@@ -8221,15 +8265,42 @@ export class AcpSessionView {
         if (summary.plan) {
             left.appendChild(this._node('span', 'acp-quota-plan', summary.plan));
         }
-        const refreshBtn = this._node('button', 'acp-quota-refresh-btn', '↻');
+        const headRight = this._node('div', 'acp-quota-head-right');
+        const updatedText = this._quotaRefreshing
+            ? this._tr('acp_quota_refreshing', 'Refreshing…')
+            : this._formatQuotaUpdatedAt(summary.updatedAtMs);
+        if (updatedText) {
+            const updEl = this._node('span', 'acp-quota-updated', updatedText);
+            if (summary.updatedAtMs) {
+                const exact = this._formatShortLocalTime(summary.updatedAtMs);
+                if (exact) updEl.title = exact;
+            }
+            headRight.appendChild(updEl);
+        }
+        const refreshBtn = this._node('button', 'acp-quota-refresh-btn' + (this._quotaRefreshing ? ' is-spinning' : ''), '↻');
         refreshBtn.type = 'button';
-        refreshBtn.title = this._tr('acp_quota_refresh', 'Refresh quota');
+        refreshBtn.disabled = this._quotaRefreshing;
+        refreshBtn.title = this._quotaRefreshing
+            ? this._tr('acp_quota_refreshing', 'Refreshing…')
+            : this._tr('acp_quota_refresh', 'Refresh quota');
         refreshBtn.setAttribute('aria-label', refreshBtn.title);
         refreshBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
+            if (this._quotaRefreshing) return;
+            this._quotaRefreshing = true;
+            clearTimeout(this._quotaRefreshTimer);
+            this._quotaRefreshTimer = setTimeout(() => {
+                this._quotaRefreshing = false;
+                this._quotaRefreshTimer = null;
+                this._footerState = null;
+                this._renderComposerFooter();
+            }, 25_000);
+            this._footerState = null;
+            this._renderComposerFooter();
             void this.sendCommand?.({ op: 'refresh_quota', force: true });
         });
-        head.append(left, refreshBtn);
+        headRight.appendChild(refreshBtn);
+        head.append(left, headRight);
 
         const list = this._node('div', 'acp-quota-groups');
         const showGroupNames = summary.groups.length > 1;
@@ -8263,7 +8334,8 @@ export class AcpSessionView {
         const normAgent = String(summary.agentId || this.agentId || '').toLowerCase();
         const isAntigravity = normAgent === 'antigravity';
         const isCodex = normAgent === 'codex';
-        if (banked.length > 0 || isAntigravity || isCodex) {
+        const isClaude = normAgent === 'claude' || normAgent === 'claude-code';
+        if (banked.length > 0 || isAntigravity || isCodex || isClaude) {
             const totalBanked = banked.reduce((acc, r) => acc + Math.max(0, Number(r?.remaining_count) || 0), 0);
             const bankedBox = this._node('div', 'acp-quota-banked');
             const bankedHead = this._node('div', 'acp-quota-banked-head');
@@ -8279,16 +8351,41 @@ export class AcpSessionView {
             if (banked.length > 0) {
                 const hintBox = this._node('div', 'acp-quota-banked-hint');
                 hintBox.hidden = true;
-                const hintText = this._node('div', 'acp-quota-banked-hint-text',
-                    this._tr('acp_quota_banked_reset_cli_hint', 'agy CLI currently supports claiming banked resets only in its interactive /usage view. Run `agy` in a terminal on this device and enter `/usage`.'));
-                const hintCopyBtn = this._node('button', 'acp-quota-banked-copy-btn',
-                    this._tr('acp_quota_banked_reset_copy_cmd', 'Copy `agy`'));
+                const cliCmd = isClaude ? 'claude' : 'agy';
+                const cliSessionName = isClaude ? 'Claude Limit Reset' : 'Antigravity Usage';
+                const hintMsg = isClaude
+                    ? this._tr('acp_quota_banked_reset_claude_cli_hint', 'Claude banked resets are redeemed in the official Claude Code CLI. Open a terminal running `claude` and enter `/limit-reset`.')
+                    : this._tr('acp_quota_banked_reset_cli_hint', 'agy CLI currently supports claiming banked resets only in its interactive /usage view. Run `agy` in a terminal on this device and enter `/usage`.');
+                const hintText = this._node('div', 'acp-quota-banked-hint-text', hintMsg);
+                const hintActions = this._node('div', 'acp-quota-banked-hint-actions');
+                if (this.openResetTerminal) {
+                    const launchLabel = isClaude
+                        ? this._tr('acp_quota_banked_reset_open_claude_term', 'Open `claude` terminal')
+                        : this._tr('acp_quota_banked_reset_open_agy_term', 'Open `agy` terminal');
+                    const openTermBtn = this._node('button', 'acp-quota-banked-use-btn is-primary acp-quota-banked-open-term-btn', launchLabel);
+                    openTermBtn.type = 'button';
+                    openTermBtn.addEventListener('click', (ev) => {
+                        ev.stopPropagation();
+                        this._closePopup();
+                        void this.openResetTerminal({
+                            agentId: isClaude ? 'claude' : 'antigravity',
+                            command: cliCmd,
+                            sessionName: cliSessionName,
+                        });
+                    });
+                    hintActions.appendChild(openTermBtn);
+                }
+                const copyLabel = isClaude
+                    ? this._tr('acp_quota_banked_reset_copy_claude_cmd', 'Copy `claude`')
+                    : this._tr('acp_quota_banked_reset_copy_cmd', 'Copy `agy`');
+                const hintCopyBtn = this._node('button', 'acp-quota-banked-copy-btn', copyLabel);
                 hintCopyBtn.type = 'button';
                 hintCopyBtn.addEventListener('click', (ev) => {
                     ev.stopPropagation();
-                    void this._copyWithFeedback('agy', hintCopyBtn);
+                    void this._copyWithFeedback(cliCmd, hintCopyBtn);
                 });
-                hintBox.append(hintText, hintCopyBtn);
+                hintActions.appendChild(hintCopyBtn);
+                hintBox.append(hintText, hintActions);
 
                 let pendingConfirmResetId = null;
                 const confirmBox = this._node('div', 'acp-quota-banked-confirm');
@@ -8333,15 +8430,26 @@ export class AcpSessionView {
                     const expMsRaw = typeof item.expire_time_ms === 'number' && Number.isFinite(item.expire_time_ms)
                         ? item.expire_time_ms
                         : (item.expire_time ? Date.parse(item.expire_time) : NaN);
+                    const formatIneligibleReason = (raw) => {
+                        const r = String(raw || '').trim();
+                        if (!r) return '';
+                        if (r === 'not_limited') return this._tr('acp_quota_banked_reset_needs_limit', 'Available once a limit is reached');
+                        if (r === 'paused') return this._tr('acp_quota_banked_reset_paused', 'Currently paused');
+                        return r;
+                    };
+                    const reasonText = !item.claimable ? formatIneligibleReason(item.ineligible_reason) : '';
+                    const metaParts = [];
                     if (Number.isFinite(expMsRaw)) {
                         const expStr = this._formatShortLocalTime(expMsRaw);
-                        info.appendChild(this._node('span', 'acp-quota-banked-exp',
-                            this._tr('acp_quota_banked_reset_expires', 'Expires {at}', { at: expStr })));
+                        metaParts.push(this._tr('acp_quota_banked_reset_expires', 'Expires {at}', { at: expStr }));
                     } else if (item.expire_time) {
-                        info.appendChild(this._node('span', 'acp-quota-banked-exp',
-                            this._tr('acp_quota_banked_reset_expires', 'Expires {at}', { at: item.expire_time })));
-                    } else if (item.ineligible_reason) {
-                        info.appendChild(this._node('span', 'acp-quota-banked-exp', item.ineligible_reason));
+                        metaParts.push(this._tr('acp_quota_banked_reset_expires', 'Expires {at}', { at: item.expire_time }));
+                    }
+                    if (reasonText) {
+                        metaParts.push(reasonText);
+                    }
+                    if (metaParts.length > 0) {
+                        info.appendChild(this._node('span', 'acp-quota-banked-exp', metaParts.join(' · ')));
                     }
                     const canDirect = Boolean(item.direct_consume || isCodex);
                     const useBtn = this._node('button', 'acp-quota-banked-use-btn',
@@ -8352,7 +8460,7 @@ export class AcpSessionView {
                     useBtn.dataset.resetId = item.reset_id || '';
                     if (!item.claimable || cnt <= 0 || (this._bankedResetBusy && canDirect)) {
                         useBtn.disabled = true;
-                        if (item.ineligible_reason) useBtn.title = item.ineligible_reason;
+                        if (reasonText || item.ineligible_reason) useBtn.title = reasonText || item.ineligible_reason;
                     } else {
                         useBtn.addEventListener('click', (ev) => {
                             ev.stopPropagation();
@@ -10633,6 +10741,7 @@ export class AcpSessionView {
         clearInterval(this._taskClock);
         this._taskPanel?.dismiss();
         clearTimeout(this._newSessionRequest);
+        clearTimeout(this._quotaRefreshTimer);
         this._destroyed = true;
         this._clearInsertChoice();
         this._archiveExport?.abort();

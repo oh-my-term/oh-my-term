@@ -11,6 +11,8 @@ const CACHE_TTL: Duration = Duration::from_secs(60);
 const FORCE_MIN_INTERVAL: Duration = Duration::from_secs(12);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const CLI_TIMEOUT: Duration = Duration::from_secs(12);
+const CLAUDE_PTY_MIN_REFRESH_AGE_MS: u64 = 60_000;
+const CLAUDE_PTY_TIMEOUT: Duration = Duration::from_secs(18);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QuotaWindow {
@@ -77,6 +79,7 @@ struct CachedQuota {
 }
 
 static QUOTA_CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, CachedQuota>>> = OnceLock::new();
+static CLAUDE_PTY_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -369,12 +372,154 @@ pub(crate) fn parse_codex_rollout_rate_limits(rl: &Value, ts_ms: u64) -> Option<
     })
 }
 
-pub(crate) fn parse_claude_oauth_usage_json(
-    raw: &str,
+fn parse_claude_cedar_ember(ce: &Value) -> Vec<BankedReset> {
+    let eligible = ce.get("eligible").and_then(Value::as_bool).unwrap_or(true);
+    let top_reason = ce
+        .get("ineligible_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let Some(grants) = ce.get("grants").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut banked_resets = Vec::new();
+    for g in grants {
+        let Some(obj) = g.as_object() else {
+            continue;
+        };
+        let reset_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if reset_id.is_empty() {
+            continue;
+        }
+        let remaining_count = obj
+            .get("resets_left")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        if remaining_count == 0 {
+            continue;
+        }
+        let display_label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Limit Reset")
+            .to_string();
+        let expire_time = obj
+            .get("ends_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let bucket_ids = obj
+            .get("clears")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let paused = obj.get("paused").and_then(Value::as_bool).unwrap_or(false);
+        let usable_now = obj.get("usable_now").and_then(Value::as_bool);
+        let use_requires_limit = obj
+            .get("use_requires_limit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let unavailable_reason = obj
+            .get("unavailable_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let blocking: Vec<String> = obj
+            .get("blocking")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (claimable, ineligible_reason) = if !eligible {
+            (false, top_reason.clone().or(unavailable_reason))
+        } else if paused {
+            (false, Some("paused".into()))
+        } else if usable_now == Some(false) {
+            let reason = unavailable_reason
+                .or_else(|| {
+                    if !blocking.is_empty() {
+                        Some(format!("blocked: {}", blocking.join(", ")))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if use_requires_limit {
+                        Some("not_limited".into())
+                    } else {
+                        None
+                    }
+                });
+            (false, reason)
+        } else {
+            (true, None)
+        };
+
+        banked_resets.push(BankedReset {
+            reset_id,
+            display_label,
+            remaining_count,
+            claimable,
+            direct_consume: false,
+            ineligible_reason,
+            expire_time,
+            expire_time_ms: None,
+            bucket_ids,
+        });
+    }
+    banked_resets
+}
+
+fn infer_claude_plan_from_usage(doc: &Value) -> Option<String> {
+    let tier = doc
+        .pointer("/cedar_ember/event_props/tier")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    if tier.starts_with("claude_max") {
+        Some("max".into())
+    } else if tier.starts_with("claude_pro") {
+        Some("pro".into())
+    } else if tier.starts_with("claude_team") {
+        Some("team".into())
+    } else if tier.starts_with("claude_enterprise") {
+        Some("enterprise".into())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_claude_usage_value(
+    doc: &Value,
     plan: Option<String>,
     ts_ms: u64,
 ) -> Option<SubscriptionQuota> {
-    let doc: Value = serde_json::from_str(raw).ok()?;
     let mut main_windows = Vec::new();
     for (field, win_name, minutes) in [
         ("five_hour", "5h", 300u32),
@@ -439,16 +584,47 @@ pub(crate) fn parse_claude_oauth_usage_json(
             }],
         });
     }
-    if groups.is_empty() {
+    let banked_resets = doc
+        .get("cedar_ember")
+        .filter(|v| v.is_object())
+        .map(parse_claude_cedar_ember)
+        .unwrap_or_default();
+    if groups.is_empty() && banked_resets.is_empty() {
         return None;
     }
     Some(SubscriptionQuota {
         agent_id: "claude".into(),
-        plan,
+        plan: plan.or_else(|| infer_claude_plan_from_usage(doc)),
         updated_at_ms: ts_ms,
         groups,
-        banked_resets: Vec::new(),
+        banked_resets,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn parse_claude_oauth_usage_json(
+    raw: &str,
+    plan: Option<String>,
+    ts_ms: u64,
+) -> Option<SubscriptionQuota> {
+    let doc: Value = serde_json::from_str(raw).ok()?;
+    parse_claude_usage_value(&doc, plan, ts_ms)
+}
+
+pub(crate) fn parse_claude_cached_usage_json(
+    raw: &str,
+    plan_hint: Option<String>,
+    fallback_ts_ms: u64,
+) -> Option<(u64, SubscriptionQuota)> {
+    let doc: Value = serde_json::from_str(raw).ok()?;
+    let cached = doc.get("cachedUsageUtilization")?.as_object()?;
+    let fetched_at_ms = cached
+        .get("fetchedAtMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(fallback_ts_ms);
+    let util = cached.get("utilization")?.as_object()?;
+    let quota = parse_claude_usage_value(&Value::Object(util.clone()), plan_hint, fetched_at_ms)?;
+    Some((fetched_at_ms, quota))
 }
 
 async fn probe_antigravity(agent_cmd: Option<&str>, ts_ms: u64) -> Option<SubscriptionQuota> {
@@ -850,7 +1026,9 @@ pub(crate) async fn consume_banked_reset(
         return BankedResetConsumeOutcome {
             ok: false,
             outcome: "unsupported".into(),
-            message: Some("Direct banked reset redemption is currently supported for Codex only.".into()),
+            message: Some(
+                "Direct banked reset redemption is supported for Codex only.".into(),
+            ),
         };
     }
 
@@ -889,80 +1067,323 @@ pub(crate) async fn consume_banked_reset(
     }
 }
 
-async fn read_claude_oauth_creds() -> Option<(String, Option<String>)> {
+fn claude_state_json_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
+        let p = dir.join(".claude.json");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    home_dir().map(|h| h.join(".claude.json"))
+}
+
+fn read_claude_plan_hint() -> Option<String> {
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".claude")));
-    let raw = if let Some(dir) = config_dir
-        && let Ok(text) = tokio::fs::read_to_string(dir.join(".credentials.json")).await
-    {
-        Some(text)
-    } else {
-        #[cfg(target_os = "macos")]
-        {
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::process::Command::new("security")
-                    .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
-                    .stdin(std::process::Stdio::null())
-                    .output(),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
-    }?;
+        .or_else(|| home_dir().map(|h| h.join(".claude")))?;
+    let raw = std::fs::read_to_string(config_dir.join(".credentials.json")).ok()?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
     let oauth = doc.get("claudeAiOauth").unwrap_or(&doc);
-    let token = oauth
-        .get("accessToken")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
-    if token.is_empty() {
-        return None;
-    }
-    let plan = oauth
+    oauth
         .get("subscriptionType")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    Some((token, plan))
+        .map(ToString::to_string)
 }
 
-async fn probe_claude(ts_ms: u64) -> Option<SubscriptionQuota> {
-    let (token, plan) = read_claude_oauth_creds().await?;
-    let client = crate::agent_proxy::client("claude", reqwest::Client::builder().timeout(HTTP_TIMEOUT)).ok()?;
-    let resp = client
-        .get("https://api.anthropic.com/api/oauth/usage")
-        .header("Authorization", format!("Bearer {token}"))
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header("User-Agent", "claude-code/2.0")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+fn read_claude_cached_usage_from(path: &Path, plan_hint: Option<String>, fallback_ts: u64) -> Option<(u64, SubscriptionQuota)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_claude_cached_usage_json(&raw, plan_hint, fallback_ts)
+}
+
+fn pick_trusted_claude_cwd(claude_json_path: &Path, session_cwd: Option<&str>) -> Option<PathBuf> {
+    let mut trusted: Vec<PathBuf> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(claude_json_path)
+        && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+        && let Some(projects) = doc.get("projects").and_then(Value::as_object)
+    {
+        for (dir, meta) in projects {
+            if meta
+                .get("hasTrustDialogAccepted")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                let p = PathBuf::from(dir);
+                if p.is_dir() {
+                    trusted.push(p);
+                }
+            }
+        }
     }
-    let body = resp.text().await.ok()?;
-    parse_claude_oauth_usage_json(&body, plan, ts_ms)
+    if let Some(cwd) = session_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(cwd);
+        if trusted.iter().any(|t| t == &p) {
+            return Some(p);
+        }
+    }
+    if let Some(first) = trusted.into_iter().next() {
+        return Some(first);
+    }
+    session_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(home_dir)
+}
+
+#[cfg(unix)]
+fn refresh_claude_usage_via_pty_with(
+    claude_bin: &Path,
+    claude_json_path: &Path,
+    work_dir: &Path,
+    before_fetched_at_ms: Option<u64>,
+) -> bool {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut ws = libc::winsize {
+        ws_row: 30,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
+    if rc != 0 || master_fd < 0 || slave_fd < 0 {
+        return false;
+    }
+    let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+    unsafe {
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+
+    let stdin_fd = unsafe { libc::dup(slave.as_raw_fd()) };
+    let stdout_fd = unsafe { libc::dup(slave.as_raw_fd()) };
+    let stderr_fd = unsafe { libc::dup(slave.as_raw_fd()) };
+    if stdin_fd < 0 || stdout_fd < 0 || stderr_fd < 0 {
+        for fd in [stdin_fd, stdout_fd, stderr_fd] {
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+        }
+        return false;
+    }
+
+    let mut cmd = std::process::Command::new(claude_bin);
+    crate::agent_proxy::apply(&mut cmd, "claude");
+    cmd.current_dir(work_dir)
+        .env("PATH", crate::acp_registry::effective_agent_path())
+        .env("TERM", "xterm-256color")
+        .stdin(unsafe { std::process::Stdio::from_raw_fd(stdin_fd) })
+        .stdout(unsafe { std::process::Stdio::from_raw_fd(stdout_fd) })
+        .stderr(unsafe { std::process::Stdio::from_raw_fd(stderr_fd) });
+
+    let slave_raw = slave.as_raw_fd();
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            libc::setsid();
+            let _ = libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0);
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    drop(slave);
+
+    let mut master_file = std::fs::File::from(master);
+    let mut output_buf: Vec<u8> = Vec::new();
+
+    let drain_pty = |file: &mut std::fs::File, buf: &mut Vec<u8>, wait_ms: i32| {
+        let mut pfd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        file.as_raw_fd(),
+                        tmp.as_mut_ptr() as *mut libc::c_void,
+                        tmp.len(),
+                    )
+                };
+                if n > 0 {
+                    buf.extend_from_slice(&tmp[..n as usize]);
+                    if buf.len() > 65_536 {
+                        let excess = buf.len() - 32_768;
+                        buf.drain(..excess);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    };
+
+    let started = Instant::now();
+    let boot_deadline = started + Duration::from_secs(4);
+    let mut trust_prompt_seen = false;
+    while Instant::now() < boot_deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return false;
+        }
+        drain_pty(&mut master_file, &mut output_buf, 150);
+        let text = String::from_utf8_lossy(&output_buf);
+        if text.contains("Trust this folder?") {
+            trust_prompt_seen = true;
+            break;
+        }
+        // Prompt ready heuristic (once CLI has drawn prompt bar or ready marker).
+        if Instant::now().duration_since(started) >= Duration::from_millis(1200)
+            && (text.contains('\u{276f}') || text.contains("Claude Code") || text.contains("READY"))
+        {
+            break;
+        }
+    }
+
+    let mut updated = false;
+    if !trust_prompt_seen && child.try_wait().ok().flatten().is_none() {
+        let _ = master_file.write_all(b"/usage");
+        let _ = master_file.flush();
+        let send_pause = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < send_pause {
+            drain_pty(&mut master_file, &mut output_buf, 100);
+        }
+        let _ = master_file.write_all(b"\r");
+        let _ = master_file.flush();
+
+        let total_deadline = started + CLAUDE_PTY_TIMEOUT;
+        while Instant::now() < total_deadline {
+            drain_pty(&mut master_file, &mut output_buf, 200);
+            if let Ok(raw) = std::fs::read_to_string(claude_json_path)
+                && let Ok(doc) = serde_json::from_str::<Value>(&raw)
+                && let Some(ft) = doc
+                    .pointer("/cachedUsageUtilization/fetchedAtMs")
+                    .and_then(Value::as_u64)
+                && before_fetched_at_ms.is_none_or(|prev| ft > prev)
+            {
+                updated = true;
+                break;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+        }
+    }
+
+    let _ = master_file.write_all(b"\x1b");
+    let _ = master_file.flush();
+    drain_pty(&mut master_file, &mut output_buf, 150);
+    let _ = master_file.write_all(b"/exit\r");
+    let _ = master_file.flush();
+
+    let exit_deadline = Instant::now() + Duration::from_millis(900);
+    let mut exited = false;
+    while Instant::now() < exit_deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            exited = true;
+            break;
+        }
+        drain_pty(&mut master_file, &mut output_buf, 100);
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    updated
+}
+
+#[cfg(not(unix))]
+fn refresh_claude_usage_via_pty_with(
+    _claude_bin: &Path,
+    _claude_json_path: &Path,
+    _work_dir: &Path,
+    _before_fetched_at_ms: Option<u64>,
+) -> bool {
+    false
+}
+
+async fn probe_claude(
+    force: bool,
+    session_cwd: Option<&str>,
+    ts_ms: u64,
+) -> Option<SubscriptionQuota> {
+    let claude_json_path = claude_state_json_path()?;
+    let plan_hint = read_claude_plan_hint();
+    let cached = read_claude_cached_usage_from(&claude_json_path, plan_hint.clone(), ts_ms);
+
+    let need_pty_refresh = match &cached {
+        None => true,
+        Some((fetched_at_ms, _)) => {
+            force && ts_ms.saturating_sub(*fetched_at_ms) >= CLAUDE_PTY_MIN_REFRESH_AGE_MS
+        }
+    };
+
+    if need_pty_refresh {
+        let lock = CLAUDE_PTY_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+        let _guard = lock.lock().await;
+        // Re-check cache after acquiring the single-flight lock in case another refresh just finished.
+        let latest = read_claude_cached_usage_from(&claude_json_path, plan_hint.clone(), now_ms());
+        let still_needed = match &latest {
+            None => true,
+            Some((fetched_at_ms, _)) => {
+                force && now_ms().saturating_sub(*fetched_at_ms) >= CLAUDE_PTY_MIN_REFRESH_AGE_MS
+            }
+        };
+        if still_needed
+            && let Some(claude_bin) = crate::acp_registry::find_executable("claude")
+            && let Some(work_dir) = pick_trusted_claude_cwd(&claude_json_path, session_cwd)
+        {
+            let before_ts = latest.as_ref().map(|(ft, _)| *ft);
+            let cj_clone = claude_json_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                refresh_claude_usage_via_pty_with(&claude_bin, &cj_clone, &work_dir, before_ts)
+            })
+            .await;
+        }
+        return read_claude_cached_usage_from(&claude_json_path, plan_hint, now_ms())
+            .map(|(_, q)| q)
+            .or_else(|| cached.map(|(_, q)| q));
+    }
+
+    cached.map(|(_, q)| q)
 }
 
 pub(crate) async fn fetch_subscription_quota(
     agent_id: &str,
     agent_cmd: Option<&str>,
+    session_cwd: Option<&str>,
     force: bool,
 ) -> Option<SubscriptionQuota> {
     let probe = BuiltinAcpAgent::from_id(agent_id)?.spec().quota_probe;
     if probe == AcpQuotaProbe::None {
         return None;
+    }
+    if probe == AcpQuotaProbe::Claude {
+        return probe_claude(force, session_cwd, now_ms()).await;
     }
     let cache_key = BuiltinAcpAgent::from_id(agent_id)?.id().to_string();
     let cache = QUOTA_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
@@ -981,8 +1402,7 @@ pub(crate) async fn fetch_subscription_quota(
     let fresh = match probe {
         AcpQuotaProbe::Antigravity => probe_antigravity(agent_cmd, ts_ms).await,
         AcpQuotaProbe::Codex => probe_codex(ts_ms).await,
-        AcpQuotaProbe::Claude => probe_claude(ts_ms).await,
-        AcpQuotaProbe::None => None,
+        AcpQuotaProbe::Claude | AcpQuotaProbe::None => None,
     };
 
     let mut guard = cache.lock().await;
@@ -1126,6 +1546,172 @@ mod tests {
         assert_eq!(q.groups.len(), 2);
         assert_eq!(q.groups[1].name, "Claude Opus");
         assert_eq!(q.groups[1].windows[0].remaining_pct, 95);
+        assert!(q.banked_resets.is_empty());
+    }
+
+    #[test]
+    fn parses_claude_cedar_ember_banked_resets() {
+        let raw = r#"{
+            "five_hour": { "utilization": 30.0, "resets_at": "2026-12-23T14:40:00+00:00" },
+            "seven_day": { "utilization": 11.0, "resets_at": "2026-12-29T07:00:00+00:00" },
+            "cedar_ember": {
+                "eligible": true,
+                "ineligible_reason": null,
+                "at_limit": false,
+                "exhausted": [],
+                "grants": [
+                    {
+                        "id": "full-reset-2612",
+                        "label": "One full limit reset (December 2026)",
+                        "resets_total": 1,
+                        "resets_left": 1,
+                        "starts_at": "2026-12-21T19:00:00+00:00",
+                        "ends_at": "2026-12-25T07:59:00+00:00",
+                        "clears": ["five_hour", "seven_day"],
+                        "paused": false,
+                        "usable_now": true,
+                        "use_requires_limit": false,
+                        "blocking": [],
+                        "unavailable_reason": null
+                    },
+                    {
+                        "id": "wall-only-2612",
+                        "label": "Limit-only reset",
+                        "resets_total": 2,
+                        "resets_left": 2,
+                        "ends_at": "2026-12-31T00:00:00+00:00",
+                        "clears": ["five_hour"],
+                        "paused": false,
+                        "usable_now": false,
+                        "use_requires_limit": true,
+                        "blocking": []
+                    },
+                    {
+                        "id": "spent-2612",
+                        "label": "Spent reset",
+                        "resets_total": 1,
+                        "resets_left": 0,
+                        "usable_now": false
+                    }
+                ],
+                "next_grant_id": "full-reset-2612"
+            }
+        }"#;
+        let q = parse_claude_oauth_usage_json(raw, Some("max".into()), 1_700_000_000_000).unwrap();
+        assert_eq!(q.agent_id, "claude");
+        assert_eq!(q.banked_resets.len(), 2);
+        assert_eq!(q.banked_resets[0].reset_id, "full-reset-2612");
+        assert_eq!(
+            q.banked_resets[0].display_label,
+            "One full limit reset (December 2026)"
+        );
+        assert_eq!(q.banked_resets[0].remaining_count, 1);
+        assert!(q.banked_resets[0].claimable);
+        assert!(!q.banked_resets[0].direct_consume);
+        assert_eq!(
+            q.banked_resets[0].expire_time.as_deref(),
+            Some("2026-12-25T07:59:00+00:00")
+        );
+        assert_eq!(q.banked_resets[0].bucket_ids, vec!["five_hour", "seven_day"]);
+
+        assert_eq!(q.banked_resets[1].reset_id, "wall-only-2612");
+        assert_eq!(q.banked_resets[1].remaining_count, 2);
+        assert!(!q.banked_resets[1].claimable);
+        assert!(!q.banked_resets[1].direct_consume);
+        assert_eq!(
+            q.banked_resets[1].ineligible_reason.as_deref(),
+            Some("not_limited")
+        );
+    }
+
+    #[test]
+    fn parses_claude_cached_usage_json_with_fetched_at_and_inferred_plan() {
+        let raw = r#"{
+            "cachedUsageUtilization": {
+                "fetchedAtMs": 1798025470256,
+                "accountUuid": "acc-1",
+                "utilization": {
+                    "five_hour": { "utilization": 49.0, "resets_at": "2026-12-23T14:40:00+00:00" },
+                    "seven_day": { "utilization": 13.0, "resets_at": "2026-12-29T07:00:00+00:00" },
+                    "cedar_ember": {
+                        "eligible": true,
+                        "grants": [{
+                            "id": "full-reset-2612",
+                            "label": "One full limit reset (December 2026)",
+                            "resets_left": 1,
+                            "ends_at": "2026-12-25T07:59:00+00:00",
+                            "clears": ["five_hour", "seven_day"],
+                            "paused": false,
+                            "usable_now": true
+                        }],
+                        "event_props": { "tier": "claude_max_5x" }
+                    }
+                }
+            }
+        }"#;
+        let (fetched_at, q) = parse_claude_cached_usage_json(raw, None, 1_700_000_000_000).unwrap();
+        assert_eq!(fetched_at, 1_798_025_470_256);
+        assert_eq!(q.updated_at_ms, 1_798_025_470_256);
+        assert_eq!(q.plan.as_deref(), Some("max"));
+        assert_eq!(q.groups[0].windows[0].remaining_pct, 51);
+        assert_eq!(q.groups[0].windows[1].remaining_pct, 87);
+        assert_eq!(q.banked_resets.len(), 1);
+        assert!(!q.banked_resets[0].direct_consume);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_pty_refresh_updates_cached_usage_and_banked_resets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let claude_json = dir.path().join(".claude.json");
+        let work_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let initial_ts = 1_700_000_000_000u64;
+        let refreshed_ts = 1_700_000_999_000u64;
+        let initial_doc = serde_json::json!({
+            "projects": {
+                work_dir.to_string_lossy().to_string(): { "hasTrustDialogAccepted": true }
+            },
+            "cachedUsageUtilization": {
+                "fetchedAtMs": initial_ts,
+                "utilization": {
+                    "five_hour": { "utilization": 80.0, "resets_at": "2026-12-23T14:40:00+00:00" }
+                }
+            }
+        });
+        std::fs::write(&claude_json, serde_json::to_string(&initial_doc).unwrap()).unwrap();
+
+        let fake_claude = dir.path().join("fake-claude.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf 'Claude Code ready\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in\n    */usage*)\n      cat > '{}' << 'EOF'\n{{\n  \"cachedUsageUtilization\": {{\n    \"fetchedAtMs\": {},\n    \"utilization\": {{\n      \"five_hour\": {{ \"utilization\": 25.0, \"resets_at\": \"2026-12-23T14:40:00+00:00\" }},\n      \"seven_day\": {{ \"utilization\": 10.0, \"resets_at\": \"2026-12-29T07:00:00+00:00\" }},\n      \"cedar_ember\": {{\n        \"eligible\": true,\n        \"grants\": [{{\n          \"id\": \"full-reset-2612\",\n          \"label\": \"One full limit reset (December 2026)\",\n          \"resets_left\": 1,\n          \"ends_at\": \"2026-12-25T07:59:00+00:00\",\n          \"clears\": [\"five_hour\", \"seven_day\"],\n          \"paused\": false,\n          \"usable_now\": true\n        }}],\n        \"event_props\": {{ \"tier\": \"claude_max_5x\" }}\n      }}\n    }}\n  }}\n}}\nEOF\n      ;;\n    */exit*)\n      exit 0\n      ;;\n  esac\ndone\n",
+            claude_json.display(),
+            refreshed_ts
+        );
+        std::fs::write(&fake_claude, script).unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let picked = pick_trusted_claude_cwd(&claude_json, None).unwrap();
+        assert_eq!(picked, work_dir);
+
+        let updated = refresh_claude_usage_via_pty_with(
+            &fake_claude,
+            &claude_json,
+            &picked,
+            Some(initial_ts),
+        );
+        assert!(updated, "PTY refresh should detect updated fetchedAtMs");
+
+        let (ft, q) = read_claude_cached_usage_from(&claude_json, None, 0).unwrap();
+        assert_eq!(ft, refreshed_ts);
+        assert_eq!(q.updated_at_ms, refreshed_ts);
+        assert_eq!(q.plan.as_deref(), Some("max"));
+        assert_eq!(q.groups[0].windows[0].remaining_pct, 75);
+        assert_eq!(q.banked_resets.len(), 1);
+        assert_eq!(q.banked_resets[0].reset_id, "full-reset-2612");
+        assert!(!q.banked_resets[0].direct_consume);
     }
 
     #[test]

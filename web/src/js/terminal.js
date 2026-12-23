@@ -5129,6 +5129,16 @@
                 onLiveState: (state, code) => this._cacheAgentState?.(sessionId, state, code),
                 availableProviders: deviceProviders,
                 openCodexHandoff: (view, id, name) => this._openCodexHandoff(view, id, name),
+                openResetTerminal: acpSession?.device_id
+                    ? ({ agentId, command, sessionName } = {}) => this._launchAcpHelperTerminal?.({
+                        deviceId: acpSession.device_id,
+                        agentId: agentId || acpSession.agent_id,
+                        agentName: acpSession.agent_name || agentId || acpSession.agent_id,
+                        rawCmd: command,
+                        sessionName: sessionName || `${acpSession.agent_name || acpSession.agent_id} Reset`,
+                        cwd: acpSession.cwd || '',
+                    })
+                    : null,
                 openAgentResources: (agent, cwd, kind) => this.openAgentResources(acpSession.device_id, agent, cwd, kind),
                 registerTaskPopup: (el, close) => {
                     const unreg = this._registerPopupEscape?.(el, close);

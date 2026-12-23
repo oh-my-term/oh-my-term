@@ -983,6 +983,126 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
         expect(host.querySelector('.acp-quota-banked-feedback.is-ok')).not.toBeNull();
         view.destroy();
 
+        // Claude banked resets: shows cache timestamp, manual refresh spinning state, disabled reason,
+        // and opens a terminal running official `claude` CLI (no direct OAuth write call).
+        const claudeHost = document.createElement('div');
+        document.body.appendChild(claudeHost);
+        const claudeSent = [];
+        const openedTerminals = [];
+        const claudeView = new AcpSessionView(claudeHost, {
+            sessionId: 's-claude-reset',
+            session: { id: 's-claude-reset', name: 'claude', agent_id: 'claude', agent_name: 'Claude Code' },
+            isMobile: false,
+            t: (k, fb, vars) => {
+                if (k === 'acp_quota_updated_ago') return `Updated ${vars.time} ago`;
+                return fb || k;
+            },
+            sendCommand: (cmd) => { claudeSent.push(cmd); return true; },
+            openResetTerminal: (opts) => { openedTerminals.push(opts); },
+        });
+        const emitClaude = (seq, event) => claudeView.handleRawOutput(JSON.stringify({ v: 1, seq, ts: Date.now(), event }) + '\n');
+        emitClaude(1, {
+            type: 'subscription_quota',
+            quota: {
+                agent_id: 'claude',
+                plan: 'max',
+                updated_at_ms: Date.now() - 5 * 60_000,
+                groups: [{
+                    name: 'Claude',
+                    windows: [{ window: '5h', window_minutes: 300, remaining_pct: 70, resets_at: '2026-12-23T14:40:00+00:00' }],
+                }],
+                banked_resets: [
+                    {
+                        reset_id: 'full-reset-2612',
+                        display_label: 'One full limit reset (December 2026)',
+                        remaining_count: 1,
+                        claimable: true,
+                        direct_consume: false,
+                        expire_time: '2026-12-25T07:59:00+00:00',
+                    },
+                    {
+                        reset_id: 'wall-only-2612',
+                        display_label: 'Limit-only reset',
+                        remaining_count: 1,
+                        claimable: false,
+                        direct_consume: false,
+                        ineligible_reason: 'not_limited',
+                        expire_time: '2026-12-31T00:00:00+00:00',
+                    },
+                ],
+            },
+        });
+        claudeView.modelCtxBtn.click();
+        expect(claudeHost.querySelector('.acp-quota-updated')?.textContent).toBe('Updated 5m ago');
+
+        // Clicking manual refresh shows spinning state and sends force: true; completion clears spinner.
+        const refreshBtn = claudeHost.querySelector('.acp-quota-refresh-btn');
+        refreshBtn.click();
+        expect(claudeSent).toContainEqual({ op: 'refresh_quota', force: true });
+        expect(claudeHost.querySelector('.acp-quota-refresh-btn')?.classList.contains('is-spinning')).toBe(true);
+        emitClaude(2, { type: 'subscription_quota_refresh_done', agent_id: 'claude' });
+        expect(claudeHost.querySelector('.acp-quota-refresh-btn')?.classList.contains('is-spinning')).toBe(false);
+
+        const claudeBtns = claudeHost.querySelectorAll('.acp-quota-banked-item .acp-quota-banked-use-btn');
+        expect(claudeBtns.length).toBe(2);
+        expect(claudeBtns[0].disabled).toBe(false);
+        expect(claudeBtns[1].disabled).toBe(true);
+        const claudeExps = claudeHost.querySelectorAll('.acp-quota-banked-exp');
+        expect(claudeExps[1].textContent).toContain('Available once a limit is reached');
+
+        // Clicking Use Reset reveals Claude CLI hint with Open `claude` terminal button (not direct confirm).
+        claudeBtns[0].click();
+        expect(claudeHost.querySelector('.acp-quota-banked-confirm').hidden).toBe(true);
+        expect(claudeHost.querySelector('.acp-quota-banked-hint').hidden).toBe(false);
+        expect(claudeHost.querySelector('.acp-quota-banked-hint .acp-quota-banked-hint-text').textContent).toContain('/limit-reset');
+        const openTermBtn = claudeHost.querySelector('.acp-quota-banked-open-term-btn');
+        expect(openTermBtn).toBeTruthy();
+        openTermBtn.click();
+        expect(openedTerminals).toEqual([{
+            agentId: 'claude',
+            command: 'claude',
+            sessionName: 'Claude Limit Reset',
+        }]);
+        expect(claudeSent.some((c) => c.op === 'consume_banked_reset')).toBe(false);
+        claudeView.destroy();
+        claudeHost.remove();
+
+        // Antigravity banked resets also offers opening a terminal running `agy`.
+        const agyHost = document.createElement('div');
+        document.body.appendChild(agyHost);
+        const agyOpened = [];
+        const agyView = new AcpSessionView(agyHost, {
+            sessionId: 's-agy-reset',
+            session: { id: 's-agy-reset', name: 'agy', agent_id: 'antigravity', agent_name: 'Antigravity' },
+            t: (k, fb) => fb || k,
+            sendCommand: () => true,
+            openResetTerminal: (opts) => { agyOpened.push(opts); },
+        });
+        agyView.handleRawOutput(JSON.stringify({
+            v: 1,
+            seq: 1,
+            ts: Date.now(),
+            event: {
+                type: 'subscription_quota',
+                quota: {
+                    agent_id: 'antigravity',
+                    updated_at_ms: Date.now(),
+                    groups: [{ name: 'Gemini', windows: [{ window: 'weekly', window_minutes: 10080, remaining_pct: 50 }] }],
+                    banked_resets: [{ reset_id: 'rst-1', display_label: 'Weekly Reset', remaining_count: 1, claimable: true }],
+                },
+            },
+        }) + '\n');
+        agyView.modelCtxBtn.click();
+        agyHost.querySelector('.acp-quota-banked-item .acp-quota-banked-use-btn').click();
+        agyHost.querySelector('.acp-quota-banked-open-term-btn').click();
+        expect(agyOpened).toEqual([{
+            agentId: 'antigravity',
+            command: 'agy',
+            sessionName: 'Antigravity Usage',
+        }]);
+        agyView.destroy();
+        agyHost.remove();
+
         // Mobile ACP selection menu clears native drag handles by placing above selection (or below +56px when near top).
         const termMethods = fragmentClass(readSource('js/terminal.js')).prototype;
         const app = Object.assign(Object.create(termMethods), {
