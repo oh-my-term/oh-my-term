@@ -1047,7 +1047,7 @@
                         <div class="ns-cwd-picker-wrap">
                             <div class="ns-cwd-input-row">
                                 <div class="ns-cwd-input-box">
-                                    <input id="newAcpCwd" type="text" role="combobox" aria-autocomplete="both" aria-controls="newAcpRecentCwds" aria-expanded="false" spellcheck="false" autocomplete="off" data-i18n-placeholder="new_session_working_directory_placeholder" placeholder="/home/user">
+                                    <input id="newAcpCwd" type="text" autocapitalize="off" autocorrect="off" role="combobox" aria-autocomplete="both" aria-controls="newAcpRecentCwds" aria-expanded="false" spellcheck="false" autocomplete="off" data-i18n-placeholder="new_session_working_directory_placeholder" placeholder="/home/user">
                                     <button type="button" id="newAcpRecentCwdBtn" class="ns-cwd-recent-btn" data-act="toggle-ns-recent-cwds" data-arg-input="newAcpCwd" data-arg-menu="newAcpRecentCwds" data-i18n-title="cwd_recent_btn_title" data-i18n-aria-label="cwd_recent_btn_title" title="Recent directories" aria-label="Recent directories" aria-haspopup="listbox" aria-expanded="false" hidden>
                                         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 5v3.2l2.2 1.3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
                                     </button>
@@ -1099,18 +1099,18 @@
                     <summary data-i18n="new_session_advanced">Advanced parameters</summary>
                     <div class="modal-field">
                         <label for="newCmd" data-i18n="new_session_command">Command</label>
-                        <input id="newCmd" type="text" value="bash" data-i18n-placeholder="new_session_command_placeholder" placeholder="bash">
+                        <input id="newCmd" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" value="bash" data-i18n-placeholder="new_session_command_placeholder" placeholder="bash">
                     </div>
                     <div class="modal-field">
                         <label for="newArgs" data-i18n="new_session_arguments">Arguments</label>
-                        <input id="newArgs" type="text" data-i18n-placeholder="new_session_arguments_placeholder" placeholder='e.g. ["-l"]'>
+                        <input id="newArgs" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" data-i18n-placeholder="new_session_arguments_placeholder" placeholder='e.g. ["-l"]'>
                     </div>
                     <div class="modal-field modal-field-inline ns-cwd-field">
                         <label for="newCwd" data-i18n="new_session_working_directory">Working Directory</label>
                         <div class="ns-cwd-picker-wrap">
                             <div class="ns-cwd-input-row">
                                 <div class="ns-cwd-input-box">
-                                    <input id="newCwd" type="text" role="combobox" aria-autocomplete="both" aria-controls="newTermRecentCwds" aria-expanded="false" spellcheck="false" autocomplete="off" data-i18n-placeholder="new_session_working_directory_placeholder" placeholder="/home/user">
+                                    <input id="newCwd" type="text" autocapitalize="off" autocorrect="off" role="combobox" aria-autocomplete="both" aria-controls="newTermRecentCwds" aria-expanded="false" spellcheck="false" autocomplete="off" data-i18n-placeholder="new_session_working_directory_placeholder" placeholder="/home/user">
                                     <button type="button" id="newTermRecentCwdBtn" class="ns-cwd-recent-btn" data-act="toggle-ns-recent-cwds" data-arg-input="newCwd" data-arg-menu="newTermRecentCwds" data-i18n-title="cwd_recent_btn_title" data-i18n-aria-label="cwd_recent_btn_title" title="Recent directories" aria-label="Recent directories" aria-haspopup="listbox" aria-expanded="false" hidden>
                                         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 5v3.2l2.2 1.3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
                                     </button>
@@ -1230,7 +1230,7 @@
                 <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px;margin-bottom:8px">
                     <div>
                         <div class="setup-field-label" data-i18n="ssh_form_host">Host</div>
-                        <input id="sshHost" type="text" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
+                        <input id="sshHost" type="text" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
                     </div>
                     <div>
                         <div class="setup-field-label" data-i18n="ssh_form_port">Port</div>
@@ -1240,7 +1240,7 @@
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
                     <div>
                         <div class="setup-field-label" data-i18n="ssh_form_user">Username</div>
-                        <input id="sshUser" type="text" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
+                        <input id="sshUser" type="text" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
                     </div>
                     <div>
                         <div class="setup-field-label" data-i18n="ssh_form_device_name">Device name</div>
@@ -1263,7 +1263,7 @@
                     <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:8px;margin-top:6px">
                         <div>
                             <div class="setup-field-label" data-i18n="ssh_form_host">Host</div>
-                            <input id="sshJumpHost" type="text" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
+                            <input id="sshJumpHost" type="text" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
                         </div>
                         <div>
                             <div class="setup-field-label" data-i18n="ssh_form_port">Port</div>
@@ -1271,7 +1271,7 @@
                         </div>
                         <div>
                             <div class="setup-field-label" data-i18n="ssh_form_jump_user">Jump username</div>
-                            <input id="sshJumpUser" type="text" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
+                            <input id="sshJumpUser" type="text" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--omt-border);background:var(--omt-surface);color:var(--omt-text);font-size:12px">
                         </div>
                     </div>
                     <div style="font-size:10.5px;color:var(--omt-subtle);margin-top:6px" data-i18n="ssh_form_jump_auth_note"></div>
@@ -1401,7 +1401,7 @@
                     <div id="setupDirectManualFields" hidden>
                         <div class="setup-direct-field">
                             <div class="setup-field-label" data-i18n="add_device_direct_addr_label">Device IP (port optional, default 4222)</div>
-                            <input id="setupDirectAddr" class="setup-text-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="add_device_direct_addr_placeholder" placeholder="e.g. 192.168.1.10 or [240e::1]">
+                            <input id="setupDirectAddr" class="setup-text-input" type="text" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-i18n-placeholder="add_device_direct_addr_placeholder" placeholder="e.g. 192.168.1.10 or [240e::1]">
                         </div>
                         <div class="setup-direct-field">
                             <div class="setup-field-label" data-i18n="add_device_direct_fp_label">Device fingerprint (optional)</div>
@@ -1446,7 +1446,7 @@
                                     </div>
                                     <div>
                                         <div class="setup-field-label" data-i18n="add_device_ts_sni_label">Custom TLS SNI (optional)</div>
-                                        <input id="setupDirectDerpSni" class="setup-text-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="add_device_ts_sni_placeholder" placeholder="e.g. derp.internal">
+                                        <input id="setupDirectDerpSni" class="setup-text-input" type="text" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-i18n-placeholder="add_device_ts_sni_placeholder" placeholder="e.g. derp.internal">
                                     </div>
                                 </div>
                                 <div class="setup-ts-probe-row">
@@ -1518,7 +1518,7 @@
                     <div class="setup-direct-stun-body">
                         <div class="setup-direct-field">
                             <div class="setup-field-label" data-i18n="add_device_direct_listen_label">Listen address (optional)</div>
-                            <input id="setupDirectListen" class="setup-text-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="add_device_direct_listen_placeholder" placeholder="0.0.0.0:4222" data-act="direct-install-field-input">
+                            <input id="setupDirectListen" class="setup-text-input" type="text" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-i18n-placeholder="add_device_direct_listen_placeholder" placeholder="0.0.0.0:4222" data-act="direct-install-field-input">
                         </div>
                         <div class="setup-direct-field">
                             <div class="setup-field-label" data-i18n="add_device_direct_derp_label">Custom DERP / omts server (OMT_DERP_URL)</div>
