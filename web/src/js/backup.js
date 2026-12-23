@@ -256,6 +256,7 @@
             { prefix: 'omt_pref_sync_pending_', reason: 'process-state' },
             { prefix: 'groupCollapsed_', reason: 'transient-ui' },
             { prefix: 'omt_split_layout:', reason: 'local-layout' },
+            { prefix: 'omt_hide_public_stun_hint_v1:', reason: 'local-device-preference' },
             { prefix: 'omt_normal_session:', reason: 'local-layout' },
             { prefix: 'omt.catalog.v1.', reason: 'derived-cache' },
             { prefix: 'omt.draft.v1.', reason: 'local-only unsent conversation text' },

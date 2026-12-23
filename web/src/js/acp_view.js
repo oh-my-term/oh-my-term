@@ -2549,6 +2549,8 @@ export class AcpSessionView {
         // Non-blocking Reconnect Banner
         this.reconnectBar = this._node('div', 'acp-reconnect-bar');
         this.reconnectBar.hidden = true;
+        this.reconnectRow = this._node('div', 'acp-reconnect-row');
+        this.reconnectBar.appendChild(this.reconnectRow);
 
         // Restart-and-continue confirmation banner (when live mode switch needs restart)
         this.restartBar = this._node('div', 'acp-restart-bar');
@@ -7424,14 +7426,14 @@ export class AcpSessionView {
         const st = this.reconnectState;
         if (!st) {
             this.reconnectBar.hidden = true;
-            this.reconnectBar.textContent = '';
+            this.reconnectBar.querySelector('.public-stun-hint')?.remove();
             return;
         }
         const d = this.doc;
         if (this._loginActive && !this._loginTicket) this._loginEvent({ state: 'cancelled' });
         if (this._loginTicket) this.loginPanel.hidden = true;
         this.reconnectBar.hidden = false;
-        this.reconnectBar.textContent = '';
+        this.reconnectRow.textContent = '';
         const left = this._node('span', 'acp-reconnect-left');
         const dot = this._node('span', 'acp-reconnect-dot');
         const msg = d.createElement('span');
@@ -7440,11 +7442,11 @@ export class AcpSessionView {
             ? `${baseMsg} (${st.countdownSec}s)`
             : baseMsg;
         left.append(dot, msg);
-        this.reconnectBar.appendChild(left);
+        this.reconnectRow.appendChild(left);
         if (typeof st.onRetry === 'function') {
             const btn = this._node('button', 'acp-reconnect-retry-btn', this._tr('reconnect', 'Reconnect'));
             btn.addEventListener('click', () => st.onRetry());
-            this.reconnectBar.appendChild(btn);
+            this.reconnectRow.appendChild(btn);
         }
     }
 

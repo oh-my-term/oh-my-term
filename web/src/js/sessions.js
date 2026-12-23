@@ -792,14 +792,10 @@
         if (path !== 'derp-relay' && !path?.startsWith('p2p-')) return;
         const now = Date.now();
         const history = this._publicStunDrops ||= new Map();
-        const state = history.get(target.deviceId) || { drops: [], mutedUntil: 0 };
-        if (now < state.mutedUntil) return;
+        const state = history.get(target.deviceId) || { drops: [] };
         state.drops = state.drops.filter(at => now - at <= 90000);
         state.drops.push(now);
         history.set(target.deviceId, state);
-        if (state.drops.length < 3) return;
-        state.mutedUntil = now + 30 * 60000;
-        this.showToast?.(this._sessionT('public_stun_unstable', { name: target.name || target.deviceId }), 10000);
     }
 
     _getOrCreateDeviceMux(target, preferredUrl = null, deviceProxy = null) {

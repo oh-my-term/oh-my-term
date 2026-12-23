@@ -16686,11 +16686,41 @@ select:not([hidden]) {
     margin: 4px;
 }
 
-.acp-reconnect-bar {
+.acp-reconnect-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+}
+.public-stun-hint {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 16px;
+    padding-top: 8px;
+    border-top: 1px solid var(--omt-border);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--omt-text);
+    text-align: left;
+}
+.public-stun-hint > div { width: 100%; }
+.public-stun-hint a, .public-stun-hint button {
+    font: inherit;
+    background: none;
+    border: 0;
+    padding: 5px 0;
+    cursor: pointer;
+    color: var(--omt-accent);
+    text-decoration: none;
+}
+.public-stun-hint button { margin-left: auto; color: var(--omt-muted); }
+.public-stun-hint :is(a, button):hover { text-decoration: underline; }
+.overlay-panel:has(.public-stun-hint) { max-height: 100%; overflow-y: auto; }
+.acp-reconnect-bar .public-stun-hint { margin-top: 6px; }
+.acp-reconnect-bar:has(.public-stun-hint) { max-height: 45%; overflow-y: auto; }
+.acp-reconnect-bar {
     padding: 6px 14px;
     background: color-mix(in srgb, var(--omt-warm, #d97706) 14%, var(--omt-surface));
     border-bottom: 1px solid color-mix(in srgb, var(--omt-warm, #d97706) 42%, var(--omt-border));

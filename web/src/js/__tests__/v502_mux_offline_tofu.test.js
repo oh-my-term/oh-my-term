@@ -132,13 +132,15 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         expect(ctx._sendFrame).toHaveBeenCalledOnce();
     });
 
-    it('warns once for repeated public STUN path failures on the same device', () => {
+    it('shows public STUN advice only inside affected reconnect panels and remembers dismissal per device', () => {
         vi.useFakeTimers();
         vi.stubGlobal('window', { __omtNewWebSocket: () => ({ close: vi.fn() }) });
-        const app = new (fragmentClass(sessionsSrc))();
+        const dom = new JSDOM('<div class="overlay-panel"></div><div id="agent"></div><div id="other"></div>', { url: 'https://example.test' });
+        vi.stubGlobal('document', dom.window.document);
+        vi.stubGlobal('localStorage', dom.window.localStorage);
+        const app = new (fragmentClass(sessionsSrc, readFileSync(resolve(__dirname, '../terminal.js'), 'utf-8')))();
         app._hasTauriHost = true;
-        app.t = key => key;
-        app._sessionT = (key, { name }) => key + '/' + name;
+        app.t = app._terminalT = key => key;
         app.showToast = vi.fn();
         app._Proto = { Header: { decode: () => ({ sid: 'term' }) } };
         const target = (id, ...urls) => app._deviceViewerTarget(id, [{
@@ -151,6 +153,10 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         expect(other.publicStunOnly).toBe(true);
         expect(target('d', txt, 'https://self.example').publicStunOnly).toBeFalsy();
         expect(target('d', txt + '.example').publicStunOnly).toBeFalsy();
+        app.terminals = { a: { deviceViewerTarget: desk }, b: { deviceViewerTarget: other } };
+        const panel = document.querySelector('.overlay-panel');
+        const agent = document.querySelector('#agent');
+        const render = () => app._syncPublicStunHint(panel, 'a');
         const open = (device = desk, path = 'derp-relay') => {
             const mux = app._getOrCreateDeviceMux(device);
             mux.ws.transportPath = path;
@@ -169,13 +175,21 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         app._getOrCreateDeviceMux(desk).ws.onclose({ code: 1006 });
         drop(desk, 'p2p-udp');
         expect(app.showToast).not.toHaveBeenCalled();
+        render();
+        expect(panel.childElementCount).toBe(0);
         const silent = open();
         silent.detectSilentSocket(0, new Error());
         silent.detectSilentSocket(0, new Error());
-        expect(app.showToast).toHaveBeenCalledWith('public_stun_unstable/Desk', 10000);
-        drop();
-        expect(app.showToast).toHaveBeenCalledTimes(1);
-        vi.advanceTimersByTime(1800001);
+        render();
+        expect(app.showToast).not.toHaveBeenCalled();
+        const link = panel.querySelector('a');
+        expect(link.href).toBe('https://ohmyterm.com/docs/omts.html#relay');
+        app._openHelpExternalUrl = vi.fn(() => true);
+        link.click();
+        expect(app._openHelpExternalUrl).toHaveBeenCalledWith(link.href);
+        vi.advanceTimersByTime(91000);
+        render();
+        expect(panel.childElementCount).toBe(0);
         drop();
         drop();
         const relay = open();
@@ -184,9 +198,27 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         relay.ws.onclose({ code: 1006 });
         drop();
         drop();
-        expect(app.showToast).toHaveBeenCalledTimes(1);
+        render();
+        expect(panel.childElementCount).toBe(0);
         drop();
-        expect(app.showToast).toHaveBeenCalledTimes(2);
+        app._syncPublicStunHint(agent, 'a');
+        render();
+        drop(other);
+        drop(other);
+        drop(other);
+        const otherPanel = document.querySelector('#other');
+        app._syncPublicStunHint(otherPanel, 'b');
+        expect(document.querySelectorAll('.public-stun-hint')).toHaveLength(3);
+        agent.querySelector('button').click();
+        expect(panel.childElementCount + agent.childElementCount).toBe(0);
+        expect(otherPanel.querySelector('button')).toBeTruthy();
+        app._publicStunDrops.clear();
+        drop();
+        drop();
+        drop();
+        render();
+        expect(panel.childElementCount).toBe(0);
+        dom.window.close();
     });
 
     it('replaces only a silent return path without replaying terminal input', async () => {

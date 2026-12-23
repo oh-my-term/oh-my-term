@@ -6582,6 +6582,54 @@
         return dir.endsWith(sep) ? `${dir}${uploadName}` : `${dir}${sep}${uploadName}`;
     }
 
+    _syncPublicStunHint(host, sid) {
+        if (!host) return;
+        const old = host.querySelector('.public-stun-hint');
+        const target = this.terminals?.[sid]?.deviceViewerTarget;
+        const id = target?.deviceId || this.sessions?.find(s => s.id === sid)?.device_id;
+        const state = sid && this._publicStunDrops?.get(id);
+        const key = 'omt_hide_public_stun_hint_v1:' + id;
+        if (!state || state.hidden || state.drops.length < 3 || Date.now() - state.drops.at(-1) > 90000
+            || !(this._deviceViewerTarget?.(id) || target)?.publicStunOnly) {
+            old?.remove();
+            return;
+        }
+        try {
+            if (localStorage.getItem(key) === '1') {
+                old?.remove();
+                return;
+            }
+        } catch (_) {}
+        // Split panes clone the main overlay, but not its event listeners.
+        if (old?.dataset.deviceId === id && old.querySelector('button')?.onclick) return;
+        old?.remove();
+        const hint = document.createElement('div');
+        hint.className = 'public-stun-hint';
+        hint.dataset.deviceId = id;
+        const text = document.createElement('div');
+        text.textContent = this._terminalT('public_stun_unstable');
+        const link = document.createElement('a');
+        link.href = 'https://ohmyterm.com/docs/omts.html#relay';
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = this._terminalT('public_stun_guide') + ' ↗';
+        link.onclick = event => {
+            if (this._openHelpExternalUrl?.(link.href)) event.preventDefault();
+        };
+        const dismiss = document.createElement('button');
+        dismiss.type = 'button';
+        dismiss.textContent = this._terminalT('public_stun_dismiss');
+        dismiss.onclick = () => {
+            state.hidden = true;
+            try { localStorage.setItem(key, '1'); } catch (_) {}
+            for (const item of document.querySelectorAll('.public-stun-hint')) {
+                if (item.dataset.deviceId === id) item.remove();
+            }
+        };
+        hint.append(text, link, dismiss);
+        host.appendChild(hint);
+    }
+
     _syncAcpReconnectBar(sessionId, state) {
         const entry = this.terminals?.[sessionId];
         if (!entry?.isAcp || !entry.acpView || typeof entry.acpView.setReconnectState !== 'function') {
@@ -6597,6 +6645,7 @@
                 if (typeof this.reconnectNow === 'function') this.reconnectNow();
             },
         });
+        this._syncPublicStunHint?.(entry.acpView.reconnectBar, sessionId);
         if (!this._splitView && this.currentSessionId === sessionId) {
             const overlay = document.getElementById('disconnectedOverlay');
             if (overlay) {
@@ -12960,6 +13009,9 @@
         if (title) title.textContent = copy.title || '';
         if (body) body.textContent = copy.body || '';
         if (advice) advice.textContent = copy.advice || '';
+        const sid = this._reconnectOverlayCollapsibleModes?.has(overlay.dataset?.mode)
+            ? overlay.dataset.paneSession || this.currentSessionId : null;
+        this._syncPublicStunHint?.(overlay.querySelector('.overlay-panel'), sid);
     }
 
     _overlayCopyState(prefix, vars = {}) {
