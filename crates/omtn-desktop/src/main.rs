@@ -9442,11 +9442,6 @@ fn main() {
                 startup_profile_id = DEFAULT_PROFILE_ID.to_string();
             }
             let startup_profile = find_profile(&startup_registry, &startup_profile_id).cloned();
-            app.state::<ProfilesState>().bind_window(
-                "main",
-                &startup_profile_id,
-                WindowRole::Terminal,
-            );
             // SSH-install wizard sessions keep ACCEPTED credentials in
             // memory for probe→run reuse; the sweeper bounds their idle
             // lifetime (the forget command, run terminal state and window
@@ -9500,90 +9495,108 @@ fn main() {
                 app.manage(runtime);
             }
             local_device::resume(app.handle());
-            let startup_url = tauri::WebviewUrl::App(terminal_app_path(cdp_port).into());
-            let main_title =
-                profile_window_title(&startup_registry, startup_profile.as_ref(), false);
-            let (initial_width, initial_height) = remembered_terminal_size(app.handle());
-            let (native_theme, bg_color) = initial_window_theme_and_bg();
-            let mut wb = tauri::WebviewWindowBuilder::new(app, "main", startup_url)
-                .title(main_title)
-                .background_color(bg_color)
-                .theme(Some(native_theme))
-                .disable_drag_drop_handler()
-                .inner_size(initial_width, initial_height)
-                .min_inner_size(800.0, 600.0)
-                .initialization_script("window.__OMT_NORMAL_WINDOW__ = 'main';")
-                .initialization_script(desktop_shell_init_script(startup_profile.as_ref()))
-                .on_navigation(|nav_url| {
-                    if !allows_local_app_navigation(nav_url) {
-                        tracing::warn!("main window blocked navigation to: {nav_url}");
-                        return false;
-                    }
-                    true
-                });
             #[cfg(target_os = "macos")]
-            let saved_window = mac_window_state::placement(app.handle(), "main", &startup_profile_id, None);
-            #[cfg(target_os = "macos")]
+            let restored_split_only = if cdp_port.is_none()
+                && mac_window_state::has_only_split_windows(app.handle())
             {
-                wb = mac_window_state::apply_placement(workspace_title_bar(wb), saved_window.as_ref());
-            }
-
-            // WebView-leg egress (#3 §0a-5): every window build carries the
-            // SAME chromium switches derived from the global proxy config
-            // (windows-only effect — webview_browser_args is "" elsewhere),
-            // merged with the CDP debugging switches when present.
-            let mut browser_args = match startup_profile.as_ref() {
-                Some(profile) => {
-                    let args = crate::proxy_config::webview_browser_args_for_profile(&profile.id);
-                    crate::proxy_config::note_window_webview_args("main", &args);
-                    args
-                }
-                None => {
-                    // Fresh/legacy start with no profile: the window still
-                    // carries the global args, so record them before the
-                    // default profile appears (otherwise the first get
-                    // would claim a restart that is not needed).
-                    let args = crate::proxy_config::webview_browser_args();
-                    crate::proxy_config::note_window_webview_args("main", &args);
-                    args
-                }
+                mac_window_state::restore_secondary_windows(app.handle()) > 0
+            } else {
+                false
             };
-            // Per-window data directory, never a process-global env var: the
-            // old WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS write leaked the CDP
-            // port to EVERY window, including other profiles (issue #18 §5.1).
-            if let Some(profile) = startup_profile.as_ref() {
-                if let Some(dir) = profile_webview_data_dir(app.handle(), profile)? {
-                    wb = wb.data_directory(dir);
-                }
-                #[cfg(target_os = "macos")]
-                if profile.id != DEFAULT_PROFILE_ID {
-                    wb = wb.data_store_identifier(profile_data_store_identifier(&profile.id));
-                }
-            }
-            if let Some(port) = cdp_port {
-                let cdp_args = cdp_browser_args(port);
-                if startup_profile.is_none() || startup_profile.as_ref().is_some_and(|p| p.storage_mode.is_legacy()) {
-                    // Legacy profile (or pre-profile onboarding) keeps the
-                    // dedicated CDP directory: it has no profile partition to
-                    // preserve, and must not touch real user data.
-                    wb = wb.data_directory(cdp_data_directory(port)?);
-                }
-                browser_args = if browser_args.is_empty() {
-                    cdp_args
-                } else {
-                    format!("{browser_args} {cdp_args}")
-                };
-            }
-            if !browser_args.is_empty() {
-                wb = wb.additional_browser_args(&browser_args);
-            }
+            #[cfg(not(target_os = "macos"))]
+            let restored_split_only = false;
 
-            let window = wb.build()?;
-            configure_windows_webview(&window);
-            #[cfg(target_os = "macos")]
-            {
-                mac_window_state::track_new_window(&window, saved_window.as_ref());
-                mac_window_state::restore_secondary_windows(app.handle());
+            if !restored_split_only {
+                app.state::<ProfilesState>().bind_window(
+                    "main",
+                    &startup_profile_id,
+                    WindowRole::Terminal,
+                );
+                let startup_url = tauri::WebviewUrl::App(terminal_app_path(cdp_port).into());
+                let main_title =
+                    profile_window_title(&startup_registry, startup_profile.as_ref(), false);
+                let (initial_width, initial_height) = remembered_terminal_size(app.handle());
+                let (native_theme, bg_color) = initial_window_theme_and_bg();
+                let mut wb = tauri::WebviewWindowBuilder::new(app, "main", startup_url)
+                    .title(main_title)
+                    .background_color(bg_color)
+                    .theme(Some(native_theme))
+                    .disable_drag_drop_handler()
+                    .inner_size(initial_width, initial_height)
+                    .min_inner_size(800.0, 600.0)
+                    .initialization_script("window.__OMT_NORMAL_WINDOW__ = 'main';")
+                    .initialization_script(desktop_shell_init_script(startup_profile.as_ref()))
+                    .on_navigation(|nav_url| {
+                        if !allows_local_app_navigation(nav_url) {
+                            tracing::warn!("main window blocked navigation to: {nav_url}");
+                            return false;
+                        }
+                        true
+                    });
+                #[cfg(target_os = "macos")]
+                let saved_window = mac_window_state::placement(app.handle(), "main", &startup_profile_id, None);
+                #[cfg(target_os = "macos")]
+                {
+                    wb = mac_window_state::apply_placement(workspace_title_bar(wb), saved_window.as_ref());
+                }
+
+                // WebView-leg egress (#3 §0a-5): every window build carries the
+                // SAME chromium switches derived from the global proxy config
+                // (windows-only effect — webview_browser_args is "" elsewhere),
+                // merged with the CDP debugging switches when present.
+                let mut browser_args = match startup_profile.as_ref() {
+                    Some(profile) => {
+                        let args = crate::proxy_config::webview_browser_args_for_profile(&profile.id);
+                        crate::proxy_config::note_window_webview_args("main", &args);
+                        args
+                    }
+                    None => {
+                        // Fresh/legacy start with no profile: the window still
+                        // carries the global args, so record them before the
+                        // default profile appears (otherwise the first get
+                        // would claim a restart that is not needed).
+                        let args = crate::proxy_config::webview_browser_args();
+                        crate::proxy_config::note_window_webview_args("main", &args);
+                        args
+                    }
+                };
+                // Per-window data directory, never a process-global env var: the
+                // old WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS write leaked the CDP
+                // port to EVERY window, including other profiles (issue #18 §5.1).
+                if let Some(profile) = startup_profile.as_ref() {
+                    if let Some(dir) = profile_webview_data_dir(app.handle(), profile)? {
+                        wb = wb.data_directory(dir);
+                    }
+                    #[cfg(target_os = "macos")]
+                    if profile.id != DEFAULT_PROFILE_ID {
+                        wb = wb.data_store_identifier(profile_data_store_identifier(&profile.id));
+                    }
+                }
+                if let Some(port) = cdp_port {
+                    let cdp_args = cdp_browser_args(port);
+                    if startup_profile.is_none() || startup_profile.as_ref().is_some_and(|p| p.storage_mode.is_legacy()) {
+                        // Legacy profile (or pre-profile onboarding) keeps the
+                        // dedicated CDP directory: it has no profile partition to
+                        // preserve, and must not touch real user data.
+                        wb = wb.data_directory(cdp_data_directory(port)?);
+                    }
+                    browser_args = if browser_args.is_empty() {
+                        cdp_args
+                    } else {
+                        format!("{browser_args} {cdp_args}")
+                    };
+                }
+                if !browser_args.is_empty() {
+                    wb = wb.additional_browser_args(&browser_args);
+                }
+
+                let window = wb.build()?;
+                configure_windows_webview(&window);
+                #[cfg(target_os = "macos")]
+                {
+                    mac_window_state::track_new_window(&window, saved_window.as_ref());
+                    let _ = mac_window_state::restore_secondary_windows(app.handle());
+                }
             }
 
             if tray_enabled() {

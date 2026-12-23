@@ -89,6 +89,17 @@ fn normal_window_number(label: &str) -> Option<u64> {
     (number >= 2 && number <= i32::MAX as u64 && suffix == number.to_string()).then_some(number)
 }
 
+/// True when the saved Mac window layout contains at least one window and
+/// every saved window is a dedicated Split View window (no "main" or normal
+/// window was open at quit). Startup should reopen those Split View windows
+/// directly without also spawning a blank normal "main" window.
+fn only_split_windows_saved(saved: &[SavedWindow]) -> bool {
+    !saved.is_empty()
+        && saved
+            .iter()
+            .all(|entry| entry.label != "main" && entry.split_layout.is_some())
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
@@ -666,7 +677,12 @@ mod platform {
         }
     }
 
-    pub(crate) fn restore_secondary_windows(app: &AppHandle) {
+    pub(crate) fn has_only_split_windows(app: &AppHandle) -> bool {
+        let state = app.state::<WindowState>();
+        only_split_windows_saved(&state.saved)
+    }
+
+    pub(crate) fn restore_secondary_windows(app: &AppHandle) -> usize {
         let state = app.state::<WindowState>();
         let profiles = app.state::<crate::ProfilesState>();
         if let Some(next) = state
@@ -679,6 +695,7 @@ mod platform {
                 .next_terminal_seq
                 .fetch_max(next + 1, Ordering::Relaxed);
         }
+        let mut restored = 0;
         for entry in state.saved.iter().filter(|entry| entry.label != "main") {
             let split = entry.split_layout.is_some();
             let label = if split {
@@ -697,8 +714,11 @@ mod platform {
                 false,
             ) {
                 tracing::warn!(%error, label = %entry.label, "could not reopen a Mac terminal window");
+            } else {
+                restored += 1;
             }
         }
+        restored
     }
 }
 
@@ -788,5 +808,44 @@ mod tests {
             Some("secondary-display")
         );
         assert_eq!(saved.frame.unwrap().x, 100.0);
+    }
+
+    #[test]
+    fn only_split_windows_saved_matches_only_when_no_normal_window_remains() {
+        let mk = |label: &str, split_layout: Option<&str>| SavedWindow {
+            label: label.to_string(),
+            profile_id: "default".to_string(),
+            split_layout: split_layout.map(str::to_string),
+            frame: None,
+            fullscreen: false,
+            fullscreen_display: None,
+        };
+        assert!(!only_split_windows_saved(&[]));
+        assert!(only_split_windows_saved(&[mk(
+            "terminal-split-2-0123456789abcdef0123456789abcdef",
+            Some("0123456789abcdef0123456789abcdef")
+        )]));
+        assert!(only_split_windows_saved(&[
+            mk(
+                "terminal-split-2-0123456789abcdef0123456789abcdef",
+                Some("0123456789abcdef0123456789abcdef")
+            ),
+            mk(
+                "terminal-split-3-fedcba9876543210fedcba9876543210",
+                Some("fedcba9876543210fedcba9876543210")
+            ),
+        ]));
+        assert!(!only_split_windows_saved(&[mk("main", None)]));
+        assert!(!only_split_windows_saved(&[mk(
+            "main",
+            Some("0123456789abcdef0123456789abcdef")
+        )]));
+        assert!(!only_split_windows_saved(&[
+            mk("terminal-2", None),
+            mk(
+                "terminal-split-3-0123456789abcdef0123456789abcdef",
+                Some("0123456789abcdef0123456789abcdef")
+            ),
+        ]));
     }
 }

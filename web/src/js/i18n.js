@@ -2844,6 +2844,8 @@ export const OMT_I18N_DICTIONARIES = {
         settings_mirror_name_ghproxy: { en: 'gh-proxy (GitHub accelerator)', zh: 'gh-proxy（GitHub 加速）' },
         settings_mirror_desc_ghproxy: { en: 'Proxies GitHub release downloads; no account needed.', zh: 'GitHub 发布的代理加速，无需注册。' },
         settings_mirror_apply: { en: 'Apply', zh: '应用' },
+        settings_mirror_active_badge: { en: 'Active', zh: '当前生效' },
+        settings_mirror_pending_apply: { en: 'Selected "{name}" — not active yet. Click Apply below to switch update sources.', zh: '已选中「{name}」，尚未生效——请点击下方「应用」切换更新源。' },
         settings_mirror_checking: { en: 'Probing the mirror…', zh: '正在探测镜像…' },
         settings_mirror_saving: { en: 'Applying the mirror… Confirm if prompted by the app.', zh: '正在应用镜像，如有确认弹窗，请完成确认。' },
         settings_mirror_applied: { en: '{name} applied — omta {omta} · omtn {omtn} · omtc {omtc} (— = not applicable on this device)', zh: '已应用 {name} —— omta {omta} · omtn {omtn} · omtc {omtc}（— 表示本设备不适用）' },

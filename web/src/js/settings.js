@@ -755,12 +755,15 @@
                 <button type="button" class="modal-btn" data-act="mirror-remove" data-arg-id="${this.escAttr(m.id)}"
                     ${m.id === current ? ' disabled title="' + this.escAttr(this.t('settings_mirror_remove_blocked')) + '"' : ''}
                     style="flex:none">${this.tHtml('settings_mirror_remove')}</button>`;
+            const activeBadge = m.id === current
+                ? ` <span style="display:inline-block;margin-left:6px;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;background:color-mix(in srgb,var(--omt-accent) 16%,transparent);color:var(--omt-accent)">${this.tHtml('settings_mirror_active_badge')}</span>`
+                : '';
             return `
                 <div style="display:flex;align-items:center;gap:8px">
                     <label class="settings-choice" style="flex:1">
                         <input type="radio" name="omtDefaultMirror" data-mirror-id="${this.escAttr(m.id)}"
                             value="${this.escAttr(m.id)}"${m.id === current ? ' checked' : ''}>
-                        <strong>${title}</strong>
+                        <strong>${title}</strong>${activeBadge}
                         <div style="margin:4px 0 0 22px;font-size:11px;color:var(--omt-muted);word-break:break-all">${desc}</div>
                     </label>
                     ${remove}
@@ -801,6 +804,7 @@
                     <div class="omta-update-hint">${this.tHtml('settings_mirror_pubkey_hint')}</div>
                 </div>
                 <div data-mirror-drift class="omta-update-hint" style="display:none;margin-top:8px"></div>
+                <div data-mirror-pending class="omta-update-hint" style="display:none;margin-top:8px;color:var(--omt-warning,#d97706);font-weight:500"></div>
                 <div class="omta-update-actions" style="margin-top:10px">
                     <button type="button" class="modal-btn primary" data-act="mirror-apply">${this.tHtml('settings_mirror_apply')}</button>
                 </div>
@@ -840,6 +844,21 @@
         if (radios.length && !document.querySelector('[data-mirror-id]:checked')) {
             radios.forEach((r) => { r.checked = r.getAttribute('data-mirror-id') === current; });
         }
+        const updatePending = () => {
+            const pending = document.querySelector('[data-mirror-pending]');
+            if (!pending) return;
+            const selectedId = this._selectedMirrorId();
+            const isPending = !!selectedId && selectedId !== '__mirror_add__' && selectedId !== current;
+            pending.style.display = isPending ? 'block' : 'none';
+            if (isPending) {
+                const selected = this._resolveMirror(selectedId);
+                pending.textContent = this.t('settings_mirror_pending_apply', {
+                    name: this._mirrorDisplayName(selected) || selectedId,
+                });
+            }
+        };
+        radios.forEach((r) => { r.onchange = updatePending; });
+        updatePending();
         const drift = document.querySelector('[data-mirror-drift]');
         if (drift) {
             const source = this._readOmtcSource();

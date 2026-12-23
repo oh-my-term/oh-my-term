@@ -563,9 +563,15 @@ describe('custom mirror add/remove', () => {
         // omtn catalog probe fires after it — same bridge, different payload)
         expect(calls.find(([c]) => c === 'omta_update_channel_validate')[1].manifestUrl)
             .toBe('https://mirror.example/omt/dist/omta-update.json');
-        // the fresh row is rendered selected, ready for Apply
+        // the fresh row is rendered selected, ready for Apply — and shows the
+        // pending-apply reminder until Apply is clicked.
         expect(document.querySelector('[data-mirror-id]:checked')
             .getAttribute('data-mirror-id')).toBe(app._readCustomMirrors()[0].id);
+        const pending = document.querySelector('[data-mirror-pending]');
+        expect(pending.style.display).toBe('block');
+        expect(pending.textContent).toContain('settings_mirror_pending_apply');
+        expect(document.getElementById('settingsMirrorBlock').textContent)
+            .toContain('settings_mirror_active_badge');
 
         // limit: 8 customs max
         app._writeCustomMirrors(
