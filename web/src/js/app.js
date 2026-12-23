@@ -2,6 +2,7 @@
         if (window.__OMT_MAC_OVERLAY__) {
             document.documentElement.classList.add('omt-mac-overlay');
             document.getElementById('header')?.setAttribute('data-tauri-drag-region', '');
+            document.getElementById('settingsNav')?.setAttribute('data-tauri-drag-region', '');
         }
         this._authRequestTimeoutMs = authRequestTimeoutMs;
         this.sessions = [];

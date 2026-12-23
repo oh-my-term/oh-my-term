@@ -10141,6 +10141,16 @@ html.omt-mac-overlay .split-toolbar-bottom,
 html.omt-mac-overlay body:not(.omt-toolbar-bottom, .omt-split-active) #terminal > .omt-acp-session-host > .is-reading {
     padding-top: 28px;
 }
+html.omt-mac-overlay body:is(.omt-toolbar-bottom, .omt-split-active) #settingsNav {
+    padding-top: 38px;
+}
+html.omt-mac-overlay body:is(.omt-toolbar-bottom, .omt-split-active) #settingsMobileBar {
+    padding-left: 82px;
+    min-height: 36px;
+}
+html.omt-mac-overlay body:is(.omt-toolbar-bottom, .omt-split-active) #helpView {
+    padding-top: 34px;
+}
 .split-toolbar[inert] { z-index: auto; }
 .split-expanded-layer > .split-pane {
     position: relative;
