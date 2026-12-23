@@ -265,3 +265,16 @@ test("stop targets a live SDK task in its own session only", async () => {
     await assert.rejects(stop("s"), /unavailable/);
     assert.deepEqual(stopped, ["worker"]);
 });
+
+test("only the foreground assistant reports a resolved model once per turn", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+    const result = agent.send("go");
+    agent.sdk.push({type:"user", isReplay:true, uuid:agent.sessions.s.input.events[0].uuid});
+    for (const [model, parent_tool_use_id] of [["claude-haiku-4-5", "child"], ["<synthetic>"], ["claude-opus-4-6"], ["claude-opus-4-6"]]) {
+        agent.sdk.push({type:"assistant", message:{model}, parent_tool_use_id});
+    }
+    agent.result("done");
+    await result;
+    assert.deepEqual(agent.background.map(e => e._meta.omtResponseModel), ["claude-opus-4-6"]);
+});

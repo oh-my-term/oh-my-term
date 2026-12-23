@@ -130,6 +130,39 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.statusPill.textContent).toBe('Resuming…');
     });
 
+    it('keeps Send disabled and unchanged from clicking + until the new conversation is ready', () => {
+        view.textarea.value = 'draft';
+        emit(1, {type:'session_ready', capabilities:{new_session:true}});
+        emit(2, {type:'agent_status',state:'idle'});
+        const label = view.actionBtn.textContent;
+        view.newSessionBtn.click();
+        expect(view.actionBtn.disabled).toBe(true);
+        expect(view._submitPrompt()).toBe(false);
+        emit(3, {type:'agent_status',state:'resuming',reason:'new_session'});
+        expect(view.actionBtn.disabled).toBe(true);
+        expect(view.actionBtn.textContent).toBe(label);
+        emit(4, {type:'agent_status',state:'idle'});
+        expect(view.actionBtn.disabled).toBe(false);
+        expect(view.textarea.value).toBe('draft');
+    });
+
+    it('shows Claude versions without replacing the model selection alias', () => {
+        view.agentId = view.session.agent_id = 'claude';
+        emit(1, {type:'session_ready',models:{currentModelId:'default',availableModels:[
+            {modelId:'default',name:'Default (recommended)',description:'Opus 4.6 · Most capable'},
+            {modelId:'sonnet',name:'Sonnet',description:'Sonnet 4.5 · Best for everyday tasks'}
+        ]}});
+        expect(view.modelNameEl.textContent).toBe('Opus 4.6 · Default');
+        expect(view._getModelSummary().options[1].name).toBe('Sonnet 4.5');
+        emit(2, {type:'response_model', model_id:'claude-opus-5-5'});
+        expect(view._getModelSummary().id).toBe('default');
+        expect(view.modelNameEl.textContent).toBe('Opus 5.5 · Default');
+        expect(view.modelCtxBtn.title).toContain('claude-opus-5-5');
+        emit(3, {type:'model_update',model_id:'sonnet'});
+        expect(view.modelNameEl.textContent).toBe('Sonnet 4.5');
+        expect(view.modelCtxBtn.title).not.toContain('claude-opus');
+    });
+
     it('only enables new conversations on a compatible, idle holder', () => {
         view.render();
         const button = view.newSessionBtn;

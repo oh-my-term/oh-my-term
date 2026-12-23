@@ -205,6 +205,19 @@ export function install(Agent, ask) {
                     if (m.type === "result" && turn.text.startsWith("/") &&
                         /^(Unknown skill|Unknown command):/.test(m.result)) turn.matched = true;
                     if (turn.matched || session.cancelled) {
+                        // Report the actual foreground model independently of the
+                        // selection alias. Ignore tool children and synthetic errors.
+                        for (const event of [...turn.buffer, m]) {
+                            const model = event.message?.model;
+                            if (event.type === "assistant" && !event.parent_tool_use_id && !event.error
+                                && typeof model === "string" && /^claude-[a-z0-9._-]{1,120}$/i.test(model)
+                                && model !== turn.reportedModel) {
+                                turn.reportedModel = model;
+                                await this.client.sessionUpdate({ sessionId, update: {
+                                    sessionUpdate: "session_info_update", _meta: { omtResponseModel: model },
+                                } });
+                            }
+                        }
                         for (const event of turn.buffer) turn.output.push(event);
                         turn.buffer.length = 0;
                         if (m.type === "result") turn.finished = true;

@@ -61,6 +61,9 @@ fn retry_gateway_statuses_only_in_error_context() {
 
 #[test]
 fn classify_transient_turn_error_separates_retryable_and_permanent() {
+    assert_eq!(classify_transient_turn_error(
+        "ACP 'session/prompt' error: Internal error: There's an issue with the selected model (opus-5.6). It may not exist or you may not have access to it."
+    ), None);
     assert_eq!(
         classify_transient_turn_error("⚠ NOT_FOUND (code 404): Requested entity was not found."),
         Some("not_found_404")

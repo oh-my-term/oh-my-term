@@ -94,6 +94,17 @@ pub(crate) fn agent_command_with_options(
         crate::acp_registry::configure_pi_sdk(command.as_std_mut(), cwd);
     }
     if descriptor.id == "claude" && (descriptor.source == "native" || npx_repair::target(descriptor).is_some()) {
+        // The adapter bundles an older CLI with its own model catalog. Use
+        // the installed Claude Code for first-party sessions and sign-in.
+        let executable = "CLAUDE_CODE_EXECUTABLE";
+        if !use_proxy && !extra_env.contains_key(executable)
+            && !descriptor.env.contains_key(executable) && std::env::var_os(executable).is_none()
+            && let Some(path) = crate::acp_registry::find_executable("claude")
+            && path.is_absolute()
+            && (!cfg!(windows) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+        {
+            command.env(executable, path);
+        }
         let preload = BASE64.encode(include_bytes!("acp/claude_turns.mjs"));
         let mut options = extra_env.get("NODE_OPTIONS").or_else(|| descriptor.env.get("NODE_OPTIONS"))
             .map(std::ffi::OsString::from).or_else(|| std::env::var_os("NODE_OPTIONS")).unwrap_or_default();

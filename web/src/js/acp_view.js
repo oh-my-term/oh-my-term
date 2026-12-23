@@ -2405,7 +2405,14 @@ export class AcpSessionView {
         this.newSessionBtn = this._node('button', 'acp-new-session-btn', '+');
         this.newSessionBtn.type = 'button';
         this.newSessionBtn.addEventListener('click', () => {
-            if (this._canStartNewSession()) void this.sendCommand({ op: 'new_session' });
+            if (!this._canStartNewSession()) return;
+            const pending = setTimeout(() => this._finishNewSessionRequest(pending), 15000);
+            this._newSessionRequest = pending;
+            this.newSessionBtn.disabled = true;
+            this._syncActionButton();
+            Promise.resolve(this.sendCommand({ op: 'new_session' })).catch(() => false).then(ok => {
+                if (ok === false) this._finishNewSessionRequest(pending);
+            });
         });
         this.historyWrap = this._node('div', 'acp-history-wrap');
         this.historyBtn = this._node('button', 'acp-history-btn');
@@ -2936,8 +2943,8 @@ export class AcpSessionView {
             : (running
                 ? this._tr('acp_send_queue', 'Send')
                 : this._tr('acp_send', 'Send'));
-        if (this.agentState === 'resuming') this.actionBtn.textContent = this._stateLabel('resuming');
-        this.actionBtn.disabled = exited || starting || this.agentState === 'resuming' || this._composerComposing || uploadingAny || queueBlocked || (running && syncingPreview) || !hasDraft;
+        if (this.agentState === 'resuming' && this.stateReason !== 'new_session') this.actionBtn.textContent = this._stateLabel('resuming');
+        this.actionBtn.disabled = Boolean(this._newSessionRequest) || exited || starting || this.agentState === 'resuming' || this._composerComposing || uploadingAny || queueBlocked || (running && syncingPreview) || !hasDraft;
         const enterMode = this._enterMode || getAcpEnterMode();
         this.actionBtn.title = starting
             ? this._tr('acp_state_starting', 'Starting…')
@@ -4023,7 +4030,7 @@ export class AcpSessionView {
     }
 
     _submitPrompt(overrideText = null, deliveryOverride = null) {
-        if (this.agentState === 'resuming') return false;
+        if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         if (overrideText === null && (this._uploadingBatch || this.pendingAttachments.some(a => a.uploading || a.reading))) {
             return false;
@@ -4069,7 +4076,7 @@ export class AcpSessionView {
     }
 
     _submitPromptAfterUploads(overrideText = null, deliveryOverride = null) {
-        if (this.agentState === 'resuming') return false;
+        if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         const selectedAttachments = overrideText !== null
             ? []
@@ -4274,16 +4281,30 @@ export class AcpSessionView {
         const list = cfg ? cfg.options
             : (Array.isArray(models?.availableModels) ? models.availableModels : models?.available_models);
         const fallback = id || (cfg || models ? '' : this.providerId || this.agentName || 'Agent');
+        const claude = this.agentId === 'claude' && !this.providerId;
+        const actual = claude ? this._responseModel || '' : '';
         const cached = this._modelSummary;
-        if (cached && cached.list === list && cached.cfg === cfg && cached.id === id && cached.fallback === fallback) {
+        if (cached && cached.actual === actual && cached.claude === claude && cached.list === list && cached.cfg === cfg && cached.id === id && cached.fallback === fallback) {
             return cached;
         }
         const options = Array.isArray(list) ? list.map(o => {
             const value = String((cfg ? o?.value ?? o?.id : o?.modelId || o?.id) ?? '');
-            return { id: value, name: String(o?.name || (cfg && o?.label) || value) };
+            let name = String(o?.name || (cfg && o?.label) || value);
+            if (claude) {
+                // Keep the selectable alias intact. The SDK often puts the version only in description.
+                const reported = value === id && actual.match(/^claude-([a-z]+)-(\d+)[.-](\d+)(?:-|$)/i);
+                const version = reported
+                    ? reported[1][0].toUpperCase() + reported[1].slice(1) + ' ' + reported[2] + '.' + reported[3]
+                    : String(o?.description || '').match(/\b(?:Opus|Sonnet|Haiku|Fable) \d+(?:\.\d+)?\b/i)?.[0];
+                if (value === 'default' && version) name = version + ' · ' + this._tr('acp_model_default', 'Default');
+                else if (version && /^(Opus|Sonnet|Haiku|Fable)(?:\s|$)/i.test(name)) {
+                    name = name.replace(/^[a-z]+(?: \d+(?:\.\d+)?)?/i, version);
+                }
+            }
+            return { id: value, name };
         }).filter(o => o.id) : [];
         const name = options.find(o => o.id === id)?.name || fallback;
-        this._modelSummary = { id, name, options, configId: cfg ? String(cfg.id || 'model') : '', list, cfg, fallback };
+        this._modelSummary = { id, name, options, actual, claude, configId: cfg ? String(cfg.id || 'model') : '', list, cfg, fallback };
         return this._modelSummary;
     }
 
@@ -5152,6 +5173,7 @@ export class AcpSessionView {
                 this.modeConfigId = '';
                 this.configOptions = [];
                 this.models = null;
+                this._responseModel = '';
                 this.selectedModelId = '';
                 this.providerId = '';
                 this.usage = null;
@@ -5371,6 +5393,10 @@ export class AcpSessionView {
                 }
             }
         }
+        if (this._newSessionRequest && !fromCache && !this.inSnapshot
+            && ['agent_status', 'turn_error', 'session_ready'].includes(ev.type)) {
+            this._finishNewSessionRequest(this._newSessionRequest);
+        }
         if (ev.type === 'permission_resolved') this._legacyPermissions?.delete(ev.request_id);
         switch (ev.type) {
             case 'startup_step':
@@ -5382,7 +5408,13 @@ export class AcpSessionView {
                 }
                 break;
 
+            case 'response_model':
+                if (this.agentId === 'claude' && !this.providerId && typeof ev.model_id === 'string') {
+                    this._responseModel = ev.model_id;
+                }
+                break;
             case 'session_ready':
+                this._responseModel = '';
                 if (!fromCache && !this.inSnapshot) {
                     this._loginResumable ||= ev.capabilities?.login_resume === true;
                     this._loginEvent({ state: 'ready' });
@@ -5538,6 +5570,8 @@ export class AcpSessionView {
 
             case 'models_update':
                 if (ev.models && typeof ev.models === 'object') {
+                    const nextId = ev.models.currentModelId || ev.models.current_model_id;
+                    if (this._responseModel && nextId && nextId !== this._getModelSummary().id) this._responseModel = '';
                     this.models = ev.models;
                     if (!fromCache && Array.isArray(ev.models.availableModels) && ev.models.availableModels.length) {
                         this.onAgentSelectionChange?.({ availableModels: ev.models.availableModels });
@@ -5553,7 +5587,10 @@ export class AcpSessionView {
                 const hasModel = ev.model_id === null || typeof ev.model_id === 'string';
                 const nextModel = hasModel ? ev.model_id || '' : this.selectedModelId;
                 const changedModel = nextModel !== this.selectedModelId;
-                if (changedProvider || changedModel) this.usage = null;
+                if (changedProvider || changedModel) {
+                    this.usage = null;
+                    this._responseModel = '';
+                }
                 this.providerId = nextPid;
                 if (hasModel) {
                     this.selectedModelId = nextModel;
@@ -6511,8 +6548,15 @@ export class AcpSessionView {
         close.focus();
     }
 
+    _finishNewSessionRequest(pending) {
+        if (!pending || pending !== this._newSessionRequest) return;
+        clearTimeout(pending);
+        this._newSessionRequest = null;
+        this._scheduleRender();
+    }
+
     _canStartNewSession() {
-        return this.omtcCapabilities.newSession && !this.isFrozen() && !this.inSnapshot
+        return !this._newSessionRequest && this.omtcCapabilities.newSession && !this.isFrozen() && !this.inSnapshot
             && !this.backgroundTasks.some(task => ['started','running'].includes(task.state))
             && !this._historyRecovering && !this._syncingFromCachePreview
             && ['idle', 'sleeping'].includes(this.agentState) && !this.queuedPrompts.length;
@@ -7960,6 +8004,7 @@ export class AcpSessionView {
         const quotaSummary = this._resolveSubscriptionQuotaSummary(model);
         this._renderQuotaRing(quotaSummary);
         const titleParts = [name];
+        if (model.actual && model.actual !== name) titleParts.push(model.actual);
         if (thoughtLabel) titleParts.push(`${thought.name}: ${thoughtLabel}`);
         if (activeSpeed) titleParts.push(`${activeSpeed.name}: ${this._tr('acp_speed_on', 'On')}`);
         if (quotaSummary?.primaryWindow) {
@@ -8558,6 +8603,7 @@ export class AcpSessionView {
                 },
             });
             opt.dataset.modelId = id;
+            if (active && model.actual) opt.title = model.actual;
             this.modelOptions.appendChild(opt);
         }
         const input = this.customModelInput;
@@ -10559,6 +10605,7 @@ export class AcpSessionView {
         this.loginPanel.replaceChildren();
         clearInterval(this._taskClock);
         this._taskPanel?.dismiss();
+        clearTimeout(this._newSessionRequest);
         this._destroyed = true;
         this._clearInsertChoice();
         this._archiveExport?.abort();

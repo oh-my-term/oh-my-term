@@ -232,6 +232,17 @@ impl AcpSession {
             }
         }
 
+        if self.agent_id == "claude" && let Some(model) = update.pointer("/_meta/omtResponseModel").and_then(Value::as_str) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.child_gen == my_gen && st.turn_active && st.provider_id.is_none()
+                && !st.replaying_history && !st.suppress_replay_updates
+                && session_update_matches_locked(&params, &st) && model.len() <= 128
+            {
+                st.emit_event(json!({"type":"response_model","model_id":model}));
+            }
+            return;
+        }
+
         // Internal task lifecycle from the Claude preload, carried on a legal
         // ACP sessionUpdate type plus `_meta`. Intercept before history
         // replay/emission so it never pollutes conversation history.
