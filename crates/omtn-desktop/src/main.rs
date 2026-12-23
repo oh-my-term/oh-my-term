@@ -1651,6 +1651,47 @@ fn allocate_profile_id(registry: &ProfileRegistry) -> (String, &'static str) {
     (omtn_profiles::profile_id_from_bytes(&id_bytes), "webview_partition")
 }
 
+/// Human-readable direct endpoint summary for native confirmation dialogs.
+/// Includes every relay and how its TLS is verified so a relay swap cannot
+/// hide behind an unchanged address. DERP-only endpoints omit the placeholder
+/// `0.0.0.0:0` / `[::]:0` address and show the relay details instead.
+fn direct_device_confirm_summary(device: &omtn_profiles::DirectDevice) -> String {
+    omtn_direct::format_endpoint_display(device, false)
+}
+
+fn direct_device_update_fields(
+    name: &str,
+    expected: &omtn_profiles::DirectDevice,
+    endpoint: &omtn_profiles::DirectDevice,
+) -> Vec<omtn_confirm::ConfirmField> {
+    vec![
+        omtn_confirm::ConfirmField {
+            label: "nc_profile_name".to_string(),
+            value: name.to_string(),
+            value_is_key: false,
+        },
+        omtn_confirm::ConfirmField {
+            label: "nc_server_current".to_string(),
+            value: direct_device_confirm_summary(expected),
+            value_is_key: false,
+        },
+        omtn_confirm::ConfirmField {
+            label: "nc_server_new".to_string(),
+            value: direct_device_confirm_summary(endpoint),
+            value_is_key: false,
+        },
+        omtn_confirm::ConfirmField {
+            label: "nc_peer_fingerprint_remote".to_string(),
+            value: if endpoint.fingerprint.is_empty() {
+                "nc_direct_tofu_value".to_string()
+            } else {
+                endpoint.fingerprint.clone()
+            },
+            value_is_key: endpoint.fingerprint.is_empty(),
+        },
+    ]
+}
+
 #[tauri::command]
 async fn profile_create(
     app: tauri::AppHandle,
@@ -1672,30 +1713,7 @@ async fn profile_create(
         }
         (None, Some(device)) => {
             device.validate()?;
-            let mut parts = Vec::new();
-            if device.has_direct_address() {
-                parts.push(device.address.to_string());
-            }
-            if let Some(ts) = &device.tailscale {
-                let relays: Vec<String> = ts
-                    .derp_servers
-                    .iter()
-                    .map(|s| {
-                        let tls = if s.url.starts_with("http://") {
-                            "plaintext HTTP"
-                        } else if s.cert_sha256.is_some() {
-                            "IP-DERP cert-pinned"
-                        } else if s.ip_derp {
-                            "IP-DERP unverified TLS"
-                        } else {
-                            "HTTPS CA"
-                        };
-                        format!("{} ({tls})", s.url)
-                    })
-                    .collect();
-                parts.push(format!("DERP [{}] -> {}", ts.node_key, relays.join(", ")));
-            }
-            (None, parts.join(" + "))
+            (None, direct_device_confirm_summary(device))
         }
         _ => return Err("specify a server URL or a direct device".into()),
     };
@@ -1964,6 +1982,54 @@ async fn local_direct_device_remove(
         return Err("only direct devices can be removed from the device list".into());
     }
     profile_delete(app, id).await
+}
+
+#[tauri::command]
+async fn local_direct_device_update(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    expected: omtn_profiles::DirectDevice,
+    endpoint: omtn_profiles::DirectDevice,
+) -> Result<(), String> {
+    let label = window.label();
+    if label != "main" && !label.starts_with("terminal-") {
+        return Err("local direct devices can only be updated from a terminal window".into());
+    }
+    let state = app.state::<ProfilesState>();
+    let registry = state.snapshot();
+    let profile = find_profile(&registry, &id)
+        .ok_or_else(|| "direct device not found".to_string())?;
+    if profile.direct_device.is_none() {
+        return Err("only direct devices can be updated from the device list".into());
+    }
+    omtn_profiles::validate_direct_device_update(&registry, &id, &expected, &endpoint)?;
+    let token = confirm_store().prepare_forced(
+        omtn_confirm::ConfirmRequest {
+            kind: "local-omtc-setup".to_string(),
+            title: "nc_direct_update_title".to_string(),
+            message: "nc_direct_update_message".to_string(),
+            fields: direct_device_update_fields(&profile.name, &expected, &endpoint),
+        },
+        serde_json::json!({
+            "profile_id": &profile.id,
+            "expected": &expected,
+            "endpoint": &endpoint,
+        }),
+    )?;
+    let rx = confirm_store().attach_waiter(&token)?;
+    set_active_confirm_token(Some(token.clone()));
+    open_sensitive_confirm_window(&app, &token)?;
+    wait_for_confirm_decision(&app, rx, "direct device update declined").await?;
+    state.mutate(|reg| {
+        omtn_profiles::update_direct_device(reg, &id, &expected, endpoint)
+    })?;
+    for (label, _) in app.webview_windows() {
+        if is_terminal_window(&label) || label == "profile-switcher" {
+            emit_to_window(&app, &label, "workspace-profiles-changed", serde_json::json!({}));
+        }
+    }
+    Ok(())
 }
 
 /// Business-page entry: it can only ask for the trusted switcher surface; it
@@ -2529,6 +2595,7 @@ mod tests {
             "expected the full command registry, parsed only {registered:?}"
         );
 
+        assert!(registered.iter().any(|cmd| cmd == "local_direct_device_update"));
         let mut allowed: Vec<String> = Vec::new();
         for file in [include_str!("../permissions/omta.toml")] {
             for line in file.lines() {
@@ -9237,6 +9304,7 @@ fn main() {
             local_direct_device_add,
             local_direct_device_probe,
             local_direct_device_remove,
+            local_direct_device_update,
             tailscale_probe_derp,
             tailscale_parse_derp_map,
             tailscale_local_peers,
@@ -10086,5 +10154,84 @@ mod profile_tests {
         );
         omtn_profiles::finish_delete(&mut reg, &id).unwrap();
         assert!(reg.profiles.iter().all(|p| p.id != id));
+    }
+
+    fn direct_confirm_device(
+        address: &str,
+        fingerprint: &str,
+        tailscale: Option<omt_common::models::TailscaleEndpoint>,
+    ) -> omtn_profiles::DirectDevice {
+        omtn_profiles::DirectDevice {
+            address: address.parse().unwrap(),
+            fingerprint: fingerprint.to_string(),
+            tailscale,
+        }
+    }
+
+    fn direct_confirm_derp(url: &str, ip_derp: bool, cert_sha256: Option<&str>) -> omt_common::models::DerpServerSpec {
+        omt_common::models::DerpServerSpec {
+            url: url.to_string(),
+            name: None,
+            ip_derp,
+            cert_sha256: cert_sha256.map(str::to_string),
+            sni: None,
+            host_header: None,
+            cert_name: None,
+            ipv4: None,
+            ipv6: None,
+            stun_port: None,
+        }
+    }
+
+    #[test]
+    fn direct_device_confirm_summary_shows_relay_security_and_handles_derp_only() {
+        let node_key = format!("nodekey:{}", "ab".repeat(32));
+        let derp_only = direct_confirm_device(
+            "0.0.0.0:0",
+            "",
+            Some(omt_common::models::TailscaleEndpoint {
+                node_key: node_key.clone(),
+                derp_servers: vec![
+                    direct_confirm_derp("https://derp.example", false, None),
+                    direct_confirm_derp("http://relay.example:8080", true, None),
+                    direct_confirm_derp(
+                        "https://192.0.2.10",
+                        true,
+                        Some("sha256-raw:0000000000000000000000000000000000000000000000000000000000000000"),
+                    ),
+                    direct_confirm_derp("https://selfsigned.example", true, None),
+                ],
+                tailscale_ip: Some("100.64.0.7".to_string()),
+            }),
+        );
+        let summary = direct_device_confirm_summary(&derp_only);
+        assert!(!summary.contains("0.0.0.0:0"), "{summary}");
+        assert!(summary.contains(&node_key), "{summary}");
+        assert!(summary.contains("Tailscale IP: 100.64.0.7"), "{summary}");
+        assert!(summary.contains("https://derp.example (HTTPS CA)"), "{summary}");
+        assert!(summary.contains("http://relay.example:8080 (plaintext HTTP)"), "{summary}");
+        assert!(summary.contains("https://192.0.2.10 (IP-DERP cert-pinned)"), "{summary}");
+        assert!(summary.contains("https://selfsigned.example (IP-DERP unverified TLS)"), "{summary}");
+
+        let direct = direct_confirm_device("127.0.0.1:4222", "", None);
+        let summary = direct_device_confirm_summary(&direct);
+        assert_eq!(summary, "127.0.0.1:4222");
+
+        let fields = direct_device_update_fields("Laptop", &direct, &derp_only);
+        let labels: Vec<&str> = fields.iter().map(|field| field.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "nc_profile_name",
+                "nc_server_current",
+                "nc_server_new",
+                "nc_peer_fingerprint_remote",
+            ]
+        );
+        assert_eq!(fields[0].value, "Laptop");
+        assert_eq!(fields[1].value, "127.0.0.1:4222");
+        assert!(fields[2].value.contains("IP-DERP cert-pinned"));
+        assert_eq!(fields[3].value, "nc_direct_tofu_value");
+        assert!(fields[3].value_is_key);
     }
 }

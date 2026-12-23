@@ -123,6 +123,7 @@ commands.allow = [
     "local_direct_device_add",
     "local_direct_device_probe",
     "local_direct_device_remove",
+    "local_direct_device_update",
     "tailscale_probe_derp",
     "tailscale_parse_derp_map",
     "tailscale_local_peers",

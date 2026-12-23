@@ -68,6 +68,7 @@ commands.allow = [
     "import_identity_private_jwk",
     "local_direct_device_list",
     "local_direct_device_add",
+    "local_direct_device_update",
     "local_direct_device_probe",
     "local_direct_device_remove",
     "tailscale_probe_derp",

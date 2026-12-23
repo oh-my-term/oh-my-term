@@ -20107,3 +20107,35 @@ details.osan-preset-section { display: block; }
     outline-offset: -2px;
     background: var(--omt-surface-raised);
 }
+
+.ds-direct-editor, .ds-direct-rows {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    min-width: 0;
+    width: 100%;
+    margin: 0;
+    border: 0;
+    padding: 0;
+}
+.ds-direct-rows:empty { display: none; }
+.ds-direct-editor label { display: grid; gap: 5px; min-width: 0; }
+.ds-direct-editor summary { cursor: pointer; color: var(--omt-accent); }
+.ds-direct-editor details label { margin: 8px 0; }
+.ds-direct-editor .modal-btn { justify-self: start; }
+.ds-direct-server {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 82px auto;
+    gap: 8px;
+    align-items: end;
+}
+.ds-direct-error { color: var(--omt-danger); overflow-wrap: anywhere; }
+.ds-direct-error:empty { display: none; }
+.st-row-wide[data-direct-edit] { flex-direction: column; align-items: stretch; }
+.ds-direct-editor { container-type: inline-size; }
+.ds-direct-editor summary { font-size: 13px; }
+@container (max-width: 400px) {
+    .ds-direct-server { grid-template-columns: minmax(0, 1fr) auto; }
+    .ds-direct-server label:first-child { grid-column: 1 / -1; }
+    .ds-direct-server label:nth-child(2) { grid-template-columns: auto 82px; align-items: center; justify-content: start; }
+}

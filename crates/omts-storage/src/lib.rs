@@ -84,6 +84,14 @@ pub enum LinkWriteOutcome {
     SessionRevoked,
 }
 
+/// Outcome of [`Store::update_account_direct_device`].
+#[derive(Debug, Clone)]
+pub enum AccountDirectDeviceUpdate {
+    Updated(omt_common::models::AccountDirectDevice),
+    NotFound,
+    Conflict,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: MySqlPool,
@@ -1124,6 +1132,24 @@ impl Store {
         }).collect()
     }
 
+    fn encode_account_direct_tailscale(
+        endpoint: &omt_common::models::DirectDevice,
+    ) -> Result<Option<String>, StorageError> {
+        match &endpoint.tailscale {
+            Some(ts) => {
+                let encoded = serde_json::to_string(ts)
+                    .map_err(|_| StorageError::QueryFailed("serializing tailscale endpoint".into()))?;
+                if encoded.len() > 12288 {
+                    return Err(StorageError::QueryFailed(
+                        "tailscale endpoint payload too large".into(),
+                    ));
+                }
+                Ok(Some(encoded))
+            }
+            None => Ok(None),
+        }
+    }
+
     pub async fn create_account_direct_device(
         &self,
         user_id: &str,
@@ -1140,19 +1166,7 @@ impl Store {
         if count >= 32 {
             return Ok(false);
         }
-        let tailscale_json = match &device.direct_endpoint.tailscale {
-            Some(ts) => {
-                let encoded = serde_json::to_string(ts)
-                    .map_err(|_| StorageError::QueryFailed("serializing tailscale endpoint".into()))?;
-                if encoded.len() > 12288 {
-                    return Err(StorageError::QueryFailed(
-                        "tailscale endpoint payload too large".into(),
-                    ));
-                }
-                Some(encoded)
-            }
-            None => None,
-        };
+        let tailscale_json = Self::encode_account_direct_tailscale(&device.direct_endpoint)?;
         sqlx::query("INSERT INTO account_direct_devices (user_id, id, name, address, fingerprint, tailscale_json) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(user_id).bind(&device.id).bind(&device.name)
             .bind(device.direct_endpoint.address.to_string()).bind(&device.direct_endpoint.fingerprint)
@@ -1160,6 +1174,61 @@ impl Store {
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    pub async fn update_account_direct_device(
+        &self,
+        user_id: &str,
+        id: &str,
+        expected: &omt_common::models::DirectDevice,
+        endpoint: &omt_common::models::DirectDevice,
+    ) -> Result<AccountDirectDeviceUpdate, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, name, address, fingerprint, tailscale_json FROM account_direct_devices WHERE user_id = ? AND id = ? FOR UPDATE",
+        )
+        .bind(user_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((id, name, address, fingerprint, tailscale_json)) = row else {
+            return Ok(AccountDirectDeviceUpdate::NotFound);
+        };
+        let address = address
+            .parse()
+            .map_err(|_| StorageError::QueryFailed("invalid stored direct address".into()))?;
+        let tailscale = match tailscale_json {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                serde_json::from_str::<omt_common::models::TailscaleEndpoint>(&raw)
+                    .map_err(|_| StorageError::QueryFailed("invalid stored tailscale endpoint".into()))?,
+            ),
+            _ => None,
+        };
+        let stored = omt_common::models::DirectDevice {
+            address,
+            fingerprint,
+            tailscale,
+        };
+        if &stored != expected {
+            return Ok(AccountDirectDeviceUpdate::Conflict);
+        }
+        let tailscale_json = Self::encode_account_direct_tailscale(endpoint)?;
+        sqlx::query("UPDATE account_direct_devices SET address = ?, fingerprint = ?, tailscale_json = ? WHERE user_id = ? AND id = ?")
+            .bind(endpoint.address.to_string())
+            .bind(&endpoint.fingerprint)
+            .bind(tailscale_json)
+            .bind(user_id)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(AccountDirectDeviceUpdate::Updated(
+            omt_common::models::AccountDirectDevice {
+                id,
+                name,
+                direct_endpoint: endpoint.clone(),
+            },
+        ))
     }
 
     pub async fn delete_account_direct_device(&self, user_id: &str, id: &str) -> Result<bool, StorageError> {

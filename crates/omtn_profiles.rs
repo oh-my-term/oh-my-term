@@ -460,6 +460,90 @@ pub fn update_profile_metadata(
     Ok(())
 }
 
+fn same_direct_address(
+    a: &std::net::SocketAddr,
+    b: &std::net::SocketAddr,
+) -> bool {
+    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+}
+
+/// Two direct endpoints collide when they dial the same target. DERP-only
+/// endpoints all carry a placeholder address (`0.0.0.0:0` / `[::]:0`), so
+/// those are compared by their canonical DERP node key instead.
+fn direct_endpoint_conflicts(a: &DirectDevice, b: &DirectDevice) -> bool {
+    if a.has_direct_address() {
+        b.has_direct_address() && same_direct_address(&a.address, &b.address)
+    } else if let Some(ts) = &a.tailscale {
+        let key = ts.canonical_node_key_hex();
+        !key.is_empty()
+            && !b.has_direct_address()
+            && b.tailscale
+                .as_ref()
+                .is_some_and(|other| other.canonical_node_key_hex() == key)
+    } else {
+        false
+    }
+}
+
+/// Check that `id` names an active direct profile whose current endpoint is
+/// exactly `expected`, and that replacing it with `endpoint` is valid.
+/// Returns the profile index for in-place mutation.
+pub fn validate_direct_device_update(
+    reg: &ProfileRegistry,
+    id: &str,
+    expected: &DirectDevice,
+    endpoint: &DirectDevice,
+) -> Result<usize, String> {
+    let index = reg
+        .profiles
+        .iter()
+        .position(|p| p.id == id && p.lifecycle_state == LifecycleState::Active)
+        .ok_or_else(|| "direct device not found".to_string())?;
+    let profile = &reg.profiles[index];
+    let current = profile
+        .direct_device
+        .as_ref()
+        .ok_or_else(|| "only direct devices can be updated from the device list".to_string())?;
+    if current != expected {
+        return Err(
+            "direct device changed since it was loaded; reload and retry".to_string(),
+        );
+    }
+    if endpoint.fingerprint != expected.fingerprint {
+        return Err("the device fingerprint cannot be changed".to_string());
+    }
+    endpoint.validate()?;
+    let duplicate = reg.profiles.iter().enumerate().any(|(other_index, other)| {
+        other_index != index
+            && other.lifecycle_state == LifecycleState::Active
+            && other
+                .direct_device
+                .as_ref()
+                .is_some_and(|other_device| direct_endpoint_conflicts(endpoint, other_device))
+    });
+    if duplicate {
+        return Err("device endpoint already exists in the local device list".to_string());
+    }
+    if expected.device_id() != endpoint.device_id() {
+        return Err("cannot change direct device identity".into());
+    }
+    Ok(index)
+}
+
+/// Update a direct profile's endpoint in place, preserving every other field
+/// (id, name, color, storage mode, timestamps, profile_rev) and leaving other
+/// profiles, sessions and auth state untouched.
+pub fn update_direct_device(
+    reg: &mut ProfileRegistry,
+    id: &str,
+    expected: &DirectDevice,
+    endpoint: DirectDevice,
+) -> Result<(), String> {
+    let index = validate_direct_device_update(reg, id, expected, &endpoint)?;
+    reg.profiles[index].direct_device = Some(endpoint);
+    Ok(())
+}
+
 fn is_hex_color(value: &str) -> bool {
     value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -892,5 +976,266 @@ mod tests {
         );
         let reserialized = serialize_registry(&reg).unwrap();
         assert!(!reserialized.contains("network_name"));
+    }
+
+    fn direct(addr: &str, fingerprint: &str) -> DirectDevice {
+        DirectDevice {
+            address: addr.parse().unwrap(),
+            fingerprint: fingerprint.to_string(),
+            tailscale: None,
+        }
+    }
+
+    fn derp(url: &str) -> omt_common::models::DerpServerSpec {
+        omt_common::models::DerpServerSpec {
+            url: url.to_string(),
+            name: None,
+            ip_derp: false,
+            cert_sha256: None,
+            sni: None,
+            host_header: None,
+            cert_name: None,
+            ipv4: None,
+            ipv6: None,
+            stun_port: None,
+        }
+    }
+
+    fn derp_only(node_byte: u8) -> DirectDevice {
+        DirectDevice {
+            address: "0.0.0.0:0".parse().unwrap(),
+            fingerprint: String::new(),
+            tailscale: Some(omt_common::models::TailscaleEndpoint {
+                node_key: format!("nodekey:{}", format!("{node_byte:02x}").repeat(32)),
+                derp_servers: vec![derp("https://derp.example")],
+                tailscale_ip: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn direct_device_update_is_in_place_and_preserves_other_fields() {
+        let mut reg = reg_with_default();
+        let id = new_id(31);
+        let fp = format!("SHA256:{}", "A".repeat(43));
+        let initial = direct("127.0.0.1:4222", &fp);
+        add_direct_profile(
+            &mut reg,
+            id.clone(),
+            "Local",
+            initial.clone(),
+            StorageMode::WebviewPartition,
+            10,
+        )
+        .unwrap();
+        let before = find_profile(&reg, &id).unwrap().clone();
+        let updated = direct("127.0.0.1:4223", &fp);
+        update_direct_device(&mut reg, &id, &initial, updated.clone()).unwrap();
+        let after = find_profile(&reg, &id).unwrap();
+        assert_eq!(after.direct_device.as_ref(), Some(&updated));
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.color, before.color);
+        assert_eq!(after.web_base_url, before.web_base_url);
+        assert_eq!(after.storage_mode, before.storage_mode);
+        assert_eq!(after.profile_rev, before.profile_rev);
+        assert_eq!(after.created_at, before.created_at);
+        assert_eq!(after.lifecycle_state, before.lifecycle_state);
+        assert_eq!(reg.last_active_profile_id.as_deref(), Some(id.as_str()));
+        assert_eq!(reg.default_profile_id.as_deref(), Some(DEFAULT_PROFILE_ID));
+        validate_registry(&reg).unwrap();
+    }
+
+    #[test]
+    fn direct_device_update_rejects_stale_expected_and_fingerprint_change() {
+        let mut reg = reg_with_default();
+        let id = new_id(32);
+        let initial = direct("127.0.0.1:4222", "");
+        add_direct_profile(
+            &mut reg,
+            id.clone(),
+            "Local",
+            initial.clone(),
+            StorageMode::WebviewPartition,
+            10,
+        )
+        .unwrap();
+        let stale = direct("127.0.0.1:4223", "");
+        let err = update_direct_device(
+            &mut reg,
+            &id,
+            &stale,
+            direct("127.0.0.1:4224", ""),
+        )
+        .unwrap_err();
+        assert!(err.contains("changed since it was loaded"), "{err}");
+        assert_eq!(
+            find_profile(&reg, &id).unwrap().direct_device.as_ref(),
+            Some(&initial)
+        );
+
+        let fp1 = "SHA256:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let fp2 = format!("SHA256:{}AQE", "AQEB".repeat(10));
+        let mut reg = reg_with_default();
+        let id = new_id(33);
+        let pinned = direct("127.0.0.1:4222", fp1);
+        add_direct_profile(
+            &mut reg,
+            id.clone(),
+            "Pinned",
+            pinned.clone(),
+            StorageMode::WebviewPartition,
+            11,
+        )
+        .unwrap();
+        let err = update_direct_device(
+            &mut reg,
+            &id,
+            &pinned,
+            direct("127.0.0.1:4223", &fp2),
+        )
+        .unwrap_err();
+        assert!(err.contains("fingerprint"), "{err}");
+        assert_eq!(
+            find_profile(&reg, &id).unwrap().direct_device.as_ref(),
+            Some(&pinned)
+        );
+        // Same fingerprint with a new address is allowed.
+        update_direct_device(
+            &mut reg,
+            &id,
+            &pinned,
+            direct("127.0.0.1:4223", fp1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn direct_device_update_validates_endpoint_and_target_profile() {
+        let mut reg = reg_with_default();
+        let id = new_id(34);
+        let initial = direct("127.0.0.1:4222", "");
+        add_direct_profile(
+            &mut reg,
+            id.clone(),
+            "Local",
+            initial.clone(),
+            StorageMode::WebviewPartition,
+            12,
+        )
+        .unwrap();
+        assert!(update_direct_device(
+            &mut reg,
+            &id,
+            &initial,
+            direct("0.0.0.0:0", ""),
+        )
+        .is_err());
+        // The built-in default is a server profile, not a direct device.
+        assert!(update_direct_device(
+            &mut reg,
+            DEFAULT_PROFILE_ID,
+            &initial,
+            direct("127.0.0.1:4223", ""),
+        )
+        .is_err());
+        assert!(update_direct_device(
+            &mut reg,
+            &new_id(35),
+            &initial,
+            direct("127.0.0.1:4223", ""),
+        )
+        .is_err());
+        // A deleting tombstone is not updatable.
+        let deleting = new_id(36);
+        add_direct_profile(
+            &mut reg,
+            deleting.clone(),
+            "Gone",
+            initial.clone(),
+            StorageMode::WebviewPartition,
+            13,
+        )
+        .unwrap();
+        mark_deleting(&mut reg, &deleting).unwrap();
+        assert!(update_direct_device(
+            &mut reg,
+            &deleting,
+            &initial,
+            direct("127.0.0.1:4224", ""),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn direct_device_update_rejects_duplicate_address_but_allows_self() {
+        let mut reg = reg_with_default();
+        let a = new_id(41);
+        let b = new_id(42);
+        let device_a = direct("127.0.0.1:4222", "");
+        let device_b = direct("127.0.0.1:4223", "");
+        add_direct_profile(
+            &mut reg,
+            a.clone(),
+            "A",
+            device_a.clone(),
+            StorageMode::WebviewPartition,
+            20,
+        )
+        .unwrap();
+        add_direct_profile(
+            &mut reg,
+            b.clone(),
+            "B",
+            device_b.clone(),
+            StorageMode::WebviewPartition,
+            21,
+        )
+        .unwrap();
+        // Re-saving the same profile's own address is not a duplicate.
+        update_direct_device(&mut reg, &a, &device_a, device_a.clone()).unwrap();
+        // Pointing A at B's address is rejected.
+        let err = update_direct_device(&mut reg, &a, &device_a, device_b).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(
+            find_profile(&reg, &a).unwrap().direct_device.as_ref(),
+            Some(&device_a)
+        );
+    }
+
+    #[test]
+    fn direct_device_update_duplicate_check_handles_derp_only_endpoints() {
+        let mut reg = reg_with_default();
+        let a = new_id(43);
+        let b = new_id(44);
+        let a_device = derp_only(1);
+        let b_device = derp_only(2);
+        add_direct_profile(
+            &mut reg,
+            a.clone(),
+            "A",
+            a_device.clone(),
+            StorageMode::WebviewPartition,
+            22,
+        )
+        .unwrap();
+        add_direct_profile(
+            &mut reg,
+            b.clone(),
+            "B",
+            b_device.clone(),
+            StorageMode::WebviewPartition,
+            23,
+        )
+        .unwrap();
+        let mut changed = a_device.clone();
+        changed.tailscale.as_mut().unwrap().derp_servers = vec![derp("txt://stun.example")];
+        update_direct_device(&mut reg, &a, &a_device, changed.clone()).unwrap();
+        let err = update_direct_device(&mut reg, &a, &changed, derp_only(3)).unwrap_err();
+        assert!(err.contains("identity"), "{err}");
+        // Reusing another DERP-only device's node key is rejected even though
+        // the address field matches the placeholder.
+        let err = update_direct_device(&mut reg, &b, &b_device, derp_only(1)).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
     }
 }
