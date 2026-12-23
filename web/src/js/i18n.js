@@ -2047,6 +2047,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_login_timeout: { en: 'Sign-in timed out. Try again.', zh: '登录已超时，请重新登录。' },
         acp_login_busy: { en: 'Sign-in already started.', zh: '已有客户端正在登录。' },
         acp_login_reopen_failed: { en: 'Sign-in completed, but the agent could not reopen the session. Start a new session.', zh: '已完成登录，但 Agent 无法恢复原会话。请新建会话。' },
+        acp_login_not_sent: { en: 'Sign-in request not sent. Check the device connection and try again.', zh: '登录请求未发送，请确认设备已连接后重试。' },
         acp_login_failed: { en: 'Sign-in failed. Check the CLI and network, then retry.', zh: '登录失败，请检查设备上的登录工具和网络后重试。' },
         acp_login_hint: { en: 'Follow the sign-in link. This session will resume automatically.', zh: '请打开下方链接完成授权，登录后将自动继续当前会话。' },
         acp_login_code: { en: 'Authorization code, if requested', zh: '如提示需要，请填入授权码' },

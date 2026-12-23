@@ -485,6 +485,58 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view._loginOutput).toBe('');
     });
 
+    it('blocks Pi sign-in during reconnect and enables the same card after recovery', () => {
+        view.session.agent_id = view.agentId = 'pi';
+        view.sendCommand = vi.fn(() => true);
+        view.setReconnectState({ attempt: 1 });
+        emit(1, { type: 'turn_error', auth_issue: 'agent_login', inline_login: true });
+        const btn = host.querySelector('.acp-auth-guidance button');
+        expect(btn.disabled).toBe(true);
+        btn.click();
+        view._beginLogin();
+        expect(view.sendCommand).not.toHaveBeenCalled();
+        view.setReconnectState(null);
+        expect(btn.disabled).toBe(false);
+        btn.click();
+        expect(view.sendCommand).toHaveBeenCalledTimes(1);
+        emit(0, { type: 'agent_login', state: 'cancelled' });
+        view.setReconnectState({ attempt: 2 });
+        expect(host.querySelector('.acp-auth-guidance button').disabled).toBe(true);
+    });
+
+    it('distinguishes a dropped Pi login frame from a CLI failure', async () => {
+        view.session.agent_id = view.agentId = 'pi';
+        view.sendCommand = vi.fn(() => false);
+        view._beginLogin();
+        await Promise.resolve();
+        expect(view.loginPanel.textContent).toContain('Sign-in request not sent');
+        expect(view._loginActive).toBe(false);
+        view.sendCommand = vi.fn(() => true);
+        view._beginLogin();
+        emit(0, { type: 'agent_login', state: 'failed' });
+        expect(view.loginPanel.textContent).toContain('Sign-in failed');
+    });
+
+    it('resumes the private prompt if a reply was dropped while reconnecting', async () => {
+        view.session.agent_id = view.agentId = 'pi';
+        view._loginResumable = true;
+        view.sendCommand = vi.fn(() => true);
+        view._beginLogin();
+        const ticket = view._loginTicket;
+        view.sendCommand.mockReturnValueOnce(false);
+        view._loginStep = 'selected';
+        view._loginCommand('reply', 'private');
+        view.setReconnectState({ attempt: 1 });
+        await Promise.resolve();
+        expect(view._loginTicket).toEqual(ticket);
+        expect(view._loginTicket.step).toBe('pi-list');
+        view.setReconnectState(null);
+        view._resumeLogin();
+        expect(view.sendCommand).toHaveBeenLastCalledWith({op:'agent_login',action:'resume',resume_key:ticket.key});
+        expect(view.sendCommand).toHaveBeenCalledTimes(3);
+        emit(0, { type: 'agent_login', state: 'cancelled' });
+    });
+
     it('searches Pi login choices from the device and submits the current Google AI Ultra option', () => {
         view.session.agent_id = view.agentId = 'pi';
         view.sendCommand = vi.fn(() => true);

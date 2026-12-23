@@ -1837,7 +1837,15 @@ export class AcpSessionView {
             this._scheduleCacheFlush(true);
             this._scheduleRender();
         }
+        const changed = !!state !== !!this.reconnectState;
         this.reconnectState = state || null;
+        if (changed) {
+            this.streamStage.querySelectorAll('.acp-auth-guidance button').forEach(btn => {
+                btn.disabled = !!state;
+            });
+            this._footerState = null;
+            this._renderComposerFooter();
+        }
         this._renderReconnectBar();
     }
 
@@ -8579,7 +8587,7 @@ export class AcpSessionView {
         if (!this.modelMenuList) return;
         this._providerLogin.hidden = !['pi', 'opencode'].includes(this.agentId)
             || !!this.providerId || !this.sessionCapabilities.load || !this.acpSessionId;
-        this._providerLogin.disabled = busy || this.isFrozen() || this._loginActive === true;
+        this._providerLogin.disabled = !!this.reconnectState || busy || this.isFrozen() || this._loginActive === true;
 
         // Update Model submenu in place without recreating customModelInput (preserves user focus/selection).
         const currentModelLabel = model.name || model.id || this._tr('acp_model_default', 'Default');
@@ -9227,13 +9235,15 @@ export class AcpSessionView {
         }
         const btn = this._node('button', 'acp-restart-btn primary', this._tr('acp_auth_login_action', 'Sign in'));
         btn.type = 'button';
+        btn.disabled = !!this.reconnectState;
         btn.addEventListener('click', () => this._beginLogin());
         if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
         if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && this._loginResumable) {
             const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
             retry.type = 'button';
+            retry.disabled = !!this.reconnectState;
             retry.onclick = () => {
-                if (this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
                 this._loginActive = true;
                 this._loginEvent({state:'restarting'});
                 this._loginCommand('retry');
@@ -9244,7 +9254,7 @@ export class AcpSessionView {
     }
 
     _beginLogin() {
-        if (this._destroyed || this.isFrozen() || this._loginActive || this._isRunningTurn()) return;
+        if (this.reconnectState || this._destroyed || this.isFrozen() || this._loginActive || this._isRunningTurn()) return;
         this._loginActive = true;
         this._loginOutput = '';
         this._loginStep = '';
@@ -9377,14 +9387,27 @@ export class AcpSessionView {
 
     _loginCommand(action, reply) {
         const cmd = { op: 'agent_login', action };
+        const previousTicket = this._loginTicket;
         if (this._loginTicket) {
             if (action === 'start' || action === 'resume') cmd.resume_key = this._loginTicket.key;
             if (action === 'reply' || action === 'choose') this._saveLoginTicket({...this._loginTicket, step:this._loginStep});
         }
         if (reply !== undefined) cmd.reply = reply;
-        Promise.resolve(this.sendCommand(cmd)).catch(() => false).then(ok => {
-            if (ok === false && this._loginActive) this._loginEvent({ state: 'failed' });
-        });
+        // A dropped frame says nothing about the CLI or provider. Never replay
+        // a private reply. A resume request can safely recover the last prompt.
+        const attempt = this._loginAttempt = {};
+        const notSent = () => {
+            if (attempt !== this._loginAttempt || !this._loginActive || this._destroyed) return;
+            if (previousTicket && action !== 'start' && this.reconnectState) {
+                this._saveLoginTicket(previousTicket);
+                this.loginPanel.hidden = true;
+                return;
+            }
+            this._loginEvent({ state: 'not_sent' });
+        };
+        try {
+            Promise.resolve(this.sendCommand(cmd)).then(ok => { if (ok === false) notSent(); }, notSent);
+        } catch { notSent(); }
     }
 
     _showCodexDeviceCode(output, text) {
@@ -9506,6 +9529,7 @@ export class AcpSessionView {
             panel.appendChild(btn);
         };
         if (state !== 'starting') {
+            this._loginAttempt = null;
             const reason = agy && state === 'failed' && this._antigravityFailure();
             const expired = state === 'unavailable' && this._loginTicket;
             this._loginOutput = '';
@@ -9517,6 +9541,7 @@ export class AcpSessionView {
                 return;
             }
             const message = {
+                not_sent: this._tr('acp_login_not_sent', 'Sign-in request not sent. Check the device connection and try again.'),
                 restarting: this._tr('acp_login_restart', 'Starting the agent…'),
                 reopen_failed: this._tr('acp_login_reopen_failed', 'Sign-in completed, but the agent could not reopen the session. Start a new session.'),
                 timeout: this._tr('acp_login_timeout', 'Sign-in timed out. Try again.'),
