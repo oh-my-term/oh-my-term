@@ -9,7 +9,6 @@ use serde_json::Value;
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const FORCE_MIN_INTERVAL: Duration = Duration::from_secs(12);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 const CLI_TIMEOUT: Duration = Duration::from_secs(12);
 const CLAUDE_PTY_MIN_REFRESH_AGE_MS: u64 = 60_000;
 const CLAUDE_PTY_TIMEOUT: Duration = Duration::from_secs(18);
@@ -261,62 +260,6 @@ pub(crate) fn parse_antigravity_usage_json(raw: &str, ts_ms: u64) -> Option<Subs
         updated_at_ms: ts_ms,
         groups,
         banked_resets,
-    })
-}
-
-pub(crate) fn parse_codex_wham_usage_json(raw: &str, ts_ms: u64) -> Option<SubscriptionQuota> {
-    let doc: Value = serde_json::from_str(raw).ok()?;
-    let plan = doc
-        .get("plan_type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let rl = doc.get("rate_limit")?;
-    let mut windows = Vec::new();
-    for key in ["primary_window", "secondary_window"] {
-        let Some(win) = rl.get(key).filter(|v| v.is_object()) else {
-            continue;
-        };
-        let Some(used) = win.get("used_percent").and_then(Value::as_f64) else {
-            continue;
-        };
-        let secs = win
-            .get("limit_window_seconds")
-            .and_then(Value::as_u64)
-            .unwrap_or(604_800);
-        let minutes = secs.div_ceil(60).clamp(1, u32::MAX as u64) as u32;
-        let resets_at_ms = win
-            .get("reset_at")
-            .and_then(Value::as_u64)
-            .map(|s| s.saturating_mul(1000))
-            .or_else(|| {
-                win.get("reset_after_seconds")
-                    .and_then(Value::as_u64)
-                    .map(|after| ts_ms.saturating_add(after.saturating_mul(1000)))
-            });
-        windows.push(QuotaWindow {
-            window: classify_window_minutes(minutes).into(),
-            window_minutes: minutes,
-            remaining_pct: used_percent_to_remaining(used),
-            resets_at: None,
-            resets_at_ms,
-        });
-    }
-    if windows.is_empty() {
-        return None;
-    }
-    sort_windows(&mut windows);
-    Some(SubscriptionQuota {
-        agent_id: "codex".into(),
-        plan,
-        updated_at_ms: ts_ms,
-        groups: vec![QuotaGroup {
-            name: "Codex".into(),
-            models_hint: None,
-            windows,
-        }],
-        banked_resets: Vec::new(),
     })
 }
 
@@ -977,34 +920,6 @@ async fn probe_codex(ts_ms: u64) -> Option<SubscriptionQuota> {
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|h| h.join(".codex")))?;
-    let auth_path = codex_home.join("auth.json");
-    if let Ok(raw) = tokio::fs::read_to_string(&auth_path).await
-        && let Ok(doc) = serde_json::from_str::<Value>(&raw)
-        && let Some(token) = doc.pointer("/tokens/access_token").and_then(Value::as_str)
-        && !token.trim().is_empty()
-    {
-        let account_id = doc
-            .pointer("/tokens/account_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Ok(client) = crate::agent_proxy::client("codex", reqwest::Client::builder().timeout(HTTP_TIMEOUT)) {
-            let mut req = client
-                .get("https://chatgpt.com/backend-api/wham/usage")
-                .header("Authorization", format!("Bearer {}", token.trim()))
-                .header("User-Agent", "codex-cli/1.0");
-            if let Some(acct) = account_id {
-                req = req.header("ChatGPT-Account-Id", acct);
-            }
-            if let Ok(resp) = req.send().await
-                && resp.status().is_success()
-                && let Ok(body) = resp.text().await
-                && let Some(quota) = parse_codex_wham_usage_json(&body, ts_ms)
-            {
-                return Some(quota);
-            }
-        }
-    }
     tokio::task::spawn_blocking(move || find_latest_codex_rollout_rate_limits(&codex_home, ts_ms))
         .await
         .ok()
@@ -1499,25 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_codex_wham_and_rollout_remaining_percent() {
-        let wham = r#"{
-            "plan_type": "pro",
-            "rate_limit": {
-                "primary_window": {
-                    "used_percent": 30,
-                    "limit_window_seconds": 604800,
-                    "reset_at": 1797695151
-                },
-                "secondary_window": null
-            }
-        }"#;
-        let q = parse_codex_wham_usage_json(wham, 1_700_000_000_000).unwrap();
-        assert_eq!(q.plan.as_deref(), Some("pro"));
-        assert_eq!(q.groups[0].windows.len(), 1);
-        assert_eq!(q.groups[0].windows[0].window, "weekly");
-        assert_eq!(q.groups[0].windows[0].remaining_pct, 70);
-        assert_eq!(q.groups[0].windows[0].resets_at_ms, Some(1_797_695_151_000));
-
+    fn parses_codex_rollout_remaining_percent() {
         let rollout: Value = serde_json::json!({
             "plan_type": "plus",
             "primary": { "used_percent": 25.0, "window_minutes": 300, "resets_at": 1797600000 },
