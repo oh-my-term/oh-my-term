@@ -209,3 +209,143 @@ it('limits Qoder shutdown requests to named teammates', async () => {
     await stop.onclick();
     expect(sent.at(-1).text).toContain('SendMessage {"to":"reviewer","message":{"type":"shutdown_request"}}');
 });
+
+it('folds consecutive auto-approved permissions and cleans backtick titles', () => {
+    const { v, host, emit } = setup('claude');
+    const lang = createOmtI18n(OMT_I18N_DICTIONARIES);
+    lang.setLanguage('zh');
+    v.t = lang.t;
+    for (let i = 1; i <= 3; i++) {
+        emit({
+            type: 'permission_request',
+            request_id: `perm-${i}`,
+            turn_id: 'background',
+            tool_call_id: `tc-${i}`,
+            title: '`cd /Users/liam/ai/hogwarts && npm test`',
+            kind: 'other',
+            options: [{ option_id: 'allow', name: 'Allow', kind: 'allow_once' }],
+        });
+        emit({
+            type: 'permission_resolved',
+            request_id: `perm-${i}`,
+            outcome: 'selected',
+            option_id: 'allow',
+            option_name: 'Allow',
+            auto_approved: true,
+            auto_approved_mode: 'yolo',
+        });
+    }
+    const group = host.querySelector('.acp-fold-group.mode-tool_chain');
+    expect(group).not.toBeNull();
+    expect(group.querySelector('.acp-fold-lead').textContent).toBe('自动批准');
+    expect(group.querySelector('.acp-fold-detail').textContent).toContain('cd /Users/liam/ai/hogwarts && npm test');
+    expect(group.querySelector('.acp-fold-detail').textContent).not.toContain('`');
+    group.querySelector('.acp-fold-toggle').click();
+    const cards = host.querySelectorAll('.acp-perm-card.resolved.collapsed');
+    expect(cards).toHaveLength(3);
+    expect(cards[0].querySelector('.acp-perm-title').textContent).toBe('cd /Users/liam/ai/hogwarts && npm test');
+});
+
+it('separates subagents and background tasks into two tabs with orthogonal status filtering and main-aligned child view', () => {
+    const { v, emit, sent } = setup('claude');
+    const lang = createOmtI18n(OMT_I18N_DICTIONARIES);
+    lang.setLanguage('zh');
+    v.t = lang.t;
+    emit({
+        type: 'session_ready',
+        agent_id: 'claude',
+        acp_session_id: 'current',
+        capabilities: { subagents: true, queue: true, load_session: true, new_session: true },
+    });
+    emit({ type: 'tool_call', tool_call_id: 'bg-cmd', kind: 'execute', title: 'Bash', status: 'completed', raw_input: { command: 'npm run dev', run_in_background: true } });
+    emit({ type: 'tool_call', tool_call_id: 'read-1', kind: 'read', title: 'Read', status: 'completed', raw_input: { file_path: 'src/a.js' } });
+    emit({ type: 'agent_status', state: 'idle' });
+    emit({
+        type: 'background_tasks',
+        session_id: 'current',
+        tasks: [
+            { id: 'agent-aaa111', kind: 'child', state: 'started', can_stop: true, description: 'Resuming agent aaa111' },
+            { id: 'bg-shell-1', state: 'started', tool_call_id: 'bg-cmd', can_stop: true },
+        ],
+    }, true);
+
+    // Status pill distinguishes subagents from background commands.
+    expect(v.statusPill.textContent).toBe('子 Agent 1 · 后台 1');
+
+    v.statusPill.click();
+    const req = sent.at(-1);
+    expect(req.op).toBe('list_subagents');
+    emit({
+        type: 'subagents',
+        session_id: 'current',
+        request_id: req.request_id,
+        rows: [
+            { id: 'agent-aaa111', kind: 'child', state: 'running', description: 'Optimize hogwarts' },
+            { id: 'agent-bbb222', kind: 'child', state: 'completed', description: 'Optimize taohuayuan' },
+        ],
+    }, true);
+
+    const tabs = [...document.querySelectorAll('.ar-tab')];
+    expect(tabs.map(b => b.dataset.tab)).toEqual(['subagents', 'background']);
+    expect(tabs[0].classList.contains('is-active')).toBe(true);
+    expect(tabs[0].querySelector('.ar-tab-count').textContent).toBe('2');
+    expect(tabs[1].querySelector('.ar-tab-count').textContent).toBe('2');
+
+    // Orthogonal "Active only" toggle filters subagents without touching tabs.
+    const activeToggle = document.querySelector('.ar-active-toggle');
+    expect(document.querySelectorAll('.ar-child-open')).toHaveLength(2);
+    activeToggle.click();
+    expect(document.querySelectorAll('.ar-child-open')).toHaveLength(1);
+    expect(document.querySelector('.ar-child-card-title').textContent).toBe('Optimize hogwarts');
+    activeToggle.click();
+
+    // Switch to Background tasks tab and verify kind pills are separate from status toggle.
+    tabs[1].click();
+    expect(tabs[1].classList.contains('is-active')).toBe(true);
+    const kindPills = [...document.querySelectorAll('.ar-filter-pill')].map(p => p.dataset.kind);
+    expect(kindPills).toEqual(['all', 'background', 'tool']);
+    expect(document.querySelectorAll('.ar-task')).toHaveLength(2);
+    document.querySelector('.ar-filter-pill[data-kind="tool"]').click();
+    expect(document.querySelectorAll('.ar-task')).toHaveLength(1);
+
+    // Drill into a subagent and verify markdown rendering + folded tool cards aligned with main session.
+    tabs[0].click();
+    document.querySelector('.ar-child-open').click();
+    const detailReq = sent.at(-1);
+    emit({
+        type: 'subagents',
+        session_id: 'current',
+        request_id: detailReq.request_id,
+        rows: [{
+            id: 'agent-aaa111',
+            kind: 'child',
+            state: 'running',
+            description: 'Optimize hogwarts',
+            messages: [
+                { role: 'tool', text: 'Bash', title: 'Run desktop tests', kind: 'execute', status: 'completed', raw_input: { command: 'npm test' }, raw_output: 'ok 12/12' },
+                { role: 'tool', text: 'Bash', title: 'Run XR tests', kind: 'execute', status: 'completed', raw_input: { command: 'npm run test:xr' }, raw_output: 'xr ok' },
+                { role: 'assistant', text: 'Fixed `XRFrame.session` in the mock.' },
+                { role: 'tool', text: 'Bash', title: 'Verify build', kind: 'execute', status: 'completed', raw_input: { command: 'npm run build' } },
+                { role: 'tool', text: 'Bash', title: 'Check diff', kind: 'execute', status: 'in_progress', raw_input: { command: 'git diff --stat' } },
+            ],
+        }],
+    }, true);
+
+    const stream = document.querySelector('.ar-child-stream.acp-stream');
+    expect(stream).not.toBeNull();
+    // Assistant markdown renders inline code element instead of raw backticks.
+    const asstCard = stream.querySelector('.acp-assistant-card.ar-child-msg');
+    expect(asstCard.querySelector('code')?.textContent).toBe('XRFrame.session');
+    // First 2 tools before assistant fold into turn_summary; last 2 trailing tools fold into tool_chain.
+    const turnFold = stream.querySelector('.acp-fold-group.mode-turn_summary');
+    const chainFold = stream.querySelector('.acp-fold-group.mode-tool_chain');
+    expect(turnFold).not.toBeNull();
+    expect(chainFold).not.toBeNull();
+    // Expanding the fold group reveals real .acp-tool-card items with expandable input/output.
+    turnFold.querySelector('.acp-fold-toggle').click();
+    const toolCards = document.querySelectorAll('.ar-child-stream .acp-tool-card');
+    expect(toolCards).toHaveLength(2);
+    expect(toolCards[0].querySelector('.acp-tool-title').textContent).toBe('Run desktop tests');
+    toolCards[0].querySelector('.acp-tool-header').click();
+    expect(document.querySelector('.ar-child-stream .acp-tool-pre.acp-tool-output').textContent).toBe('ok 12/12');
+});

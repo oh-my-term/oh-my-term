@@ -6183,7 +6183,12 @@ export class AcpSessionView {
         const liveBackground = this.backgroundTasks.filter(task => ['started','running'].includes(task.state));
         if (first && this._activeTools.length > 1) this.statusPill.textContent += ' +' + (this._activeTools.length - 1);
         if (liveBackground.length) {
-            const badge = this._tr('ar_liveBackground', '{n} in background', {n:liveBackground.length});
+            const liveChildren = liveBackground.filter(task => task.kind === 'child');
+            const liveBg = liveBackground.filter(task => task.kind !== 'child');
+            const parts = [];
+            if (liveChildren.length) parts.push(this._tr('ar_liveSubagents', '{n} subagent(s)', { n: liveChildren.length }));
+            if (liveBg.length) parts.push(this._tr('ar_liveBackground', '{n} in background', { n: liveBg.length }));
+            const badge = parts.join(' · ');
             this.statusPill.textContent = this.agentState === 'idle' ? badge : badge + ' · ' + this.statusPill.textContent;
         }
         this.statusPill.title = [this._tr('ar_tasks', 'Session tasks'), ...this._activeTools.map(item => this._toolLabel(item))].join('\n');
@@ -6419,6 +6424,58 @@ export class AcpSessionView {
         return rows.sort((a,b) => rank(a) - rank(b) || b.item.ts - a.item.ts);
     }
 
+    _cleanPermTitle(raw, singleLine = false) {
+        let s = String(raw || '').trim();
+        if (s.length >= 2 && s.startsWith('`') && s.endsWith('`') && !s.startsWith('```')) {
+            s = s.slice(1, -1).trim();
+        }
+        return singleLine ? s.replace(/\s+/g, ' ').trim() : s;
+    }
+
+    _inferSubagentToolKind(name) {
+        const lower = String(name || '').toLowerCase();
+        if (/(?:bash|exec|command|shell|terminal)/.test(lower)) return 'execute';
+        if (/(?:write|edit|patch|replace)/.test(lower)) return 'edit';
+        if (/(?:grep|search|glob|find)/.test(lower)) return 'search';
+        if (/(?:read|view|list)/.test(lower)) return 'read';
+        return 'other';
+    }
+
+    _renderSubagentToolCard(toolItem, onToggle) {
+        const meta = TOOL_KIND_META[toolItem.toolKind] || TOOL_KIND_META.other;
+        const card = this._node('div', `acp-tool-card status-${toolItem.status || 'completed'}${toolItem.expanded ? ' expanded' : ''}`);
+        const head = this._node('button', 'acp-tool-header');
+        head.type = 'button';
+        const icon = this._node('span', 'acp-tool-icon', meta.icon);
+        const title = this._node('span', 'acp-tool-title', toolItem.title);
+        title.title = toolItem.title;
+        const badge = this._node('span', `acp-tool-status status-${toolItem.status || 'completed'}`);
+        badge.textContent = toolItem.status === 'completed' ? '✓' : toolItem.status === 'failed' ? '✕' : '⋯';
+        const hasBody = toolItem.rawInput != null || (typeof toolItem.rawOutput === 'string' && toolItem.rawOutput.length > 0);
+        head.append(icon, title, badge);
+        if (hasBody) {
+            head.appendChild(this._node('span', 'acp-tool-caret', toolItem.expanded ? '▾' : '▸'));
+            head.onclick = onToggle;
+        } else {
+            head.disabled = true;
+        }
+        card.appendChild(head);
+        if (hasBody && toolItem.expanded) {
+            const body = this._node('div', 'acp-tool-body');
+            if (toolItem.rawInput != null) {
+                const rawText = typeof toolItem.rawInput === 'string'
+                    ? toolItem.rawInput
+                    : JSON.stringify(toolItem.rawInput, null, 2);
+                body.appendChild(this._node('pre', 'acp-tool-pre', rawText));
+            }
+            if (typeof toolItem.rawOutput === 'string' && toolItem.rawOutput.length > 0) {
+                body.appendChild(this._node('pre', 'acp-tool-pre acp-tool-output', toolItem.rawOutput));
+            }
+            card.appendChild(body);
+        }
+        return card;
+    }
+
     _openTasks(focusActive = false) {
         this._closePopup();
         if (this._taskPanel) return;
@@ -6432,6 +6489,7 @@ export class AcpSessionView {
         const header = this._node('div', 'ar-line');
         const iconButton = (label, path) => {
             const button = this._node('button', 'ar-task-icon');
+            button.type = 'button';
             button.title = label;
             button.setAttribute('aria-label', label);
             button.appendChild(makeSvgIcon(this.doc, '0 0 24 24', [{ d: path }], 18));
@@ -6443,17 +6501,33 @@ export class AcpSessionView {
         const heading = this._node('strong', 'ar-grow', t('tasks'));
         heading.appendChild(count);
         header.append(heading, refresh, close);
-        const bar = this._node('div', 'ar-line');
-        const filter = this._node('select', 'ar-grow');
-        filter.setAttribute('aria-label', t('tasks'));
-        for (const type of ['all','active','child','background','command','tool']) {
-            const opt = this._node('option', '', t(type === 'all' ? 'allTasks' : type));
-            opt.value = type;
-            filter.appendChild(opt);
-        }
-        bar.append(filter);
+
+        const tabsBar = this._node('div', 'ar-tabs');
+        tabsBar.setAttribute('role', 'tablist');
+        const makeTab = (tabId, label) => {
+            const btn = this._node('button', 'ar-tab');
+            btn.type = 'button';
+            btn.dataset.tab = tabId;
+            btn.setAttribute('role', 'tab');
+            const dot = this._node('span', 'ar-tab-dot');
+            dot.hidden = true;
+            const text = this._node('span', '', label);
+            const badge = this._node('span', 'ar-tab-count', '0');
+            btn.append(dot, text, badge);
+            return { btn, dot, badge };
+        };
+        const subagentTab = makeTab('subagents', t('subagents'));
+        const bgTab = makeTab('background', t('bgTasksTab'));
+        tabsBar.append(subagentTab.btn, bgTab.btn);
+
+        const filterBar = this._node('div', 'ar-filter-bar');
+        const kindPills = this._node('div', 'ar-filter-pills');
+        const filterRight = this._node('div', 'ar-filter-right');
+        const activeToggle = this._node('button', 'ar-active-toggle');
+        activeToggle.type = 'button';
         const draftAction = (label, prompt) => {
             const ask = this._node('button', 'modal-btn', t(label));
+            ask.type = 'button';
             ask.title = t('askTasksHint');
             ask.onclick = () => {
                 if (this.isFrozen() || this.editingLastMessage || this.textarea.value || this.pendingAttachments.length) {
@@ -6467,7 +6541,11 @@ export class AcpSessionView {
             };
             return ask;
         };
-        if (this.agentId === 'antigravity') bar.appendChild(draftAction('askTasks', t('taskListPrompt')));
+        const askTasksBtn = this.agentId === 'antigravity' ? draftAction('askTasks', t('taskListPrompt')) : null;
+        filterRight.appendChild(activeToggle);
+        if (askTasksBtn) filterRight.appendChild(askTasksBtn);
+        filterBar.append(kindPills, filterRight);
+
         const body = this._node('div', 'ar-body');
         const stop = this._node('button', 'modal-btn danger', t('taskCancel'));
         const footer = this._node('div', 'ar-line ar-footer');
@@ -6481,11 +6559,15 @@ export class AcpSessionView {
         const hint = this._node('div', 'ar-note', this.agentId === 'antigravity' ? t('agyHint') : t('taskHint'));
         const sid = this.acpSessionId;
         const agent = this.agentId;
-        const childBar = this._node('div', 'ar-line');
+        const childBar = this._node('div', 'ar-child-bar');
         const up = this._node('button', 'modal-btn', t('back'));
+        up.type = 'button';
         const picker = this._node('select', 'ar-grow');
         picker.setAttribute('aria-label', t('child'));
-        childBar.append(up, picker);
+        const childStatusBadge = this._node('span', 'ar-state');
+        const childIdBtn = this._node('button', 'ar-child-id-chip');
+        childIdBtn.type = 'button';
+        childBar.append(up, picker, childStatusBadge, childIdBtn);
         const composer = this._node('div', 'ar-controls');
         const message = this._node('textarea', 'ar-child-input');
         message.placeholder = t('childMessage');
@@ -6497,10 +6579,17 @@ export class AcpSessionView {
         const notice = this._node('div','ar-note');
         actions.append(relay, enter, terminate);
         composer.append(message, actions, notice);
-        panel.append(header, bar, childBar, body, hint, footer, composer);
+        panel.append(header, tabsBar, filterBar, childBar, body, hint, footer, composer);
+
         const drafts = new Map();
+        const childExpandedGroups = new Set();
+        const childExpandedTools = new Set();
         let selected = '', requestId, timer, confirmId, pending, unavailable;
         let children = [];
+        let activeTab = null;
+        let userPickedTab = false;
+        let bgKind = 'all';
+        let activeOnly = false;
         const valid = () => overlay.isConnected && sid === this.acpSessionId && !this.isFrozen();
         const query = () => {
             if (!valid() || !sid || !this.omtcCapabilities.subagents || !['codex','antigravity','opencode','claude','qoder'].includes(agent)) return;
@@ -6532,13 +6621,30 @@ export class AcpSessionView {
         };
         up.onclick = () => switchChild('');
         picker.onchange = () => switchChild(picker.value);
-        const childTitle = task => [task.teammate || task.role || task.description || t('child'), task.id.slice(0,12)].join(' · ');
+        subagentTab.btn.onclick = () => { activeTab = 'subagents'; userPickedTab = true; render(); };
+        bgTab.btn.onclick = () => { activeTab = 'background'; userPickedTab = true; render(); };
+        activeToggle.onclick = () => { activeOnly = !activeOnly; render(); };
+        const cleanChildName = task => {
+            const raw = task.teammate || task.role || task.description || t('child');
+            return String(raw).replace(/^Resuming agent\s+[0-9a-f]+\b[:\s-]*/i, '').trim() || String(raw);
+        };
+        const childTitle = task => [cleanChildName(task), task.id.slice(0, 10)].join(' · ');
         const childTasks = () => {
-            const byId = new Map(children.map(row => [row.id,row]));
+            const byId = new Map(children.map(row => [row.id, row]));
             for (const task of this.backgroundTasks) {
-                if (task.kind === 'child') byId.set(task.id, {...byId.get(task.id), ...task});
+                if (task.kind === 'child') {
+                    const prev = byId.get(task.id);
+                    const merged = { ...prev, ...task };
+                    // Preserve richer meta description over transient "Resuming agent xxx" text.
+                    if (prev?.description && /^Resuming agent\b/i.test(String(task.description || ''))) {
+                        merged.description = prev.description;
+                    }
+                    byId.set(task.id, merged);
+                }
             }
-            return [...byId.values()];
+            const list = [...byId.values()];
+            const rank = row => ['progress', 'taskPending'].includes(this._taskState(row.state)) ? 0 : 1;
+            return list.sort((a, b) => rank(a) - rank(b) || (b.ts || 0) - (a.ts || 0));
         };
         const current = () => childTasks().find(task => task.id === selected);
         const operate = async stopChild => {
@@ -6594,24 +6700,73 @@ export class AcpSessionView {
             dismiss();
             this._triggerLoadExternalSession(selected,this.cwd,false);
         };
+        const renderChildFoldGroup = (groupKey, mode, toolItems) => {
+            const expanded = childExpandedGroups.has(groupKey);
+            const wrap = this._node('div', `acp-fold-group mode-${mode}${expanded ? ' expanded' : ''}`);
+            const hasRunning = toolItems.some(it => it.status === 'in_progress' || it.status === 'pending');
+            const hasFailed = toolItems.some(it => it.status === 'failed');
+            const lastTool = toolItems[toolItems.length - 1];
+            const headerBtn = this._node('button', 'acp-fold-toggle');
+            headerBtn.type = 'button';
+            headerBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+            const caret = this._node('span', 'acp-fold-caret', expanded ? '▾' : '▸');
+            const lead = this._node('span', 'acp-fold-lead', mode === 'turn_summary'
+                ? this._tr('acp_fold_process_label', 'Process')
+                : (hasRunning
+                    ? this._tr('acp_fold_running_tools', 'Running tools')
+                    : this._tr('acp_fold_tool_chain', 'Tool steps')));
+            const detail = this._node('span', 'acp-fold-detail',
+                this._tr('acp_fold_tools', '{n} tool(s)', { n: toolItems.length })
+                + (mode === 'tool_chain' && lastTool?.title ? ` · ${lastTool.title}` : ''));
+            const statusDot = this._node('span', 'acp-fold-status ' + (hasFailed ? 'failed' : hasRunning ? 'running' : 'done'),
+                hasFailed ? '✕' : hasRunning ? '⋯' : '✓');
+            headerBtn.append(caret, lead, detail, statusDot);
+            headerBtn.onclick = () => {
+                if (expanded) childExpandedGroups.delete(groupKey);
+                else childExpandedGroups.add(groupKey);
+                render();
+            };
+            wrap.appendChild(headerBtn);
+            if (expanded) {
+                const foldBody = this._node('div', 'acp-fold-body');
+                for (const toolItem of toolItems) {
+                    foldBody.appendChild(this._renderSubagentToolCard(toolItem, () => {
+                        if (childExpandedTools.has(toolItem.key)) childExpandedTools.delete(toolItem.key);
+                        else childExpandedTools.add(toolItem.key);
+                        render();
+                    }));
+                }
+                wrap.appendChild(foldBody);
+            }
+            return wrap;
+        };
         const renderChild = tasks => {
             const task = current();
-            const bottom = body.scrollHeight - body.scrollTop - body.clientHeight < 36;
+            const bottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
             const scroll = body.scrollTop;
             picker.replaceChildren();
             for (const row of tasks) {
-                const opt = this._node('option','',childTitle(row));
+                const opt = this._node('option', '', childTitle(row));
                 opt.value = row.id;
                 picker.appendChild(opt);
             }
             picker.value = selected;
             body.replaceChildren();
             if (!task) {
+                childStatusBadge.hidden = childIdBtn.hidden = true;
                 composer.hidden = true;
-                body.appendChild(this._node('p','ar-muted',t('childMissing')));
+                body.appendChild(this._node('p', 'ar-empty-state', t('childMissing')));
                 return;
             }
             const state = this._taskState(task.state);
+            childStatusBadge.hidden = false;
+            childStatusBadge.className = 'ar-state ar-' + state;
+            childStatusBadge.textContent = t(state);
+            childIdBtn.hidden = false;
+            childIdBtn.textContent = task.id.slice(0, 10);
+            childIdBtn.title = t('copyId') + ': ' + task.id;
+            childIdBtn.onclick = () => this._copyWithFeedback(task.id, childIdBtn);
+
             if (confirmId && !['progress','idle'].includes(state)) {
                 confirmId = null;
                 notice.textContent = '';
@@ -6629,21 +6784,89 @@ export class AcpSessionView {
                 : agent === 'qoder' ? t('shutdownRequest') : t('relayStop');
             composer.hidden = relay.hidden && enter.hidden && terminate.hidden;
             hint.textContent = mediated ? t('relayHint') : t('childRead');
-            body.appendChild(this._node('p','ar-muted',t(state) + ' · ' + task.id));
-            for (const msg of task.messages || []) {
-                body.appendChild(this._node('div','ar-child-msg ar-child-' + msg.role,msg.text));
+
+            const stream = this._node('div', 'ar-child-stream acp-stream');
+            const rawMsgs = Array.isArray(task.messages) ? task.messages : [];
+            const normalized = rawMsgs.map((msg, idx) => {
+                if (msg.role === 'tool') {
+                    const toolKey = `${task.id}:tool:${idx}:${msg.tool_call_id || msg.text || ''}`;
+                    return {
+                        kind: 'tool',
+                        key: toolKey,
+                        toolCallId: msg.tool_call_id || toolKey,
+                        toolKind: msg.kind || this._inferSubagentToolKind(msg.text || msg.title || ''),
+                        title: this._cleanPermTitle(msg.title || msg.text || 'Tool', true),
+                        status: msg.status || 'completed',
+                        rawInput: msg.raw_input ?? null,
+                        rawOutput: msg.raw_output ?? null,
+                        expanded: childExpandedTools.has(toolKey),
+                        ts: msg.ts || 0,
+                    };
+                }
+                return {
+                    kind: msg.role === 'user' ? 'user' : 'assistant',
+                    key: `${task.id}:msg:${idx}`,
+                    text: msg.text || '',
+                    ts: msg.ts || 0,
+                };
+            });
+            if (task.summary) {
+                const lastAsst = normalized.findLast(m => m.kind === 'assistant');
+                if (!lastAsst || lastAsst.text.trim() !== String(task.summary).trim()) {
+                    normalized.push({ kind: 'assistant', key: `${task.id}:summary`, text: String(task.summary), ts: 0 });
+                }
             }
-            if (task.summary) body.appendChild(this._node('div','ar-child-msg',task.summary));
-            if (task.messages === null || (!task.messages?.length && !task.summary)) {
-                body.appendChild(this._node('p','ar-muted',task.messages === null ? t('childMissing') : task.description || t('childMissing')));
+            if (task.messages === null || !normalized.length) {
+                stream.appendChild(this._node('p', 'ar-empty-state', task.messages === null ? t('childMissing') : task.description || t('childMissing')));
+            } else {
+                let idx = 0;
+                while (idx < normalized.length) {
+                    const cur = normalized[idx];
+                    if (cur.kind === 'tool') {
+                        const start = idx;
+                        while (idx < normalized.length && normalized[idx].kind === 'tool') idx++;
+                        const group = normalized.slice(start, idx);
+                        const followedByAssistant = normalized[idx]?.kind === 'assistant';
+                        if (followedByAssistant) {
+                            stream.appendChild(renderChildFoldGroup(`${task.id}:fold:${start}`, 'turn_summary', group));
+                        } else if (group.length >= 2) {
+                            stream.appendChild(renderChildFoldGroup(`${task.id}:chain:${start}`, 'tool_chain', group));
+                        } else {
+                            const single = group[0];
+                            stream.appendChild(this._renderSubagentToolCard(single, () => {
+                                if (childExpandedTools.has(single.key)) childExpandedTools.delete(single.key);
+                                else childExpandedTools.add(single.key);
+                                render();
+                            }));
+                        }
+                        continue;
+                    }
+                    if (cur.kind === 'user') {
+                        const bubble = this._renderUserBubble({ text: cur.text, attachments: [] }, false);
+                        bubble.classList.add('ar-child-msg', 'ar-child-user');
+                        if (cur.ts) bubble.appendChild(this._node('div', 'ar-child-msg-time', new Date(cur.ts).toLocaleTimeString()));
+                        stream.appendChild(bubble);
+                    } else {
+                        const card = this._node('div', 'acp-assistant-card ar-child-msg');
+                        const msgBody = cur.text.trim() ? this._messageBody(cur, cur.text) : null;
+                        if (msgBody) card.appendChild(msgBody.body);
+                        else card.textContent = cur.text;
+                        if (cur.ts) card.appendChild(this._node('div', 'ar-child-msg-time', new Date(cur.ts).toLocaleTimeString()));
+                        stream.appendChild(card);
+                    }
+                    idx++;
+                }
             }
+            body.appendChild(stream);
             body.scrollTop = bottom ? body.scrollHeight : scroll;
         };
         const render = () => {
             const tasks = childTasks();
-            childBar.hidden = !selected;
-            bar.hidden = Boolean(selected);
-            if (selected) {
+            const isChildView = Boolean(selected);
+            childBar.hidden = !isChildView;
+            tabsBar.hidden = isChildView;
+            filterBar.hidden = isChildView;
+            if (isChildView) {
                 footer.hidden = true;
                 count.textContent = tasks.length;
                 renderChild(tasks);
@@ -6653,51 +6876,161 @@ export class AcpSessionView {
             hint.textContent = unavailable ? t('childMissing') : agent === 'antigravity' ? t('agyHint') : t('taskHint');
             const expanded = new Set(Array.from(body.querySelectorAll('details[open]'), el => el.dataset.key));
             const scroll = body.scrollTop;
+
+            const rawRecords = this._taskRecords();
+            const subagentRows = tasks.map(task => ({
+                task,
+                type: 'child',
+                state: this._taskState(task.state),
+                id: task.id,
+                inspectable: true,
+                item: { toolCallId: 'child:' + task.id, ts: task.ts || 0 },
+            }));
+            const bgRows = [];
+            for (const rec of rawRecords) {
+                if (rec.type === 'child') {
+                    const matched = rec.task?.kind === 'child'
+                        || tasks.some(row => (row.tool_call_id && row.tool_call_id === rec.item.toolCallId) || (rec.id && row.id === rec.id));
+                    if (matched) continue;
+                    if (children.length && /^(Run )?invoke_subagent$/.test(rec.item.title) && rec.state === 'submitted') continue;
+                    subagentRows.push({ ...rec, inspectable: false });
+                } else {
+                    bgRows.push(rec);
+                }
+            }
+
+            const isActiveState = state => ['progress', 'taskPending'].includes(state);
+            const activeSubagents = subagentRows.filter(r => isActiveState(r.state)).length;
+            const activeBg = bgRows.filter(r => isActiveState(r.state)).length;
+
+            if (!userPickedTab) {
+                if (focusActive && activeBg > 0) activeTab = 'background';
+                else if (subagentRows.length > 0 && (activeSubagents > 0 || activeBg === 0)) activeTab = 'subagents';
+                else if (bgRows.length > 0) activeTab = 'background';
+                else activeTab = (this.omtcCapabilities.subagents && ['codex','antigravity','opencode','claude','qoder'].includes(agent))
+                    ? 'subagents'
+                    : 'background';
+            }
+
+            subagentTab.badge.textContent = subagentRows.length;
+            subagentTab.dot.hidden = activeSubagents === 0;
+            subagentTab.btn.classList.toggle('is-active', activeTab === 'subagents');
+            subagentTab.btn.setAttribute('aria-selected', String(activeTab === 'subagents'));
+
+            bgTab.badge.textContent = bgRows.length;
+            bgTab.dot.hidden = activeBg === 0;
+            bgTab.btn.classList.toggle('is-active', activeTab === 'background');
+            bgTab.btn.setAttribute('aria-selected', String(activeTab === 'background'));
+
+            count.textContent = subagentRows.length + bgRows.length;
+
+            const currentTabRows = activeTab === 'subagents' ? subagentRows : bgRows;
+            const currentTabActive = activeTab === 'subagents' ? activeSubagents : activeBg;
+
+            // Orthogonal kind pills only in Background tasks tab (never mixed with status!).
+            kindPills.replaceChildren();
+            if (activeTab === 'background') {
+                const kindCounts = {
+                    all: bgRows.length,
+                    background: bgRows.filter(r => r.type === 'background').length,
+                    command: bgRows.filter(r => r.type === 'command').length,
+                    tool: bgRows.filter(r => r.type === 'tool').length,
+                };
+                if (bgKind !== 'all' && kindCounts[bgKind] === 0) bgKind = 'all';
+                const kindDefs = [
+                    ['all', t('allKinds'), kindCounts.all],
+                    ['background', t('background'), kindCounts.background],
+                    ['command', t('command'), kindCounts.command],
+                    ['tool', t('tool'), kindCounts.tool],
+                ];
+                for (const [k, label, n] of kindDefs) {
+                    if (k !== 'all' && n === 0) continue;
+                    const pill = this._node('button', 'ar-filter-pill' + (bgKind === k ? ' is-active' : ''));
+                    pill.type = 'button';
+                    pill.dataset.kind = k;
+                    pill.append(this._node('span', '', label), this._node('span', 'ar-pill-count', String(n)));
+                    pill.onclick = () => { bgKind = k; render(); };
+                    kindPills.appendChild(pill);
+                }
+            }
+            kindPills.hidden = activeTab !== 'background' || kindPills.childElementCount <= 1;
+
+            activeToggle.classList.toggle('is-active', activeOnly);
+            activeToggle.setAttribute('aria-pressed', String(activeOnly));
+            activeToggle.textContent = currentTabActive > 0
+                ? `${t('activeOnly')} · ${currentTabActive}`
+                : t('activeOnly');
+            if (askTasksBtn) askTasksBtn.hidden = activeTab !== 'background';
+
             body.replaceChildren();
-            const rows = tasks.map(task => ({task, type:'child', state:this._taskState(task.state), id:task.id,
-                item:{toolCallId:'child:' + task.id, ts:task.ts}})).concat(this._taskRecords());
-            for (const {item,id,type,state,task,managed} of rows) {
-                if (type === 'child' && !tasks.includes(task) &&
-                    (task?.kind === 'child' || tasks.some(row => row.tool_call_id === item.toolCallId || row.id === id))) continue;
-                if (children.length && /^(Run )?invoke_subagent$/.test(item.title) && state === 'submitted'
-                    && filter.value === 'child') continue;
-                const active = ['progress','taskPending'].includes(state);
-                if (filter.value === 'active' ? !active : filter.value !== 'all' && filter.value !== type) continue;
-                const row = this._node('details', 'ar-task');
-                row.dataset.key = item.toolCallId;
-                const summary = this._node('summary', '');
-                const meta = this._node('span', 'ar-task-meta');
-                meta.append(this._node('strong', '', t(type)), this._node('span', 'ar-state ar-' + state, t(state)));
-                if (item.ts) meta.appendChild(this._node('time', '', new Date(item.ts).toLocaleTimeString()));
-                if (type === 'child' && tasks.includes(task)) {
-                    const open = this._node('button', 'ar-task ar-child-open');
-                    open.append(meta, this._node('span', 'ar-task-title', childTitle(task)));
+            const filtered = currentTabRows.filter(row => {
+                if (activeOnly && !isActiveState(row.state)) return false;
+                if (activeTab === 'background' && bgKind !== 'all' && row.type !== bgKind) return false;
+                return true;
+            });
+
+            for (const {item, id, type, state, task, managed, inspectable} of filtered) {
+                const active = isActiveState(state);
+                if (activeTab === 'subagents' && inspectable && task) {
+                    const open = this._node('button', 'ar-child-open');
+                    open.type = 'button';
+                    const cardHead = this._node('div', 'ar-child-card-head');
+                    cardHead.append(
+                        this._node('span', 'ar-state ar-' + state, t(state)),
+                        this._node('span', 'ar-child-card-title', cleanChildName(task)),
+                        this._node('span', 'ar-child-chevron', '›'),
+                    );
+                    const cardSub = this._node('div', 'ar-child-card-sub');
+                    cardSub.appendChild(this._node('span', 'ar-child-id-chip', task.id.slice(0, 10)));
+                    if (task.ts) cardSub.appendChild(this._node('time', '', new Date(task.ts).toLocaleTimeString()));
+                    open.append(cardHead, cardSub);
+                    if (task.summary) {
+                        open.appendChild(this._node('div', 'ar-child-card-summary', String(task.summary)));
+                    }
                     open.onclick = () => switchChild(id);
                     body.appendChild(open);
                     continue;
                 }
+
+                const row = this._node('details', 'ar-task');
+                row.dataset.key = item.toolCallId;
+                const summary = this._node('summary', '');
+                const meta = this._node('span', 'ar-task-meta');
+                meta.append(
+                    this._node('span', 'ar-task-kind-tag', t(type)),
+                    this._node('span', 'ar-state ar-' + state, t(state)),
+                );
+                if (item.ts) {
+                    const timeEl = this._node('time', '', new Date(item.ts).toLocaleTimeString());
+                    if (item.endedAt >= item.ts) {
+                        timeEl.textContent += ' · ' + formatAcpDuration(item.endedAt - item.ts);
+                    }
+                    meta.appendChild(timeEl);
+                }
                 const title = this._toolLabel(item);
                 summary.append(meta, this._node('span', 'ar-task-title', title));
                 row.appendChild(summary);
-                if (item.ts && item.endedAt >= item.ts) {
-                    meta.lastElementChild.textContent += ' · ' + formatAcpDuration(item.endedAt - item.ts);
-                }
-                if (id) row.appendChild(this._node('div', 'ar-muted', t('taskId') + ' ' + id));
+
+                const detailBody = this._node('div', 'ar-task-detail-body');
+                if (id) detailBody.appendChild(this._node('div', 'ar-muted', t('taskId') + ' · ' + id));
+                const btnRow = this._node('div', 'ar-task-btn-row');
                 const command = item.rawInput?.CommandLine || item.rawInput?.command;
                 if (typeof command === 'string' || id) {
                     const copy = this._node('button', 'modal-btn', t(command ? 'copyCommand' : 'copyTaskId'));
+                    copy.type = 'button';
                     copy.onclick = () => this._copyWithFeedback(command || id, copy);
-                    row.appendChild(copy);
+                    btnRow.appendChild(copy);
                 }
                 if (managed) {
-                    row.appendChild(draftAction('askStatus', t('taskStatusPrompt', {id})));
+                    btnRow.appendChild(draftAction('askStatus', t('taskStatusPrompt', {id})));
                     if (item.rawInput.Action !== 'kill') {
-                        row.appendChild(draftAction('askStop', t('taskStopPrompt', {id})));
+                        btnRow.appendChild(draftAction('askStop', t('taskStopPrompt', {id})));
                     }
                 }
                 if (task?.can_stop && active && !this.isFrozen()) {
                     const sid = this.acpSessionId;
                     const cancel = this._node('button', 'modal-btn danger', t('stopTask'));
+                    cancel.type = 'button';
                     cancel.onclick = async () => {
                         if (sid !== this.acpSessionId || !this.backgroundTasks.includes(task) || this.isFrozen()) return;
                         if (!cancel.dataset.confirm) {
@@ -6712,11 +7045,14 @@ export class AcpSessionView {
                         delete cancel.dataset.confirm;
                         cancel.textContent = t('stopTask');
                     };
-                    row.appendChild(cancel);
+                    btnRow.appendChild(cancel);
                 }
+                if (btnRow.childElementCount) detailBody.appendChild(btnRow);
+                row.appendChild(detailBody);
+
                 row.ontoggle = async () => {
-                    if (!row.open || row.querySelector('pre')) return;
-                    row.querySelector('.ar-detail-error')?.remove();
+                    if (!row.open || detailBody.querySelector('pre')) return;
+                    detailBody.querySelector('.ar-detail-error')?.remove();
                     if (item.parts) {
                         const parts = item.parts;
                         try {
@@ -6726,7 +7062,7 @@ export class AcpSessionView {
                                 return;
                             }
                         } catch {
-                            row.appendChild(this._node('p','ar-muted ar-detail-error',t('detailFailed')));
+                            detailBody.appendChild(this._node('p','ar-muted ar-detail-error',t('detailFailed')));
                             return;
                         }
                     }
@@ -6734,19 +7070,21 @@ export class AcpSessionView {
                     const command = input?.CommandLine || input?.command;
                     const output = (item.content || []).map(c => c.text).filter(Boolean);
                     for (const val of [command || input, ...output, item.rawOutput]) {
-                        if (val != null) row.appendChild(this._node('pre', 'ar-preview', typeof val === 'string' ? val : JSON.stringify(val, null, 2)));
+                        if (val != null) detailBody.appendChild(this._node('pre', 'ar-preview', typeof val === 'string' ? val : JSON.stringify(val, null, 2)));
                     }
                 };
                 row.open = expanded.has(item.toolCallId) || (focusActive && active && !body.childElementCount);
                 body.appendChild(row);
             }
             focusActive = false;
-            count.textContent = body.childElementCount;
-            if (!body.childElementCount) body.appendChild(this._node('p', 'ar-muted', t('taskEmpty')));
+            if (!body.childElementCount) {
+                body.appendChild(this._node('p', 'ar-empty-state',
+                    activeTab === 'subagents' ? t('subagentEmpty') : t('bgEmpty')));
+            }
             body.scrollTop = scroll;
             footer.hidden = this.stopBtn.hidden || this.stopBtn.disabled;
-            const current = this.items.findLast(item => item.kind === 'user');
-            if (footer.hidden || confirmingTurn !== current) reset();
+            const currentUser = this.items.findLast(item => item.kind === 'user');
+            if (footer.hidden || confirmingTurn !== currentUser) reset();
         };
         const dismiss = () => {
             unregister?.();
@@ -6759,9 +7097,9 @@ export class AcpSessionView {
         overlay.onkeydown = e => { if (e.key === 'Escape') dismiss(); };
         stop.onclick = () => {
             if (this.stopBtn.hidden || this.stopBtn.disabled) return;
-            const current = this.items.findLast(item => item.kind === 'user');
-            if (warning.hidden || confirmingTurn !== current) {
-                confirmingTurn = current;
+            const currentUser = this.items.findLast(item => item.kind === 'user');
+            if (warning.hidden || confirmingTurn !== currentUser) {
+                confirmingTurn = currentUser;
                 warning.hidden = back.hidden = false;
                 back.focus();
                 return;
@@ -6770,7 +7108,6 @@ export class AcpSessionView {
             dismiss();
         };
         refresh.onclick = () => { if (!selected) this.scheduleHistorySync(0); query(); render(); };
-        filter.onchange = render;
         this._taskPanel = { render, dismiss, receive };
         query();
         render();
@@ -9262,7 +9599,8 @@ export class AcpSessionView {
             } else {
                 const toolCount = block.filter(x => x.kind === 'tool').length;
                 const thoughtCount = block.filter(x => x.kind === 'thought').length;
-                if (toolCount >= 2 || thoughtCount >= 2) {
+                const permCount = block.filter(x => x.kind === 'permission' && x.resolved).length;
+                if (toolCount >= 2 || thoughtCount >= 2 || permCount >= 2) {
                     nodes.push({
                         type: 'fold_group',
                         mode: 'tool_chain',
@@ -9919,6 +10257,8 @@ export class AcpSessionView {
             let hasRunning = false;
             let hasFailed = false;
             let lastToolSig = '';
+            let lastPermSig = '';
+            let allAutoPerms = true;
             for (const it of items) {
                 if (it.kind === 'thought') thoughts++;
                 else if (it.kind === 'tool') {
@@ -9926,10 +10266,13 @@ export class AcpSessionView {
                     if (it.status === 'in_progress' || it.status === 'pending') hasRunning = true;
                     if (it.status === 'failed') hasFailed = true;
                     lastToolSig = `${it.title || ''}|${it.locations?.[0]?.path || ''}`;
-                } else if (it.kind === 'permission') perms++;
-                else if (it.kind === 'assistant') notes++;
+                } else if (it.kind === 'permission') {
+                    perms++;
+                    if (!it.autoApproved) allAutoPerms = false;
+                    lastPermSig = it.title || '';
+                } else if (it.kind === 'assistant') notes++;
             }
-            return `c|${group.mode}|${thoughts}|${tools}|${perms}|${notes}|${hasRunning ? 1 : 0}|${hasFailed ? 1 : 0}|${lastToolSig}`;
+            return `c|${group.mode}|${thoughts}|${tools}|${perms}|${notes}|${hasRunning ? 1 : 0}|${hasFailed ? 1 : 0}|${allAutoPerms ? 1 : 0}|${lastToolSig}|${lastPermSig}`;
         }
         const parts = [`e|${group.mode}|${start}|${items.length}`];
         const cap = Math.min(items.length, start + ACP_FOLD_PAGE_SIZE);
@@ -9956,7 +10299,8 @@ export class AcpSessionView {
 
         const thoughts = group.items.filter(it => it.kind === 'thought').length;
         const tools = group.items.filter(it => it.kind === 'tool');
-        const perms = group.items.filter(it => it.kind === 'permission').length;
+        const permItems = group.items.filter(it => it.kind === 'permission');
+        const perms = permItems.length;
         const notes = group.items.filter(it => it.kind === 'assistant').length;
         const hasRunning = tools.some(t => t.status === 'in_progress' || t.status === 'pending');
         const hasFailed = group.turnFailed || tools.some(t => t.status === 'failed');
@@ -9967,20 +10311,26 @@ export class AcpSessionView {
         if (notes > 0) summaryParts.push(this._tr('acp_fold_notes', '{n} note(s)', { n: notes }));
         if (perms > 0) summaryParts.push(this._tr('acp_fold_perms', '{n} approval(s)', { n: perms }));
         const lastTool = tools[tools.length - 1];
+        const lastPerm = permItems[permItems.length - 1];
         const lastToolTitle = lastTool
             ? (compactFileDisplay(lastTool.title, lastTool.locations).primary || lastTool.title)
-            : '';
+            : (lastPerm ? this._cleanPermTitle(lastPerm.title, true).slice(0, 72) : '');
 
         const headerBtn = this._node('button', 'acp-fold-toggle');
         headerBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
         headerBtn.dataset.detailKey = group.key;
         const caret = this._node('span', 'acp-fold-caret', expanded ? '▾' : '▸');
         const lead = this._node('span', 'acp-fold-lead');
+        const permOnly = tools.length === 0 && thoughts === 0 && perms > 0;
         lead.textContent = group.mode === 'turn_summary'
             ? this._tr('acp_fold_process_label', 'Process')
-            : (hasRunning
-                ? this._tr('acp_fold_running_tools', 'Running tools')
-                : this._tr('acp_fold_tool_chain', 'Tool steps'));
+            : (permOnly
+                ? (permItems.every(p => p.autoApproved)
+                    ? this._tr('acp_fold_auto_approvals', 'Auto-approved')
+                    : this._tr('acp_fold_approvals', 'Approvals'))
+                : (hasRunning
+                    ? this._tr('acp_fold_running_tools', 'Running tools')
+                    : this._tr('acp_fold_tool_chain', 'Tool steps')));
         const detail = this._node('span', 'acp-fold-detail');
         detail.textContent = summaryParts.join(' · ')
             + (group.mode === 'tool_chain' && lastToolTitle ? ` · ${lastToolTitle}` : '');
@@ -10799,7 +11149,7 @@ export class AcpSessionView {
             const badge = this._node('span', 'acp-perm-badge');
             badge.textContent = badgeText;
             const title = this._node('span', 'acp-perm-title');
-            title.textContent = item.title;
+            title.textContent = this._cleanPermTitle(item.title, true);
             const note = this._node('span', 'acp-perm-resolved-note', item.optionName || '');
             const caret = this._node('span', 'acp-tool-caret', '▸');
             summaryBtn.append(badge, title);
@@ -10827,7 +11177,7 @@ export class AcpSessionView {
         const badge = this._node('span', 'acp-perm-badge');
         badge.textContent = badgeText;
         const title = this._node('span', 'acp-perm-title');
-        title.textContent = item.title;
+        title.textContent = this._cleanPermTitle(item.title, false);
         head.append(badge, title);
         if (item.resolved) {
             const caret = this._node('span', 'acp-tool-caret');

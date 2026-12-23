@@ -198,6 +198,61 @@ fn agy_roles(dir: &Path, parent: &str, rows: &mut [Value]) {
     }
 }
 
+fn infer_subagent_tool_kind(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("bash") || lower.contains("exec") || lower.contains("command") || lower.contains("shell") {
+        "execute"
+    } else if lower.contains("write") || lower.contains("edit") || lower.contains("patch") || lower.contains("replace") {
+        "edit"
+    } else if lower.contains("grep") || lower.contains("search") || lower.contains("glob") || lower.contains("find") {
+        "search"
+    } else if lower.contains("read") || lower.contains("view") || lower.contains("list") {
+        "read"
+    } else {
+        "other"
+    }
+}
+
+fn subagent_tool_title(name: &str, input: Option<&Value>) -> String {
+    if let Some(obj) = input.and_then(Value::as_object) {
+        for key in ["description", "toolSummary", "command", "CommandLine", "file_path", "path", "Path", "pattern", "query"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                let first_line = s.lines().next().unwrap_or(s).trim();
+                if !first_line.is_empty() {
+                    return truncate_str(first_line, 240);
+                }
+            }
+        }
+    }
+    truncate_str(name, 240)
+}
+
+fn extract_tool_result_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| truncate_str(trimmed, 2048));
+    }
+    if let Some(arr) = content.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(s) = item.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(s);
+            }
+        }
+        if !parts.is_empty() {
+            return Some(truncate_str(&parts.join("\n"), 2048));
+        }
+    }
+    None
+}
+
+fn parse_event_ts_ms(event: &Value) -> Option<u64> {
+    event
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(crate::acp_history_replay::parse_rfc3339_ms)
+}
+
 // Claude and Qoder both store agents under <project>/<session>/subagents.
 fn project_children(projects: &Path, parent: &str, child: Option<&str>) -> Option<Vec<Value>> {
     let Some(log) = session_list::find_claude_session_jsonl(&projects, parent) else {
@@ -234,6 +289,14 @@ fn project_children(projects: &Path, parent: &str, child: Option<&str>) -> Optio
         };
         let mut row = json!({"id":id,"kind":"child","state":"unknown","description":truncate_str(meta["description"].as_str().or_else(||meta["agentType"].as_str()).unwrap_or(""),256),
             "tool_call_id":meta["toolUseId"]});
+        let jsonl_path = projects.join(&dir).join(format!("agent-{id}.jsonl"));
+        if let Ok(mtime) = std::fs::metadata(&jsonl_path)
+            .or_else(|_| std::fs::metadata(projects.join(&dir).join(&name)))
+            .and_then(|m| m.modified())
+            && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+        {
+            row["ts"] = json!(dur.as_millis() as i64);
+        }
         if meta["teamName"].as_str().is_some_and(|s| !s.is_empty())
             && let Some(name) = meta["invocationName"].as_str().filter(|s| {
                 !s.is_empty()
@@ -251,7 +314,13 @@ fn project_children(projects: &Path, parent: &str, child: Option<&str>) -> Optio
                 1024 * 1024,
             )
         {
-            let mut messages = VecDeque::new();
+            let mut messages: VecDeque<Value> = VecDeque::new();
+            let push_msg = |messages: &mut VecDeque<Value>, msg: Value| {
+                messages.push_back(msg);
+                if messages.len() > 80 {
+                    messages.pop_front();
+                }
+            };
             for line in data.split(|b| *b == b'\n') {
                 let Ok(event) = serde_json::from_slice::<Value>(line) else {
                     continue;
@@ -263,26 +332,56 @@ fn project_children(projects: &Path, parent: &str, child: Option<&str>) -> Optio
                 let Some(role @ ("user" | "assistant")) = event["type"].as_str() else {
                     continue;
                 };
-                let mut add = |role: &str, s: &str| {
-                    messages.push_back(json!({"role":role,"text":truncate_str(s,3072)}));
-                    if messages.len() > 60 {
-                        messages.pop_front();
-                    }
-                };
+                let ts_ms = parse_event_ts_ms(&event);
                 let content = &event["message"]["content"];
                 if let Some(text) = content.as_str() {
-                    add(role, text)
+                    let mut msg = json!({"role":role,"text":truncate_str(text,4096)});
+                    if let Some(ts) = ts_ms {
+                        msg["ts"] = json!(ts);
+                    }
+                    push_msg(&mut messages, msg);
                 }
                 for block in content.as_array().into_iter().flatten() {
                     if block["type"] == "text"
                         && let Some(text) = block["text"].as_str()
                     {
-                        add(role, text)
-                    }
-                    if block["type"] == "tool_use"
+                        let mut msg = json!({"role":role,"text":truncate_str(text,4096)});
+                        if let Some(ts) = ts_ms {
+                            msg["ts"] = json!(ts);
+                        }
+                        push_msg(&mut messages, msg);
+                    } else if block["type"] == "tool_use"
                         && let Some(tool) = block["name"].as_str()
                     {
-                        add("tool", tool)
+                        let mut msg = json!({
+                            "role": "tool",
+                            "text": truncate_str(tool, 128),
+                            "title": subagent_tool_title(tool, block.get("input")),
+                            "kind": infer_subagent_tool_kind(tool),
+                            "status": "in_progress",
+                        });
+                        if let Some(tid) = block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            msg["tool_call_id"] = json!(truncate_str(tid, 128));
+                        }
+                        if let Some(input) = block.get("input").filter(|v| !v.is_null()) {
+                            msg["raw_input"] = truncate_json_value(Some(input));
+                        }
+                        if let Some(ts) = ts_ms {
+                            msg["ts"] = json!(ts);
+                        }
+                        push_msg(&mut messages, msg);
+                    } else if block["type"] == "tool_result"
+                        && let Some(tid) = block.get("tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                        && let Some(existing) = messages
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m["role"] == "tool" && m["tool_call_id"].as_str() == Some(tid))
+                    {
+                        let is_err = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        existing["status"] = json!(if is_err { "failed" } else { "completed" });
+                        if let Some(out) = block.get("content").and_then(extract_tool_result_text) {
+                            existing["raw_output"] = json!(out);
+                        }
                     }
                 }
             }
@@ -558,6 +657,39 @@ mod tests {
                 .iter()
                 .all(|r| r["teammate"].is_null())
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_child_enriches_tool_calls_with_input_status_and_output() {
+        let dir =
+            std::env::temp_dir().join(format!("omt-project-tools-{}-{}", std::process::id(), now_ms()));
+        let logs = dir.join("repo/root/subagents");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(dir.join("repo/root.jsonl"), "").unwrap();
+        std::fs::write(logs.join("agent-a.meta.json"), r#"{"description":"verify"}"#).unwrap();
+        std::fs::write(
+            logs.join("agent-a.jsonl"),
+            concat!(
+                r#"{"sessionId":"root","agentId":"a","type":"assistant","timestamp":"2026-12-23T17:41:00.000Z","message":{"content":[{"type":"tool_use","id":"tu-1","name":"Bash","input":{"command":"npm test","description":"Run unit tests"}}]}}"#, "\n",
+                r#"{"sessionId":"root","agentId":"a","type":"user","timestamp":"2026-12-23T17:41:01.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu-1","is_error":false,"content":"all 10 passed"}]}}"#, "\n",
+                r#"{"sessionId":"root","agentId":"a","type":"assistant","timestamp":"2026-12-23T17:41:02.000Z","message":{"content":[{"type":"tool_use","id":"tu-2","name":"Bash","input":{"command":"false"}}]}}"#, "\n",
+                r#"{"sessionId":"root","agentId":"a","type":"user","timestamp":"2026-12-23T17:41:03.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"tu-2","is_error":true,"content":"exit 1"}]}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let rows = project_children(&dir, "root", Some("a")).unwrap();
+        assert!(rows[0]["ts"].as_i64().unwrap_or(0) > 0);
+        let msgs = rows[0]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "tool");
+        assert_eq!(msgs[0]["text"], "Bash");
+        assert_eq!(msgs[0]["title"], "Run unit tests");
+        assert_eq!(msgs[0]["kind"], "execute");
+        assert_eq!(msgs[0]["status"], "completed");
+        assert_eq!(msgs[0]["raw_output"], "all 10 passed");
+        assert_eq!(msgs[1]["status"], "failed");
+        assert_eq!(msgs[1]["raw_output"], "exit 1");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
