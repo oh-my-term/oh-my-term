@@ -100,6 +100,24 @@ fn only_split_windows_saved(saved: &[SavedWindow]) -> bool {
             .all(|entry| entry.label != "main" && entry.split_layout.is_some())
 }
 
+/// Filter collected terminal windows before writing `mac-window-layout.json`.
+/// When at least one non-hidden terminal window is open (for example two
+/// dedicated Split View windows while `"main"` was hidden to the tray), drop
+/// hidden-to-tray windows so restarting does not resurrect a hidden normal
+/// window alongside the Split View windows. If EVERY window was hidden to the
+/// tray (e.g. closing the last window and then quitting from the tray), keep
+/// them so the next launch still restores a window.
+fn filter_windows_for_save(entries: Vec<(SavedWindow, bool)>) -> Vec<SavedWindow> {
+    let has_non_hidden = entries.iter().any(|(_, hidden)| !*hidden);
+    let mut saved: Vec<SavedWindow> = entries
+        .into_iter()
+        .filter(|(_, hidden)| !has_non_hidden || !*hidden)
+        .map(|(entry, _)| entry)
+        .collect();
+    saved.sort_by(|left, right| left.label.cmp(&right.label));
+    saved
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
@@ -108,18 +126,18 @@ mod platform {
     use objc2::rc::Retained;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
-        NSScreen, NSWindow, NSWindowDidChangeScreenNotification,
-        NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
-        NSWindowStyleMask, NSWindowTabbingMode,
+        NSApplicationWillTerminateNotification, NSScreen, NSWindow,
+        NSWindowDidChangeScreenNotification, NSWindowDidEnterFullScreenNotification,
+        NSWindowDidExitFullScreenNotification, NSWindowStyleMask, NSWindowTabbingMode,
     };
     use objc2_core_foundation::{CFRetained, CFUUID};
     use objc2_foundation::{
         NSNotification, NSNotificationCenter, NSNumber, NSOperationQueue, NSString,
     };
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
     use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, WebviewWindow, Window};
@@ -166,7 +184,8 @@ mod platform {
                     && window.ns_window().is_ok_and(|ptr| std::ptr::eq(ptr.cast(), native))
             })
         });
-        let app = app.clone();
+        let screen_app = app.clone();
+        let terminate_app = app.clone();
         let handler = RcBlock::new(move |notification: NonNull<NSNotification>| {
             let Some(native) = (unsafe { notification.as_ref() }).object() else {
                 return;
@@ -174,7 +193,7 @@ mod platform {
             let entered_fullscreen =
                 unsafe { &*notification.as_ref().name() == NSWindowDidEnterFullScreenNotification };
             let native = Retained::as_ptr(&native) as usize;
-            let app = app.clone();
+            let app = screen_app.clone();
             // AppKit can post this while Tauri is still creating the window.
             DispatchQueue::main().exec_async(move || {
                 if let Some((_, window)) =
@@ -193,8 +212,15 @@ mod platform {
                     }
                     let _ =
                         window.eval("window.dispatchEvent(new Event('omt:mac-screen-transition'))");
+                    schedule_persist(&app);
                 }
             });
+        });
+        let terminate_handler = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+            // AppKit posts NSApplicationWillTerminateNotification on Cmd+Q
+            // before process teardown; save synchronously while handles are
+            // still reachable and freeze further live writes.
+            save(&terminate_app);
         });
         let center = NSNotificationCenter::defaultCenter();
         let queue = NSOperationQueue::mainQueue();
@@ -213,6 +239,12 @@ mod platform {
                     &handler,
                 );
             }
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSApplicationWillTerminateNotification),
+                None,
+                Some(&queue),
+                &terminate_handler,
+            );
         }
     }
 
@@ -245,10 +277,13 @@ mod platform {
     }
 
     pub(crate) struct WindowState {
-        saved: Vec<SavedWindow>,
+        saved: Mutex<Vec<SavedWindow>>,
         normal_frames: Mutex<HashMap<String, NormalFrame>>,
         fullscreen_queue: Mutex<FullscreenQueue>,
-        quit_saved: AtomicBool,
+        hidden_to_tray: Mutex<HashSet<String>>,
+        startup_ready: AtomicBool,
+        quitting: AtomicBool,
+        persist_seq: AtomicU64,
     }
 
     fn state_path() -> Option<PathBuf> {
@@ -272,17 +307,23 @@ mod platform {
                             && entry.split_layout.is_some())
             });
             Self {
-                saved,
+                saved: Mutex::new(saved),
                 normal_frames: Mutex::default(),
                 fullscreen_queue: Mutex::default(),
-                quit_saved: AtomicBool::new(false),
+                hidden_to_tray: Mutex::default(),
+                startup_ready: AtomicBool::new(false),
+                quitting: AtomicBool::new(false),
+                persist_seq: AtomicU64::new(0),
             }
         }
 
-        pub(crate) fn main_for_profile(&self, profile_id: &str) -> Option<&SavedWindow> {
+        pub(crate) fn main_for_profile(&self, profile_id: &str) -> Option<SavedWindow> {
             self.saved
+                .lock()
+                .unwrap()
                 .iter()
                 .find(|entry| entry.label == "main" && entry.profile_id == profile_id)
+                .cloned()
         }
     }
 
@@ -310,19 +351,25 @@ mod platform {
         split_layout: Option<&str>,
     ) -> Option<Placement> {
         let state = app.state::<WindowState>();
-        let saved = state.saved.iter().find(|entry| {
-            if label == "main" {
-                entry.label == "main"
-            } else if let Some(layout) = split_layout {
-                entry.label != "main"
-                    && entry.profile_id == profile_id
-                    && entry.split_layout.as_deref() == Some(layout)
-            } else {
-                entry.label == label
-                    && entry.profile_id == profile_id
-                    && entry.split_layout.is_none()
-            }
-        })?;
+        let saved = state
+            .saved
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                if label == "main" {
+                    entry.label == "main"
+                } else if let Some(layout) = split_layout {
+                    entry.label != "main"
+                        && entry.profile_id == profile_id
+                        && entry.split_layout.as_deref() == Some(layout)
+                } else {
+                    entry.label == label
+                        && entry.profile_id == profile_id
+                        && entry.split_layout.is_none()
+                }
+            })
+            .cloned()?;
         let monitors = app
             .primary_monitor()
             .ok()
@@ -582,12 +629,35 @@ mod platform {
                     restore_after_fullscreen: false,
                 },
             );
+            schedule_persist(window.app_handle());
+        }
+    }
+
+    pub(crate) fn finish_startup(app: &AppHandle) {
+        if let Some(state) = app.try_state::<WindowState>() {
+            state.startup_ready.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn mark_hidden(app: &AppHandle, label: &str) {
+        if let Some(state) = app.try_state::<WindowState>() {
+            state.hidden_to_tray.lock().unwrap().insert(label.to_owned());
+            persist_live(app);
+        }
+    }
+
+    pub(crate) fn mark_shown(app: &AppHandle, label: &str) {
+        if let Some(state) = app.try_state::<WindowState>() {
+            if state.hidden_to_tray.lock().unwrap().remove(label) {
+                persist_live(app);
+            }
         }
     }
 
     pub(crate) fn forget(app: &AppHandle, label: &str) {
         if let Some(state) = app.try_state::<WindowState>() {
             state.normal_frames.lock().unwrap().remove(label);
+            state.hidden_to_tray.lock().unwrap().remove(label);
             state
                 .fullscreen_queue
                 .lock()
@@ -598,21 +668,14 @@ mod platform {
         }
     }
 
-    pub(crate) fn save(app: &AppHandle) {
-        let Some(state) = app.try_state::<WindowState>() else {
-            return;
-        };
-        if state.quit_saved.load(Ordering::Relaxed) {
-            return;
-        }
+    fn collect_saved_windows(app: &AppHandle, state: &WindowState) -> Vec<SavedWindow> {
         let profiles = app.state::<crate::ProfilesState>();
         let windows = app.webview_windows();
-        // Exit can race an already-closed window. Preserve the previous
-        // snapshot when the native dispatcher no longer has any handles.
         if windows.is_empty() {
-            return;
+            return Vec::new();
         }
-        let mut saved = Vec::new();
+        let hidden_set = state.hidden_to_tray.lock().unwrap().clone();
+        let mut collected = Vec::new();
         for (label, window) in windows {
             if !crate::is_terminal_window(&label) {
                 continue;
@@ -656,37 +719,116 @@ mod platform {
                 .lock()
                 .unwrap()
                 .get(&binding.profile_id)
-                .and_then(|history| history.layout(&label).map(str::to_owned));
-            saved.push(SavedWindow {
-                label,
-                profile_id: binding.profile_id,
-                split_layout,
-                frame,
-                fullscreen,
-                fullscreen_display,
-            });
+                .and_then(|history| history.layout(&label).map(str::to_owned))
+                .or_else(|| crate::split_window_layout(&label).map(str::to_owned));
+            let is_hidden = hidden_set.contains(&label);
+            collected.push((
+                SavedWindow {
+                    label,
+                    profile_id: binding.profile_id,
+                    split_layout,
+                    frame,
+                    fullscreen,
+                    fullscreen_display,
+                },
+                is_hidden,
+            ));
         }
-        saved.sort_by(|left, right| left.label.cmp(&right.label));
+        filter_windows_for_save(collected)
+    }
+
+    fn write_snapshot(state: &WindowState, saved: Vec<SavedWindow>) -> bool {
+        if saved.is_empty() {
+            return false;
+        }
+        if let Some(frame) = saved
+            .iter()
+            .find(|w| w.label == "main")
+            .and_then(|w| w.frame)
+            .or_else(|| saved.iter().find_map(|w| w.frame))
+        {
+            crate::save_terminal_size(frame.width, frame.height);
+        }
         if let Err(error) = crate::write_config_at(
             state_path().as_deref(),
-            &serde_json::json!({ "windows": saved }),
+            &serde_json::json!({ "windows": &saved }),
         ) {
             tracing::warn!(%error, "could not save Mac terminal windows");
+            false
         } else {
-            state.quit_saved.store(true, Ordering::Relaxed);
+            *state.saved.lock().unwrap() = saved;
+            true
+        }
+    }
+
+    pub(crate) fn persist_live(app: &AppHandle) {
+        let Some(state) = app.try_state::<WindowState>() else {
+            return;
+        };
+        if !state.startup_ready.load(Ordering::Acquire)
+            || state.quitting.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let saved = collect_saved_windows(app, &state);
+        if !saved.is_empty() {
+            let _ = write_snapshot(&state, saved);
+        }
+    }
+
+    fn schedule_persist(app: &AppHandle) {
+        let Some(state) = app.try_state::<WindowState>() else {
+            return;
+        };
+        if !state.startup_ready.load(Ordering::Acquire)
+            || state.quitting.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let seq = state.persist_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let app = app.clone();
+        let deadline = DispatchTime::try_from(Duration::from_millis(250)).unwrap();
+        let _ = DispatchQueue::main().after(deadline, move || {
+            let Some(state) = app.try_state::<WindowState>() else {
+                return;
+            };
+            if state.persist_seq.load(Ordering::Acquire) == seq {
+                persist_live(&app);
+            }
+        });
+    }
+
+    pub(crate) fn save(app: &AppHandle) {
+        let Some(state) = app.try_state::<WindowState>() else {
+            return;
+        };
+        // Freeze live writes as soon as quit starts so teardown Destroyed
+        // events cannot overwrite the multi-window snapshot with fewer windows.
+        if state.quitting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Exit can race an already-closed window. Preserve the live-persisted
+        // snapshot when the native dispatcher no longer has any handles.
+        let saved = collect_saved_windows(app, &state);
+        if !saved.is_empty() {
+            let _ = write_snapshot(&state, saved);
         }
     }
 
     pub(crate) fn has_only_split_windows(app: &AppHandle) -> bool {
         let state = app.state::<WindowState>();
-        only_split_windows_saved(&state.saved)
+        let saved = state.saved.lock().unwrap();
+        only_split_windows_saved(&saved)
     }
 
     pub(crate) fn restore_secondary_windows(app: &AppHandle) -> usize {
-        let state = app.state::<WindowState>();
+        let saved_snapshot = {
+            let state = app.state::<WindowState>();
+            let snapshot = state.saved.lock().unwrap().clone();
+            snapshot
+        };
         let profiles = app.state::<crate::ProfilesState>();
-        if let Some(next) = state
-            .saved
+        if let Some(next) = saved_snapshot
             .iter()
             .filter_map(|entry| normal_window_number(&entry.label))
             .max()
@@ -696,7 +838,7 @@ mod platform {
                 .fetch_max(next + 1, Ordering::Relaxed);
         }
         let mut restored = 0;
-        for entry in state.saved.iter().filter(|entry| entry.label != "main") {
+        for entry in saved_snapshot.iter().filter(|entry| entry.label != "main") {
             let split = entry.split_layout.is_some();
             let label = if split {
                 None
@@ -847,5 +989,31 @@ mod tests {
                 Some("0123456789abcdef0123456789abcdef")
             ),
         ]));
+    }
+
+    #[test]
+    fn filter_windows_for_save_drops_hidden_main_when_split_windows_are_visible() {
+        let mk = |label: &str, split_layout: Option<&str>| SavedWindow {
+            label: label.to_string(),
+            profile_id: "default".to_string(),
+            split_layout: split_layout.map(str::to_string),
+            frame: None,
+            fullscreen: false,
+            fullscreen_display: None,
+        };
+        let s1 = mk("terminal-split-2-0123456789abcdef0123456789abcdef", Some("0123456789abcdef0123456789abcdef"));
+        let s2 = mk("terminal-split-3-fedcba9876543210fedcba9876543210", Some("fedcba9876543210fedcba9876543210"));
+        let main = mk("main", None);
+        let filtered = filter_windows_for_save(vec![
+            (main.clone(), true),
+            (s1.clone(), false),
+            (s2.clone(), false),
+        ]);
+        assert_eq!(filtered.len(), 2);
+        assert!(only_split_windows_saved(&filtered));
+        // If every window is hidden to tray, keep main so next launch opens it.
+        let all_hidden = filter_windows_for_save(vec![(main, true)]);
+        assert_eq!(all_hidden.len(), 1);
+        assert_eq!(all_hidden[0].label, "main");
     }
 }

@@ -12038,12 +12038,28 @@ body.theme-light #fileFilterInput {
     .file-list-header ~ .file-item .fi-name { font-size: 12px; }
     .file-item :is(.fi-size, .fi-time) { font-size: 11px; }
 }
-.file-editor-toolbar .header-btn { min-height: 31px; border-radius: 8px; }
+.file-editor-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+}
+.file-editor-toolbar-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+.file-editor-toolbar-actions {
+    margin-left: auto;
+}
+.file-editor-toolbar .header-btn { min-height: 30px; border-radius: 8px; }
 body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn.file-copy-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding-inline: 7px;
+    padding-inline: 8px;
     white-space: nowrap;
 }
 body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .file-copy-btn svg { color: var(--omt-accent); }
@@ -12051,10 +12067,22 @@ body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn[dat
     color: var(--omt-accent);
     background: var(--omt-accent-soft);
 }
-@container file-window (max-width: 480px) {
-    .file-editor-toolbar { gap: 4px; }
+@container file-window (max-width: 580px) {
+    .file-editor-toolbar {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 6px;
+    }
+    .file-editor-toolbar-group {
+        gap: 5px;
+    }
+    .file-editor-toolbar-actions {
+        margin-left: 0;
+        padding-top: 6px;
+        border-top: 1px solid var(--omt-border-soft);
+    }
     body .files-instance :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn:not(.file-icon-btn) {
-        padding-inline: 6px;
+        padding-inline: 7px;
         font-size: 12px;
     }
 }

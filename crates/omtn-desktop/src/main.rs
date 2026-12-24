@@ -8820,6 +8820,34 @@ fn split_window_state(
             if let Err(error) = history.save(path.as_deref()) {
                 tracing::warn!(%error, "could not save Split View windows");
             }
+            drop(profiles);
+            #[cfg(target_os = "macos")]
+            mac_window_state::persist_live(window.app_handle());
+            let mut profiles = state.split_windows.lock().unwrap();
+            let history = profiles
+                .entry(profile.id.clone())
+                .or_insert_with(|| SplitWindowHistory::from_disk(path.as_deref()));
+            let previous = if restore == Some(true) && can_bind_layout {
+                history.previous.take()
+            } else {
+                None
+            };
+            #[cfg(target_os = "macos")]
+            let (restored_window_state, restored_main_layout) = {
+                let windows = window.app_handle().state::<mac_window_state::WindowState>();
+                let saved = (label == "main").then(|| windows.main_for_profile(&profile.id)).flatten();
+                (saved.is_some(), saved.and_then(|entry| entry.split_layout))
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (restored_window_state, restored_main_layout) = (false, None);
+            return Ok(SplitWindowState {
+                current: history.layouts(),
+                previous,
+                startup_layout_supported: can_bind_layout,
+                startup_layout: history.layout(label).filter(|_| can_bind_layout).map(str::to_owned),
+                restored_window_state,
+                restored_main_layout,
+            });
         }
     }
     let previous = if restore == Some(true) && can_bind_layout {
@@ -8831,7 +8859,7 @@ fn split_window_state(
     let (restored_window_state, restored_main_layout) = {
         let windows = window.app_handle().state::<mac_window_state::WindowState>();
         let saved = (label == "main").then(|| windows.main_for_profile(&profile.id)).flatten();
-        (saved.is_some(), saved.and_then(|entry| entry.split_layout.clone()))
+        (saved.is_some(), saved.and_then(|entry| entry.split_layout))
     };
     #[cfg(not(target_os = "macos"))]
     let (restored_window_state, restored_main_layout) = (false, None);
@@ -9066,7 +9094,10 @@ fn create_terminal_window(
     track_split_window(app, &label, true);
     configure_windows_webview(&window);
     #[cfg(target_os = "macos")]
-    mac_window_state::track_new_window(&window, saved_window.as_ref());
+    {
+        mac_window_state::track_new_window(&window, saved_window.as_ref());
+        mac_window_state::persist_live(app);
+    }
     if restored_label.is_none() && !window.is_fullscreen().unwrap_or(false) {
         let _ = window.set_focus();
     }
@@ -9748,6 +9779,8 @@ fn main() {
                     let _ = mac_window_state::restore_secondary_windows(app.handle());
                 }
             }
+            #[cfg(target_os = "macos")]
+            mac_window_state::finish_startup(app.handle());
 
             if tray_enabled() {
                 let show_item = MenuItemBuilder::with_id("show", "Show").build(app)?;
@@ -9770,6 +9803,8 @@ fn main() {
                     .on_menu_event(|app, event| match event.id().as_ref() {
                         "show" => {
                             if let Some(window) = focused_terminal_window(app) {
+                                #[cfg(target_os = "macos")]
+                                mac_window_state::mark_shown(app, window.label());
                                 let _ = window.show();
                                 let _ = window.set_focus();
                             }
@@ -9802,6 +9837,8 @@ fn main() {
                         if let tauri::tray::TrayIconEvent::DoubleClick { .. } = event {
                             let app = tray.app_handle();
                             if let Some(window) = focused_terminal_window(app) {
+                                #[cfg(target_os = "macos")]
+                                mac_window_state::mark_shown(app, window.label());
                                 let _ = window.show();
                                 let _ = window.set_focus();
                             }
@@ -9835,6 +9872,8 @@ fn main() {
                         mac_window_state::forget(window.app_handle(), window.label());
                         state.forget_window(window.label());
                         crate::proxy_config::forget_window_webview_args(window.label());
+                        #[cfg(target_os = "macos")]
+                        mac_window_state::persist_live(window.app_handle());
                     }
                 }
             }
@@ -9868,6 +9907,8 @@ fn main() {
                 match close_behavior {
                     MainWindowCloseBehavior::HideToTray => {
                         let _ = window.hide();
+                        #[cfg(target_os = "macos")]
+                        mac_window_state::mark_hidden(window.app_handle(), window.label());
                         api.prevent_close();
                     }
                     MainWindowCloseBehavior::ExitApp => {
@@ -9902,6 +9943,7 @@ fn main() {
             if let tauri::RunEvent::Reopen { .. } = event {
                 if let Some(window) = focused_terminal_window(app) {
                     if !mac_window_state::is_restoring(app, window.label()) {
+                        mac_window_state::mark_shown(app, window.label());
                         let _ = window.show();
                         let _ = window.set_focus();
                     }
