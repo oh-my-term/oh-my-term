@@ -1945,7 +1945,7 @@
         const close = this._splitIconButton('filesPanelHeader', 'split_detach', () => this._splitConfirmPaneDetach(view, pane),
             '[data-act="files-panel-close"]');
         close.classList.add('split-pane-close');
-        pane.subTerm = this._splitIconButton('viewTabSubTerm', 'sub_term_toggle', () => this._splitOpenSubTerm(sid));
+        pane.subTerm = this._splitIconButton('viewTabSubTerm', 'sub_term_toggle', (ev) => this._splitOpenSubTerm(sid, ev?.currentTarget || pane.subTerm));
         pane.subTerm.classList.add('split-pane-subterm');
         pane.files = this._splitIconButton('viewTabFiles', 'files', () => this._splitOpenFiles(sid));
         pane.files.classList.add('split-pane-files');

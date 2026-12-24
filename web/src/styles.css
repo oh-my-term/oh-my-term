@@ -15374,6 +15374,20 @@ ol.acp-md-list ol.acp-md-list ol.acp-md-list { list-style-type: lower-roman; }
     color: var(--omt-muted);
 }
 .sub-term-exit-bar[hidden] { display: none !important; }
+.sub-term-anchor-tip {
+    position: fixed;
+    z-index: 20050;
+    max-width: min(320px, calc(100vw - 16px));
+    padding: 7px 11px;
+    border-radius: 8px;
+    background: var(--omt-surface-raised, var(--omt-surface));
+    color: var(--omt-text);
+    border: 1px solid var(--omt-border-strong, var(--omt-border));
+    box-shadow: var(--omt-shadow, 0 6px 20px rgba(0, 0, 0, 0.22));
+    font-size: 12px;
+    line-height: 1.4;
+    pointer-events: auto;
+}
 .acp-code-block pre {
     margin: 0;
     padding: 10px 12px;
