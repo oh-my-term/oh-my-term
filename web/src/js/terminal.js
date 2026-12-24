@@ -5252,7 +5252,7 @@
                 onSelectionContextMenu: (text, x, y, opts) => this._showAcpSelectionMenu(sessionId, text, x, y, opts),
                 onImageContextMenu: (opts) => this._showImageContextMenu?.(opts),
                 onSubTermEvent: (ev) => this._onSubTermEvent?.(sessionId, ev),
-                onSendToSubTerm: (cmd) => this.sendTextToSubTerm?.(sessionId, cmd),
+                onSendToSubTerm: (cmd, anchorEl) => this.sendTextToSubTerm?.(sessionId, cmd, anchorEl),
                 onAgentSelectionChange: (change) => {
                     const sess = (this.sessions || []).find(s => s.id === sessionId);
                     const devId = sess?.device_id || '';
@@ -6532,8 +6532,9 @@
             sendToTerm.tabIndex = 0;
             sendToTerm.textContent = this._terminalT('sub_term_send');
             const activateSendToTerm = () => {
+                const anchorRect = sendToTerm.getBoundingClientRect?.();
                 closeMenu();
-                this.sendTextToSubTerm(sessionId, text);
+                this.sendTextToSubTerm(sessionId, text, anchorRect);
             };
             sendToTerm.onclick = activateSendToTerm;
             sendToTerm.onkeydown = (e) => {

@@ -699,6 +699,7 @@ impl AcpSession {
                         "queue": true,
                         "login_resume": true,
                         "subagents": true,
+                        "sub_term": true,
                         "new_session": true,
                         "load_session": supports_load,
                         "list_sessions": supports_list,

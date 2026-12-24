@@ -231,16 +231,68 @@
         try { inst.term?.focus(); } catch (_) {}
     }
 
-    toggleSubTermPanel(sessionId = this.currentSessionId) {
+    _showSubTermAnchorNotice(anchor, message) {
+        this._hideSubTermAnchorNotice?.();
+        let rect = null;
+        if (anchor && typeof anchor.getBoundingClientRect === 'function') {
+            const r = anchor.getBoundingClientRect();
+            if (r && (r.width > 0 || r.height > 0)) rect = r;
+        } else if (anchor && Number.isFinite(anchor.left) && Number.isFinite(anchor.top)) {
+            rect = anchor;
+        }
+        if (!rect || !document.body) {
+            this.showToast?.(message, 3000);
+            return;
+        }
+        const tip = document.createElement('div');
+        tip.className = 'sub-term-anchor-tip';
+        tip.setAttribute('role', 'status');
+        tip.textContent = message;
+        document.body.appendChild(tip);
+        const pad = 8;
+        const tipW = tip.offsetWidth || 220;
+        const tipH = tip.offsetHeight || 34;
+        const vw = window.innerWidth || 1024;
+        const vh = window.innerHeight || 768;
+        let left = rect.left + (rect.width || 0) / 2 - tipW / 2;
+        left = Math.min(Math.max(pad, left), Math.max(pad, vw - tipW - pad));
+        let top = (rect.bottom ?? rect.top) + 6;
+        if (top + tipH > vh - pad) {
+            top = Math.max(pad, rect.top - tipH - 6);
+        }
+        tip.style.left = Math.round(left) + 'px';
+        tip.style.top = Math.round(top) + 'px';
+        const dismiss = () => this._hideSubTermAnchorNotice?.();
+        const onKey = (ev) => { if (ev.key === 'Escape') dismiss(); };
+        const onDown = (ev) => { if (!tip.contains(ev.target)) dismiss(); };
+        const timer = setTimeout(dismiss, 3200);
+        this._subTermAnchorTipCleanup = () => {
+            clearTimeout(timer);
+            document.removeEventListener('pointerdown', onDown, true);
+            document.removeEventListener('keydown', onKey, true);
+            tip.remove();
+            this._subTermAnchorTipCleanup = null;
+        };
+        document.addEventListener('pointerdown', onDown, true);
+        document.addEventListener('keydown', onKey, true);
+    }
+
+    _hideSubTermAnchorNotice() {
+        if (typeof this._subTermAnchorTipCleanup === 'function') {
+            this._subTermAnchorTipCleanup();
+        }
+    }
+
+    toggleSubTermPanel(sessionId = this.currentSessionId, anchor = null) {
         const sid = sessionId || this.currentSessionId;
         if (this._splitView) {
-            this._splitOpenSubTerm(sid);
+            this._splitOpenSubTerm(sid, anchor);
             return;
         }
         if (this._subTermPanelOpen && this._activeSubTermSessionId === sid) {
             this.closeSubTermPanel(sid);
         } else {
-            this.openSubTermPanel({ sessionId: sid, focus: true });
+            this.openSubTermPanel({ sessionId: sid, focus: true, anchor });
         }
     }
 
@@ -250,10 +302,13 @@
         const entry = this.terminals?.[sid];
         if (!entry || entry.ws?.readyState !== WebSocket.OPEN) return false;
         if (entry.acpView?._omtcCapabilitiesKnown && !entry.acpView?.omtcCapabilities?.subTerm) {
-            this.showToast?.(this._subTermT(
-                'sub_term_upgrade_omtc',
-                'Upgrade omtc on this device to use the companion terminal'
-            ), 3000);
+            this._showSubTermAnchorNotice(
+                opts.anchor || document.getElementById('viewTabSubTerm'),
+                this._subTermT(
+                    'sub_term_upgrade_omtc',
+                    'Upgrade omtc on this device to use the companion terminal'
+                ),
+            );
             return false;
         }
         if (this._splitView) {
@@ -527,13 +582,13 @@
         this.closeSubTermPanel(sid);
     }
 
-    _splitOpenSubTerm(sid) {
+    _splitOpenSubTerm(sid, anchor = null) {
         if (!this._splitMayOpen?.(sid)) return;
         const panel = this._splitSubTermPanel(sid);
         if (panel && this._activeSubTermSessionId === sid) {
             this._closeSplitSubTermPanel(sid);
         } else {
-            this.openSubTermPanel({ sessionId: sid, focus: true });
+            this.openSubTermPanel({ sessionId: sid, focus: true, anchor: anchor || this._splitView?.panes?.get(sid)?.subTerm });
         }
         this._renderSplitChrome?.();
     }
@@ -607,11 +662,11 @@
         }
     }
 
-    sendTextToSubTerm(sessionId, rawText) {
+    sendTextToSubTerm(sessionId, rawText, anchor = null) {
         const sid = sessionId || this.currentSessionId;
         const cleaned = String(rawText || '').replace(/[\r\n]+$/, '');
         if (!sid || !cleaned) return false;
-        const ok = this.openSubTermPanel({ sessionId: sid, focus: true });
+        const ok = this.openSubTermPanel({ sessionId: sid, focus: true, anchor });
         if (!ok) return false;
         const inst = this.terminals?.[sid]?._subTerm;
         if (!inst) return false;

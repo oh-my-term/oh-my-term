@@ -146,4 +146,32 @@ describe('ACP companion terminal panel and command linkages', () => {
         sendBtns[0].click();
         expect(sent).toEqual(['echo hello']);
     });
+
+    it('anchors the upgrade tooltip near the clicked button instead of a far-away toast', () => {
+        const app = new SubTermPanelClass();
+        app.showToast = vi.fn();
+        app.currentSessionId = 'acp-old';
+        app._isAcpSession = () => true;
+        app.terminals = {
+            'acp-old': {
+                ws: { readyState: 1 },
+                acpView: {
+                    _omtcCapabilitiesKnown: true,
+                    omtcCapabilities: { subTerm: false },
+                },
+            },
+        };
+        const anchor = document.createElement('button');
+        anchor.getBoundingClientRect = () => ({ left: 420, top: 30, bottom: 56, right: 448, width: 28, height: 26 });
+        document.body.appendChild(anchor);
+
+        expect(app.openSubTermPanel({ sessionId: 'acp-old', anchor })).toBe(false);
+        const tip = document.querySelector('.sub-term-anchor-tip');
+        expect(tip).not.toBeNull();
+        expect(tip.textContent).toContain('Upgrade omtc');
+        expect(parseInt(tip.style.top, 10)).toBeGreaterThanOrEqual(56);
+        expect(app.showToast).not.toHaveBeenCalled();
+        app._hideSubTermAnchorNotice();
+        expect(document.querySelector('.sub-term-anchor-tip')).toBeNull();
+    });
 });

@@ -5610,7 +5610,7 @@
                 'files-panel-collapse': () => this.toggleFilesPanelCollapse(),
                 'files-panel-maximize': () => this.toggleFilesPanelMaximize(),
                 'files-panel-close': () => this.closeFilesPanel(),
-                'toggle-sub-term': () => this.toggleSubTermPanel(),
+                'toggle-sub-term': (el) => this.toggleSubTermPanel(this.currentSessionId, el),
                 'sub-term-restart': () => this.restartSubTerm(),
                 'sub-term-kill': () => this.stopSubTerm(),
                 'sub-term-collapse': () => this.toggleSubTermPanelCollapse(),

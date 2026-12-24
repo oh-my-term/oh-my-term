@@ -944,8 +944,8 @@ export function renderSafeMarkdown(text, options = {}) {
             sendBtn.className = 'acp-code-send-btn';
             sendBtn.title = t('sub_term_send', 'Send to Terminal');
             sendBtn.textContent = '>_ ' + t('sub_term_send', 'Send to Terminal');
-            sendBtn.addEventListener('click', () => {
-                sendToTerminal(codeContent);
+            sendBtn.addEventListener('click', (ev) => {
+                sendToTerminal(codeContent, ev.currentTarget);
             });
             actions.appendChild(sendBtn);
         }
@@ -6254,7 +6254,7 @@ export class AcpSessionView {
                         attachments: Boolean(ev.capabilities.attachments),
                         queue: Boolean(ev.capabilities.queue),
                         subagents: ev.capabilities.subagents === true,
-                        subTerm: ev.capabilities.sub_term === true,
+                        subTerm: ev.capabilities.sub_term ?? this.omtcCapabilities.subTerm,
                         newSession: ev.capabilities.new_session ?? this.omtcCapabilities.newSession,
                     };
                     this._omtcCapabilitiesKnown = true;
