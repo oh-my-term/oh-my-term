@@ -11,11 +11,17 @@
 // goes through window.__omtAgentProvider / window.__omtAgentPerm (assigned by
 // the Makefile), injectable via `deps` for unit tests.
 
-// Model calls one user turn may take. Orchestration across several devices
-// spends a call per fan-out step and per check, so the budget is sized for a
-// rollout, not for a single shell task; a turn that uses it up ends with a
-// status report (see _forcedSummaryTurn) the user can answer "continue" to.
-export const MAX_ITERATIONS = 48;
+// Model calls one user turn may take. A guard against a run that never ends,
+// not a limit on how large a task may be: what stops a run that is getting
+// nowhere is the loop check below. A turn that uses the budget up ends with
+// a status report (see _forcedSummaryTurn) the user can continue from.
+export const MAX_ITERATIONS = 200;
+// Model calls one goal may take over all its rounds.
+export const MAX_GOAL_CALLS = 600;
+// The same calls with the same results, round after round: the model is told
+// after LOOP_NUDGE_ROUNDS, and the turn ends after LOOP_STOP_ROUNDS.
+export const LOOP_NUDGE_ROUNDS = 3;
+export const LOOP_STOP_ROUNDS = 6;
 export const MAX_CONSECUTIVE_FAILURE_ROUNDS = 3;
 export const MAX_GOAL_ROUNDS = 20;
 // How often one turn asks the model to go on after a reply was cut at the
@@ -34,6 +40,20 @@ const RETRY_DELAYS_MS = [1000, 3000, 10000];
 // the user typed.
 const OUTPUT_CUT_NUDGE = '[system] Your previous reply was cut off at the output limit.'
     + ' Continue exactly where it stopped; do not repeat what you already wrote.';
+
+const LOOP_NUDGE = '[system] You have made the same tool calls ' + LOOP_NUDGE_ROUNDS
+    + ' times in a row with the same results. Repeating them will not change anything: try another way,'
+    + ' use terminal_wait if you are waiting for something, or tell the user what is blocking you.';
+
+// One round of calls with what came back, for the loop check. null when the
+// round waits on purpose: the same answer is what waiting looks like.
+function roundSignature(calls, results) {
+    if (calls.some((c) => /_wait$/.test(String(c.name)))) return null;
+    return JSON.stringify([
+        calls.map((c) => [c.name, c.input]),
+        results.map((r) => r.block && r.block.content),
+    ]);
+}
 
 // Calls of these tools act on one session and nothing else, so calls on
 // DIFFERENT sessions may overlap once each is allowed (see _executeCalls).
@@ -466,6 +486,7 @@ export class AgentHarness {
                 && window.__omtAgentStore.effectiveMaxContext(profile)) || 262144,
             toolOutputMaxBytes: config.toolOutputMaxBytes || 10000,
             maxGoalRounds: config.maxGoalRounds || MAX_GOAL_ROUNDS,
+            maxGoalCalls: config.maxGoalCalls || MAX_GOAL_CALLS,
             compactKeepRecentTokens: config.compactKeepRecentTokens || 16000,
             compactReserveTokens: config.compactReserveTokens || 4096,
             customPrompt: config.customPrompt || null,
@@ -941,7 +962,8 @@ export class AgentHarness {
                     break;
                 }
                 const goal = this.goal;
-                if (goal.rounds >= (this.config.maxGoalRounds || MAX_GOAL_ROUNDS)) {
+                if (goal.rounds >= (this.config.maxGoalRounds || MAX_GOAL_ROUNDS)
+                    || (goal.calls || 0) >= this.config.maxGoalCalls) {
                     goal.status = 'limit_reached';
                     await this._persist('goal', goal);
                     this._emitEvent('goal', { goal: this.goal });
@@ -976,7 +998,7 @@ export class AgentHarness {
     }
 
     async setGoal(text) {
-        this.goal = { text: String(text || ''), status: 'active', rounds: 0 };
+        this.goal = { text: String(text || ''), status: 'active', rounds: 0, calls: 0 };
         await this._persist('goal', this.goal);
         this._emitEvent('goal', { goal: this.goal });
     }
@@ -1001,6 +1023,7 @@ export class AgentHarness {
         if (this.state.running || !['paused', 'limit_reached'].includes(this.goal?.status)) return false;
         this.goal.status = 'active';
         this.goal.rounds = 0;
+        this.goal.calls = 0;
         await this._persist('goal', this.goal);
         this._emitEvent('goal', { goal: this.goal });
         return true;
@@ -1032,7 +1055,14 @@ export class AgentHarness {
             }
             let consecutiveFailures = 0;
             let continuations = 0;
-            for (let iter = 0; iter < this.config.maxIterations; iter += 1) {
+            let lastRound = null;
+            let sameRounds = 0;
+            // A goal has its own budget over all its rounds.
+            const budget = this.goal && this.goal.status === 'active'
+                ? Math.max(1, Math.min(this.config.maxIterations, this.config.maxGoalCalls - (this.goal.calls || 0)))
+                : this.config.maxIterations;
+            this._turnBudget = budget;
+            for (let iter = 0; iter < budget; iter += 1) {
                 if (this.state.stopRequested) throw abortError();
                 while (this._steerQueue.length) {
                     const queued = this._steerQueue.shift();
@@ -1084,6 +1114,7 @@ export class AgentHarness {
                     this._lastInputTokens = result.usage.input_tokens;
                 }
                 this._noteUsage(result.usage);
+                if (this.goal && this.goal.status === 'active') this.goal.calls = (this.goal.calls || 0) + 1;
                 await this._persist('message', { role: 'assistant', blocks: result.blocks });
                 this._partialText = '';
                 this.messages.push({ role: 'assistant', blocks: result.blocks });
@@ -1131,6 +1162,22 @@ export class AgentHarness {
                     }
                 } else {
                     consecutiveFailures = 0;
+                }
+
+                const round = roundSignature(calls, results);
+                sameRounds = round !== null && round === lastRound ? sameRounds + 1 : 1;
+                lastRound = round;
+                if (sameRounds >= LOOP_STOP_ROUNDS) {
+                    await this._forcedSummaryTurn('loop');
+                    if (this.state.stopRequested) throw abortError();
+                    outcome = { status: 'loop_break', rounds: sameRounds };
+                    break;
+                }
+                if (sameRounds === LOOP_NUDGE_ROUNDS) {
+                    const nudge = { role: 'user', blocks: [{ type: 'text', text: LOOP_NUDGE }] };
+                    await this._persist('message', nudge);
+                    this.messages.push(nudge);
+                    this._messageSeqs.push(await this._lastSeq());
                 }
             }
             if (outcome.status === 'iteration_limit') {
@@ -1203,9 +1250,12 @@ export class AgentHarness {
                 blocks: [{
                     type: 'text',
                     text: reason === 'iteration_limit'
-                        ? '[system] This turn has used its step budget (' + this.config.maxIterations
+                        ? '[system] This turn has used its step budget (' + (this._turnBudget || this.config.maxIterations)
                             + ' model calls). Do not call any more tools: report what is done, what is'
                             + ' still open, and the next step you would take, so the user can tell you to continue.'
+                        : reason === 'loop'
+                        ? '[system] The run was stopped because the same tool calls kept giving the same results.'
+                            + ' Do not call any more tools: say what you were trying to do, what blocks it, and what would unblock it.'
                         : '[system] All tool calls have failed ' + MAX_CONSECUTIVE_FAILURE_ROUNDS
                             + ' rounds in a row. Do not call any more tools: summarize what you tried, why it failed, and what you would try next.',
                 }],

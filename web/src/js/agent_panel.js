@@ -5541,7 +5541,11 @@
         } else if (outcome && outcome.status === 'refused') {
             this._agentOnRefused(outcome);
         } else if (outcome && outcome.status === 'iteration_limit') {
-            this._agentAppendNotice('⚠ ' + this._agentT('agent_iteration_limit_notice'));
+            this._agentAppendContinueNotice('agent_iteration_limit_notice');
+        } else if (outcome && outcome.status === 'goal_limit_reached') {
+            this._agentAppendContinueNotice('agent_goal_limit_notice');
+        } else if (outcome && outcome.status === 'loop_break') {
+            this._agentAppendNotice('⚠ ' + this._agentT('agent_loop_notice'));
         } else if (outcome && outcome.status === 'error') {
             this._agentAppendNotice('⚠ ' + outcome.error);
         } else if (outcome && outcome.status === 'stopped') {
@@ -5970,6 +5974,45 @@
         el.textContent = text;
         this._agentAppendTranscriptNode(transcript, el);
         this._agentScrollTranscript();
+    }
+
+    // A run that ended at its limit, with a button to go on from there.
+    _agentAppendContinueNotice(key) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        const box = document.createElement('div');
+        box.className = 'agent-notice agent-continue-notice';
+        const text = document.createElement('span');
+        text.textContent = '⚠ ' + this._agentT(key);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'agent-header-btn';
+        btn.textContent = this._agentT('agent_continue_button');
+        btn.addEventListener('click', () => { btn.disabled = true; void this._agentContinueRun(); });
+        box.appendChild(text);
+        box.appendChild(btn);
+        this._agentAppendTranscriptNode(transcript, box);
+        this._agentScrollTranscript();
+    }
+
+    // Sends the go-ahead without touching what is being drafted.
+    async _agentContinueRun() {
+        const harness = this._agentCurrentHarness();
+        const input = document.getElementById('agentInput');
+        if (!harness || !input || harness.state.running) return;
+        const draft = input.value;
+        const attachments = this._agentState.attachments || [];
+        this._agentState.attachments = [];
+        input.value = harness.goal && harness.goal.status === 'limit_reached'
+            ? '/goal resume' : this._agentT('agent_continue_message');
+        try {
+            await this._agentSend();
+        } finally {
+            input.value = draft;
+            this._agentState.attachments = attachments;
+            this._agentRenderAttachments();
+            this._agentResizeInput(input);
+        }
     }
 
     // --- images a model does not take --------------------------------------
@@ -7560,7 +7603,7 @@
             instructions = String(localStorage.getItem('omt_agent_instructions') || '').trim().slice(0, 4000);
         } catch (e) { /* defaults */ }
         return {
-            maxIterations: steps >= 8 && steps <= 200 ? Math.floor(steps) : 0,
+            maxIterations: steps >= 8 && steps <= 1000 ? Math.floor(steps) : 0,
             instructions,
             customPrompt: instructions
                 ? 'Standing instructions from the user (Settings → Osan; they apply to every chat):\n' + instructions
@@ -7571,7 +7614,7 @@
     _agentSaveBehavior({ steps, instructions }) {
         try {
             const n = Number(steps);
-            if (n >= 8 && n <= 200) localStorage.setItem('omt_agent_max_steps', String(Math.floor(n)));
+            if (n >= 8 && n <= 1000) localStorage.setItem('omt_agent_max_steps', String(Math.floor(n)));
             else localStorage.removeItem('omt_agent_max_steps');
             const text = String(instructions || '').trim().slice(0, 4000);
             if (text) localStorage.setItem('omt_agent_instructions', text);
@@ -7612,15 +7655,15 @@
         steps.type = 'number';
         steps.id = 'agentMaxSteps';
         steps.min = '8';
-        steps.max = '200';
+        steps.max = '1000';
         steps.step = '1';
-        steps.placeholder = String(core.MAX_ITERATIONS || 48);
+        steps.placeholder = String(core.MAX_ITERATIONS || 200);
         steps.value = behavior.maxIterations ? String(behavior.maxIterations) : '';
         stepsField.appendChild(steps);
         section.appendChild(stepsField);
         const stepsHint = document.createElement('p');
         stepsHint.className = 'agent-settings-section-description';
-        stepsHint.textContent = this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 48 });
+        stepsHint.textContent = this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 200 });
         section.appendChild(stepsHint);
 
         const instrField = document.createElement('label');

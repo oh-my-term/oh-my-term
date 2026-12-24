@@ -6,7 +6,7 @@ import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
     AgentHarness, buildUserBlocks, attachedFileText, attachedFileName,
-    MAX_USER_ATTACHMENTS, MAX_OUTPUT_CONTINUATIONS, MAX_ITERATIONS,
+    MAX_USER_ATTACHMENTS, MAX_OUTPUT_CONTINUATIONS, MAX_ITERATIONS, LOOP_STOP_ROUNDS,
 } from '../../agent/core.js';
 import * as providerMod from '../../agent/provider.js';
 import { imageRejection } from '../../agent/provider.js';
@@ -372,6 +372,46 @@ describe('agent loop', () => {
         ]);
         expect(restored.messages.map((m) => m.blocks[0].text)).toEqual(['kept']);
         expect(restored.message_seqs).toEqual([1]);
+    });
+
+    it('tells a run that repeats itself, then stops it with a report', async () => {
+        let calls = 0;
+        const { harness } = makeHarness({ maxIterations: 50, stream: async ({ tools }) => {
+            calls += 1;
+            if (tools.length === 0 && harness.messages.length && calls > LOOP_STOP_ROUNDS) return { blocks: [{ type: 'text', text: 'blocked by x' }] };
+            return { blocks: [{ type: 'tool_use', id: 't' + calls, name: 'write', input: { a: 1 } }] };
+        } });
+        const out = await harness.sendUserMessage('go');
+        expect(out).toEqual({ status: 'loop_break', rounds: LOOP_STOP_ROUNDS });
+        expect(calls).toBe(LOOP_STOP_ROUNDS + 1);
+        const nudges = harness.messages.filter((m) => m.blocks.some((b) => /same tool calls 3 times/.test(b.text || '')));
+        expect(nudges).toHaveLength(1);
+        expect(harness.messages[harness.messages.length - 1].blocks[0].text).toBe('blocked by x');
+    });
+
+    it('does not take waiting, or different calls, for a loop', async () => {
+        for (const call of [(n) => ({ name: 'terminal_wait', input: { a: 1 } }), (n) => ({ name: 'write', input: { n } })]) {
+            let calls = 0;
+            const { harness } = makeHarness({ maxIterations: 50, stream: async () => {
+                calls += 1;
+                return { blocks: [calls <= 9 ? { type: 'tool_use', id: 't' + calls, ...call(calls) } : { type: 'text', text: 'ok' }] };
+            } });
+            expect((await harness.sendUserMessage('go')).status).toBe('done');
+        }
+    });
+
+    it('caps the model calls of a goal over all its rounds, and a resume starts afresh', async () => {
+        let calls = 0;
+        const { harness } = makeHarness({ config: { maxGoalCalls: 5 }, maxIterations: 50, stream: async () => {
+            calls += 1;
+            return { blocks: [{ type: 'text', text: 'round ' + calls }] };
+        } });
+        await harness.setGoal('x');
+        await harness.sendUserMessage('x');
+        expect(harness.goal).toMatchObject({ status: 'limit_reached' });
+        expect(calls).toBeLessThanOrEqual(6);
+        await harness.resumeGoal();
+        expect(harness.goal).toMatchObject({ status: 'active', calls: 0, rounds: 0 });
     });
 
     it('ends a turn that used its step budget with a status report', async () => {
