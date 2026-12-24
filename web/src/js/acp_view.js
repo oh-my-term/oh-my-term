@@ -763,6 +763,7 @@ export function renderSafeMarkdown(text, options = {}) {
     const openExternalUrl = options.openExternalUrl || null;
     const openFilePath = options.openFilePath || null;
     const copyText = options.copyText || null;
+    const sendToTerminal = typeof options.sendToTerminal === 'function' ? options.sendToTerminal : null;
     const t = options.t || ((k, fb) => fb || k);
     const frag = doc.createDocumentFragment();
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
@@ -925,6 +926,8 @@ export function renderSafeMarkdown(text, options = {}) {
         return m ? { marker: m[1], lang: m[2] || '', indent: measureIndent(line) } : null;
     };
 
+    const SHELL_CODE_LANG_RE = /^(?:sh|bash|zsh|shell|console|fish|ksh|dash|ash|powershell|pwsh|ps1|cmd|bat|dos)$/i;
+
     const buildCodeBlock = (lang, codeContent) => {
         const wrap = doc.createElement('div');
         wrap.className = 'acp-code-block';
@@ -933,6 +936,19 @@ export function renderSafeMarkdown(text, options = {}) {
         const langEl = doc.createElement('span');
         langEl.className = 'acp-code-lang';
         langEl.textContent = lang || 'code';
+        const actions = doc.createElement('div');
+        actions.className = 'acp-code-actions';
+        if (sendToTerminal && SHELL_CODE_LANG_RE.test(String(lang || '').trim()) && String(codeContent || '').trim()) {
+            const sendBtn = doc.createElement('button');
+            sendBtn.type = 'button';
+            sendBtn.className = 'acp-code-send-btn';
+            sendBtn.title = t('sub_term_send', 'Send to Terminal');
+            sendBtn.textContent = '>_ ' + t('sub_term_send', 'Send to Terminal');
+            sendBtn.addEventListener('click', () => {
+                sendToTerminal(codeContent);
+            });
+            actions.appendChild(sendBtn);
+        }
         const copyBtn = doc.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'acp-code-copy-btn';
@@ -948,8 +964,9 @@ export function renderSafeMarkdown(text, options = {}) {
                 navigator.clipboard.writeText(codeContent).then(done).catch(() => {});
             }
         });
+        actions.appendChild(copyBtn);
         bar.appendChild(langEl);
-        bar.appendChild(copyBtn);
+        bar.appendChild(actions);
         const pre = doc.createElement('pre');
         const code = doc.createElement('code');
         code.textContent = codeContent;
@@ -1963,6 +1980,8 @@ export class AcpSessionView {
         this.showToast = typeof options.showToast === 'function' ? options.showToast : null;
         this.onSelectionContextMenu = options.onSelectionContextMenu || null;
         this.onImageContextMenu = options.onImageContextMenu || null;
+        this.onSubTermEvent = typeof options.onSubTermEvent === 'function' ? options.onSubTermEvent : null;
+        this.onSendToSubTerm = typeof options.onSendToSubTerm === 'function' ? options.onSendToSubTerm : null;
         this.onAgentSelectionChange = typeof options.onAgentSelectionChange === 'function' ? options.onAgentSelectionChange : null;
         this.onSyncStalled = typeof options.onSyncStalled === 'function' ? options.onSyncStalled : null;
         this.registerPopupEscape = typeof options.registerPopupEscape === 'function' ? options.registerPopupEscape : null;
@@ -2472,6 +2491,7 @@ export class AcpSessionView {
             openExternalUrl: this.openExternalUrl,
             openFilePath: this.openFilePath,
             copyText: this.copyText,
+            sendToTerminal: this.onSendToSubTerm,
             t: (k, fb) => this._tr(k, fb),
         });
         const raw = () => item.showSource ?? (item.kind === 'user');
@@ -2575,7 +2595,7 @@ export class AcpSessionView {
     _extractCleanRichHtml(containerEl) {
         if (!containerEl) return '';
         const clone = containerEl.cloneNode(true);
-        for (const el of clone.querySelectorAll('.acp-code-copy-btn, .acp-copy-btn, .acp-bubble-copy-actions')) {
+        for (const el of clone.querySelectorAll('.acp-code-copy-btn, .acp-code-send-btn, .acp-copy-btn, .acp-bubble-copy-actions')) {
             el.remove();
         }
         return clone.innerHTML;
@@ -5680,6 +5700,12 @@ export class AcpSessionView {
             if (!seq && !fromCache) this._loginEvent(ev);
             return;
         }
+        if (ev.type === 'sub_term_ready' || ev.type === 'sub_term_output'
+            || ev.type === 'sub_term_exited' || ev.type === 'sub_term_closed'
+            || ev.type === 'sub_term_error') {
+            if (!seq && !fromCache) this.onSubTermEvent?.(ev);
+            return;
+        }
         if (ev.type === 'history_page' || ev.type === 'history_detail') {
             if (!seq) this._history.receive(ev);
             return;
@@ -5780,6 +5806,7 @@ export class AcpSessionView {
                     attachments: Boolean(ev.capabilities.attachments),
                     queue: Boolean(ev.capabilities.queue),
                     subagents: ev.capabilities.subagents === true,
+                    subTerm: ev.capabilities.sub_term === true,
                     newSession: ev.capabilities.new_session === true,
                 };
                 this._omtcCapabilitiesKnown = true;
@@ -6057,6 +6084,7 @@ export class AcpSessionView {
                         attachments: Boolean(ev.capabilities.attachments),
                         queue: Boolean(ev.capabilities.queue),
                         subagents: ev.capabilities.subagents === true,
+                        subTerm: ev.capabilities.sub_term === true,
                         newSession: ev.capabilities.new_session ?? this.omtcCapabilities.newSession,
                     };
                     this._omtcCapabilitiesKnown = true;

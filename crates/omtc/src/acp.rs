@@ -22,6 +22,7 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 mod login;
 use crate::acp_registry::{AcpAgentDescriptor, resolve_agent};
 mod history_archive;
+mod sub_term;
 
 pub(crate) trait SessionIndex: Send + Sync {
     fn acp_store_dir(&self) -> PathBuf;
@@ -717,6 +718,27 @@ enum ViewerCommand {
         #[serde(default)]
         reset_id: Option<String>,
     },
+    SubTermOpen {
+        #[serde(default)]
+        cols: u16,
+        #[serde(default)]
+        rows: u16,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        restart: bool,
+    },
+    SubTermInput {
+        #[serde(default)]
+        data: String,
+        #[serde(default)]
+        data_b64: String,
+    },
+    SubTermResize {
+        cols: u16,
+        rows: u16,
+    },
+    SubTermClose,
 }
 
 enum HistoryRead {
@@ -1148,6 +1170,7 @@ pub(crate) struct AcpSession {
     resume_lock: Arc<Mutex<()>>,
     mode_lock: Arc<Mutex<()>>,
     login: StdMutex<Option<mpsc::Sender<login::Request>>>,
+    sub_term: StdMutex<Option<Arc<sub_term::AcpSubTerm>>>,
     wake_task_active: AtomicBool,
     persist_lock: StdMutex<()>,
     dispatch_changed: Notify,

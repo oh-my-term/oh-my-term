@@ -1272,3 +1272,117 @@ fn speed_config_restore_target_reapplies_enabled_codex_fast_mode_on_wake() {
         None
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_companion_sub_term_lifecycle_reuse_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("subterm_agent.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req: continue
+    m = req.get("method", "")
+    if m == "initialize":
+        res = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif m == "session/new":
+        res = {"sessionId": "subterm-acp-1"}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let cwd_str = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+    let mgr = Arc::new(AcpManager::new(None));
+    let desc = python_agent("claude", "Claude Code", &script);
+    let (sess, tx, mut rx) = spawn_test_acp_ready(&mgr, "acp-subterm-1", &cwd_str, desc).await;
+    wait_test_acp_idle(&sess).await;
+
+    // 1. Open companion PTY on the existing Agent session transport.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermOpen {
+            cols: 90,
+            rows: 26,
+            cwd: None,
+            restart: false,
+        },
+        &tx,
+    )
+    .await;
+    let ready_events = recv_through(&mut rx, "sub_term_ready").await;
+    let ready = ready_events.last().unwrap();
+    assert_eq!(ready["event"]["type"], "sub_term_ready");
+    assert_eq!(ready["seq"], 0, "companion terminal events must stay ephemeral (seq=0)");
+    assert_eq!(ready["event"]["reused"], false);
+    assert_eq!(ready["event"]["cols"], 90);
+    assert_eq!(ready["event"]["rows"], 26);
+
+    // 2. Send input and verify output arrives over the same Agent channel.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermInput {
+            data: "echo OMT_SUBTERM_MARKER_42\n".into(),
+            data_b64: String::new(),
+        },
+        &tx,
+    )
+    .await;
+    let mut collected = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !collected.contains("OMT_SUBTERM_MARKER_42") {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            let v = decode_event(&msg);
+            if v["event"]["type"] == "sub_term_output"
+                && let Some(b64) = v["event"]["data_b64"].as_str()
+                && let Ok(bytes) = BASE64.decode(b64.as_bytes())
+            {
+                collected.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+    assert!(
+        collected.contains("OMT_SUBTERM_MARKER_42"),
+        "expected marker in companion terminal output, got: {collected:?}"
+    );
+
+    // 3. Reopening without restart reuses the running PTY and replays buffered output.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermOpen {
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            restart: false,
+        },
+        &tx,
+    )
+    .await;
+    let reused_events = recv_through(&mut rx, "sub_term_ready").await;
+    let reused = reused_events.last().unwrap();
+    assert_eq!(reused["event"]["reused"], true);
+    let replay_b64 = reused["event"]["replay_b64"].as_str().unwrap_or("");
+    let replay_text = String::from_utf8_lossy(&BASE64.decode(replay_b64.as_bytes()).unwrap_or_default()).into_owned();
+    assert!(
+        replay_text.contains("OMT_SUBTERM_MARKER_42"),
+        "reused companion terminal must replay buffered output: {replay_text:?}"
+    );
+
+    // 4. Explicit close terminates the companion PTY and broadcasts sub_term_closed.
+    sess.handle_viewer_command(ViewerCommand::SubTermClose, &tx).await;
+    let closed_events = recv_through(&mut rx, "sub_term_closed").await;
+    assert_eq!(closed_events.last().unwrap()["event"]["type"], "sub_term_closed");
+    assert!(sess.sub_term.lock().unwrap().is_none());
+
+    // 5. Companion terminal output must NEVER pollute the Agent conversation history.
+    assert!(
+        !sess.state.lock().unwrap().history.iter().any(|(ev, _)| {
+            ev.event["type"].as_str().is_some_and(|t| t.starts_with("sub_term_"))
+        }),
+        "sub_term events must never be stored in ACP transcript history"
+    );
+
+    sess.kill().await;
+}

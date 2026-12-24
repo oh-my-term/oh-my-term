@@ -342,6 +342,7 @@ assemble: proto-js
 		cat $(JS_DIR)/peers.js; \
 		cat $(JS_DIR)/files.js; \
 		cat $(JS_DIR)/files_panel.js; \
+		cat $(JS_DIR)/sub_term_panel.js; \
 		cat $(JS_DIR)/agent_panel.js; \
 		cat $(JS_DIR)/downloads.js; \
 		cat $(JS_DIR)/help.js; \
