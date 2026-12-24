@@ -1736,4 +1736,67 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             view.destroy();
         }
     });
+
+    it('requires explicit confirmation before forking on edit_last_message in fork mode', () => {
+        const sent = [];
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const view = new AcpSessionView(host, {
+            sessionId: 'dev1~acp-fork-edit-1',
+            session: {
+                id: 'dev1~acp-fork-edit-1',
+                agent_id: 'antigravity',
+                agent_name: 'Antigravity',
+                acp_session_id: 'orig-sid-1',
+                cwd: '/tmp/proj',
+            },
+            sendCommand: (cmd) => {
+                sent.push(cmd);
+                return true;
+            },
+            t: (_k, fb) => fb || _k,
+        });
+        try {
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 1,
+                event: { type: 'session_ready', acp_session_id: 'orig-sid-1', cwd: '/tmp/proj', capabilities: { fork: true } },
+            }) + '\n');
+            view.handleRawOutput(JSON.stringify({ v: 1, seq: 2, event: { type: 'agent_status', state: 'idle' } }) + '\n');
+            view.handleRawOutput(JSON.stringify({ v: 1, seq: 3, event: { type: 'user_message', turn_id: 't1', text: 'Original Q' } }) + '\n');
+            view.handleRawOutput(JSON.stringify({ v: 1, seq: 4, event: { type: 'turn_done', turn_id: 't1', stop_reason: 'end_turn' } }) + '\n');
+            view.handleRawOutput(JSON.stringify({ v: 1, seq: 5, event: { type: 'edit_capability_update', can_edit_last_message: true, edit_mode: 'fork' } }) + '\n');
+            view.render();
+
+            const editBtn = host.querySelector('.acp-bubble-edit-btn');
+            expect(editBtn).toBeTruthy();
+            editBtn.click();
+            expect(host.querySelector('.acp-edit-last-bar')?.textContent).toContain('branch');
+            view.textarea.value = 'Branched Q';
+
+            // First submit opens confirmation panel and does NOT send anything.
+            expect(view._submitPrompt()).toBe(false);
+            expect(sent.length).toBe(0);
+            expect(host.querySelector('.acp-side-panel')?.hidden).toBe(false);
+
+            // Confirming sends edit_last_message with confirm_fork: true.
+            const confirmBtn = host.querySelector('.acp-edit-fork-confirm-btn');
+            expect(confirmBtn).toBeTruthy();
+            confirmBtn.click();
+            expect(sent.at(-1)).toMatchObject({ op: 'edit_last_message', text: 'Branched Q', confirm_fork: true });
+
+            // turn_rewound updates acpSessionId in place.
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 6,
+                event: { type: 'turn_rewound', turn_id: 't1', acp_session_id: 'forked-sid-9', forked: true },
+            }) + '\n');
+            view.render();
+            expect(view.acpSessionId).toBe('forked-sid-9');
+            expect(host.querySelectorAll('.acp-user-bubble').length).toBe(0);
+        } finally {
+            view.destroy();
+            host.remove();
+        }
+    });
 });

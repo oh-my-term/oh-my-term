@@ -653,8 +653,9 @@ impl AcpSession {
                 text,
                 attachments,
                 client_req_id,
+                confirm_fork,
             } => {
-                self.handle_edit_last_message(text, attachments, client_req_id)
+                self.handle_edit_last_message(text, attachments, client_req_id, confirm_fork)
                     .await;
             }
             ViewerCommand::RefreshQuota { force } => {

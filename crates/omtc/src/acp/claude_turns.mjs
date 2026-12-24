@@ -277,7 +277,9 @@ export function install(Agent, ask) {
                             await endBackgroundTurn();
                         }
                         // Report the actual foreground model independently of the
-                        // selection alias. Ignore tool children and synthetic errors.
+                        // selection alias, and record the top-level assistant UUID so
+                        // omtc can branch before the last turn on edit. Ignore tool
+                        // children and synthetic errors.
                         for (const event of [...turn.buffer, m]) {
                             const model = event.message?.model;
                             if (event.type === "assistant" && !event.parent_tool_use_id && !event.error
@@ -286,6 +288,14 @@ export function install(Agent, ask) {
                                 turn.reportedModel = model;
                                 await this.client.sessionUpdate({ sessionId, update: {
                                     sessionUpdate: "session_info_update", _meta: { omtResponseModel: model },
+                                } });
+                            }
+                            if (event.type === "assistant" && !event.parent_tool_use_id && !event.error
+                                && typeof event.uuid === "string" && event.uuid.length > 0 && event.uuid.length <= 128
+                                && event.uuid !== turn.reportedAssistantUuid) {
+                                turn.reportedAssistantUuid = event.uuid;
+                                await this.client.sessionUpdate({ sessionId, update: {
+                                    sessionUpdate: "session_info_update", _meta: { omtAssistantUuid: event.uuid },
                                 } });
                             }
                         }

@@ -1941,7 +1941,9 @@ export class AcpSessionView {
         this.autoRetryStatus = null;
         this._retryCountdownTimer = null;
         this.canEditLastMessage = false;
+        this.editLastMessageMode = '';
         this.editingLastMessage = null;
+        this._editForkConfirmOpen = false;
         this.stateReason = '';
         this.sendCommand = options.sendCommand || (() => false);
         this.isFrozen = options.isFrozen || (() => false);
@@ -4458,6 +4460,7 @@ export class AcpSessionView {
     _closeSidePanel() {
         clearTimeout(this._sideTimer);
         this._sideRequest = null;
+        this._editForkConfirmOpen = false;
         this.sidePanel.hidden = true;
         this.sidePanel.onkeydown = null;
         this.sidePanel.replaceChildren();
@@ -4564,7 +4567,49 @@ export class AcpSessionView {
         return false;
     }
 
-    _submitPrompt(overrideText = null, deliveryOverride = null) {
+    _confirmForkEditLastMessage() {
+        if (!this.editingLastMessage || this._isRunningTurn() || this.isFrozen()) return false;
+        const panel = this.sidePanel;
+        const title = this._node('strong', '', this._tr('acp_edit_fork_confirm_title', 'Branch to edit previous message'));
+        const close = this._node('button', 'acp-popover-btn', '×');
+        close.type = 'button';
+        close.setAttribute('aria-label', this._tr('close', 'Close'));
+        close.onclick = () => {
+            this._closeSidePanel();
+            this.textarea.focus();
+        };
+        panel.onkeydown = e => {
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                this._closeSidePanel();
+                this.textarea.focus();
+            }
+        };
+        const body = this._node('div', 'acp-side-body acp-assistant-body', this._tr(
+            'acp_edit_fork_confirm_body',
+            'Editing the previous message will branch into a new session from before that turn. The original session remains in History, and local file edits will not be reverted automatically.'
+        ));
+        const cancelBtn = this._node('button', 'acp-popover-btn', this._tr('cancel', 'Cancel'));
+        cancelBtn.type = 'button';
+        cancelBtn.onclick = () => {
+            this._closeSidePanel();
+            this.textarea.focus();
+        };
+        const confirmBtn = this._node('button', 'acp-popover-btn primary acp-edit-fork-confirm-btn', this._tr('acp_edit_fork_confirm_btn', 'Branch & Send'));
+        confirmBtn.type = 'button';
+        confirmBtn.onclick = () => {
+            this._closeSidePanel();
+            void this._submitPrompt(null, null, true);
+        };
+        panel.replaceChildren(title, close, body, cancelBtn, confirmBtn);
+        panel.hidden = false;
+        this._editForkConfirmOpen = true;
+        this.slashPopup.hidden = true;
+        confirmBtn.focus();
+        return false;
+    }
+
+    _submitPrompt(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         if (overrideText === null && (this._uploadingBatch || this.pendingAttachments.some(a => a.uploading || a.reading))) {
@@ -4591,13 +4636,18 @@ export class AcpSessionView {
             this.showError(this._tr('acp_queue_unsupported_hint', 'Upgrade omtc on this device to queue messages while running'));
             return false;
         }
+        if (overrideText === null && Boolean(this.editingLastMessage) && !this._isRunningTurn()
+            && this.editLastMessageMode === 'fork' && !confirmFork
+            && (text || this.pendingAttachments.length > 0)) {
+            return this._confirmForkEditLastMessage();
+        }
         if (overrideText === null && this.pendingAttachments.length > 0) {
             const needUpload = this.pendingAttachments.filter(a => !a.path && a.file);
             if (needUpload.length > 0) {
                 if (typeof this.uploadAttachment === 'function') {
                     return this._uploadPendingAttachmentsBeforeSend(needUpload).then((ok) => {
                         if (!ok) return false;
-                        return this._submitPromptAfterUploads(overrideText, deliveryOverride);
+                        return this._submitPromptAfterUploads(overrideText, deliveryOverride, confirmFork);
                     });
                 }
                 const unsupported = needUpload.find(a => !a.data_b64);
@@ -4607,10 +4657,10 @@ export class AcpSessionView {
                 }
             }
         }
-        return this._submitPromptAfterUploads(overrideText, deliveryOverride);
+        return this._submitPromptAfterUploads(overrideText, deliveryOverride, confirmFork);
     }
 
-    _submitPromptAfterUploads(overrideText = null, deliveryOverride = null) {
+    _submitPromptAfterUploads(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         const selectedAttachments = overrideText !== null
@@ -4658,9 +4708,17 @@ export class AcpSessionView {
             ? rewriteCodexSlashSkills(text, this.commands)
             : text;
         const isEditingLast = overrideText === null && Boolean(this.editingLastMessage) && !this._isRunningTurn();
+        if (isEditingLast && this.editLastMessageMode === 'fork' && !confirmFork) {
+            return this._confirmForkEditLastMessage();
+        }
         const uiReqId = 'ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
         const payload = isEditingLast
-            ? { op: 'edit_last_message', text: finalText, client_req_id: uiReqId }
+            ? {
+                op: 'edit_last_message',
+                text: finalText,
+                client_req_id: uiReqId,
+                ...(this.editLastMessageMode === 'fork' ? { confirm_fork: true } : {}),
+            }
             : { op: 'prompt', text: finalText, client_req_id: uiReqId };
         if (readyAttachments.length) {
             if (this.omtcCapabilities?.attachments) {
@@ -6142,8 +6200,21 @@ export class AcpSessionView {
                 this._renderRetryBar();
                 return;
 
+            case 'turn_rewound':
+                if (typeof ev.acp_session_id === 'string' && ev.acp_session_id) {
+                    this.acpSessionId = ev.acp_session_id;
+                }
+                break;
+
             case 'edit_capability_update':
                 this.canEditLastMessage = Boolean(ev.can_edit_last_message);
+                this.editLastMessageMode = typeof ev.edit_mode === 'string'
+                    ? ev.edit_mode
+                    : (this.canEditLastMessage ? 'rewind' : '');
+                if (!this.canEditLastMessage && this._editForkConfirmOpen) {
+                    this._closeSidePanel();
+                }
+                this._renderEditLastBar();
                 this._renderStream();
                 return;
 
@@ -6180,6 +6251,7 @@ export class AcpSessionView {
                     return n === 'undo' || n === 'rewind';
                 })) {
                     this.canEditLastMessage = true;
+                    if (!this.editLastMessageMode) this.editLastMessageMode = 'slash_undo';
                 }
                 break;
 
@@ -8387,6 +8459,7 @@ export class AcpSessionView {
         if (!this.editingLastMessage) return;
         const restore = this.editingLastMessage.savedDraft || '';
         this.editingLastMessage = null;
+        if (this._editForkConfirmOpen) this._closeSidePanel();
         this.textarea.value = restore;
         this._renderEditLastBar();
         this._autoResizeTextarea();
@@ -8403,7 +8476,10 @@ export class AcpSessionView {
         }
         this.editLastBar.hidden = false;
         this.editLastBar.textContent = '';
-        const txt = this._node('span', 'acp-edit-last-text', this._tr('acp_editing_last_banner', 'Editing previous message'));
+        const bannerText = this.editLastMessageMode === 'fork'
+            ? this._tr('acp_editing_last_fork_banner', 'Editing previous message (will branch into a new session)')
+            : this._tr('acp_editing_last_banner', 'Editing previous message');
+        const txt = this._node('span', 'acp-edit-last-text', bannerText);
         const cancelBtn = this._node('button', 'acp-edit-last-cancel-btn', this._tr('cancel', 'Cancel'));
         cancelBtn.type = 'button';
         cancelBtn.addEventListener('click', () => this._cancelEditLastMessage());

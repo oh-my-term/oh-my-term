@@ -708,6 +708,8 @@ enum ViewerCommand {
         attachments: Vec<AcpPromptAttachment>,
         #[serde(default)]
         client_req_id: Option<String>,
+        #[serde(default)]
+        confirm_fork: bool,
     },
     RefreshQuota {
         #[serde(default)]
@@ -782,6 +784,12 @@ struct PendingText {
     turn_id: String,
     text: String,
     deadline: tokio::time::Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::acp) enum ForkEditPoint {
+    FreshSession,
+    AtMessage(String),
 }
 
 #[derive(Default)]
@@ -861,6 +869,13 @@ struct SessionState {
     keep_alive: bool,
     auto_retry_limit: Option<i32>,
     last_rewind_cursor_id: Option<String>,
+    fork_edit_user_turns: u64,
+    fork_edit_prev_point: Option<ForkEditPoint>,
+    fork_edit_last_completed_msg_id: Option<String>,
+    fork_edit_current_turn_msg_id: Option<String>,
+    replay_fork_user_turns: u64,
+    replay_fork_prev_point: Option<ForkEditPoint>,
+    replay_fork_last_msg_id: Option<String>,
     suppress_replay_updates: bool,
     replaying_history: bool,
     replay_buffer: Option<VecDeque<(Value, usize)>>,
@@ -1709,6 +1724,95 @@ fn project_routed_model(msg: &mut Value, model: &str) {
 fn is_antigravity(agent_id: &str) -> bool {
     use omt_common::acp_agents::BuiltinAcpAgent;
     BuiltinAcpAgent::from_id(agent_id) == Some(BuiltinAcpAgent::Antigravity)
+}
+
+fn supports_fork_edit_agent(agent_id: &str) -> bool {
+    is_antigravity(agent_id) || is_claude_agent_id(agent_id)
+}
+
+fn read_claude_fork_edit_seed(
+    extra_env: &HashMap<String, String>,
+    acp_session_id: &str,
+) -> Option<(u64, Option<ForkEditPoint>, Option<String>)> {
+    use std::io::BufRead;
+    let base = extra_env
+        .get("CLAUDE_CONFIG_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(session_list::claude_config_dir)?;
+    let path = session_list::find_claude_session_jsonl(&base.join("projects"), acp_session_id)?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut read_bytes: usize = 0;
+    const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
+    let mut turns: u64 = 0;
+    let mut prev_point: Option<ForkEditPoint> = None;
+    let mut last_assistant_uuid: Option<String> = None;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_bytes = read_bytes.saturating_add(n);
+        if read_bytes > MAX_SCAN_BYTES {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        match v.get("type").and_then(Value::as_str) {
+            Some("user") => {
+                if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                let is_real_user = match v.pointer("/message/content") {
+                    Some(Value::String(s)) => !s.trim().is_empty(),
+                    Some(Value::Array(items)) => items.iter().any(|b| {
+                        b.get("type").and_then(Value::as_str) != Some("tool_result")
+                    }),
+                    _ => false,
+                };
+                if !is_real_user {
+                    continue;
+                }
+                prev_point = if turns == 0 {
+                    Some(ForkEditPoint::FreshSession)
+                } else {
+                    last_assistant_uuid.clone().map(ForkEditPoint::AtMessage)
+                };
+                last_assistant_uuid = None;
+                turns = turns.saturating_add(1);
+            }
+            Some("assistant") => {
+                if v.get("parent_tool_use_id").is_some_and(|x| !x.is_null())
+                    || v.get("error").is_some_and(|x| !x.is_null())
+                {
+                    continue;
+                }
+                if let Some(uuid) = v
+                    .get("uuid")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                {
+                    last_assistant_uuid = Some(uuid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (turns > 0).then_some((turns, prev_point, last_assistant_uuid))
 }
 
 fn agent_uses_proxy_model_catalog(agent_id: &str) -> bool {

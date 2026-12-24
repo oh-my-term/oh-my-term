@@ -404,6 +404,11 @@ impl AcpSession {
         synced_name: Option<String>,
     ) {
         let new_epoch = generate_perm_epoch().unwrap_or_else(|_| format!("ep-{}", now_ms()));
+        let claude_seed = if self.is_claude_agent() {
+            read_claude_fork_edit_seed(&self.extra_env, &resolved_sid)
+        } else {
+            None
+        };
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.commit_loaded_session(LoadedSessionCommit {
@@ -418,6 +423,17 @@ impl AcpSession {
                 new_epoch,
                 synced_name,
             });
+            if !supports_fork_edit_agent(&self.agent_id) {
+                st.fork_edit_user_turns = 0;
+                st.fork_edit_prev_point = None;
+                st.fork_edit_last_completed_msg_id = None;
+                st.fork_edit_current_turn_msg_id = None;
+            } else if let Some((turns, prev_point, last_msg_id)) = claude_seed {
+                st.fork_edit_user_turns = turns;
+                st.fork_edit_prev_point = prev_point;
+                st.fork_edit_last_completed_msg_id = last_msg_id;
+                st.fork_edit_current_turn_msg_id = None;
+            }
         }
         let _ = self.persist_to_disk();
         self.notify_catalog();
