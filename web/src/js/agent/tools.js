@@ -823,7 +823,12 @@ export function handleAgentCreateAck(app, sessionId, msg) {
     // No pending — this ack concerns an already-bound session (duplicate
     // ack after reconnect). The binding only survives acks naming the
     // instance nonce it was materialized with.
-    const created = activeCreatedSessions(app);
+    // Several chats may be running: the binding is revoked in whichever
+    // holds it, on screen or not.
+    for (const created of liveCreatedSessions(app)) revokeOnNonceMismatch(created, sid, ackNonce);
+}
+
+function revokeOnNonceMismatch(created, sid, ackNonce) {
     if (!created || !created.has || !created.has(sid)) return;
     const binding = created.get(sid);
     const boundNonce = binding && binding.createNonceB64
@@ -834,9 +839,11 @@ export function handleAgentCreateAck(app, sessionId, msg) {
     console.warn('agent: create_ack nonce mismatch for bound session', sid, '— binding revoked (re-approval required)');
 }
 
-function activeCreatedSessions(app) {
-    const harness = app._agentState && app._agentState.harness;
-    return harness && harness.state && harness.state.createdSessions;
+function liveCreatedSessions(app) {
+    const current = app._agentState && app._agentState.harness;
+    const harnesses = typeof app._agentLiveHarnesses === 'function'
+        ? app._agentLiveHarnesses() : (current ? [current] : []);
+    return harnesses.map((harness) => harness.state && harness.state.createdSessions).filter(Boolean);
 }
 
 function revokeAgentBinding(state, sid, expectNonceB64) {

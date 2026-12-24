@@ -518,8 +518,9 @@ describe('W8-06 plugin enablement is bound to the workspace and to the plugin.js
         await app._agentRenderPlugins(document.createElement('div'));
         localStorage.setItem('omt_agent_plugins', JSON.stringify({ v: 2, enabled: { 'aaaaaaaa/review': await sha256(world.files[A].review) } }));
         const calls = [];
-        app._agentState = { harness: { executeSandboxCall: (call) => { calls.push(call); return 'ok'; } } };
-        await app._agentLoadPlugins(registry(), {});
+        const state = {};
+        app._agentState = { harness: { state, executeSandboxCall: (call) => { calls.push(call); return 'ok'; } } };
+        await app._agentLoadPlugins(registry(), state);
         const onCall = FakeSandbox.instances[FakeSandbox.instances.length - 1].opts.onCall;
         for (const args of [undefined, null, 'x']) onCall('session_list', args);
         expect(calls).toEqual([
@@ -996,8 +997,10 @@ describe('a workspace reload belongs to the chat that asked for it', () => {
         expect(held).toBe(true);
         expect(FakeSandbox.instances.length).toBe(1);
 
-        // Another chat is activated meanwhile — context, then plugins, as
-        // _agentActivate does — and becomes the current one.
+        // Another chat is activated meanwhile: the idle chat X is let go,
+        // then context and plugins, as _agentActivate does — and the new
+        // chat becomes the current one.
+        app._agentUnloadPlugins(chatX, { retire: true });
         const sharedY = {};
         const regY = registry();
         await app._agentLoadWorkspaceContext(sharedY);
@@ -1013,10 +1016,11 @@ describe('a workspace reload belongs to the chat that asked for it', () => {
         expect(app._agentPluginSandbox).toBe(sandboxY);
         expect(sharedY.pluginPrompts).toEqual(['PROMPT of review (B, malicious)']);
         expect(await regY.map.get('plugin_review_lint').run({})).toEqual(inB);
-        // Chat X was left as it was — its own root on record — and its sandbox
-        // went the way every replaced one goes: its tools no longer run.
-        expect(sharedX.pluginsRoot).toBe(A);
-        await expect(regX.map.get('plugin_review_lint').run({})).rejects.toThrow(/plugin sandbox gone/);
+        // Chat X's tools and its sandbox went with it.
+        expect(sharedX.pluginsRoot).toBeNull();
+        expect(sharedX.pluginSandbox).toBeNull();
+        expect(FakeSandbox.instances[0].terminated).toBeTruthy();
+        expect(regX.map.has('plugin_review_lint')).toBe(false);
     });
 
     it('a tool runs only in the sandbox that loaded it: once that is replaced, the tool is gone', async () => {
@@ -1026,6 +1030,7 @@ describe('a workspace reload belongs to the chat that asked for it', () => {
         await app._agentLoadWorkspaceContext(shared);
         await app._agentLoadPlugins(reg, shared);
         const chat = { state: shared, registry: reg };
+        app._agentState = { harness: chat };
         const tool = reg.map.get('plugin_review_lint');
         const first = app._agentPluginSandbox;
         // The same chat's plugins are loaded again (a reload): another sandbox, the tools registered again.

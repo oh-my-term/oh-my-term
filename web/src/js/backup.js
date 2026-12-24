@@ -64,7 +64,7 @@
                 id: 'agent',
                 keys: ['omt_agent_enabled', 'omt_agent_active_profile', 'omt_acp_enter_mode',
                     'omt_acp_install_npmmirror', 'omt_acp_install_npm_registry',
-                    'omt_agent_dock', 'omt_agent_dock_width', 'omt_agent_max_steps'],
+                    'omt_agent_dock', 'omt_agent_dock_width', 'omt_agent_max_steps', 'omt_agent_max_parallel'],
             },
             {
                 // Device-keyed documents (`terminalDeviceUi`, the paste-off

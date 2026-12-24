@@ -401,7 +401,8 @@ export function repairUnpairedToolUse(messages) {
         blocks: pending.map((id) => ({
             type: 'tool_result',
             tool_use_id: id,
-            content: '[interrupted before execution — the run stopped after this tool call was recorded]',
+            content: '[interrupted — the run stopped after this tool call was recorded. It may or may not have run:'
+                + ' check the current state before repeating anything with a side effect.]',
             is_error: true,
         })),
     };

@@ -21143,3 +21143,7 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 .agent-setup-card { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 12px; }
 .agent-setup-card p { margin: 0; color: var(--omt-muted); }
 .agent-setup-card .osan-preset-bar { justify-content: center; }
+.osan-session-status { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 8px; font-size: 10.5px; font-weight: 600; background: var(--omt-border-soft); color: var(--omt-text); }
+.osan-session-status.is-approval, .osan-session-status.is-question { background: #ffb454; color: #1c1405; }
+.agent-tab-badge { margin-left: 4px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 15px; background: var(--omt-border-soft); color: var(--omt-text); }
+.agent-tab-badge.is-waiting { background: #ffb454; color: #1c1405; }

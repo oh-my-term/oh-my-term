@@ -148,6 +148,13 @@
             });
         }
         window.addEventListener('pagehide', () => this._agentSettingsCancelProbe());
+        // Another window turned auto-approve off: so is it here. Turning it
+        // on stays with the window (and the dialog) it was confirmed in.
+        window.addEventListener('storage', (event) => {
+            if (event.key !== null && event.key !== 'omt_agent_yolo') return;
+            const perm = this._agentMods().perm;
+            if (perm && perm.loadYolo && !perm.loadYolo(localStorage)) this._agentSyncYolo(false);
+        });
         this._agentState = {
             inited: true,
             harness: null,
@@ -2210,8 +2217,7 @@
                 }
             }
             perm.saveYolo(localStorage, yoloCheck.checked);
-            const harness = this._agentCurrentHarness();
-            if (harness) harness.setYolo(yoloCheck.checked);
+            this._agentSyncYolo(yoloCheck.checked);
             yoloCheck.disabled = false;
             this._agentSettingsUpdateStatus(this._agentT('agent_settings_saved'), 'success');
             this._agentUpdateStatus();
@@ -2953,9 +2959,10 @@
             if (Object.keys(kept).length) sessionStorage.setItem('omt_agent_tab_keys', JSON.stringify(kept));
             else sessionStorage.removeItem('omt_agent_tab_keys');
         } catch (e) { /* memory only */ }
-        const harness = this._agentCurrentHarness();
-        if (harness && harness.profile && harness.profile.id === profileId) {
-            harness._directApiKey = this._agentDirectKeyFor(harness.profile);
+        for (const harness of this._agentLiveHarnesses()) {
+            if (harness.profile && harness.profile.id === profileId) {
+                harness._directApiKey = this._agentDirectKeyFor(harness.profile);
+            }
         }
     }
 
@@ -3703,14 +3710,16 @@
             open.setAttribute('aria-label', this._agentCurrentTitle(meta));
             const title = document.createElement('strong');
             title.className = 'agent-session-title';
-            if (state.sessionId === meta.id && state.running) {
-                // The chat that is working right now.
+            const chatStatus = this._agentChatStatus(meta.id);
+            if (chatStatus) {
                 const dot = document.createElement('span');
-                dot.className = 'osan-session-running';
-                dot.title = this._agentT('agent_running');
-                dot.setAttribute('aria-label', this._agentT('agent_running'));
+                dot.className = chatStatus === 'running' ? 'osan-session-running' : 'osan-session-status is-' + chatStatus;
+                const label = this._agentT('agent_chat_status_' + chatStatus);
+                dot.title = label;
+                dot.setAttribute('aria-label', label);
+                if (chatStatus !== 'running') dot.textContent = label;
                 title.appendChild(dot);
-                row.classList.add('is-running');
+                row.classList.add('is-' + chatStatus);
             }
             title.appendChild(document.createTextNode(this._agentCurrentTitle(meta)));
             open.appendChild(title);
@@ -3933,6 +3942,10 @@
             { label: this._agentT('agent_cancel'), value: false },
         ]);
         if (confirmed !== true) return false;
+        const run = this._agentRunMap().get(id);
+        if (run) await this._agentStopRun(run);
+        this._agentFinishedMap().delete(id);
+        this._agentRenderAttention();
         if (id === this._agentState.sessionId) await this._agentStopCurrentHarness();
         const isDraft = this._agentState.draftMeta && this._agentState.draftMeta.id === id;
         if (!isDraft && this._agentStore) {
@@ -4031,6 +4044,257 @@
         this._agentLockHeld = false;
     }
 
+    // --- chats that keep running off screen ----------------------------------
+    //
+    // One chat is on screen: _agentState.harness. A chat that is still
+    // working when the user leaves it moves to _agentRuns with its harness
+    // and its lock, and comes back from there when it is opened again. Its
+    // callbacks stop drawing (they check `current()`), its questions wait
+    // here, and when its run ends it is let go: the transcript is stored.
+
+    _agentRunMap() {
+        if (!this._agentRuns) this._agentRuns = new Map();
+        return this._agentRuns;
+    }
+
+    // Outcomes of background runs the user has not looked at yet.
+    _agentFinishedMap() {
+        if (!this._agentFinished) this._agentFinished = new Map();
+        return this._agentFinished;
+    }
+
+    _agentLiveHarnesses() {
+        const current = this._agentCurrentHarness();
+        return [...(current ? [current] : []), ...[...this._agentRunMap().values()].map((run) => run.harness)];
+    }
+
+    _agentIsRunning(harness) {
+        return !!(harness && (harness._agentPanelTurnPromise || (harness.state && harness.state.running)));
+    }
+
+    _agentRunningCount() {
+        return this._agentLiveHarnesses().filter((harness) => this._agentIsRunning(harness)).length;
+    }
+
+    _agentParallelLimit() {
+        let n = 0;
+        try { n = Number(localStorage.getItem('omt_agent_max_parallel')) || 0; } catch (e) { /* default */ }
+        return n >= 1 && n <= 6 ? Math.floor(n) : 3;
+    }
+
+    // Take the chat off the screen: keep it if it is working, else let go.
+    async _agentDetachForeground() {
+        const harness = this._agentCurrentHarness();
+        if (!this._agentIsRunning(harness)) {
+            await this._agentStopCurrentHarness();
+            return;
+        }
+        const state = this._agentState;
+        this._agentRunMap().set(state.sessionId, {
+            id: state.sessionId,
+            harness,
+            meta: state.sessionMeta,
+            pendingAsks: [],
+            lock: { release: this._agentLockRelease, name: this._agentLockName, held: this._agentLockHeld },
+        });
+        this._agentLockRelease = null;
+        this._agentLockName = null;
+        this._agentLockHeld = false;
+        state.harness = null;
+        state.draftMeta = null;
+        state.running = false;
+        this._agentLeaveTranscript();
+    }
+
+    // What belongs to the transcript on screen, not to a chat.
+    _agentLeaveTranscript() {
+        if (this._agentActivityTools) this._agentActivityTools.clear();
+        this._agentSetActivity(null);
+        const ui = this._agentUi;
+        if (ui) {
+            if (ui.deltaTimer) clearTimeout(ui.deltaTimer);
+            ui.deltaTimer = null;
+            ui.deltaNode = null;
+            ui.deltaMsg = null;
+            ui.deltaRaw = '';
+        }
+        this._agentTurnTools = [];
+    }
+
+    // Bring a running chat back on screen, with whatever it is waiting for.
+    _agentAttachRun(run) {
+        this._agentRunMap().delete(run.id);
+        const state = this._agentState;
+        this._agentLockRelease = run.lock.release;
+        this._agentLockName = run.lock.name;
+        this._agentLockHeld = run.lock.held;
+        const harness = run.harness;
+        state.harness = harness;
+        state.sessionId = run.id;
+        state.sessionMeta = (state.sessions || []).find((m) => m.id === run.id) || run.meta;
+        state.activeProfileId = harness.profile ? harness.profile.id : state.activeProfileId;
+        this._agentShowActiveChat(harness, state.sessionMeta);
+        if (harness._partialText) this._agentAppendDelta(harness._partialText);
+        this._agentSetRunning(this._agentIsRunning(harness));
+        this._agentSetActivity('agent_activity_waiting');
+        for (const ask of run.pendingAsks.splice(0)) ask.show();
+        return true;
+    }
+
+    // A background run is over: its locks and plugins go, its result waits
+    // for the user.
+    _agentFinishRun(id, harness, outcome) {
+        const run = this._agentRunMap().get(id);
+        if (!run || run.harness !== harness) return;
+        const settle = async () => {
+            try { await harness._agentPanelTurnPromise; } catch (e) { /* the outcome says it */ }
+            // Opened again in the meantime: it is the chat on screen now.
+            if (this._agentRunMap().get(id) !== run) return;
+            this._agentDisposeRun(run);
+            this._agentFinishedMap().set(id, outcome || { status: 'done' });
+            this._agentRenderSessionList();
+            this._agentRenderAttention();
+            const name = this._agentCurrentTitle((this._agentState.sessions || []).find((m) => m.id === id) || run.meta);
+            if (!outcome || outcome.status !== 'stopped') {
+                this._agentNotifyBackground(id, this._agentT(outcome && outcome.status !== 'done'
+                    ? 'agent_bg_failed' : 'agent_bg_done', { name }));
+            }
+        };
+        void settle();
+    }
+
+    _agentDisposeRun(run) {
+        run.harness._agentUiDetached = true;
+        for (const ask of run.pendingAsks.splice(0)) ask.cancel();
+        this._agentUnloadPlugins(run.harness, { retire: true });
+        if (run.lock.release) { try { run.lock.release(); } catch (e) { /* best effort */ } }
+        this._agentRunMap().delete(run.id);
+    }
+
+    async _agentStopRun(run) {
+        run.harness.requestStop();
+        await this._agentWaitForHarnessTurn(run.harness).catch(() => {});
+        if (this._agentRunMap().get(run.id) === run) this._agentDisposeRun(run);
+    }
+
+    // A question from a chat that is not on screen. It is neither answered
+    // nor refused for the user: it waits until the chat is opened, or until
+    // the run is stopped.
+    _agentParkAsk(id, harness, kind, info, open) {
+        const run = this._agentRunMap().get(id);
+        const signal = info && info.signal;
+        if (!run || run.harness !== harness || (signal && signal.aborted)) {
+            return Promise.reject(this._agentAbortError());
+        }
+        return new Promise((resolve, reject) => {
+            const drop = () => {
+                if (signal) signal.removeEventListener('abort', cancel);
+                run.pendingAsks = run.pendingAsks.filter((entry) => entry !== ask);
+                this._agentRenderSessionList();
+                this._agentRenderAttention();
+            };
+            const cancel = () => { drop(); reject(this._agentAbortError()); };
+            const ask = {
+                kind,
+                show: () => {
+                    if (signal) signal.removeEventListener('abort', cancel);
+                    this._agentRenderAttention();
+                    Promise.resolve().then(() => open(info)).then(resolve, reject);
+                },
+                cancel,
+            };
+            if (signal) signal.addEventListener('abort', cancel, { once: true });
+            run.pendingAsks.push(ask);
+            this._agentRenderSessionList();
+            this._agentRenderAttention();
+            this._agentNotifyBackground(id, this._agentT(kind === 'user' ? 'agent_bg_question' : 'agent_bg_approval',
+                { name: this._agentCurrentTitle((this._agentState.sessions || []).find((m) => m.id === id) || run.meta) }));
+        });
+    }
+
+    _agentNotifyBackground(id, text) {
+        if (typeof this.showTermToast === 'function') this.showTermToast(text, 6000);
+    }
+
+    // What a chat is doing, for the list. First match wins.
+    _agentChatStatus(id) {
+        const run = this._agentRunMap().get(id);
+        if (run && run.pendingAsks.some((ask) => ask.kind !== 'user')) return 'approval';
+        if (run && run.pendingAsks.length) return 'question';
+        if (run) return 'running';
+        if (this._agentState.sessionId === id && this._agentState.running) return 'running';
+        const outcome = this._agentFinishedMap().get(id);
+        if (!outcome) return '';
+        return outcome.status === 'done' || outcome.status === 'stopped' ? 'finished' : 'failed';
+    }
+
+    // How many chats want the user, on the Osan tab.
+    _agentRenderAttention() {
+        const tab = document.getElementById('viewTabAgent');
+        if (!tab) return;
+        const waiting = [...this._agentRunMap().values()].filter((run) => run.pendingAsks.length).length;
+        const n = waiting + this._agentFinishedMap().size;
+        let badge = tab.querySelector('.agent-tab-badge');
+        if (!n) { if (badge) badge.remove(); return; }
+        if (!badge) {
+            badge = document.createElement('span');
+            badge.className = 'agent-tab-badge';
+            tab.appendChild(badge);
+        }
+        badge.textContent = String(n);
+        badge.classList.toggle('is-waiting', waiting > 0);
+        badge.setAttribute('aria-label', this._agentT('agent_bg_attention', { n }));
+    }
+
+    // One chat works on a session at a time — in this window by the map, in
+    // others by a Web Lock of the session's own.
+    _agentSessionClaims() {
+        if (this._agentClaims) return this._agentClaims;
+        const held = new Map();     // session id → { owner, release, ready }
+        this._agentClaims = {
+            claim: async (sid, owner) => {
+                const now = held.get(sid);
+                if (now) return now.owner === owner ? await now.ready : false;
+                const entry = { owner, release: null, ready: null };
+                held.set(sid, entry);
+                const locks = typeof navigator !== 'undefined' && navigator.locks;
+                entry.ready = !locks || typeof locks.request !== 'function' ? Promise.resolve(true)
+                    : new Promise((resolve) => {
+                        Promise.resolve(locks.request('omt-agent-term-' + sid, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+                            if (!lock) { resolve(false); return undefined; }
+                            return new Promise((release) => {
+                                entry.release = release;
+                                resolve(true);
+                                // Let go while the lock was being asked for.
+                                if (held.get(sid) !== entry) release();
+                            });
+                        })).catch(() => resolve(false));
+                    });
+                const ok = await entry.ready;
+                if (!ok && held.get(sid) === entry) held.delete(sid);
+                return ok;
+            },
+            releaseAll: (owner) => {
+                for (const [sid, entry] of [...held]) {
+                    if (entry.owner !== owner) continue;
+                    held.delete(sid);
+                    if (entry.release) entry.release();
+                }
+            },
+        };
+        return this._agentClaims;
+    }
+
+    // The global mode, in every chat this page holds. A copy left behind in
+    // a background chat would go on approving after the user turned it off.
+    _agentSyncYolo(on) {
+        for (const harness of this._agentLiveHarnesses()) {
+            if (typeof harness.syncYolo === 'function') harness.syncYolo(on);
+            else harness.yolo = on === true;
+        }
+        this._agentRenderPermPill();
+    }
+
     // Stop an in-flight run and wait for its turn to end. Switching the shared
     // transcript before this promise resolves would let the old loop append
     // into the newly selected chat.
@@ -4052,6 +4316,7 @@
         // The identity guard on every callback makes this explicit before a
         // new harness is installed, including late provider/tool events.
         harness._agentUiDetached = true;
+        this._agentUnloadPlugins(harness, { retire: true });
         if (this._agentState && this._agentState.harness === harness) {
             this._agentState.harness = null;
             this._agentState.running = false;
@@ -4060,7 +4325,7 @@
     }
 
     async _agentNewSessionUnlocked() {
-        await this._agentStopCurrentHarness();
+        await this._agentDetachForeground();
         const profile = this._agentActiveProfile();
         if (!profile) {
             this._agentRenderTranscript([]);
@@ -4097,7 +4362,14 @@
         if (!id) {
             return await this._agentNewSessionUnlocked();
         }
-        await this._agentStopCurrentHarness();
+        // Clicking the chat that is on screen and working must not stop it.
+        if (id === this._agentState.sessionId && this._agentIsRunning(this._agentCurrentHarness())) {
+            if (this._agentCompactLayout()) this._agentToggleSessionSidebar(false);
+            return true;
+        }
+        await this._agentDetachForeground();
+        const run = this._agentRunMap().get(id);
+        if (run) return this._agentAttachRun(run);
         if (!this._agentStore) {
             const mods = this._agentMods();
             if (!this._agentDb) this._agentDb = await mods.store.openAgentDb();
@@ -4279,6 +4551,7 @@
                 onTurnEnd: (outcome) => {
                     this._agentResolveHarnessTurn(harnessRef, outcome);
                     if (current()) this._agentOnTurnEnd(outcome);
+                    else this._agentFinishRun(id, harnessRef, outcome);
                 },
                 onModelRequest: (detail) => {
                     if (!current()) return;
@@ -4324,12 +4597,19 @@
                 onGoal: (detail) => { if (current()) this._agentRenderGoal(detail && detail.goal); },
                 askPermission: (info) => current()
                     ? this._agentAskPermission(info)
-                    : Promise.reject(this._agentAbortError()),
+                    : this._agentParkAsk(id, harnessRef, 'permission', info, (i) => this._agentAskPermission(i)),
                 askScopeGrant: (info) => current()
                     ? this._agentAskScopeGrant(info)
-                    : Promise.reject(this._agentAbortError()),
+                    : this._agentParkAsk(id, harnessRef, 'scope', info, (i) => this._agentAskScopeGrant(i)),
                 onScopeChanged: (detail) => {
-                    if (!current() || !detail || !detail.scope) return;
+                    if (!detail || !detail.scope) return;
+                    if (!current()) {
+                        // A background chat's scope is stored like any other.
+                        if (this._agentRunMap().get(id)?.harness === harnessRef) {
+                            void this._agentUpdateMeta(id, { scope: detail.scope }).catch(() => {});
+                        }
+                        return;
+                    }
                     const nextScope = detail.scope;
                     if (this._agentState.sessionMeta) this._agentState.sessionMeta.scope = nextScope;
                     if (this._agentState.draftMeta && this._agentState.draftMeta.id === this._agentState.sessionId) {
@@ -4342,7 +4622,7 @@
                 },
                 askUser: (info) => current()
                     ? this._agentAskUser(info)
-                    : Promise.reject(this._agentAbortError()),
+                    : this._agentParkAsk(id, harnessRef, 'user', info, (i) => this._agentAskUser(i)),
                 onPermSaveError: (detail) => {
                     if (current()) this._agentNoticePermAnswerNotSaved(detail);
                 },
@@ -4362,6 +4642,7 @@
                     // Auto-approve for this chat only, kept with the chat.
                     sessionYolo: !!(meta && meta.yolo === true),
                     omitImages: !!(meta && meta.omit_images === true),
+                    sessionClaims: this._agentSessionClaims(),
                     maxIterations: this._agentBehavior().maxIterations,
                     customPrompt: this._agentBehavior().customPrompt,
                 },
@@ -4386,18 +4667,7 @@
             if (this._agentState.draftMeta && this._agentState.draftMeta.id !== id) {
                 this._agentState.draftMeta = null;
             }
-            this._agentUpdateChatTitle(meta);
-            this._agentRenderScopeBadge(sessionScope);
-            this._agentRenderTranscript(harness.messages);
-            this._agentRenderPlan(harness.state ? harness.state.plan : restored.plan);
-            this._agentRenderGoal(harness.goal);
-            this._agentUpdateStatus();
-            this._agentRenderModels();
-            this._agentRenderPermPill();
-            this._agentRenderContextMeter();
-            const input = document.getElementById('agentInput');
-            if (input) input.focus();
-            if (this._agentCompactLayout()) this._agentToggleSessionSidebar(false);
+            this._agentShowActiveChat(harness, meta);
             return true;
         } catch (e) {
             if (this._agentActivityTools) this._agentActivityTools.clear();
@@ -4407,6 +4677,29 @@
             this.showMessageGuard(String((e && e.message) || e));
             return false;
         }
+    }
+
+    _agentShowActiveChat(harness, meta) {
+        this._agentUpdateChatTitle(meta);
+        this._agentRenderScopeBadge(harness.scope);
+        this._agentRenderTranscript(harness.messages);
+        this._agentRenderPlan(harness.state ? harness.state.plan : []);
+        this._agentRenderGoal(harness.goal);
+        this._agentUpdateStatus();
+        this._agentRenderModels();
+        this._agentRenderPermPill();
+        this._agentRenderContextMeter();
+        // It ended while another chat was on screen: say how.
+        const finished = this._agentFinishedMap().get(harness.sessionId);
+        if (finished) {
+            this._agentFinishedMap().delete(harness.sessionId);
+            this._agentShowOutcome(finished);
+        }
+        this._agentRenderSessionList();
+        this._agentRenderAttention();
+        const input = document.getElementById('agentInput');
+        if (input) input.focus();
+        if (this._agentCompactLayout()) this._agentToggleSessionSidebar(false);
     }
 
     // The transcript a reopened chat starts from. Replay brings results
@@ -4444,9 +4737,17 @@
     // was withdrawn already ends the matter (core.js resetServerPermissions,
     // _agentWithdrawServerGrants).
     async _agentOnMcpFingerprintChanged(server, stillOwed = null, debtKey = null) {
-        const harness = this._agentCurrentHarness();
-        if (harness) {
-            try { return (await harness.resetServerPermissions(server, stillOwed, debtKey)) === true; } catch (e) { return false; }
+        // Every chat this page holds, not only the one on screen: a grant
+        // given for this chat alone lives in its harness.
+        const harnesses = this._agentLiveHarnesses();
+        if (harnesses.length) {
+            let done = true;
+            for (const harness of harnesses) {
+                try {
+                    if ((await harness.resetServerPermissions(server, stillOwed, debtKey)) !== true) done = false;
+                } catch (e) { done = false; }
+            }
+            return done;
         }
         return this._agentWithdrawServerGrants(server, stillOwed, debtKey);
     }
@@ -4530,9 +4831,15 @@
     // its own). `holds` says whether the reload is still the current load of
     // the current chat: a chat closed while its sources are read stops the
     // loading with it.
+    // The on-screen chat's plugin sandbox. Each chat has its own.
+    get _agentPluginSandbox() {
+        const harness = this._agentCurrentHarness();
+        return (harness && harness.state && harness.state.pluginSandbox) || null;
+    }
+
     async _agentLoadPlugins(registry, sharedState, via = null) {
-        const ticket = via ? via.ticket : (this._agentPluginLoadSeq = (this._agentPluginLoadSeq || 0) + 1);
-        const stale = () => this._agentPluginLoadSeq !== ticket || !!(via && via.holds && !via.holds());
+        const ticket = via ? via.ticket : (sharedState.pluginLoadSeq = (sharedState.pluginLoadSeq || 0) + 1);
+        const stale = () => sharedState.pluginLoadSeq !== ticket || !!(via && via.holds && !via.holds());
         sharedState.pluginPrompts = [];
         const wsMods = window.__omtAgentWorkspace;
         const sbMods = window.__omtAgentSandbox;
@@ -4668,12 +4975,13 @@
             // — a call reaches the code of the plugin the user enabled, and
             // no other's (issue #16, review round 7: every plugin shared one
             // worker and its table on `self`, so any of them could answer for
-            // another). sdk.call routes through the CURRENT harness so
-            // permissions stay per-chat.
-            if (this._agentPluginSandbox) this._agentPluginSandbox.terminate();
+            // another). The sandbox belongs to this chat, and sdk.call goes
+            // through this chat's harness — on screen or not — so that a
+            // plugin never acts under another chat's scope and permissions.
+            if (sharedState.pluginSandbox) sharedState.pluginSandbox.terminate();
             const sandbox = new sbMods.Sandbox({
                 onCall: (tool, args) => {
-                    const harness = this._agentCurrentHarness();
+                    const harness = this._agentLiveHarnesses().find((h) => h.state === sharedState);
                     if (!harness) throw new Error('no active agent chat');
                     // Only an omitted argument is {} (review round 3 ⑥): a bad one must reach the argument check as is.
                     return harness.executeSandboxCall({ name: String(tool), input: args === undefined ? {} : args });
@@ -4706,10 +5014,10 @@
             if (left()) return again(sandbox);
             if (sandbox.ended(frame)) {
                 console.warn('[agent] plugin load ran out of time: the sandbox ended, nothing of this load is registered');
-                this._agentPluginSandbox = null;
+                sharedState.pluginSandbox = null;
                 return;
             }
-            this._agentPluginSandbox = sandbox;
+            sharedState.pluginSandbox = sandbox;
             commit();
             // Register under the MANIFEST name the user enabled — and only
             // if the file defined exactly that name (M-1: a plugin must not
@@ -4750,7 +5058,7 @@
                             // whichever sandbox was installed by then.
                             // Routed by the grant id: to this plugin's worker.
                             run: async (args) => {
-                                if (this._agentPluginSandbox !== sandbox) throw new Error('plugin sandbox gone');
+                                if (sharedState.pluginSandbox !== sandbox) throw new Error('plugin sandbox gone');
                                 return await sandbox.callPlugin(manifest.name, safeTool, args || {}, 120000, entry.grantId);
                             },
                         });
@@ -5390,9 +5698,9 @@
     // grant change only with a chat open, while it can be used without one
     // (issue #16, review round 5).
     async _agentPluginsAfterGrantChange() {
-        const harness = this._agentCurrentHarness();
-        if (harness && harness.state) {
-            await this._agentWorkspaceReloaded(harness);
+        const harnesses = this._agentLiveHarnesses().filter((harness) => harness.state);
+        if (harnesses.length) {
+            await Promise.all(harnesses.map((harness) => this._agentWorkspaceReloaded(harness)));
             return;
         }
         const box = typeof document !== 'undefined' ? document.getElementById('agentPluginBox') : null;
@@ -5426,10 +5734,10 @@
         // the chat closed and none at all in between, stops it (it used to
         // go on with no chat open, and to unload and load for a chat that
         // was left).
-        const ticket = this._agentPluginLoadSeq = (this._agentPluginLoadSeq || 0) + 1;
+        const ticket = state.pluginLoadSeq = (state.pluginLoadSeq || 0) + 1;
         const holds = () => {
-            const current = this._agentCurrentHarness();
-            return this._agentPluginLoadSeq === ticket && !!current && current.state === state;
+            return state.pluginLoadSeq === ticket
+                && this._agentLiveHarnesses().some((live) => live.state === state);
         };
         if (!holds()) return false;
         const before = state.pluginsRoot === undefined ? null : state.pluginsRoot;
@@ -5475,14 +5783,18 @@
         return true;
     }
 
-    _agentUnloadPlugins(harness) {
+    // `retire`: the chat is let go, so a load still under way for it finds
+    // itself superseded. A reload unloads under its own number instead.
+    _agentUnloadPlugins(harness, { retire = false } = {}) {
+        if (!harness || !harness.registry || !harness.registry.tools || !harness.state) return;
+        if (retire) harness.state.pluginLoadSeq = (harness.state.pluginLoadSeq || 0) + 1;
         for (const name of [...harness.registry.tools.keys()]) {
             if (name.indexOf('plugin_') === 0) harness.registry.tools.delete(name);
         }
         harness.state.pluginPrompts = [];
         harness.state.pluginsRoot = null;
-        if (this._agentPluginSandbox) this._agentPluginSandbox.terminate();
-        this._agentPluginSandbox = null;
+        if (harness.state.pluginSandbox) harness.state.pluginSandbox.terminate();
+        harness.state.pluginSandbox = null;
     }
 
     // Prefetch the workspace context (AGENTS.md + skills layer 1) into the
@@ -5740,6 +6052,11 @@
             this._agentSetQueueStatus((harness._steerQueue || []).length);
             return;
         }
+        if (this._agentRunningCount() >= this._agentParallelLimit()) {
+            restoreInput();
+            this.showMessageGuard(this._agentT('agent_parallel_limit', { n: this._agentParallelLimit() }));
+            return;
+        }
         const seedText = goalStart || text
             || ((this._agentState.attachments || [])[0] || {}).name || '';
         const firstMessage = !(harness.messages || []).some((message) => {
@@ -5787,10 +6104,9 @@
             }
         }, (e) => {
             if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
-            if (this._agentCurrentHarness() === harness) {
-                if (this._agentActivityTools) this._agentActivityTools.clear();
-                this._agentSetActivity(null);
-            }
+            if (this._agentCurrentHarness() !== harness) return;   // its chat is not on screen
+            if (this._agentActivityTools) this._agentActivityTools.clear();
+            this._agentSetActivity(null);
             restoreInput();
             this.showMessageGuard(String((e && e.message) || e));
         });
@@ -5800,11 +6116,14 @@
         this._agentTabKeyMap = {};
         try { sessionStorage.removeItem('omt_agent_tab_keys'); } catch (e) { /* nothing kept */ }
         this._agentProviderApprovals = null;
-        const harness = this._agentCurrentHarness();
-        if (harness) {
+        for (const harness of this._agentLiveHarnesses()) {
             harness._agentUiDetached = true;
             harness.requestStop();
+            this._agentUnloadPlugins(harness, { retire: true });
         }
+        for (const run of [...this._agentRunMap().values()]) this._agentDisposeRun(run);
+        this._agentFinishedMap().clear();
+        this._agentRenderAttention();
         this._agentReleaseSessionLock();
         this._agentDb?.close();
         this._agentDb = null;
@@ -5868,6 +6187,13 @@
         // same fold via its own batching in _agentRenderTranscript.
         this._agentFoldToolGroup(this._agentTurnTools);
         this._agentTurnTools = [];
+        this._agentShowOutcome(outcome);
+        this._agentSetQueueStatus(0);
+        this._agentUpdateStatus();
+    }
+
+    // How a run ended, when that is worth a word.
+    _agentShowOutcome(outcome) {
         if (outcome && (outcome.status === 'persistence_error'
             || outcome.error_class === 'persistence_error' || outcome.class === 'persistence_error')) {
             this._agentAppendNotice('⚠ ' + this._agentT('agent_persistence_error_notice'));
@@ -5885,8 +6211,6 @@
         } else if (outcome && outcome.status === 'stopped') {
             this._agentAppendNotice('⏹ ' + this._agentT('agent_stopped_notice'));
         }
-        this._agentSetQueueStatus(0);
-        this._agentUpdateStatus();
     }
 
     // Complete a still-open streaming node in place (meta line + buffer
@@ -7678,6 +8002,7 @@
         if (hadGlobal !== wantGlobal && perm.saveYolo) perm.saveYolo(localStorage, wantGlobal);
         if (harness) {
             if (harness.yolo !== wantGlobal && typeof harness.setYolo === 'function') harness.setYolo(wantGlobal);
+            this._agentSyncYolo(wantGlobal);
             if (typeof harness.setSessionYolo === 'function') harness.setSessionYolo(mode === 'chat');
         }
         await this._agentPatchCurrentMeta({ yolo: mode === 'chat' });
@@ -7995,9 +8320,9 @@
         } catch (e) {
             return false;
         }
-        // The open chat follows without being reopened.
-        const harness = this._agentCurrentHarness();
-        if (harness && harness.config) {
+        // Chats already open follow without being reopened.
+        for (const harness of this._agentLiveHarnesses()) {
+            if (!harness.config) continue;
             const behavior = this._agentBehavior();
             const core = this._agentMods().core || {};
             harness.config.maxIterations = behavior.maxIterations || core.MAX_ITERATIONS || harness.config.maxIterations;
@@ -8038,6 +8363,28 @@
         stepsHint.className = 'agent-settings-section-description';
         stepsHint.textContent = this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 200 });
         section.appendChild(stepsHint);
+
+        const parallelField = document.createElement('label');
+        parallelField.className = 'agent-field agent-behavior-field';
+        const parallelLabel = document.createElement('span');
+        parallelLabel.textContent = this._agentT('agent_behavior_parallel');
+        parallelField.appendChild(parallelLabel);
+        const parallel = document.createElement('input');
+        parallel.type = 'number';
+        parallel.id = 'agentMaxParallel';
+        parallel.min = '1';
+        parallel.max = '6';
+        parallel.step = '1';
+        parallel.value = String(this._agentParallelLimit());
+        parallelField.appendChild(parallel);
+        section.appendChild(parallelField);
+        parallel.addEventListener('change', () => {
+            const n = Math.min(6, Math.max(1, Math.floor(Number(parallel.value)) || 3));
+            parallel.value = String(n);
+            let ok = true;
+            try { localStorage.setItem('omt_agent_max_parallel', String(n)); } catch (e) { ok = false; }
+            status.textContent = this._agentT(ok ? 'agent_behavior_saved' : 'agent_storage_error');
+        });
 
         const instrField = document.createElement('label');
         instrField.className = 'agent-field agent-behavior-field';

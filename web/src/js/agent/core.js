@@ -59,6 +59,12 @@ function roundSignature(calls, results) {
 // DIFFERENT sessions may overlap once each is allowed (see _executeCalls).
 const SESSION_PARALLEL_TOOLS = new Set(['terminal_exec', 'acp_session_prompt']);
 
+// Calls that act on a session. While one chat works on a session, another
+// chat's calls of these are refused: two agents typing into one terminal
+// would each read the other's output as their own.
+const SESSION_CLAIM_TOOLS = new Set(['terminal_write', 'terminal_key', 'terminal_exec',
+    'session_close', 'acp_session_prompt', 'acp_session_control']);
+
 // What is left of an old tool result after pruning (see _pruneOldToolResults).
 const PRUNED_RESULT_KEEP_CHARS = 240;
 const PRUNED_RESULT_MIN_CHARS = 1200;
@@ -504,6 +510,10 @@ export class AgentHarness {
         // metadata row, kept by the caller) and never touches the stored
         // global flag: one unattended rollout does not open every other chat.
         this.sessionYolo = config.sessionYolo === true;
+        // { claim(sessionId, owner) → bool, releaseAll(owner) }, shared by
+        // the chats that may run at the same time. Without it nothing is
+        // claimed. A claim only ever refuses; it grants nothing.
+        this.sessionClaims = config.sessionClaims || null;
         // "<profile>/<model>" pairs found to take no image input (see
         // _imageRefusal). Messages with images are refused for them.
         this._noVisionModels = new Set();
@@ -726,6 +736,13 @@ export class AgentHarness {
     setYolo(enabled) {
         this.yolo = !!enabled;
         if (this.deps.perm.saveYolo) this.deps.perm.saveYolo(this.storage, this.yolo);
+        this._emitEvent('yoloChanged', { yolo: this.yolo, sessionYolo: this.sessionYolo });
+    }
+
+    // The global flag as it is stored now, after another chat or window
+    // changed it.
+    syncYolo(enabled) {
+        this.yolo = enabled === true;
         this._emitEvent('yoloChanged', { yolo: this.yolo, sessionYolo: this.sessionYolo });
     }
 
@@ -990,6 +1007,7 @@ export class AgentHarness {
         } finally {
             this.state.running = false;
             this._abort = null;
+            if (this.sessionClaims) this.sessionClaims.releaseAll(this);
             this._lastOutcome = outcome
                 ? { status: outcome.status, class: outcome.class || null, error: outcome.error || null, at: Date.now() }
                 : null;
@@ -1862,6 +1880,11 @@ export class AgentHarness {
             if (this.state.stopRequested) {
                 return this._resultFor(call, { ok: false, error: '[interrupted before execution]' }, tool);
             }
+            const claimError = await this._claimError(call);
+            if (claimError) return this._resultFor(call, { ok: false, error: claimError }, tool);
+            if (this.state.stopRequested) {
+                return this._resultFor(call, { ok: false, error: '[interrupted before execution]' }, tool);
+            }
             // Last look before anything runs (issue #16, review round 5): an
             // approved call waited — for the dialog, and for the lock its
             // answer was written under — and the plugin behind it, the
@@ -1941,6 +1964,16 @@ export class AgentHarness {
         return calls.map((c) => results[c.id]).filter(Boolean);
     }
 
+    // Takes the session a call acts on for this chat until its run ends, or
+    // says why it cannot. After the permission decision, never instead of it.
+    async _claimError(call) {
+        const sid = call.input && typeof call.input.session_id === 'string' ? call.input.session_id : '';
+        if (!sid || !this.sessionClaims || !SESSION_CLAIM_TOOLS.has(call.name)) return null;
+        if (await this.sessionClaims.claim(sid, this)) return null;
+        return 'not run: session ' + sid + ' is in use by another Osan chat until its run ends.'
+            + ' Reading it is fine; to act, use another session or tell the user.';
+    }
+
     // Single sandbox sdk.call → same permission chain as a direct tool call
     // (the sandbox is not a permission bypass; §10.2). Throws on deny/refusal
     // so the worker-side promise rejects.
@@ -1966,6 +1999,8 @@ export class AgentHarness {
             // As in _executeCalls (issue #16, review round 9).
             approved = { allowed: true, remember: 'once', by: 'rules', revision };
         }
+        const claimError = await this._claimError(call);
+        if (claimError) throw new Error(claimError);
         if (this.state.stopRequested) throw abortError();
         // The same last look as the model path (issue #16, review round 5).
         const lapsed = approved ? this._lapseAfterApproval(call, tool, approved) : null;
