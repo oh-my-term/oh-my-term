@@ -911,6 +911,26 @@
     document.getElementById('omtPeerNotifBubble')?.remove();
     }
 
+    async _notifyPeerBubbleMuted() {
+    const title = this._peerT('peers_notify_muted_title');
+    const body = this._peerT('peers_notify_muted_body');
+    if (typeof this.showConfirm === 'function' && typeof this.openSettingsTab === 'function') {
+        const goSettings = await this.showConfirm(
+            title,
+            body,
+            this._peerT('peers_notify_open_settings'),
+            this._peerT('peers_dismiss'),
+        );
+        if (goSettings) this.openSettingsTab('network');
+        return;
+    }
+    if (typeof this.showMessage === 'function') {
+        await this.showMessage(title, body, 'info');
+        return;
+    }
+    this.showToast?.(body, 5000);
+    }
+
     _openPeerSessionFromNotification(connectionId) {
     this._dismissPeerNotificationBubble();
     const settingsView = document.getElementById('settingsView');
@@ -984,6 +1004,7 @@
     muteBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         this.peerSetNotifyBubble(false);
+        void this._notifyPeerBubbleMuted();
     });
     actions.append(openBtn, muteBtn);
 

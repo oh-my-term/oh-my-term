@@ -1501,12 +1501,38 @@
     // 更新」页迁出，有自己的 tab；设备级连接代理覆盖仍在设备详情弹窗
     // （per-device 语义，不属于全局设置）。
     _renderNetworkSettings(el) {
+        const hasPeers = this._shellInfo?.peer_transfer === true;
+        const peersOnline = this._peerOnlineEnabled ? this._peerOnlineEnabled() : (localStorage.getItem('omt_peers_online_enabled') !== '0');
+        const peersBubble = this._peerNotifyBubbleEnabled ? this._peerNotifyBubbleEnabled() : (localStorage.getItem('omt_peers_notify_bubble') !== '0');
+        const peersBadge = this._peerNotifyBadgeEnabled ? this._peerNotifyBadgeEnabled() : (localStorage.getItem('omt_peers_notify_badge') !== '0');
         el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <h3 class="settings-section-title">${this.tHtml('settings_network_tab')}</h3>
             <div style="font-size:12px;color:var(--omt-muted);line-height:1.5;margin-bottom:16px">
                 ${this.tHtml('settings_network_desc')}
             </div>
             ${this._renderProxyPanel()}
+            ${hasPeers ? `
+            <div class="settings-block" data-settings-peers-block>
+                <h4 class="settings-block-title">${this.tHtml('settings_network_peers_title')}</h4>
+                <p style="font-size:12px;color:var(--omt-muted);line-height:1.5;margin:0 0 10px 0">
+                    ${this.tHtml('settings_network_peers_desc')}
+                </p>
+                <div style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                        <input type="checkbox" id="settPeersOnline"${peersOnline ? ' checked' : ''}>
+                        <span>${this.tHtml('settings_network_peers_online')}</span>
+                    </label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                        <input type="checkbox" id="settPeersNotifyBubble"${peersBubble ? ' checked' : ''}>
+                        <span>${this.tHtml('peers_notify_bubble_label')}</span>
+                    </label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                        <input type="checkbox" id="settPeersNotifyBadge"${peersBadge ? ' checked' : ''}>
+                        <span>${this.tHtml('peers_notify_badge_label')}</span>
+                    </label>
+                </div>
+            </div>
+            ` : ''}
             <div class="settings-block">
                 <h4 class="settings-block-title">${this.tHtml('settings_network_device_title')}</h4>
                 <p style="font-size:12px;color:var(--omt-muted);line-height:1.5;margin:0">
@@ -1518,6 +1544,18 @@
         // entering the page echoes the shell's current config once.
         el.querySelectorAll('input[name="omtProxyMode"]').forEach((r) => {
             r.addEventListener('change', () => this._syncProxyUrlField());
+        });
+        el.querySelector('#settPeersOnline')?.addEventListener('change', (event) => {
+            if (typeof this.peerToggleOnline === 'function') this.peerToggleOnline(event.target.checked);
+            else { try { localStorage.setItem('omt_peers_online_enabled', event.target.checked ? '1' : '0'); } catch (_) {} }
+        });
+        el.querySelector('#settPeersNotifyBubble')?.addEventListener('change', (event) => {
+            if (typeof this.peerSetNotifyBubble === 'function') this.peerSetNotifyBubble(event.target.checked);
+            else { try { localStorage.setItem('omt_peers_notify_bubble', event.target.checked ? '1' : '0'); } catch (_) {} }
+        });
+        el.querySelector('#settPeersNotifyBadge')?.addEventListener('change', (event) => {
+            if (typeof this.peerSetNotifyBadge === 'function') this.peerSetNotifyBadge(event.target.checked);
+            else { try { localStorage.setItem('omt_peers_notify_badge', event.target.checked ? '1' : '0'); } catch (_) {} }
         });
         if (this._proxyBridge()) void this._loadProxyConfig();
     }
