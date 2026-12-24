@@ -72,7 +72,7 @@ fn enforce_wire_event_budget_keeps_oversized_tool_event_under_512k() {
                 cases.extend(["manual-empty", "manual-existing"]);
             }
             if agent == "claude" {
-                cases.extend(["external", "manual-existing"]);
+                cases.extend(["external", "manual-existing", "manual-sleeping"]);
             }
             for case in cases {
                 let external = case == "external";
@@ -93,7 +93,7 @@ for line in sys.stdin:
         msg["error"]={"code":-32000,"message":"Authentication required"}
     elif req["method"]=="session/load" and os.environ["TEST_AUTH_AT"]=="manual-empty":
         msg["error"]={"code":-32602,"message":"unknown session"}
-    elif req["method"]=="session/new" and os.environ["TEST_AUTH_AT"]=="manual-existing" and os.path.exists("done"):
+    elif req["method"]=="session/new" and os.environ["TEST_AUTH_AT"] in ("manual-existing", "manual-sleeping") and os.path.exists("done"):
         msg["error"]={"code":-32602,"message":"must preserve the existing session"}
     elif req["method"]=="session/prompt":
         msg["result"]={"stopReason":"end_turn"}
@@ -136,9 +136,15 @@ for line in sys.stdin:
                 if manual {
                     recv_lifecycle_through(&sess, &mut rx, "idle", |ev| ev["state"] == "idle").await;
                     sess.emit_event(json!({"type":"agent_message_chunk","text":"Welcome","turn_id":""}));
-                    if auth_at == "manual-existing" {
+                    if auth_at == "manual-existing" || auth_at == "manual-sleeping" {
                         mgr.handle_input("login-test", r#"{"op":"prompt","text":"first"}"#, &tx).await;
                         recv_lifecycle_through(&sess, &mut rx, "turn", |ev| ev["type"] == "turn_done").await;
+                    }
+                    if auth_at == "manual-sleeping" {
+                        sess.hibernate_for_shutdown().await;
+                        let st = sess.state.lock().unwrap();
+                        assert!(st.sleeping);
+                        assert_eq!(st.agent_state, "sleeping");
                     }
                 } else {
                     recv_lifecycle_through(&sess, &mut rx, "login", |ev| ev["inline_login"] == true).await;

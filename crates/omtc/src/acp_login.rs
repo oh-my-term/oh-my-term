@@ -180,9 +180,10 @@ impl AcpSession {
             let target = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let provider_ok = st.provider_id.is_none() || self.agent_id == "qoder";
-                let idle_ok = st.agent_state == "idle"
+                let idle_ok = matches!(st.agent_state.as_str(), "idle" | "sleeping")
                     && !st.provider_switching
                     && !st.turn_active
+                    && !st.resuming
                     && provider_ok
                     && st.queued_prompts.is_empty();
                 if idle_ok {
@@ -432,9 +433,10 @@ impl AcpSession {
                     && !st.explicit_kill
                     && st.agent_state == "starting"
                 {
-                    st.agent_state = "idle".into();
-                    st.emit_event(json!({"type":"agent_status","state":"idle"}));
-                    true
+                    let next = if st.sleeping { "sleeping" } else { "idle" };
+                    st.agent_state = next.into();
+                    st.emit_event(json!({"type":"agent_status","state":next}));
+                    !st.sleeping
                 } else {
                     false
                 }
