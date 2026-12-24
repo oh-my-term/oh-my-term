@@ -6688,13 +6688,7 @@ async fn omta_update_probe(
 }
 
 fn valid_omta_version(version: &str) -> bool {
-    let version = version.trim();
-    !version.is_empty()
-        && version.len() <= 64
-        && version.split('.').count() == 3
-        && version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    omtn_shell::valid_omta_version(version)
 }
 
 // ---- omtn self-update check (gitea#27) --------------------------------------

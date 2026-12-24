@@ -996,16 +996,19 @@ fn checksum_for_entry(checksums: &str, entry: &str) -> Result<String, String> {
 /// was the activated bundle vouch for that bundle's health check.
 const ASSETS_VERSION_STAMP_IDENT: &str = "window.__OMT_WEB_ASSETS_VERSION__";
 
-/// `<major>.<minor>.<patch>`, digits only — the shape `omta_ready` accepts
-/// and the updater persists as `current_version`.
-fn plausible_assets_version(version: &str) -> bool {
+/// Valid omta version accepted by `omta_ready`, the embedded assets stamp
+/// check, and the updater's persisted `current_version`. Follows the same
+/// strict SemVer contract as `omt_common::metainfo::release_version` (both
+/// stable `X.Y.Z` and pre-release tags such as `5.11.3-beta.1` / `5.11.3-beta1`).
+pub fn valid_omta_version(version: &str) -> bool {
     let version = version.trim();
     !version.is_empty()
         && version.len() <= 64
-        && version.split('.').count() == 3
-        && version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && omt_common::metainfo::release_version(version).is_some()
+}
+
+fn plausible_assets_version(version: &str) -> bool {
+    valid_omta_version(version)
 }
 
 /// The literal-string assignment `ws = ws <quote> <version> <quote>` that
@@ -1902,6 +1905,21 @@ mod tests {
         // scripts/minify-assembled-html.js emits exactly this shape.
         let html = "<script>window.__OMT_WEB_ASSETS_VERSION__=\"3.86.30\";</script>";
         assert_eq!(embedded_assets_stamp(html), Some("3.86.30"));
+    }
+
+    #[test]
+    fn valid_omta_version_and_stamp_accept_prerelease_semver() {
+        for ok in ["5.11.2", "5.11.3-beta.1", "5.11.3-beta1", "5.11.3-rc.2"] {
+            assert!(valid_omta_version(ok), "should accept {ok}");
+            let html = format!("<script>window.__OMT_WEB_ASSETS_VERSION__=\"{ok}\";</script>");
+            assert_eq!(embedded_assets_stamp(&html), Some(ok));
+        }
+        for bad in ["", "5.11", "v5.11.3", "5.11.3+build1", "../5.11.3", "5.11.3-"] {
+            assert!(!valid_omta_version(bad), "should reject {bad}");
+        }
+        let td = TempDir::new().unwrap();
+        write_state(td.path(), "5.11.3-beta.1");
+        assert_eq!(read_live_version(td.path()).as_deref(), Some("5.11.3-beta.1"));
     }
 
     #[test]
