@@ -17,16 +17,34 @@ fn deliver_to_webview(view: &NSView, event: &NSEvent) -> bool {
     (0..children.count()).any(|i| deliver_to_webview(&children.objectAtIndex(i), event))
 }
 
-// AppKit normally consumes Escape before WKWebView can deliver it to xterm.
-pub(super) fn install(is_terminal: impl Fn(&NSWindow) -> bool + 'static) {
+// AppKit normally consumes Escape before WKWebView can deliver it to xterm,
+// and Cmd+Q normally invokes [NSApp terminate:] directly without confirmation.
+pub(super) fn install(
+    is_terminal: impl Fn(&NSWindow) -> bool + 'static,
+    on_cmd_q: impl Fn() + 'static,
+) {
     let handler = RcBlock::new(move |ptr: NonNull<NSEvent>| {
         // AppKit guarantees the event lives for the duration of this callback.
         let event = unsafe { ptr.as_ref() };
+        let flags = event.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+        let cmd_only = flags == NSEventModifierFlags::Command;
+        let is_q = event.keyCode() == 12
+            || event
+                .charactersIgnoringModifiers()
+                .is_some_and(|chars| chars.to_string().eq_ignore_ascii_case("q"));
+        if cmd_only && is_q {
+            // Swallow key-repeat so holding Cmd+Q does not accidentally count as
+            // a second press; require two distinct Cmd+Q presses to quit.
+            if !event.isARepeat() {
+                on_cmd_q();
+            }
+            return std::ptr::null_mut();
+        }
         let modified = NSEventModifierFlags::Command
             | NSEventModifierFlags::Control
             | NSEventModifierFlags::Shift
             | NSEventModifierFlags::Option;
-        if event.keyCode() != 53 || event.modifierFlags().intersects(modified) {
+        if event.keyCode() != 53 || flags.intersects(modified) {
             return ptr.as_ptr();
         }
         let Some(window) = MainThreadMarker::new().and_then(|main| {

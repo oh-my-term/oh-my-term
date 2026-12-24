@@ -9222,11 +9222,15 @@ fn toggle_main_window_visibility(app: &tauri::AppHandle) {
         let focused = window.is_focused().unwrap_or(false);
         if visible && focused {
             let _ = window.hide();
+            #[cfg(target_os = "macos")]
+            mac_window_state::mark_hidden(app, "main");
         } else {
             // A minimized window reports visible-but-unfocused; show/focus
             // alone do not restore it on Windows (the hotkey would appear
             // dead), so unminimize first.
             let _ = window.unminimize();
+            #[cfg(target_os = "macos")]
+            mac_window_state::mark_shown(app, "main");
             let _ = window.show();
             let _ = window.set_focus();
         }
@@ -9677,17 +9681,17 @@ fn main() {
             }
             local_device::resume(app.handle());
             #[cfg(target_os = "macos")]
-            let restored_split_only = if cdp_port.is_none()
-                && mac_window_state::has_only_split_windows(app.handle())
+            let restored_without_main = if cdp_port.is_none()
+                && mac_window_state::has_saved_windows_without_main(app.handle())
             {
                 mac_window_state::restore_secondary_windows(app.handle()) > 0
             } else {
                 false
             };
             #[cfg(not(target_os = "macos"))]
-            let restored_split_only = false;
+            let restored_without_main = false;
 
-            if !restored_split_only {
+            if !restored_without_main {
                 app.state::<ProfilesState>().bind_window(
                     "main",
                     &startup_profile_id,
@@ -9829,6 +9833,8 @@ fn main() {
                             });
                         }
                         "quit" => {
+                            #[cfg(target_os = "macos")]
+                            mac_window_state::save(app);
                             app.exit(0);
                         }
                         _ => {}
@@ -9902,6 +9908,8 @@ fn main() {
                     window_close_behavior(window.label(), other_terminal_windows_live)
                 else {
                     track_split_window(window.app_handle(), window.label(), false);
+                    #[cfg(target_os = "macos")]
+                    mac_window_state::mark_closing(window.app_handle(), window.label());
                     return;
                 };
                 match close_behavior {

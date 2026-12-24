@@ -35,7 +35,7 @@ impl Frame {
         let title_visible = valid.clone().any(|area| {
             self.x + self.width.min(64.0) >= area.x
                 && self.x < area.x + area.width
-                && self.y >= area.y
+                && self.y + 44.0 > area.y
                 && self.y < area.y + area.height
         });
         // Preserve intentional multi-display placement when the monitors are
@@ -90,14 +90,39 @@ fn normal_window_number(label: &str) -> Option<u64> {
 }
 
 /// True when the saved Mac window layout contains at least one window and
-/// every saved window is a dedicated Split View window (no "main" or normal
-/// window was open at quit). Startup should reopen those Split View windows
-/// directly without also spawning a blank normal "main" window.
-fn only_split_windows_saved(saved: &[SavedWindow]) -> bool {
-    !saved.is_empty()
-        && saved
-            .iter()
-            .all(|entry| entry.label != "main" && entry.split_layout.is_some())
+/// `"main"` is NOT among them (for example the user manually closed `"main"`
+/// and kept only Split View windows or another terminal window open at quit).
+/// Startup should reopen ONLY those saved windows without resurrecting `"main"`.
+fn saved_without_main(saved: &[SavedWindow]) -> bool {
+    !saved.is_empty() && saved.iter().all(|entry| entry.label != "main")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuitPressAction {
+    Arm,
+    Quit,
+}
+
+#[derive(Default)]
+pub(crate) struct MacQuitGuard {
+    armed_at: Option<std::time::Instant>,
+}
+
+impl MacQuitGuard {
+    pub(crate) const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    pub(crate) fn on_press(&mut self, now: std::time::Instant) -> QuitPressAction {
+        if self
+            .armed_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= Self::CONFIRM_WINDOW)
+        {
+            self.armed_at = None;
+            QuitPressAction::Quit
+        } else {
+            self.armed_at = Some(now);
+            QuitPressAction::Arm
+        }
+    }
 }
 
 /// Filter collected terminal windows before writing `mac-window-layout.json`.
@@ -132,7 +157,8 @@ mod platform {
     };
     use objc2_core_foundation::{CFRetained, CFUUID};
     use objc2_foundation::{
-        NSNotification, NSNotificationCenter, NSNumber, NSOperationQueue, NSString,
+        NSNotification, NSNotificationCenter, NSNumber, NSOperationQueue, NSPoint, NSRect, NSSize,
+        NSString,
     };
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
@@ -176,14 +202,102 @@ mod platform {
         display_uuid(&screen)
     }
 
+    fn show_cmd_q_confirm_toast(window: &WebviewWindow) {
+        let script = r#"(function(){
+            try {
+                var id = '__omtCmdQToast';
+                var el = document.getElementById(id);
+                if (!el) {
+                    el = document.createElement('div');
+                    el.id = id;
+                    el.setAttribute('role', 'status');
+                    el.setAttribute('aria-live', 'polite');
+                    Object.assign(el.style, {
+                        position: 'fixed',
+                        top: '42px',
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        zIndex: '2147483647',
+                        padding: '10px 18px',
+                        borderRadius: '10px',
+                        background: 'rgba(24, 24, 28, 0.92)',
+                        color: '#f5f5f7',
+                        border: '1px solid rgba(255, 255, 255, 0.14)',
+                        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.38)',
+                        fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif',
+                        fontSize: '13px',
+                        fontWeight: '500',
+                        letterSpacing: '0.01em',
+                        pointerEvents: 'none',
+                        opacity: '0',
+                        transition: 'opacity 140ms ease',
+                        backdropFilter: 'blur(12px)',
+                        webkitBackdropFilter: 'blur(12px)',
+                    });
+                    document.body.appendChild(el);
+                }
+                var lang = (document.documentElement.lang || navigator.language || '').toLowerCase();
+                el.textContent = lang.startsWith('zh')
+                    ? '再按一次 ⌘Q 退出 Oh My Term'
+                    : 'Press ⌘Q again to quit Oh My Term';
+                requestAnimationFrame(function(){ el.style.opacity = '1'; });
+                clearTimeout(window.__omtCmdQToastTimer);
+                window.__omtCmdQToastTimer = setTimeout(function(){
+                    var node = document.getElementById(id);
+                    if (!node) return;
+                    node.style.opacity = '0';
+                    setTimeout(function(){
+                        if (node.style.opacity === '0' && node.parentNode) node.parentNode.removeChild(node);
+                    }, 180);
+                }, 1500);
+            } catch (_) {}
+        })();"#;
+        let _ = window.eval(script);
+    }
+
+    fn handle_cmd_q(app: &AppHandle) {
+        let visible_target = app
+            .webview_windows()
+            .into_iter()
+            .filter(|(_, w)| w.is_visible().unwrap_or(false))
+            .collect::<Vec<_>>();
+        let target_window = visible_target
+            .iter()
+            .find(|(_, w)| w.is_focused().unwrap_or(false))
+            .or_else(|| visible_target.first())
+            .map(|(_, w)| w.clone());
+        let Some(window) = target_window else {
+            save(app);
+            app.exit(0);
+            return;
+        };
+        let action = app
+            .state::<WindowState>()
+            .quit_guard
+            .lock()
+            .unwrap()
+            .on_press(std::time::Instant::now());
+        match action {
+            QuitPressAction::Arm => show_cmd_q_confirm_toast(&window),
+            QuitPressAction::Quit => {
+                save(app);
+                app.exit(0);
+            }
+        }
+    }
+
     pub(crate) fn observe_screen_transitions(app: &AppHandle) {
         let windows = app.clone();
-        super::escape::install(move |native| {
-            windows.webview_windows().into_iter().any(|(label, window)| {
-                crate::is_terminal_window(&label)
-                    && window.ns_window().is_ok_and(|ptr| std::ptr::eq(ptr.cast(), native))
-            })
-        });
+        let quit_app = app.clone();
+        super::escape::install(
+            move |native| {
+                windows.webview_windows().into_iter().any(|(label, window)| {
+                    crate::is_terminal_window(&label)
+                        && window.ns_window().is_ok_and(|ptr| std::ptr::eq(ptr.cast(), native))
+                })
+            },
+            move || handle_cmd_q(&quit_app),
+        );
         let screen_app = app.clone();
         let terminate_app = app.clone();
         let handler = RcBlock::new(move |notification: NonNull<NSNotification>| {
@@ -239,10 +353,12 @@ mod platform {
                     &handler,
                 );
             }
+            // Pass `None` for queue so AppKit invokes terminate_handler
+            // synchronously on the posting thread before process teardown.
             center.addObserverForName_object_queue_usingBlock(
                 Some(NSApplicationWillTerminateNotification),
                 None,
-                Some(&queue),
+                None,
                 &terminate_handler,
             );
         }
@@ -281,6 +397,8 @@ mod platform {
         normal_frames: Mutex<HashMap<String, NormalFrame>>,
         fullscreen_queue: Mutex<FullscreenQueue>,
         hidden_to_tray: Mutex<HashSet<String>>,
+        closing_windows: Mutex<HashSet<String>>,
+        quit_guard: Mutex<MacQuitGuard>,
         startup_ready: AtomicBool,
         quitting: AtomicBool,
         persist_seq: AtomicU64,
@@ -311,6 +429,8 @@ mod platform {
                 normal_frames: Mutex::default(),
                 fullscreen_queue: Mutex::default(),
                 hidden_to_tray: Mutex::default(),
+                closing_windows: Mutex::default(),
+                quit_guard: Mutex::default(),
                 startup_ready: AtomicBool::new(false),
                 quitting: AtomicBool::new(false),
                 persist_seq: AtomicU64::new(0),
@@ -414,13 +534,35 @@ mod platform {
         builder
     }
 
+    fn apply_native_frame(window: &WebviewWindow, frame: Frame) -> bool {
+        let Some(main) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(native) = native_window(window, main) else {
+            return false;
+        };
+        let Some(primary) = NSScreen::screens(main).firstObject() else {
+            return false;
+        };
+        let primary_height = primary.frame().size.height;
+        let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(frame.width, frame.height));
+        let outer_size = native.frameRectForContentRect(content).size;
+        let cocoa_y = primary_height - frame.y - outer_size.height;
+        let rect = NSRect::new(NSPoint::new(frame.x, cocoa_y), outer_size);
+        native.setFrame_display(rect, true);
+        true
+    }
+
     pub(crate) fn track_new_window(window: &WebviewWindow, saved: Option<&Placement>) {
         let state = window.app_handle().state::<WindowState>();
+        state.closing_windows.lock().unwrap().remove(window.label());
+        state.hidden_to_tray.lock().unwrap().remove(window.label());
         let normal = match saved.and_then(|saved| saved.frame) {
             Some(frame) => {
                 let fullscreen = saved.is_some_and(|saved| saved.fullscreen);
-                if !fullscreen {
+                if !fullscreen && !apply_native_frame(window, frame) {
                     let _ = window.set_position(LogicalPosition::new(frame.x, frame.y));
+                    let _ = window.set_size(LogicalSize::new(frame.width, frame.height));
                 }
                 Some(NormalFrame {
                     frame,
@@ -654,6 +796,14 @@ mod platform {
         }
     }
 
+    pub(crate) fn mark_closing(app: &AppHandle, label: &str) {
+        if let Some(state) = app.try_state::<WindowState>() {
+            state.closing_windows.lock().unwrap().insert(label.to_owned());
+            forget(app, label);
+            persist_live(app);
+        }
+    }
+
     pub(crate) fn forget(app: &AppHandle, label: &str) {
         if let Some(state) = app.try_state::<WindowState>() {
             state.normal_frames.lock().unwrap().remove(label);
@@ -675,9 +825,10 @@ mod platform {
             return Vec::new();
         }
         let hidden_set = state.hidden_to_tray.lock().unwrap().clone();
+        let closing_set = state.closing_windows.lock().unwrap().clone();
         let mut collected = Vec::new();
         for (label, window) in windows {
-            if !crate::is_terminal_window(&label) {
+            if !crate::is_terminal_window(&label) || closing_set.contains(&label) {
                 continue;
             }
             let Some(binding) = profiles.binding(&label) else {
@@ -721,7 +872,8 @@ mod platform {
                 .get(&binding.profile_id)
                 .and_then(|history| history.layout(&label).map(str::to_owned))
                 .or_else(|| crate::split_window_layout(&label).map(str::to_owned));
-            let is_hidden = hidden_set.contains(&label);
+            let is_hidden = hidden_set.contains(&label)
+                || (!fullscreen && !window.is_visible().unwrap_or(true));
             collected.push((
                 SavedWindow {
                     label,
@@ -815,10 +967,10 @@ mod platform {
         }
     }
 
-    pub(crate) fn has_only_split_windows(app: &AppHandle) -> bool {
+    pub(crate) fn has_saved_windows_without_main(app: &AppHandle) -> bool {
         let state = app.state::<WindowState>();
         let saved = state.saved.lock().unwrap();
-        only_split_windows_saved(&saved)
+        saved_without_main(&saved)
     }
 
     pub(crate) fn restore_secondary_windows(app: &AppHandle) -> usize {
@@ -953,7 +1105,30 @@ mod tests {
     }
 
     #[test]
-    fn only_split_windows_saved_matches_only_when_no_normal_window_remains() {
+    fn restored_frame_preserves_exact_size_near_menu_bar_on_wide_display() {
+        let external = Frame {
+            x: 0.0,
+            y: 38.0,
+            width: 2560.0,
+            height: 1042.0,
+        };
+        let laptop = Frame {
+            x: 560.0,
+            y: 1080.0,
+            width: 1440.0,
+            height: 862.0,
+        };
+        let wide_split = Frame {
+            x: 422.0,
+            y: 30.0,
+            width: 2005.0,
+            height: 817.0,
+        };
+        assert_eq!(wide_split.fit(&[external, laptop]), wide_split);
+    }
+
+    #[test]
+    fn saved_without_main_avoids_resurrecting_closed_main_window() {
         let mk = |label: &str, split_layout: Option<&str>| SavedWindow {
             label: label.to_string(),
             profile_id: "default".to_string(),
@@ -962,12 +1137,12 @@ mod tests {
             fullscreen: false,
             fullscreen_display: None,
         };
-        assert!(!only_split_windows_saved(&[]));
-        assert!(only_split_windows_saved(&[mk(
+        assert!(!saved_without_main(&[]));
+        assert!(saved_without_main(&[mk(
             "terminal-split-2-0123456789abcdef0123456789abcdef",
             Some("0123456789abcdef0123456789abcdef")
         )]));
-        assert!(only_split_windows_saved(&[
+        assert!(saved_without_main(&[
             mk(
                 "terminal-split-2-0123456789abcdef0123456789abcdef",
                 Some("0123456789abcdef0123456789abcdef")
@@ -977,18 +1152,35 @@ mod tests {
                 Some("fedcba9876543210fedcba9876543210")
             ),
         ]));
-        assert!(!only_split_windows_saved(&[mk("main", None)]));
-        assert!(!only_split_windows_saved(&[mk(
-            "main",
-            Some("0123456789abcdef0123456789abcdef")
-        )]));
-        assert!(!only_split_windows_saved(&[
-            mk("terminal-2", None),
+        // Even if another normal window (terminal-9) stayed open after main was
+        // closed, startup must not resurrect main.
+        assert!(saved_without_main(&[
+            mk("terminal-9", None),
             mk(
-                "terminal-split-3-0123456789abcdef0123456789abcdef",
+                "terminal-split-10-0123456789abcdef0123456789abcdef",
                 Some("0123456789abcdef0123456789abcdef")
             ),
         ]));
+        assert!(!saved_without_main(&[mk("main", None)]));
+        assert!(!saved_without_main(&[mk(
+            "main",
+            Some("0123456789abcdef0123456789abcdef")
+        )]));
+    }
+
+    #[test]
+    fn mac_quit_guard_requires_double_press_within_confirm_window() {
+        let mut guard = MacQuitGuard::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(guard.on_press(t0), QuitPressAction::Arm);
+        // Pressing again after the confirmation window expires re-arms instead of quitting.
+        let t1 = t0 + MacQuitGuard::CONFIRM_WINDOW + std::time::Duration::from_millis(50);
+        assert_eq!(guard.on_press(t1), QuitPressAction::Arm);
+        // Pressing a second time within the window triggers quit and disarms.
+        let t2 = t1 + std::time::Duration::from_millis(400);
+        assert_eq!(guard.on_press(t2), QuitPressAction::Quit);
+        let t3 = t2 + std::time::Duration::from_millis(100);
+        assert_eq!(guard.on_press(t3), QuitPressAction::Arm);
     }
 
     #[test]
@@ -1010,7 +1202,7 @@ mod tests {
             (s2.clone(), false),
         ]);
         assert_eq!(filtered.len(), 2);
-        assert!(only_split_windows_saved(&filtered));
+        assert!(saved_without_main(&filtered));
         // If every window is hidden to tray, keep main so next launch opens it.
         let all_hidden = filter_windows_for_save(vec![(main, true)]);
         assert_eq!(all_hidden.len(), 1);
