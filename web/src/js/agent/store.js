@@ -9,7 +9,7 @@
 export const AGENT_DB_NAME = 'omt_agent';
 export const AGENT_DB_VERSION = 1;
 
-export const EVENT_KINDS = ['session_meta', 'message', 'compact', 'goal', 'interrupted', 'turn_context'];
+export const EVENT_KINDS = ['session_meta', 'message', 'compact', 'goal', 'interrupted', 'turn_context', 'withdrawn'];
 
 function reqToPromise(req) {
     return new Promise((resolve, reject) => {
@@ -292,6 +292,9 @@ export function rebuildTranscript(events) {
     let compaction = null;
     let firstKeptSeq = 0;
     const collected = [];
+    // Messages taken back out: the provider refused them and the user got
+    // them back in the composer. The record stays; the history skips it.
+    const withdrawn = new Set();
     for (const ev of events || []) {
         switch (ev.kind) {
             case 'session_meta':
@@ -315,6 +318,9 @@ export function rebuildTranscript(events) {
                     compaction = ev.payload;
                     firstKeptSeq = ev.payload.first_kept_seq || ev.seq;
                 }
+                break;
+            case 'withdrawn':
+                for (const seq of (ev.payload && ev.payload.seqs) || []) withdrawn.add(seq);
                 break;
             case 'interrupted':
                 // Contextual fragment so the resumed model knows why the
@@ -346,7 +352,7 @@ export function rebuildTranscript(events) {
     }
     // Filter AFTER the loop: the compaction pointer can only be known once
     // every event has been seen. `>=` keeps the first kept message itself.
-    const kept = collected.filter((c) => c.seq >= firstKeptSeq).map((c) => {
+    const kept = collected.filter((c) => c.seq >= firstKeptSeq && !withdrawn.has(c.seq)).map((c) => {
         // The event payload is the persisted record. Clone the message before
         // adding the render-only timestamp so replay never mutates that record.
         const message = c.message && typeof c.message === 'object'
@@ -579,7 +585,7 @@ export function normalizeModelEntry(entry) {
     if (entry == null) return null;
     if (typeof entry === 'string') {
         const id = entry.trim();
-        return id ? { id, display_name: id, max_context: 0, max_output: 0 } : null;
+        return id ? { id, display_name: id, max_context: 0, max_output: 0 } : null; // vision: unknown
     }
     if (typeof entry === 'object') {
         const id = String(entry.id || entry.name || '').trim();
@@ -589,6 +595,8 @@ export function normalizeModelEntry(entry) {
             display_name: String(entry.display_name || id).trim() || id,
             max_context: Math.max(0, Number(entry.max_context) || 0),
             max_output: Math.max(0, Number(entry.max_output) || 0),
+            // Image input: true / false when known, left out when not.
+            ...(typeof entry.vision === 'boolean' ? { vision: entry.vision } : {}),
         };
     }
     return null;

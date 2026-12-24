@@ -21124,3 +21124,9 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
     .agent-composer-tools { order: 0; }
     .agent-dock-btn { display: none; }
 }
+.agent-image-refusal { border: 1px solid var(--omt-border-soft); border-radius: 8px; padding: 10px 12px; color: var(--omt-text); }
+.agent-image-refusal-title { font-weight: 600; }
+.agent-image-refusal-advice { margin-top: 4px; }
+.agent-image-refusal-detail { margin-top: 4px; color: var(--omt-muted); overflow-wrap: anywhere; }
+.agent-image-refusal-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.agent-image-refusal-actions:empty { display: none; }

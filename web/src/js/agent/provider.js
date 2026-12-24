@@ -705,6 +705,25 @@ export function classifyProviderError(err) {
     return 'api_error';
 }
 
+// Was a request that carried images turned down because of them?
+// 'unsupported' — this model takes no image input at all; 'invalid' — it
+// does, but not this one (too large, unreadable, wrong type); null — the
+// error says nothing about images. Only the provider's own words count: an
+// unrelated 400 on a request with an image must not mark the model.
+export function imageRejection(err) {
+    const status = err && err.status;
+    if (status && ![400, 404, 413, 415, 422].includes(status)) return null;
+    const msg = String((err && err.message) || '');
+    if (!/image|vision|multi-?modal|media[_ ]type/i.test(msg)) return null;
+    if (/too large|too big|too small|exceed|at most|maximum|dimension|pixels|corrupt|could not (?:process|decode|be decoded)|(?:invalid|malformed|unable to|failed to)[^.]{0,40}(?:base64|image data|decode|media[_ ]type)/i.test(msg)) {
+        return 'invalid';
+    }
+    if (/not support|unsupported|(?:does not|doesn['’]t|do not|don['’]t) (?:support|accept|have)|no endpoints? found|not (?:allowed|available|enabled|a vision|multimodal)|cannot (?:accept|read|process)|only (?:supports? )?text|text[- ]only|unknown variant|expected [`'"]?text|unexpected|unrecognized/i.test(msg)) {
+        return 'unsupported';
+    }
+    return null;
+}
+
 // Error classes a request may be sent again for, as long as nothing of the
 // response reached the transcript. `transport` covers a dropped connection —
 // the usual failure on a laptop that just woke or changed network.

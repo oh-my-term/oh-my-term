@@ -2612,6 +2612,25 @@
             field.appendChild(input);
             cardFields.appendChild(field);
         }
+        const visionField = document.createElement('label');
+        visionField.className = 'agent-model-field';
+        const visionLabel = document.createElement('span');
+        visionLabel.className = 'agent-model-field-label';
+        visionLabel.textContent = this._agentT('agent_model_vision');
+        const vision = document.createElement('select');
+        vision.className = 'agent-model-vision';
+        vision.setAttribute('data-agent-settings-control', 'true');
+        for (const value of ['auto', 'yes', 'no']) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = this._agentT('agent_model_vision_' + value);
+            vision.appendChild(option);
+        }
+        vision.value = entry && typeof entry.vision === 'boolean' ? (entry.vision ? 'yes' : 'no') : 'auto';
+        vision.addEventListener('change', () => this._agentSettingsUpdateStatus());
+        visionField.appendChild(visionLabel);
+        visionField.appendChild(vision);
+        cardFields.appendChild(visionField);
         row.appendChild(cardFields);
         body.appendChild(row);
         this._agentSettingsRefreshModelChoice();
@@ -2638,8 +2657,10 @@
                 return null;
             }
             seen.add(id);
+            const vision = (row.querySelector('select.agent-model-vision') || {}).value;
             out.push({
                 id,
+                ...(vision === 'yes' || vision === 'no' ? { vision: vision === 'yes' } : {}),
                 display_name: inputs[1].value.trim() || id,
                 max_context: Math.max(0, Number(inputs[2].value) || 0),
                 max_output: Math.max(0, Number(inputs[3].value) || 0),
@@ -3873,10 +3894,7 @@
                     this._agentUpdateStatus();
                 },
                 onImagesUnsupported: (detail) => {
-                    if (current()) {
-                        this._agentAppendNotice('⚠ ' + this._agentT('agent_images_unsupported_notice',
-                            { model: String((detail && detail.model) || '') }));
-                    }
+                    this._agentRememberNoVision(detail && detail.profileId, detail && detail.model);
                 },
                 onOutputContinued: () => {
                     if (current()) this._agentSetActivity('agent_activity_continuing');
@@ -4008,6 +4026,7 @@
                     directApiKey: this._agentState.directKey || null,
                     // Auto-approve for this chat only, kept with the chat.
                     sessionYolo: !!(meta && meta.yolo === true),
+                    omitImages: !!(meta && meta.omit_images === true),
                     maxIterations: this._agentBehavior().maxIterations,
                     customPrompt: this._agentBehavior().customPrompt,
                 },
@@ -5364,6 +5383,20 @@
             goalStart = text.slice('/goal '.length).trim();
             if (!goalStart) return;
         }
+        // The model about to be used decides whether images may go out, so
+        // it is settled before anything leaves the composer.
+        const activeProfile = this._agentActiveProfile();
+        if (activeProfile && !harness.state.running) {
+            if (typeof harness.setProfile === 'function') harness.setProfile(activeProfile);
+            else harness.profile = activeProfile;
+        }
+        const blocked = typeof harness.imageBlocker === 'function'
+            ? harness.imageBlocker(this._agentState.attachments || []) : null;
+        if (blocked) {
+            restoreInput();
+            this._agentShowImageRefusal(blocked);
+            return;
+        }
         if (harness.state.running) {
             clearInput();
             takeAttachments();
@@ -5398,11 +5431,6 @@
         takeAttachments();
         // direct key applies to new turns (kept in page memory only)
         harness._directApiKey = this._agentState.directKey || null;
-        const activeProfile = this._agentActiveProfile();
-        if (activeProfile) {
-            if (typeof harness.setProfile === 'function') harness.setProfile(activeProfile);
-            else harness.profile = activeProfile;
-        }
         if (goalStart && !goalResume) {
             await harness.setGoal(goalStart);
             this._agentRenderGoal(harness.goal);
@@ -5510,6 +5538,8 @@
         if (outcome && (outcome.status === 'persistence_error'
             || outcome.error_class === 'persistence_error' || outcome.class === 'persistence_error')) {
             this._agentAppendNotice('⚠ ' + this._agentT('agent_persistence_error_notice'));
+        } else if (outcome && outcome.status === 'refused') {
+            this._agentOnRefused(outcome);
         } else if (outcome && outcome.status === 'iteration_limit') {
             this._agentAppendNotice('⚠ ' + this._agentT('agent_iteration_limit_notice'));
         } else if (outcome && outcome.status === 'error') {
@@ -5939,6 +5969,122 @@
         el.className = 'agent-notice';
         el.textContent = text;
         this._agentAppendTranscriptNode(transcript, el);
+        this._agentScrollTranscript();
+    }
+
+    // --- images a model does not take --------------------------------------
+
+    // Kept on the model's own entry, where Settings shows it and the user
+    // can correct it.
+    _agentRememberNoVision(profileId, model) {
+        const mods = this._agentMods();
+        if (!mods.store || !profileId || !model) return;
+        try {
+            const profiles = mods.store.loadProfiles(localStorage);
+            const profile = profiles.find((p) => p.id === profileId);
+            const entry = profile && (profile.models || []).find((m) => m && m.id === model);
+            if (!entry || entry.vision === false) return;
+            entry.vision = false;
+            mods.store.saveProfiles(localStorage, profiles);
+        } catch (e) { /* the harness still remembers it for this chat */ }
+    }
+
+    // The provider refused a message over its images: what was typed and
+    // attached goes back to the composer, and the transcript shows the chat
+    // as the model has it.
+    _agentOnRefused(outcome) {
+        const harness = this._agentCurrentHarness();
+        const back = Array.isArray(outcome.withdrawn) ? outcome.withdrawn : [];
+        if (back.length) {
+            if (harness) this._agentRenderTranscript(harness.messages);
+            const input = document.getElementById('agentInput');
+            if (input) {
+                input.value = back.map((item) => item.text).concat(input.value)
+                    .filter((text) => String(text || '').trim()).join('\n');
+                this._agentResizeInput(input);
+            }
+            const staged = back.flatMap((item) => item.attachments || []).map((item) => ({
+                ...item, id: 'att-' + Math.random().toString(36).slice(2, 10), reading: false,
+                size: item.kind === 'image' ? Math.floor(String(item.data || '').length * 0.75) : String(item.text || '').length,
+            }));
+            this._agentTakenAttachments = null;
+            this._agentState.attachments = staged.concat(this._agentState.attachments || []);
+            this._agentRenderAttachments();
+            this._agentRenderContextMeter();
+        }
+        this._agentShowImageRefusal(outcome);
+    }
+
+    // Why the message was not sent, what can be done about it, and the
+    // buttons that do it.
+    _agentShowImageRefusal({ reason, where, model, error }) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        transcript.querySelectorAll('.agent-image-refusal').forEach((node) => node.remove());
+        const box = document.createElement('div');
+        box.className = 'agent-notice agent-image-refusal';
+        box.setAttribute('role', 'alert');
+        const line = (className, text) => {
+            const el = document.createElement('div');
+            el.className = className;
+            el.textContent = text;
+            box.appendChild(el);
+        };
+        const invalid = reason === 'image_invalid';
+        const history = where === 'history';
+        line('agent-image-refusal-title', '⚠ ' + this._agentT(invalid
+            ? 'agent_image_refused_invalid'
+            : history ? 'agent_image_refused_history' : 'agent_image_refused_message', { model }));
+        const vision = [];
+        if (!invalid) {
+            for (const profile of this._agentProfiles()) {
+                for (const entry of profile.models || []) {
+                    if (entry && entry.vision === true) vision.push(profile.name + '/' + entry.id);
+                }
+            }
+        }
+        line('agent-image-refusal-advice', this._agentT(invalid
+            ? 'agent_image_advice_invalid'
+            : history ? 'agent_image_advice_history' : 'agent_image_advice_message')
+            + (vision.length ? ' ' + this._agentT('agent_image_advice_models', { models: vision.slice(0, 4).join(', ') }) : ''));
+        if (error) line('agent-image-refusal-detail', this._agentT('agent_image_refused_detail', { error: String(error).slice(0, 300) }));
+        const actions = document.createElement('div');
+        actions.className = 'agent-image-refusal-actions';
+        const action = (name, labelKey, run) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'agent-header-btn';
+            btn.dataset.action = name;
+            btn.textContent = this._agentT(labelKey);
+            btn.addEventListener('click', run);
+            actions.appendChild(btn);
+        };
+        if (!invalid) {
+            action('model', 'agent_image_action_model', () => {
+                const select = document.getElementById('agentModelSelect');
+                const face = select && select.parentElement
+                    && select.parentElement.querySelector('button, [tabindex="0"]');
+                if (face || select) (face || select).focus();
+            });
+        }
+        if ((this._agentState.attachments || []).some((item) => item.kind === 'image')) {
+            action('remove', 'agent_image_action_remove', () => {
+                this._agentState.attachments = this._agentState.attachments.filter((item) => item.kind !== 'image');
+                this._agentRenderAttachments();
+                if (!history) box.remove();
+            });
+        }
+        if (history && !invalid) {
+            action('omit', 'agent_image_action_omit', () => {
+                const harness = this._agentCurrentHarness();
+                if (harness && typeof harness.setOmitImages === 'function') harness.setOmitImages(true);
+                void this._agentPatchCurrentMeta({ omit_images: true });
+                box.remove();
+                this._agentAppendNotice(this._agentT('agent_image_omitted_notice', { model }));
+            });
+        }
+        box.appendChild(actions);
+        this._agentAppendTranscriptNode(transcript, box);
         this._agentScrollTranscript();
     }
 
@@ -7518,8 +7664,10 @@
             const ticks = '`'.repeat(Math.max(3, ((body.match(/`+/g) || []).reduce((m, s) => Math.max(m, s.length), 0)) + 1));
             return ticks + '\n' + body + '\n' + ticks;
         };
+        const withdrawn = new Set((events || []).filter((ev) => ev && ev.kind === 'withdrawn')
+            .flatMap((ev) => (ev.payload && ev.payload.seqs) || []));
         for (const ev of events || []) {
-            if (!ev || ev.kind !== 'message' || !ev.payload) continue;
+            if (!ev || ev.kind !== 'message' || !ev.payload || withdrawn.has(ev.seq)) continue;
             const role = ev.payload.role;
             for (const block of ev.payload.blocks || []) {
                 if (!block) continue;

@@ -484,9 +484,14 @@ export class AgentHarness {
         // global flag: one unattended rollout does not open every other chat.
         this.sessionYolo = config.sessionYolo === true;
         // "<profile>/<model>" pairs found to take no image input (see
-        // _runTurn): images go out as placeholders for them.
+        // _imageRefusal). Messages with images are refused for them.
         this._noVisionModels = new Set();
-        this._visionProbe = null;
+        // The user chose to go on without the images already in this chat:
+        // placeholders then stand in for them on a model without vision.
+        this.omitImages = config.omitImages === true;
+        // Input of this turn no reply has followed yet — what is handed back
+        // to the user when the provider refuses its images.
+        this._unansweredInputs = [];
         this._usageTotals = { requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0 };
         this._lastOutcome = null;
         this._compactPromise = null;
@@ -727,6 +732,10 @@ export class AgentHarness {
         const limit = store && typeof store.effectiveMaxContext === 'function'
             ? store.effectiveMaxContext(profile) : 0;
         if (limit) this.config.maxContextTokens = limit;
+        // The stored model entry is what the user sees and can edit; it
+        // overrides what this chat has learned.
+        const entry = this._modelEntry();
+        if (entry && entry.vision !== false) this._noVisionModels.delete(this._visionKey());
         if (changed) {
             this._lastInputTokens = 0; // counted by the previous model's tokenizer
             this._emitEvent('usage', this.contextUsage());
@@ -747,8 +756,79 @@ export class AgentHarness {
         };
     }
 
-    _imagesAllowed() {
+    _modelEntry() {
+        const models = this.profile && Array.isArray(this.profile.models) ? this.profile.models : [];
+        return models.find((m) => m && m.id === this.profile.model) || null;
+    }
+
+    // Unknown counts as yes: the provider's answer settles it.
+    _modelTakesImages() {
+        const entry = this._modelEntry();
+        if (entry && entry.vision === false) return false;
         return !this._noVisionModels.has(this._visionKey());
+    }
+
+    // Whether requests carry the images themselves. They are left out only
+    // when the user asked for that, and only for a model that takes none.
+    _imagesAllowed() {
+        return this._modelTakesImages() || !this.omitImages;
+    }
+
+    setOmitImages(on) {
+        this.omitImages = on === true;
+    }
+
+    // Why a message cannot go to the current model, or null. Nothing is left
+    // out behind the user's back: the message is refused, with the reason.
+    // `where` says whether the images are in this message or earlier ones.
+    imageBlocker(attachments = null) {
+        if (this._modelTakesImages()) return null;
+        const model = String((this.profile && this.profile.model) || '');
+        if ((attachments || []).some((item) => item && item.kind === 'image')) {
+            return { reason: 'images_unsupported', where: 'message', model };
+        }
+        if (!this.omitImages && this._historyHasImages()) {
+            return { reason: 'images_unsupported', where: 'history', model };
+        }
+        return null;
+    }
+
+    _historyHasImages() {
+        return this.messages.some((m) => (m.blocks || []).some((b) => b && b.type === 'image'));
+    }
+
+    // The provider refused the request because of an image. The input that
+    // has had no reply yet is taken back out of the history — left in, it
+    // would fail every later request — and returned for the composer.
+    async _imageRefusal(error) {
+        const check = this.deps.provider.imageRejection;
+        if (typeof check !== 'function' || !this._imagesAllowed() || !this._historyHasImages()) return null;
+        const kind = check(error);
+        if (!kind) return null;
+        const model = String((this.profile && this.profile.model) || '');
+        if (kind === 'unsupported') {
+            this._noVisionModels.add(this._visionKey());
+            this._emitEvent('imagesUnsupported', { profileId: this.profile && this.profile.id, model });
+        }
+        const inputs = this._unansweredInputs;
+        this._unansweredInputs = [];
+        const seqs = [];
+        for (const input of inputs) {
+            const at = this.messages.indexOf(input.message);
+            if (at < 0) continue;
+            if (this._messageSeqs[at]) seqs.push(this._messageSeqs[at]);
+            this.messages.splice(at, 1);
+            this._messageSeqs.splice(at, 1);
+        }
+        if (seqs.length) await this._persist('withdrawn', { seqs, reason: 'images' });
+        return {
+            status: 'refused',
+            reason: kind === 'unsupported' ? 'images_unsupported' : 'image_invalid',
+            where: this._historyHasImages() ? 'history' : 'message',
+            model,
+            error: String((error && error.message) || error),
+            withdrawn: inputs.map(({ text, attachments }) => ({ text, attachments })),
+        };
     }
 
     _visionKey() {
@@ -843,6 +923,8 @@ export class AgentHarness {
             this.steer(text, attachments);
             return { steered: true };
         }
+        const blocked = this.imageBlocker(attachments);
+        if (blocked) return { status: 'refused', ...blocked, withdrawn: [] };
         this.state.running = true;
         this.state.stopRequested = false;
         this._emergencyCompacted = false; // one emergency compaction per run
@@ -928,6 +1010,7 @@ export class AgentHarness {
         this._turnCounter = (this._turnCounter || 0) + 1;
         this._abort = new AbortController();
         this._partialText = '';
+        this._unansweredInputs = [];
         this._emitEvent('turnStart', { input: initialInput });
         let outcome = { status: 'iteration_limit' };
         try {
@@ -973,32 +1056,13 @@ export class AgentHarness {
                 let result;
                 try {
                     result = await this._streamWithRetry();
-                    if (this._visionProbe) {
-                        // The request went through once the images were left
-                        // out: the model takes none. Say so once.
-                        this._visionProbe = null;
-                        this._emitEvent('imagesUnsupported', { model: this.profile && this.profile.model });
-                    }
+                    this._unansweredInputs = [];
                 } catch (e) {
                     if (e && (e.name === 'AbortError' || this.state.stopRequested)) throw e;
-                    const failedProbe = this._visionProbe;
-                    if (failedProbe) {
-                        // Failed without the images as well: they were not
-                        // the reason, so the model is not marked.
-                        this._noVisionModels.delete(failedProbe);
-                        this._visionProbe = null;
-                    }
-                    // A model without vision rejects a request carrying an
-                    // image, and would reject every later request of this
-                    // chat with it. Try the same request once with
-                    // placeholders in their place.
-                    if (!failedProbe && this._imagesAllowed()
-                        && this.deps.provider.classifyProviderError(e) === 'api_error'
-                        && this.messages.some((m) => (m.blocks || []).some((b) => b && b.type === 'image'))) {
-                        this._visionProbe = this._visionKey();
-                        this._noVisionModels.add(this._visionProbe);
-                        iter -= 1;
-                        continue;
+                    const refusal = await this._imageRefusal(e);
+                    if (refusal) {
+                        outcome = refusal;
+                        break;
                     }
                     // 契约 §4: a hard context-window rejection triggers ONE
                     // emergency compaction per run, then this iteration is
@@ -1115,6 +1179,7 @@ export class AgentHarness {
         await this._persist('message', message);
         this.messages.push(message);
         this._messageSeqs.push(await this._lastSeq());
+        this._unansweredInputs.push({ message, text: String(text || ''), attachments });
         this._emitEvent('userMessage', { text, steer, blocks });
         if (blocks.length > 1) this._emitEvent('usage', this.contextUsage());
     }
@@ -1389,7 +1454,8 @@ export class AgentHarness {
                 protocol: this.profile.protocol || 'openai',
                 host,
                 model: this.profile.model,
-                images: this._imagesAllowed() ? 'sent' : 'left out (model rejected image input)',
+                images: this._modelTakesImages() ? 'accepted'
+                    : 'not accepted by this model' + (this.omitImages ? ' (images in this chat are left out, as the user chose)' : ''),
             } : null,
             context: {
                 used_tokens: usage.used,
@@ -1555,7 +1621,9 @@ export class AgentHarness {
             signal: this._abort ? this._abort.signal : undefined,
             directApiKey: this._directApiKey,
             sessionId: this.sessionId,
-            images: this._imagesAllowed(),
+            // Only text comes out of a summary, so a model without vision
+            // can still write one of a chat that holds images.
+            images: this._modelTakesImages(),
             onDelta: () => {},
         });
         return (result.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');

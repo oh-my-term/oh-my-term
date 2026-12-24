@@ -217,7 +217,8 @@ describe('agent settings render (real panel fragment)', () => {
         const rows = document.querySelectorAll('#agentModelRows .agent-model-row');
         expect(rows.length).toBe(2);
         expect(rows[0].classList.contains('agent-model-card')).toBe(true);
-        expect(rows[0].querySelectorAll('label').length).toBe(4);
+        expect(rows[0].querySelectorAll('label').length).toBe(5);
+        expect(rows[0].querySelector('select.agent-model-vision').value).toBe('auto');
         const inputs = rows[0].querySelectorAll('input');
         expect(inputs[0].value).toBe('m-a');
         expect(inputs[1].value).toBe('Model A');

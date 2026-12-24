@@ -266,7 +266,7 @@ assemble: proto-js
 	printf '\n<script>\n(function(){\n'; \
 	printf 'const buildProviderHeaders = (...args) => window.__omtAgentStore.buildProviderHeaders(...args);\n'; \
 	sed '/^import /d; s/^export //' $(JS_DIR)/agent/provider.js; \
-		printf '\nwindow.__omtAgentProvider = { streamCompletion, createDirectTransport, createOmtnTransport, estimateTokens, estimateMessageTokens, truncateMiddle, classifyProviderError, isRetriableProviderError, messagesHaveImages, IMAGE_BLOCK_TOKENS, providerHeaders, joinEndpoint, blocksToOpenAIMessages, openaiToolDefs, openaiAggregateToolCalls, openaiAggToBlocks, anthropicRequestBody, createAnthropicAggregator, createSSEParser, b64encode, b64decode };\n'; \
+		printf '\nwindow.__omtAgentProvider = { streamCompletion, createDirectTransport, createOmtnTransport, estimateTokens, estimateMessageTokens, truncateMiddle, classifyProviderError, isRetriableProviderError, imageRejection, messagesHaveImages, IMAGE_BLOCK_TOKENS, providerHeaders, joinEndpoint, blocksToOpenAIMessages, openaiToolDefs, openaiAggregateToolCalls, openaiAggToBlocks, anthropicRequestBody, createAnthropicAggregator, createSSEParser, b64encode, b64decode };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/markdown.js; \

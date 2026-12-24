@@ -9,9 +9,10 @@ import {
     MAX_USER_ATTACHMENTS, MAX_OUTPUT_CONTINUATIONS, MAX_ITERATIONS,
 } from '../../agent/core.js';
 import * as providerMod from '../../agent/provider.js';
+import { imageRejection } from '../../agent/provider.js';
 import * as skillsMod from '../../agent/skills.js';
 import { createBuiltinTools } from '../../agent/tools.js';
-import { AgentStore, openAgentDb } from '../../agent/store.js';
+import { AgentStore, openAgentDb, rebuildTranscript } from '../../agent/store.js';
 
 const PNG = 'iVBORw0KGgo=';
 
@@ -46,6 +47,7 @@ function makeHarness(opts = {}) {
                 streamCompletion: opts.stream || (async () => ({ blocks: [{ type: 'text', text: 'done' }] })),
                 classifyProviderError: opts.classify || providerMod.classifyProviderError,
                 isRetriableProviderError: providerMod.isRetriableProviderError,
+                imageRejection: providerMod.imageRejection,
                 estimateMessageTokens: opts.estimate || providerMod.estimateMessageTokens,
                 truncateMiddle: providerMod.truncateMiddle,
             },
@@ -301,38 +303,75 @@ describe('agent loop', () => {
         expect(events.filter(([name]) => name === 'OutputContinued')).toHaveLength(MAX_OUTPUT_CONTINUATIONS);
     });
 
-    it('falls back to placeholders once when the model rejects images, and says so', async () => {
+    const IMAGE = { kind: 'image', name: 'a.png', media_type: 'image/png', data: PNG };
+    const noImages = () => Object.assign(new Error('provider HTTP 400: image input is not supported'), { status: 400 });
+
+    it('refuses a message whose image the model rejects and hands it back, without a second request', async () => {
         const flags = [];
-        const { harness, events } = makeHarness({ stream: async ({ images }) => {
-            flags.push(images);
-            if (images) throw Object.assign(new Error('provider HTTP 400: image input is not supported'), { status: 400 });
-            return { blocks: [{ type: 'text', text: 'ok' }] };
-        } });
-        const out = await harness.sendUserMessage('see', { attachments: [
-            { kind: 'image', name: 'a.png', media_type: 'image/png', data: PNG },
-        ] });
-        expect(out.status).toBe('done');
-        expect(flags).toEqual([true, false]);
+        const { harness, events } = makeHarness({ stream: async ({ images }) => { flags.push(images); throw noImages(); } });
+        const out = await harness.sendUserMessage('see', { attachments: [IMAGE] });
+        expect(out).toMatchObject({
+            status: 'refused', reason: 'images_unsupported', where: 'message',
+            withdrawn: [{ text: 'see', attachments: [IMAGE] }],
+        });
+        expect(out.error).toContain('image input is not supported');
+        expect(flags).toEqual([true]);
+        expect(harness.messages).toEqual([]);
         expect(events.filter(([name]) => name === 'ImagesUnsupported')).toHaveLength(1);
-        // The next turn does not try the images again.
-        await harness.sendUserMessage('and now?');
-        expect(flags).toEqual([true, false, false]);
-        expect(harness.selfStatus().provider.images).toMatch(/left out/);
+        // Known now: the next image is refused before any request.
+        expect(await harness.sendUserMessage('again', { attachments: [IMAGE] }))
+            .toMatchObject({ status: 'refused', where: 'message', withdrawn: [] });
+        expect(flags).toHaveLength(1);
+        expect(harness.selfStatus().provider.images).toMatch(/not accepted/);
     });
 
-    it('does not blame the images for an error that stays without them', async () => {
+    it('refuses to send a chat holding images to a model without vision until the user says to go on', async () => {
         const flags = [];
-        const { harness, events } = makeHarness({ stream: async ({ images }) => {
-            flags.push(images);
+        const { harness } = makeHarness({ stream: async ({ images }) => { flags.push(images); return { blocks: [{ type: 'text', text: 'ok' }] }; } });
+        await harness.sendUserMessage('see', { attachments: [IMAGE] });
+        const blind = { ...harness.profile, model: 'blind', models: [{ id: 'blind', vision: false }] };
+        harness.setProfile(blind);
+        expect(await harness.sendUserMessage('and?')).toMatchObject({ status: 'refused', where: 'history', model: 'blind' });
+        expect(flags).toEqual([true]);
+        harness.setOmitImages(true);
+        expect((await harness.sendUserMessage('and?')).status).toBe('done');
+        // A new image is still refused; a model with vision gets them all.
+        expect(harness.imageBlocker([IMAGE])).toMatchObject({ where: 'message' });
+        harness.setProfile({ ...blind, model: 'sees', models: [{ id: 'sees', vision: true }] });
+        await harness.sendUserMessage('and now?');
+        expect(flags).toEqual([true, false, true]);
+    });
+
+    it('does not blame the images for an unrelated error', async () => {
+        const { harness, events } = makeHarness({ stream: async () => {
             throw Object.assign(new Error('provider HTTP 400: model not found'), { status: 400 });
         } });
-        const out = await harness.sendUserMessage('see', { attachments: [
-            { kind: 'image', name: 'a.png', media_type: 'image/png', data: PNG },
-        ] });
+        const out = await harness.sendUserMessage('see', { attachments: [IMAGE] });
         expect(out.status).toBe('error');
-        expect(flags).toEqual([true, false]);
         expect(events.filter(([name]) => name === 'ImagesUnsupported')).toHaveLength(0);
-        expect(harness._imagesAllowed()).toBe(true);
+        expect(harness.imageBlocker([IMAGE])).toBeNull();
+    });
+
+    it('tells a bad image from a model without vision', () => {
+        const at = (status, message) => imageRejection(Object.assign(new Error(message), { status }));
+        expect(at(400, 'messages[1]: unknown variant `image_url`, expected `text`')).toBe('unsupported');
+        expect(at(404, 'No endpoints found that support image input')).toBe('unsupported');
+        expect(at(400, "This model doesn't support vision")).toBe('unsupported');
+        expect(at(400, 'image exceeds 5 MB maximum: 6000000 bytes')).toBe('invalid');
+        expect(at(400, 'Could not process image')).toBe('invalid');
+        expect(at(401, 'image input is not supported')).toBeNull();
+        expect(at(400, 'model not supported')).toBeNull();
+    });
+
+    it('leaves a withdrawn message out of a reopened chat', () => {
+        const message = (text) => ({ role: 'user', blocks: [{ type: 'text', text }] });
+        const restored = rebuildTranscript([
+            { seq: 1, kind: 'message', payload: message('kept') },
+            { seq: 2, kind: 'message', payload: message('refused') },
+            { seq: 3, kind: 'withdrawn', payload: { seqs: [2], reason: 'images' } },
+        ]);
+        expect(restored.messages.map((m) => m.blocks[0].text)).toEqual(['kept']);
+        expect(restored.message_seqs).toEqual([1]);
     });
 
     it('ends a turn that used its step budget with a status report', async () => {

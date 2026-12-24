@@ -198,6 +198,58 @@ describe('composer attachments', () => {
     });
 });
 
+describe('images a model does not take', () => {
+    const image = () => ({ id: 'i1', kind: 'image', name: 'a.png', media_type: 'image/png', data: PNG, reading: false });
+
+    it('keeps the message in the composer and says why, with ways out', async () => {
+        const app = makeApp();
+        const harness = openChat(app, fakeHarness({ imageBlocker: () => ({ reason: 'images_unsupported', where: 'message', model: 'a-large' }) }));
+        app._agentWithSessionOperation = (op) => op();
+        app._agentSettleMcpRevocations = () => {};
+        app._agentState.attachments = [image()];
+        document.getElementById('agentInput').value = 'what is this?';
+        await app._agentSend();
+        expect(harness.sendUserMessage).not.toHaveBeenCalled();
+        expect(document.getElementById('agentInput').value).toBe('what is this?');
+        expect(app._agentState.attachments).toHaveLength(1);
+        const box = document.querySelector('.agent-image-refusal');
+        expect(box.textContent).toContain('agent_image_refused_message model=a-large');
+        expect(box.textContent).toContain('agent_image_advice_message');
+        box.querySelector('[data-action="remove"]').click();
+        expect(app._agentState.attachments).toEqual([]);
+        expect(document.querySelector('.agent-image-refusal')).toBeNull();
+    });
+
+    it('puts a message the provider refused back in the composer', () => {
+        const app = makeApp();
+        openChat(app, fakeHarness());
+        app._agentOnTurnEnd({
+            status: 'refused', reason: 'images_unsupported', where: 'message', model: 'a-large', error: 'no images here',
+            withdrawn: [{ text: 'what is this?', attachments: [{ kind: 'image', name: 'a.png', media_type: 'image/png', data: PNG }] }],
+        });
+        expect(document.getElementById('agentInput').value).toBe('what is this?');
+        expect(document.querySelectorAll('#agentAttachments .agent-attach-chip')).toHaveLength(1);
+        expect(document.querySelector('.agent-image-refusal').textContent).toContain('no images here');
+    });
+
+    it('goes on without earlier images only when the user chooses to', () => {
+        const app = makeApp();
+        const harness = openChat(app, fakeHarness({ setOmitImages: vi.fn() }));
+        app._agentShowImageRefusal({ reason: 'images_unsupported', where: 'history', model: 'a-large' });
+        expect(harness.setOmitImages).not.toHaveBeenCalled();
+        document.querySelector('[data-action="omit"]').click();
+        expect(harness.setOmitImages).toHaveBeenCalledWith(true);
+        expect(app._agentUpdateMeta).toHaveBeenCalledWith('chat-1', { omit_images: true });
+    });
+
+    it('records on the model that it takes no images', () => {
+        const app = makeApp();
+        app._agentRememberNoVision('p-a', 'a-small');
+        const models = storeMod.loadProfiles(localStorage).find((p) => p.id === 'p-a').models;
+        expect(models.map((m) => m.vision)).toEqual([undefined, false]);
+    });
+});
+
 describe('transcript: attachments and reasoning', () => {
     it('replays attachments as chips, not as the text they travel in', () => {
         const app = makeApp();
