@@ -175,6 +175,9 @@
             // which mirror is reachable is a property of the network this
             // machine sits in, not a cross-device preference.
             omt_default_mirror: 'environment',
+            omt_peers_online_enabled: 'environment',
+            omt_peers_notify_bubble: 'environment',
+            omt_peers_notify_badge: 'environment',
             omt_custom_mirrors: 'environment',
             // +Device mirror memory → RETIRED (sources simplification
             // 2026-09-26): the picker now defaults to the Sources & Updates

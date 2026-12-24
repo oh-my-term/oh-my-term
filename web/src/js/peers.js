@@ -71,40 +71,85 @@
     }
     }
 
+    _peerOnlineEnabled() {
+    try { return localStorage.getItem('omt_peers_online_enabled') !== '0'; } catch (_) { return true; }
+    }
+
+    _peerNotifyBubbleEnabled() {
+    try { return localStorage.getItem('omt_peers_notify_bubble') !== '0'; } catch (_) { return true; }
+    }
+
+    _peerNotifyBadgeEnabled() {
+    try { return localStorage.getItem('omt_peers_notify_badge') !== '0'; } catch (_) { return true; }
+    }
+
+    peerSetNotifyBubble(enabled) {
+    try { localStorage.setItem('omt_peers_notify_bubble', enabled ? '1' : '0'); } catch (_) {}
+    if (!enabled) this._dismissPeerNotificationBubble();
+    const box = this._peerSlot('notify-bubble-toggle');
+    if (box) box.checked = Boolean(enabled);
+    }
+
+    peerSetNotifyBadge(enabled) {
+    try { localStorage.setItem('omt_peers_notify_badge', enabled ? '1' : '0'); } catch (_) {}
+    const box = this._peerSlot('notify-badge-toggle');
+    if (box) box.checked = Boolean(enabled);
+    this._syncPeerUnreadBadges();
+    }
+
+    _bindPeerRuntime() {
+    if (this._peerBound) return;
+    this._peerBound = true;
+    window.addEventListener('resize', () => this._measurePeerTextClamps());
+    this._peerConnections = this._peerConnections || Object.create(null);
+    this._peerMessages = this._peerMessages || Object.create(null);
+    this._peerPaired = Array.isArray(this._peerPaired) ? this._peerPaired : [];
+    this._peerDrafts = this._peerDrafts || Object.create(null);
+    this._peerUnread = this._peerUnread || {};
+    this._peerMode = this._peerMode || 'loading';
+    this._peerView = this._peerView || 'roster';
+    this._peerActiveSessionId = this._peerActiveSessionId || null;
+    this._peerWorkspaceMounted = Boolean(this._peerWorkspaceMounted);
+    const onEvent = (event) => {
+        try {
+            this._onPeerEvent(event && event.payload ? event.payload : event);
+        } catch (e) {
+            console.error('peer event failed:', e);
+        }
+    };
+    if (typeof window.__omtListenEvent === 'function') {
+        this._peerUnlisten = window.__omtListenEvent('peer-event', onEvent) || null;
+    } else if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+        window.__TAURI__.event.listen('peer-event', onEvent)
+            .then((unlisten) => { this._peerUnlisten = unlisten; })
+            .catch(() => {});
+    }
+    }
+
     _initPeersTab() {
     const tab = document.getElementById('tabPeers');
-    if (!tab) return;
     const supported = !!(this._shellInfo && this._shellInfo.peer_transfer === true);
-    tab.style.display = supported ? '' : 'none';
+    if (tab) tab.style.display = supported ? '' : 'none';
+    this._syncPeerUnreadBadges();
+    // Auto-start the local Peer service at launch whenever the Online switch is
+    // enabled so paired phones/peers can connect and send messages immediately
+    // without first opening the Peers tab.
+    if (supported
+        && this._shellInfo?.peer_local === true
+        && typeof this._hostInvoke === 'function'
+        && this._peerOnlineEnabled()) {
+        this._bindPeerRuntime();
+        if (!this._peerStarting && !this._peerInfo) {
+            this._peerStarting = true;
+            Promise.resolve()
+                .then(() => this._startPeerService({ background: true }))
+                .finally(() => { this._peerStarting = false; });
+        }
+    }
     }
 
     openPeersTab() {
-    if (!this._peerBound) {
-        this._peerBound = true;
-        window.addEventListener('resize', () => this._measurePeerTextClamps());
-        this._peerConnections = Object.create(null);
-        this._peerMessages = Object.create(null);
-        this._peerPaired = [];
-        this._peerDrafts = Object.create(null);
-        this._peerMode = 'loading';
-        this._peerView = 'roster';
-        this._peerActiveSessionId = null;
-        this._peerWorkspaceMounted = false;
-        const onEvent = (event) => {
-            try {
-                this._onPeerEvent(event && event.payload ? event.payload : event);
-            } catch (e) {
-                console.error('peer event failed:', e);
-            }
-        };
-        if (typeof window.__omtListenEvent === 'function') {
-            this._peerUnlisten = window.__omtListenEvent('peer-event', onEvent) || null;
-        } else if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
-            window.__TAURI__.event.listen('peer-event', onEvent)
-                .then((unlisten) => { this._peerUnlisten = unlisten; })
-                .catch(() => {});
-        }
-    }
+    this._bindPeerRuntime();
     if (typeof this._hostInvoke !== 'function') {
         this._setPeerMode('error', this._peerT('peers_unavailable'));
         return;
@@ -113,8 +158,20 @@
         this._setPeerMode('error', this._peerT('peers_shell_upgrade_required'), 'peer_local_unsupported');
         return;
     }
-    if (this._peerStarting) return;
+    if (!this._peerOnlineEnabled()) {
+        this._setPeerMode('offline');
+        return;
+    }
+    if (this._peerStarting) {
+        if (!this._peerWorkspaceMounted) this._setPeerMode('loading');
+        return;
+    }
     this._peerAttempted = new Set();
+    if (this._peerMode === 'workspace' && this._peerInfo) {
+        this._ensurePeersWorkspace();
+        void this._refreshPeerPaired().then(() => this._pumpPeerReconnects());
+        return;
+    }
     this._peerStarting = true;
     Promise.resolve()
         .then(() => this._startPeerService())
@@ -127,11 +184,14 @@
         });
     }
 
-    _startPeerService() {
+    _startPeerService({ background = false } = {}) {
     // Always start the local-only source. Empty jwt/sourceId:"local" keeps
     // compatibility with older shells that still understand the account mode.
     return this._hostInvoke('peer_service_start', { jwt: '', sourceId: 'local' })
         .then((info) => {
+            if (!this._peerOnlineEnabled()) {
+                return this._hostInvoke('peer_service_stop').catch(() => {});
+            }
             this._peerInfo = info || null;
             this._peerDiscovery = Object.create(null);
             for (const entry of (info && Array.isArray(info.discovered)) ? info.discovered : []) {
@@ -153,13 +213,47 @@
                 this._peerMessages[conn.id] = this._peerMessages[conn.id] || [];
                 this._loadPeerHistory(conn.id);
             }
+            if (background && this._activeTab !== 'peers') {
+                this._peerMode = 'workspace';
+                return this._refreshPeerPaired();
+            }
             this._setPeerMode('workspace');
             return this._refreshPeerPaired().then(() => this._pumpPeerReconnects());
         })
         .catch((e) => {
             const code = String(e && e.message ? e.message : e);
-            this._setPeerMode('error', this._peerHintForError(code), code);
+            if (!background || this._activeTab === 'peers') {
+                this._setPeerMode('error', this._peerHintForError(code), code);
+            }
         });
+    }
+
+    peerToggleOnline(enabled) {
+    const next = Boolean(enabled);
+    try { localStorage.setItem('omt_peers_online_enabled', next ? '1' : '0'); } catch (_) {}
+    if (!next) {
+        this._dismissPeerNotificationBubble();
+        this._peerInfo = null;
+        this._peerDiscovery = Object.create(null);
+        this._peerConnections = Object.create(null);
+        this._peerActiveSessionId = null;
+        this._peerView = 'roster';
+        this._peerUnread = {};
+        this._syncPeerUnreadBadges();
+        this._setPeerMode('offline');
+        if (typeof this._hostInvoke === 'function') {
+            void this._hostInvoke('peer_service_stop').catch(() => {});
+        }
+        return;
+    }
+    this._bindPeerRuntime();
+    this._setPeerMode('loading');
+    this._peerAttempted = new Set();
+    if (this._peerStarting) return;
+    this._peerStarting = true;
+    Promise.resolve()
+        .then(() => this._startPeerService())
+        .finally(() => { this._peerStarting = false; });
     }
 
     // ---- top-level mode switching (loading | error | workspace) ----
@@ -175,6 +269,15 @@
     if (mode === 'loading') {
         host.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="peers-state-view"><div class="spinner" aria-hidden="true"></div>'
             + '<div class="peers-empty">' + esc(t('peers_starting')) + '</div></div>');
+        return;
+    }
+    if (mode === 'offline') {
+        host.dataset.peersMode = 'offline';
+        host.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="peers-state-view peers-offline-state">'
+            + '<div class="peers-offline-title"><span class="peers-status-dot is-closed"></span>' + esc(t('peers_offline_title')) + '</div>'
+            + '<div class="peers-empty">' + esc(t('peers_offline_desc')) + '</div>'
+            + '<button type="button" class="header-btn action-btn" data-act="peer-go-online">' + esc(t('peers_go_online')) + '</button>'
+            + '</div>');
         return;
     }
     if (mode === 'error') {
@@ -210,9 +313,13 @@
         + '<span class="peers-caret">▾</span></button>'
         + '<div class="peers-topbar-actions">'
         + '<button type="button" class="header-btn action-btn" data-act="peer-open-connect">+ ' + esc(t('peers_connect')) + '</button>'
+        + '<label class="peers-online-toggle peers-online-state-toggle"><input type="checkbox" data-peers-slot="online-toggle" role="switch" checked>'
+        + '<span data-peers-slot="online-label">' + esc(t('peers_online_on')) + '</span></label>'
+        + '</div></header>'
+        + '<div class="peers-controls-bar">'
         + '<label class="peers-online-toggle"><input type="checkbox" data-peers-slot="lan-toggle" role="switch">'
         + '<span data-peers-slot="lan-label">' + esc(t('peers_pairing_off')) + '</span></label>'
-        + '</div></header>'
+        + '</div>'
         + '<div class="peers-local-drawer" data-peers-slot="local-drawer" hidden></div>'
         + '<div class="peers-scroll peers-roster-body">'
         + '<section class="peers-section" data-peers-slot="active-list"></section>'
@@ -231,7 +338,10 @@
         host.addEventListener('keydown', (e) => this._onPeersKeydown(e));
         host.addEventListener('input', (e) => this._onPeersInput(e));
         host.addEventListener('change', (e) => {
-            if (e.target.matches('[data-peers-slot="lan-toggle"]')) this.peerToggleDiscovery(e.target.checked);
+            if (e.target.matches('[data-peers-slot="online-toggle"]')) this.peerToggleOnline(e.target.checked);
+            else if (e.target.matches('[data-peers-slot="lan-toggle"]')) this.peerToggleDiscovery(e.target.checked);
+            else if (e.target.matches('[data-peers-slot="notify-bubble-toggle"]')) this.peerSetNotifyBubble(e.target.checked);
+            else if (e.target.matches('[data-peers-slot="notify-badge-toggle"]')) this.peerSetNotifyBadge(e.target.checked);
         });
     }
     this._patchAllPeerSlots();
@@ -274,6 +384,11 @@
     _patchPeersTopbar() {
     const nameEl = this._peerSlot('local-name');
     if (nameEl && this._peerInfo) nameEl.textContent = this._peerInfo.device_name || '-';
+    const onlineToggle = this._peerSlot('online-toggle');
+    const onlineLabel = this._peerSlot('online-label');
+    const online = this._peerOnlineEnabled();
+    if (onlineToggle) onlineToggle.checked = online;
+    if (onlineLabel) onlineLabel.textContent = this._peerT(online ? 'peers_online_on' : 'peers_online_off');
     const toggle = this._peerSlot('lan-toggle');
     const label = this._peerSlot('lan-label');
     if (toggle) toggle.checked = this._peerInfo?.discovery_enabled === true;
@@ -307,6 +422,13 @@
         + '<button type="button" class="peers-mini-copy" data-act="peer-copy-fp" data-arg-fp="'
         + this.escAttr(info.fingerprint || '') + '" title="' + esc(t('peers_copy_fp')) + '">⧉</button></div>'
         + '<div class="peers-fp-hint">' + esc(t('peers_fp_short_note')) + '</div></div>';
+    html += '<div class="peers-notif-prefs">'
+        + '<div class="peers-fp-head">' + esc(t('peers_notify_title')) + '</div>'
+        + '<label class="peers-notif-toggle"><input type="checkbox" data-peers-slot="notify-bubble-toggle"'
+        + (this._peerNotifyBubbleEnabled() ? ' checked' : '') + '><span>' + esc(t('peers_notify_bubble_label')) + '</span></label>'
+        + '<label class="peers-notif-toggle"><input type="checkbox" data-peers-slot="notify-badge-toggle"'
+        + (this._peerNotifyBadgeEnabled() ? ' checked' : '') + '><span>' + esc(t('peers_notify_badge_label')) + '</span></label>'
+        + '</div>';
     drawer.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
     }
 
@@ -737,9 +859,148 @@
     this._peerFocusSession = id;
     this._peerUnread = this._peerUnread || {};
     this._peerUnread[id] = 0;
+    if (this._peerBubbleConnId === id) this._dismissPeerNotificationBubble();
+    this._syncPeerUnreadBadges();
     this._renderPeerSessionView();
     this._loadPeerHistory(id);
     this._patchPeersActiveList();
+    }
+
+    _peerTotalUnread() {
+    let total = 0;
+    for (const count of Object.values(this._peerUnread || {})) {
+        const n = Number(count) || 0;
+        if (n > 0) total += n;
+    }
+    return total;
+    }
+
+    _syncPeerUnreadBadges() {
+    const show = this._peerNotifyBadgeEnabled() && this._peerTotalUnread() > 0;
+    const targets = [
+        document.getElementById('tabPeers'),
+        this._normalWorkspaceButtons?.peers,
+        this._splitView?.workspaceButtons?.peers,
+    ];
+    for (const el of targets) {
+        if (el) el.classList.toggle('has-peer-unread-badge', show);
+    }
+    }
+
+    _isPeerSessionActivelyViewed(connectionId) {
+    if (!connectionId || this._peerActiveSessionId !== connectionId || this._peerView !== 'session') return false;
+    if (this._activeTab && this._activeTab !== 'peers') return false;
+    const settingsView = document.getElementById('settingsView');
+    if (settingsView && settingsView.style.display && settingsView.style.display !== 'none') return false;
+    if (document.body?.classList?.contains('agent-mode')) return false;
+    if (this._splitView?.sessionsWindow) {
+        return !this._splitView.sessionsWindow.hidden;
+    }
+    if (typeof this.isNarrowViewport === 'function' && this.isNarrowViewport() && this.sidebarCollapsed) {
+        return false;
+    }
+    return true;
+    }
+
+    _dismissPeerNotificationBubble() {
+    if (this._peerBubbleTimer) {
+        clearTimeout(this._peerBubbleTimer);
+        this._peerBubbleTimer = null;
+    }
+    this._peerBubbleConnId = null;
+    document.getElementById('omtPeerNotifBubble')?.remove();
+    }
+
+    _openPeerSessionFromNotification(connectionId) {
+    this._dismissPeerNotificationBubble();
+    const settingsView = document.getElementById('settingsView');
+    if (settingsView && settingsView.style.display && settingsView.style.display !== 'none') {
+        this.toggleSettings?.(true);
+    }
+    if (document.body?.classList?.contains('agent-mode')) {
+        this.switchAgentView?.(false);
+    }
+    if (typeof this.switchTab === 'function') {
+        this.switchTab('peers');
+    } else {
+        this.openPeersTab?.();
+    }
+    if (this._splitView?.sessionsWindow?.hidden) {
+        this._splitSetSessionsOpen?.(this._splitView, true);
+    } else if (this.sidebarCollapsed && typeof this.toggleSidebar === 'function') {
+        this.toggleSidebar();
+    }
+    if (connectionId && this._peerConnections?.[connectionId]) {
+        this.peerOpenSession(connectionId);
+    }
+    }
+
+    _showPeerNotificationBubble(connectionId, previewText) {
+    if (!this._peerNotifyBubbleEnabled() || !document.body) return;
+    this._dismissPeerNotificationBubble();
+    const conn = this._peerConnections?.[connectionId];
+    const sender = conn?.name || conn?.addr || this._peerT('peers_local_device');
+    const preview = String(previewText || '').trim().replace(/\s+/g, ' ');
+    const el = document.createElement('div');
+    el.id = 'omtPeerNotifBubble';
+    el.className = 'omt-peer-bubble';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+
+    const head = document.createElement('div');
+    head.className = 'omt-peer-bubble-head';
+    const title = document.createElement('span');
+    title.className = 'omt-peer-bubble-sender';
+    title.textContent = sender;
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'omt-peer-bubble-close';
+    closeBtn.setAttribute('aria-label', this._peerT('close'));
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this._dismissPeerNotificationBubble();
+    });
+    head.append(title, closeBtn);
+
+    const body = document.createElement('div');
+    body.className = 'omt-peer-bubble-body';
+    body.textContent = preview.length > 100 ? preview.slice(0, 97) + '…' : preview;
+
+    const actions = document.createElement('div');
+    actions.className = 'omt-peer-bubble-actions';
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'omt-peer-bubble-open';
+    openBtn.textContent = this._peerT('peers_open_session');
+    openBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this._openPeerSessionFromNotification(connectionId);
+    });
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'omt-peer-bubble-mute';
+    muteBtn.textContent = this._peerT('peers_notify_mute_bubble');
+    muteBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.peerSetNotifyBubble(false);
+    });
+    actions.append(openBtn, muteBtn);
+
+    el.append(head, body, actions);
+    el.addEventListener('click', () => this._openPeerSessionFromNotification(connectionId));
+
+    const arm = () => {
+        if (this._peerBubbleTimer) clearTimeout(this._peerBubbleTimer);
+        this._peerBubbleTimer = setTimeout(() => this._dismissPeerNotificationBubble(), 8000);
+    };
+    el.addEventListener('mouseenter', () => {
+        if (this._peerBubbleTimer) { clearTimeout(this._peerBubbleTimer); this._peerBubbleTimer = null; }
+    });
+    el.addEventListener('mouseleave', arm);
+    this._peerBubbleConnId = connectionId;
+    document.body.appendChild(el);
+    arm();
     }
 
     peerOpenHistory(pubkey) {
@@ -1721,7 +1982,8 @@
                 if (this._peerActiveSessionId === closedId) {
                     this._savePeerDraft(closedId);
                     this._renderPeerSessionView();
-                } else if (!(this._peerMessages[closedId] || []).some(msg => msg.error)) {
+                } else if (!(this._peerMessages[closedId] || []).some(msg => msg.error)
+                    && !(this._peerUnread && this._peerUnread[closedId] > 0)) {
                     delete this._peerConnections[closedId];
                     delete this._peerMessages[closedId];
                 }
@@ -1745,10 +2007,13 @@
             this._persistPeerMessage(payload.connection_id, msg, true);
             if (this._peerActiveSessionId === payload.connection_id) {
                 this._appendPeerMessageDom(payload.connection_id, msg);
-            } else {
+            }
+            if (!this._isPeerSessionActivelyViewed(payload.connection_id)) {
                 this._peerUnread = this._peerUnread || {};
                 this._peerUnread[payload.connection_id] = (this._peerUnread[payload.connection_id] || 0) + 1;
                 this._patchPeersActiveList();
+                this._syncPeerUnreadBadges();
+                this._showPeerNotificationBubble(payload.connection_id, payload.text);
             }
             break;
         }
@@ -1801,6 +2066,13 @@
             if (nearBottom) timeline.scrollTop = timeline.scrollHeight;
         }
     } else if (file.done) this._patchPeersActiveList();
+    if (file.done && file.direction === 'in' && !file.error && !this._isPeerSessionActivelyViewed(id)) {
+        this._peerUnread = this._peerUnread || {};
+        this._peerUnread[id] = (this._peerUnread[id] || 0) + 1;
+        this._patchPeersActiveList();
+        this._syncPeerUnreadBadges();
+        this._showPeerNotificationBubble(id, this._peerT('peers_notify_file_received', { name: this._peerTransferLabel(file) }));
+    }
     }
 
     _peerMsgTime() {

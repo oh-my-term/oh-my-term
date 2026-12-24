@@ -1392,6 +1392,7 @@
         for (const [tab, button] of Object.entries(view.workspaceButtons)) {
             button.setAttribute('aria-expanded', String(!view.sessionsWindow.hidden && this._activeTab === tab));
         }
+        this._syncPeerUnreadBadges?.();
     }
 
     _splitSetSessionsOpen(view, open, slot = null) {

@@ -298,6 +298,7 @@
                 'peer-unpair': (el) => this.peerUnpair(el.getAttribute('data-arg-pubkey')),
                 'peer-copy-addr': (el) => this.peerCopyAddr(el.getAttribute('data-arg-addr')),
                 'peer-retry-start': () => this.peerRetryStart(),
+                'peer-go-online': () => this.peerToggleOnline(true),
                 'peer-toggle-local': () => this.peerToggleLocal(),
                 'peer-toggle-paired': () => this.peerTogglePaired(),
                 'peer-open-connect': () => this.peerOpenConnectModal(),

@@ -1356,6 +1356,7 @@
             const button = document.createElement('button');
             button.className = buttonClass;
             button.type = 'button';
+            button.dataset.tab = tab;
             button.dataset.i18nTitle = tab;
             button.setAttribute('data-i18n-aria-label', tab);
             button.title = this.t(tab);
@@ -1396,6 +1397,7 @@
             button.setAttribute('aria-expanded', String(!this.sidebarCollapsed && this._activeTab === tab));
             if (tab === 'peers') button.hidden = this._shellInfo?.peer_transfer !== true;
         }
+        this._syncPeerUnreadBadges?.();
     }
 
     // --- Tab switching ---
@@ -1553,6 +1555,7 @@
         this._emitCdpEvent('tab_switched', { tab });
         if (tab === 'devices') this.fetchAllDevices();
         if (tab === 'peers') this.openPeersTab();
+        this._syncPeerUnreadBadges?.();
     }
 
     // --- Sidebar resize ---
