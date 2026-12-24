@@ -6071,6 +6071,7 @@ export class AcpSessionView {
             }
             this._snapshotCache = null;
             this._unconfirmedHistory = false;
+            if (!fromCache) this.onSubTermEvent?.({ type: 'sub_term_transport_ready' });
             if (snapshot && this.historyEpoch) {
                 clearTimeout(this._cacheFlushTimer);
                 this._cacheFlushTimer = null;
