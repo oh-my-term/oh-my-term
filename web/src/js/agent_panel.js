@@ -50,6 +50,7 @@
         return {
             provider: window.__omtAgentProvider,
             core: window.__omtAgentCore,
+            memory: window.__omtAgentMemory,
             tools: window.__omtAgentTools,
             store: window.__omtAgentStore,
             perm: window.__omtAgentPerm,
@@ -2249,6 +2250,7 @@
         el.appendChild(yoloSection);
 
         this._agentRenderBehaviorSection(el);
+        this._agentRenderMemorySection(el);
 
         // workspace grants (P2): desktop shells expose list + add + remove,
         // while mobile shells expose only their built-in app-private grant.
@@ -4666,6 +4668,7 @@
                     sessionYolo: !!(meta && meta.yolo === true),
                     omitImages: !!(meta && meta.omit_images === true),
                     sessionClaims: this._agentSessionClaims(),
+                    recallNotes: (scope) => this._agentRecallNotes(scope, sharedState),
                     maxIterations: this._agentBehavior().maxIterations,
                     customPrompt: this._agentBehavior().customPrompt,
                 },
@@ -6010,6 +6013,12 @@
         // Composer commands that act on the chat instead of going to the
         // model (/compact, /new, /status, /auto, /help).
         if (await this._agentRunSlashCommand(text, harness, clearInput)) return;
+        // An ordinary message, written out: every note it leads to still
+        // asks for the user's approval.
+        if (text === '/memories suggest') {
+            input.value = this._agentT('agent_memory_suggest_prompt');
+            text = input.value.trim();
+        }
         // /goal slash commands (P1b): set + run, pause, or inspect.
         if (text === '/goal stop') {
             clearInput();
@@ -8450,6 +8459,8 @@
             if (totals.cache_read_tokens) {
                 row(this._agentT('agent_ctx_tokens_cached'), this._agentFmtTokens(totals.cache_read_tokens));
             }
+            const notes = harness && harness._notes;
+            if (notes && notes.count) row(this._agentT('agent_memory_title'), String(notes.count));
             const note = document.createElement('p');
             note.className = 'agent-popover-note';
             note.textContent = this._agentT('agent_ctx_note');
@@ -8500,6 +8511,9 @@
             { name: '/new', desc: 'agent_slash_new' },
             { name: '/status', desc: 'agent_slash_status' },
             { name: '/auto', desc: 'agent_slash_auto' },
+            { name: '/remember ', desc: 'agent_slash_remember', takesText: true },
+            { name: '/memories', desc: 'agent_slash_memories' },
+            { name: '/memories suggest', desc: 'agent_slash_memories_suggest' },
             { name: '/goal ', desc: 'agent_slash_goal', takesText: true },
             { name: '/goal status', desc: 'agent_slash_goal_status' },
             { name: '/goal pause', desc: 'agent_slash_goal_pause' },
@@ -8624,6 +8638,29 @@
             void this._agentSetPermMode(this._agentPermMode() === 'ask' ? 'chat' : 'ask');
             return true;
         }
+        if (text.startsWith('/remember ')) {
+            const memory = this._agentMods().memory;
+            try {
+                await memory.addMemory(localStorage, { text: text.slice(10), status: 'active', source: 'user', chatId: harness.sessionId });
+                clearInput();
+                this._agentAppendNotice(this._agentT(memory.memoryEnabled(localStorage) ? 'agent_memory_saved' : 'agent_memory_saved_off'));
+            } catch (e) {
+                this.showMessageGuard(this._agentMemoryError(e));
+            }
+            return true;
+        }
+        if (text === '/memories') {
+            clearInput();
+            const notes = this._agentMods().memory;
+            let lines;
+            try {
+                lines = notes.loadMemory(localStorage).map((e) => '- ' + e.text
+                    + (e.status === 'active' ? '' : ' (' + this._agentT('agent_memory_proposed') + ')'));
+            } catch (e) { lines = [this._agentMemoryError(e)]; }
+            this._agentAppendNotice((lines.length ? lines.join('\n') : this._agentT('agent_memory_empty'))
+                + '\n' + this._agentT('agent_memory_where'));
+            return true;
+        }
         if (text === '/help') {
             clearInput();
             this._agentAppendNotice(this._agentSlashCommands()
@@ -8671,6 +8708,175 @@
             harness.config.customPrompt = behavior.customPrompt;
         }
         return true;
+    }
+
+    // --- long-term memory ------------------------------------------------------
+
+    _agentRecallNotes(scope, sharedState) {
+        const memory = this._agentMods().memory;
+        if (!memory || !memory.memoryEnabled(localStorage)) return null;
+        return memory.recallMemory(memory.loadMemory(localStorage), memory.memoryScopeFor({
+            scope,
+            sessions: this.sessions || [],
+            workspace: sharedState && sharedState.workspaceCtx && sharedState.workspaceCtx.workspace,
+        }));
+    }
+
+    _agentMemoryError(e) {
+        const known = ['empty', 'too_long', 'control_chars', 'markup', 'secret', 'full', 'unreadable', 'missing'];
+        return known.includes(e && e.code) ? this._agentT('agent_memory_err_' + e.code) : String((e && e.message) || e);
+    }
+
+    _agentMemoryScopeLabel(scope) {
+        if (scope === 'global') return this._agentT('agent_memory_scope_global');
+        const id = scope.slice(scope.indexOf(':') + 1);
+        if (scope.startsWith('workspace:')) return this._agentT('agent_memory_scope_workspace');
+        const device = (this.devices || []).find((d) => d && (d.device_id || d.id) === id);
+        return this._agentT('agent_memory_scope_device', { name: (device && (device.name || device.hostname)) || id });
+    }
+
+    _agentRenderMemorySection(el) {
+        const memory = this._agentMods().memory;
+        if (!memory) return;
+        const make = (tag, className, text) => {
+            const node = document.createElement(tag);
+            if (className) node.className = className;
+            if (text) node.textContent = text;
+            return node;
+        };
+        const section = make('section', 'agent-settings-section agent-memory-section');
+        section.id = 'agentMemorySection';
+        section.appendChild(make('h4', '', this._agentT('agent_memory_title')));
+        section.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_memory_desc')));
+        const onLabel = make('label', 'agent-yolo-row');
+        const on = make('input');
+        on.type = 'checkbox';
+        on.id = 'agentMemoryOn';
+        on.checked = memory.memoryEnabled(localStorage);
+        onLabel.appendChild(on);
+        onLabel.appendChild(make('span', '', this._agentT('agent_memory_on')));
+        section.appendChild(onLabel);
+
+        const add = make('div', 'agent-memory-add');
+        const input = make('input');
+        input.type = 'text';
+        input.id = 'agentMemoryInput';
+        input.maxLength = memory.MEMORY_LIMITS.text;
+        input.placeholder = this._agentT('agent_memory_add_placeholder');
+        input.setAttribute('aria-label', this._agentT('agent_memory_add_placeholder'));
+        const addBtn = make('button', 'modal-btn', this._agentT('agent_memory_add'));
+        addBtn.type = 'button';
+        addBtn.id = 'agentMemoryAdd';
+        add.appendChild(input);
+        add.appendChild(addBtn);
+        section.appendChild(add);
+        const filter = make('select', 'agent-select');
+        filter.id = 'agentMemoryFilter';
+        filter.setAttribute('aria-label', this._agentT('agent_memory_filter'));
+        section.appendChild(filter);
+        const list = make('div', 'agent-memory-list');
+        section.appendChild(list);
+        const status = make('span', 'agent-settings-inline-status');
+        status.id = 'agentMemoryStatus';
+        status.setAttribute('role', 'status');
+        section.appendChild(status);
+
+        const act = async (fn, done) => {
+            try {
+                await fn();
+                status.textContent = done || '';
+                draw();
+                return true;
+            } catch (e) {
+                status.textContent = this._agentMemoryError(e);
+                return false;
+            }
+        };
+        const button = (label, fn, kind) => {
+            const btn = make('button', 'modal-btn' + (kind ? ' ' + kind : ''), this._agentT(label));
+            btn.type = 'button';
+            btn.addEventListener('click', fn);
+            return btn;
+        };
+        const edit = (row, entry) => {
+            row.textContent = '';
+            const area = make('textarea');
+            area.rows = 3;
+            area.maxLength = memory.MEMORY_LIMITS.text;
+            area.value = entry.text;
+            area.setAttribute('aria-label', this._agentT('agent_memory_edit'));
+            row.appendChild(area);
+            const actions = make('div', 'agent-memory-actions');
+            actions.appendChild(button('agent_memory_save', () => act(() => memory.updateMemory(localStorage, entry.id, { text: area.value }))));
+            actions.appendChild(button('agent_cancel', () => draw()));
+            row.appendChild(actions);
+            area.focus();
+        };
+        const draw = () => {
+            list.textContent = '';
+            let entries;
+            try { entries = memory.loadMemory(localStorage); } catch (e) {
+                filter.hidden = true;
+                list.appendChild(make('p', 'agent-settings-section-description', this._agentMemoryError(e)));
+                return;
+            }
+            const scopes = [...new Set(entries.map((e) => e.scope))].sort();
+            const chosen = scopes.includes(filter.value) ? filter.value : '';
+            filter.textContent = '';
+            for (const scope of ['', ...scopes]) {
+                const option = make('option', '', scope ? this._agentMemoryScopeLabel(scope) : this._agentT('agent_memory_all'));
+                option.value = scope;
+                filter.appendChild(option);
+            }
+            filter.value = chosen;
+            filter.hidden = scopes.length < 2;
+            const shown = entries.filter((e) => !chosen || e.scope === chosen)
+                .sort((a, b) => (Number(a.status === 'active') - Number(b.status === 'active'))
+                    || (Number(b.pinned) - Number(a.pinned)) || (b.updated_at - a.updated_at));
+            if (!shown.length) list.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_memory_empty')));
+            for (const entry of shown) {
+                const proposed = entry.status !== 'active';
+                const row = make('div', 'agent-memory-row' + (proposed ? ' is-proposed' : ''));
+                row.dataset.memoryId = entry.id;
+                row.appendChild(make('p', 'agent-memory-text', entry.text));
+                row.appendChild(make('span', 'agent-memory-meta', [
+                    proposed ? this._agentT('agent_memory_proposed') : '',
+                    entry.pinned ? this._agentT('agent_memory_pinned') : '',
+                    this._agentMemoryScopeLabel(entry.scope),
+                    entry.updated_at ? new Date(entry.updated_at).toLocaleDateString() : '',
+                ].filter(Boolean).join(' · ')));
+                const actions = make('div', 'agent-memory-actions');
+                if (proposed) {
+                    actions.appendChild(button('agent_memory_approve', () => act(() => memory.updateMemory(localStorage, entry.id, { status: 'active' })), 'primary'));
+                } else {
+                    actions.appendChild(button(entry.pinned ? 'agent_memory_unpin' : 'agent_memory_pin',
+                        () => act(() => memory.updateMemory(localStorage, entry.id, { pinned: !entry.pinned }))));
+                }
+                actions.appendChild(button('agent_memory_edit', () => edit(row, entry)));
+                actions.appendChild(button(proposed ? 'agent_memory_discard' : 'agent_memory_delete',
+                    () => act(() => memory.removeMemory(localStorage, entry.id), this._agentT('agent_memory_deleted'))));
+                row.appendChild(actions);
+                list.appendChild(row);
+            }
+        };
+        filter.addEventListener('change', draw);
+        on.addEventListener('change', () => {
+            try {
+                if (on.checked) localStorage.removeItem('omt_agent_memory_off');
+                else localStorage.setItem('omt_agent_memory_off', '1');
+                status.textContent = this._agentT('agent_behavior_saved');
+            } catch (e) { status.textContent = this._agentT('agent_storage_error'); }
+        });
+        const submit = async () => {
+            if (await act(() => memory.addMemory(localStorage, { text: input.value, status: 'active', source: 'user' }),
+                this._agentT('agent_behavior_saved'))) input.value = '';
+        };
+        addBtn.addEventListener('click', submit);
+        input.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); void submit(); }
+        });
+        draw();
+        el.appendChild(section);
     }
 
     _agentRenderBehaviorSection(el) {

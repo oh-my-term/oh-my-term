@@ -281,6 +281,10 @@ assemble: proto-js
 		printf '\nwindow.__omtAgentSkills = { BUILTIN_SKILLS, listBuiltinSkills, readBuiltinSkill };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
+	sed 's/^export //' $(JS_DIR)/agent/memory.js; \
+		printf '\nwindow.__omtAgentMemory = { MEMORY_KEY, MEMORY_LIMITS, cleanMemoryText, loadMemory, memoryEnabled, addMemory, updateMemory, removeMemory, memoryInScope, memoryScopeFor, recallMemory, searchMemory };\n'; \
+		printf '})();\n</script>\n'; \
+	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/tools.js; \
 		printf '\nwindow.__omtAgentTools = { ToolRegistry, createBuiltinTools, ensureAttached, readTerminalTail, keySequenceFor, TERMINAL_WRITE_MAX_BYTES, registerPendingCreate, agentPendingCreateFor, handleAgentCreateAck, markCreateAbandoned, isCreateAbandoned, normalizeScope, isDeviceInScope, isSessionInScope };\n'; \
 		printf '})();\n</script>\n'; \

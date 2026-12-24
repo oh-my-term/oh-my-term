@@ -21155,3 +21155,12 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 .agent-placement-btn:focus-visible { outline: 2px solid var(--omt-accent); outline-offset: -2px; }
 .agent-locked-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin: 8px 12px; padding: 8px 12px; border: 1px solid var(--omt-border-soft); border-radius: 8px; color: var(--omt-text); }
 .agent-view.is-chat-locked .agent-composer { display: none; }
+.agent-memory-add { display: flex; gap: 8px; margin: 8px 0; }
+.agent-memory-add input { flex: 1 1 auto; min-width: 0; }
+.agent-memory-list { display: grid; gap: 8px; margin: 8px 0; }
+.agent-memory-row { border: 1px solid var(--omt-border-soft); border-radius: 8px; padding: 8px 10px; }
+.agent-memory-row.is-proposed { border-color: var(--omt-accent); }
+.agent-memory-row textarea { width: 100%; box-sizing: border-box; }
+.agent-memory-text { margin: 0 0 4px; overflow-wrap: anywhere; }
+.agent-memory-meta { color: var(--omt-muted); font-size: 12px; }
+.agent-memory-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }

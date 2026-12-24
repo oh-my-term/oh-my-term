@@ -468,7 +468,7 @@ describe('slash commands', () => {
     it('fills in a command that takes text without sending it', () => {
         const app = makeApp();
         app._agentSend = vi.fn(async () => {});
-        app._agentApplySlashCommand(app._agentSlashCommands().find((c) => c.takesText));
+        app._agentApplySlashCommand(app._agentSlashCommands().find((c) => c.name === '/goal '));
         expect(document.getElementById('agentInput').value).toBe('/goal ');
         expect(app._agentSend).not.toHaveBeenCalled();
     });
