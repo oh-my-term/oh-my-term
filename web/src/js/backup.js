@@ -63,7 +63,8 @@
                 // agreed to run from which workspace, a per-source decision.
                 id: 'agent',
                 keys: ['omt_agent_enabled', 'omt_agent_active_profile', 'omt_acp_enter_mode',
-                    'omt_acp_install_npmmirror', 'omt_acp_install_npm_registry'],
+                    'omt_acp_install_npmmirror', 'omt_acp_install_npm_registry',
+                    'omt_agent_dock', 'omt_agent_dock_width', 'omt_agent_max_steps'],
             },
             {
                 // Device-keyed documents (`terminalDeviceUi`, the paste-off
@@ -190,6 +191,10 @@
             omt_agent_profiles: 'may-carry-header-secrets',
             omt_agent_perm_rules: 'security-policy',
             omt_agent_yolo: 'security-policy',
+            // Standing instructions become part of Osan's system prompt. A
+            // backup file must not be able to put words there: they are
+            // typed again on each device.
+            omt_agent_instructions: 'security-policy',
             omt_acp_permission_mode_v1: 'security-policy',
             omt_device_acp_perm_v1: 'security-policy',
             omt_device_acp_yolo: 'security-policy',

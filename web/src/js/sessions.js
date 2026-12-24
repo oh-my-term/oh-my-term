@@ -5191,6 +5191,9 @@
         if (this._canEnterSplitView?.()) {
             html += `<div class="ctx-item" data-act="ctx-open-in-split-view">${this._sessionTHtml('session_context_open_in_split_view')}</div>`;
         }
+        if (session && this._agentCanAskFromSession?.()) {
+            html += `<div class="ctx-item" data-act="ctx-ask-osan">${this._sessionTHtml('session_context_ask_osan')}</div>`;
+        }
         html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-move-to-group" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_move_to_group')}<span aria-hidden="true">›</span></button>`;
         if (session) {
             html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-session-colors"
@@ -5309,6 +5312,9 @@
         }
         if (this._canEnterSplitView?.()) {
             html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-open-in-split-view">${this._sessionTHtml('session_context_open_in_split_view')}</button>`;
+        }
+        if (session && this._agentCanAskFromSession?.()) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-ask-osan">${this._sessionTHtml('session_context_ask_osan')}</button>`;
         }
         html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-move-to-group" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_move_to_group')}<span aria-hidden="true">›</span></button>`;
         if (includeColors && session) {
@@ -6364,6 +6370,12 @@
                     this.hideContextMenu();
                     this.closeNavDropdown?.();
                     if (this.contextSessionId) return this._openSplitView(this.contextSessionId);
+                },
+                'ctx-ask-osan': () => {
+                    const sid = this.contextSessionId;
+                    this.hideContextMenu();
+                    this.closeNavDropdown?.();
+                    if (sid) return this.openAgentForSession?.(sid);
                 },
                 'ctx-move-to-group': (el, event) => this.showMoveToGroupMenu({
                     keyboard: event?.detail === 0,

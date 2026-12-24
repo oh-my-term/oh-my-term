@@ -39,7 +39,7 @@
         const mobile = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
         const enabled = this._agentEnabled() && !mobile;
         tab.style.display = enabled ? '' : 'none';
-        if (!enabled && document.body.classList.contains('agent-mode')) {
+        if (!enabled && (document.body.classList.contains('agent-mode') || this._agentDocked)) {
             this.switchAgentView(false);
         }
     }
@@ -159,6 +159,8 @@
             running: false,
             directKey: '',
             renderLog: [],
+            // Files and images staged in the composer for the next message.
+            attachments: [],
             // Remembered (provider, model) selection from the last visit.
             activeProfileId: (() => {
                 try { return localStorage.getItem('omt_agent_active_profile'); } catch (e) { return null; }
@@ -180,6 +182,22 @@
 
     switchAgentView(show) {
         if (show && !this._agentEnsureInited()) return;
+        // Docked: Osan sits beside the terminal instead of replacing it, so
+        // none of the full-page bookkeeping below applies.
+        if (show && this._agentDockWanted()) { this._agentShowDocked(); return; }
+        if (this._agentDocked) {
+            // Closing the dock — or the window became too narrow for it and
+            // the view opens full page instead.
+            this._agentHideDocked();
+            if (!show) return;
+        }
+        this.switchAgentViewFullPage(show);
+        if (show) this._agentRenderDockButton();
+    }
+
+    // Osan as the whole page: the terminal chrome stays mounted underneath
+    // and comes back exactly as it was.
+    switchAgentViewFullPage(show) {
         const agentView = document.getElementById('agentView');
         const terminalView = document.getElementById('terminalView');
         const mainArea = document.getElementById('mainArea');
@@ -308,6 +326,13 @@
         topNew.appendChild(topNewLabel);
         topNew.addEventListener('click', () => { void this._agentNewSession(); });
         headerActions.appendChild(topNew);
+        // Split entry: dock Osan beside the terminal (and back to full page).
+        const dock = document.createElement('button');
+        dock.type = 'button';
+        dock.id = 'agentDockBtn';
+        dock.className = 'agent-header-btn agent-dock-btn';
+        dock.addEventListener('click', () => this._agentToggleDock());
+        headerActions.appendChild(dock);
         const back = document.createElement('button');
         back.type = 'button';
         back.id = 'agentBackBtn';
@@ -341,7 +366,10 @@
         search.autocomplete = 'off';
         search.placeholder = this._agentT('agent_search_chats');
         search.setAttribute('aria-label', this._agentT('agent_search_chats'));
-        search.addEventListener('input', () => this._agentRenderSessionList());
+        search.addEventListener('input', () => {
+            this._agentRenderSessionList();
+            this._agentQueueTranscriptSearch();
+        });
         sidebarHead.appendChild(search);
         sidebar.appendChild(sidebarHead);
         const sessionList = document.createElement('div');
@@ -380,6 +408,14 @@
         scopeBtn.className = 'osan-scope-btn';
         scopeBtn.addEventListener('click', () => { void this._agentOpenScopeDialog(); });
         chatHeader.appendChild(scopeBtn);
+        const exportBtn = document.createElement('button');
+        exportBtn.type = 'button';
+        exportBtn.id = 'agentExportBtn';
+        exportBtn.className = 'osan-scope-btn agent-export-btn';
+        exportBtn.textContent = this._agentT('agent_export_chat');
+        exportBtn.title = this._agentT('agent_export_chat_title');
+        exportBtn.addEventListener('click', () => { void this._agentExportCurrentSession(); });
+        chatHeader.appendChild(exportBtn);
         const status = document.createElement('span');
         status.id = 'agentStatus';
         status.className = 'agent-status';
@@ -434,13 +470,50 @@
         composer.className = 'agent-composer';
         const composerBox = document.createElement('div');
         composerBox.className = 'agent-composer-box';
+        composerBox.id = 'agentComposerBox';
+        const slashMenu = document.createElement('div');
+        slashMenu.id = 'agentSlashMenu';
+        slashMenu.className = 'agent-slash-menu';
+        slashMenu.hidden = true;
+        slashMenu.setAttribute('role', 'listbox');
+        composerBox.appendChild(slashMenu);
+        const attachRow = document.createElement('div');
+        attachRow.id = 'agentAttachments';
+        attachRow.className = 'agent-attachments';
+        attachRow.hidden = true;
+        composerBox.appendChild(attachRow);
         const input = document.createElement('textarea');
         input.id = 'agentInput';
         input.rows = 2;
         input.placeholder = this._agentT('agent_input_placeholder');
         input.setAttribute('aria-label', this._agentT('agent_input_placeholder'));
-        input.addEventListener('input', () => this._agentResizeInput(input));
+        input.addEventListener('input', () => {
+            this._agentResizeInput(input);
+            this._agentUpdateSlashMenu();
+        });
+        // Files on the clipboard (a screenshot, a copied file) attach
+        // instead of pasting their name as text.
+        input.addEventListener('paste', (ev) => {
+            const files = ev.clipboardData && ev.clipboardData.files;
+            if (!files || !files.length) return;
+            ev.preventDefault();
+            void this._agentAddFiles(files);
+        });
+        composerBox.addEventListener('dragover', (ev) => {
+            if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types || []).includes('Files')) return;
+            ev.preventDefault();
+            composerBox.classList.add('is-drop-target');
+        });
+        composerBox.addEventListener('dragleave', () => composerBox.classList.remove('is-drop-target'));
+        composerBox.addEventListener('drop', (ev) => {
+            composerBox.classList.remove('is-drop-target');
+            const files = ev.dataTransfer && ev.dataTransfer.files;
+            if (!files || !files.length) return;
+            ev.preventDefault();
+            void this._agentAddFiles(files);
+        });
         input.addEventListener('keydown', (ev) => {
+            if (this._agentSlashMenuKey(ev)) return;
             if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;
             // Mobile keyboards use Enter for a line break; Ctrl/Meta+Enter
             // remains an explicit send shortcut on every platform.
@@ -455,6 +528,7 @@
         // swap by run state (only one is ever visible).
         const footer = document.createElement('div');
         footer.className = 'agent-composer-footer';
+        footer.appendChild(this._agentBuildComposerTools());
         const inputHint = document.createElement('div');
         inputHint.className = 'agent-input-hint';
         inputHint.textContent = this._agentT('agent_input_hint');
@@ -504,6 +578,9 @@
         this._agentBindEscapeHandler();
         this._agentResizeInput(input);
         window.__omtDropdowns?.mountOmtDropdownsIn(controls);
+        this._agentRenderDockButton();
+        this._agentRenderPermPill();
+        this._agentRenderContextMeter();
     }
 
     _agentModalHost() {
@@ -974,6 +1051,7 @@
                 if (harness && typeof harness.requestStop === 'function') harness.requestStop();
                 return;
             }
+            if (this._agentClosePopover()) return;
             const sidebar = document.getElementById('agentSessionSidebar');
             if (sidebar && sidebar.classList.contains('is-open')) {
                 this._agentToggleSessionSidebar(false);
@@ -992,7 +1070,7 @@
         sidebar.classList.toggle('is-open', next);
         if (backdrop) backdrop.classList.toggle('is-visible', next);
         if (toggle) toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
-        sidebar.setAttribute('aria-hidden', this.isNarrowViewport() && !next ? 'true' : 'false');
+        sidebar.setAttribute('aria-hidden', this._agentCompactLayout() && !next ? 'true' : 'false');
     }
 
     // Auto-grow between 2 rows (~56px) and 5 rows (~118px) at the current
@@ -2058,6 +2136,8 @@
         yoloSection.appendChild(yoloLabel);
         el.appendChild(yoloSection);
 
+        this._agentRenderBehaviorSection(el);
+
         // workspace grants (P2): desktop shells expose list + add + remove,
         // while mobile shells expose only their built-in app-private grant.
         // Custom grants and removal are not supported on mobile.
@@ -2304,45 +2384,102 @@
     // the active profile; the selection is remembered on the profile and
     // restored across restarts (localStorage round-trips via the profiles
     // array + the remembered active profile id).
+    //
+    // The picker lists every model of EVERY configured provider, so a chat
+    // can move to another provider from the composer — it used to list the
+    // active provider's models only, and changing provider meant a trip to
+    // Settings. An option's value carries both halves (see
+    // _agentModelOptionValue).
     _agentRenderModels() {
         const select = document.getElementById('agentModelSelect');
         if (!select) return;
-        const profile = this._agentActiveProfile();
+        const active = this._agentActiveProfile();
         select.textContent = '';
-        if (!profile) return;
-        const models = profile.models && profile.models.length ? profile.models : [profile.model];
-        const providerName = (profile.name || profile.id || '').trim();
-        for (const m of models) {
-            const opt = document.createElement('option');
-            const id = typeof m === 'string' ? m : m.id;
-            // Toolbar picker shows $provider/$model so the choice is
-            // unambiguous when several profiles expose the same model id.
-            opt.value = id;
-            opt.textContent = providerName ? (providerName + '/' + id) : id;
-            select.appendChild(opt);
+        if (!active) return;
+        for (const profile of this._agentProfiles()) {
+            const models = profile.models && profile.models.length ? profile.models : [profile.model];
+            const providerName = (profile.name || profile.id || '').trim();
+            for (const m of models) {
+                const opt = document.createElement('option');
+                const id = typeof m === 'string' ? m : m.id;
+                if (!id) continue;
+                // $provider/$model: unambiguous when several providers
+                // expose the same model id.
+                opt.value = this._agentModelOptionValue(profile.id, id);
+                opt.textContent = providerName ? (providerName + '/' + id) : id;
+                select.appendChild(opt);
+            }
         }
-        select.value = profile.model || models[0] || '';
+        select.value = this._agentModelOptionValue(active.id, active.model);
+    }
+
+    _agentModelOptionValue(profileId, modelId) {
+        return String(profileId) + '\u001f' + String(modelId);
     }
 
     _agentSelectedModel() {
         const select = document.getElementById('agentModelSelect');
-        if (select && select.value) return select.value;
+        if (select && select.value) {
+            const parts = String(select.value).split('\u001f');
+            return parts.length > 1 ? parts.slice(1).join('\u001f') : parts[0];
+        }
         const profile = this._agentActiveProfile();
         return profile ? profile.model : '';
     }
 
-    _agentOnModelChanged() {
-        const model = this._agentSelectedModel();
-        const profile = this._agentActiveProfile();
-        if (!model || !profile || profile.model === model) return;
+    _agentSelectedProfileId() {
+        const select = document.getElementById('agentModelSelect');
+        const parts = select && select.value ? String(select.value).split('\u001f') : [];
+        return parts.length > 1 ? parts[0] : (this._agentState && this._agentState.activeProfileId) || '';
+    }
+
+    // The provider entry a stored chat belongs to, with that chat's model
+    // selected again when the provider still lists it.
+    _agentProfileForMeta(meta) {
         const mods = this._agentMods();
         const profiles = this._agentProfiles();
-        const entry = profiles.find((p) => p.id === profile.id);
-        if (entry) {
-            entry.model = model;
-            mods.store.saveProfiles(localStorage, profiles);
+        const entry = meta ? profiles.find((p) => p.id === meta.provider) : null;
+        if (!entry) return null;
+        const wanted = meta.model ? String(meta.model) : '';
+        const listed = wanted && (entry.models || []).some((m) => (typeof m === 'string' ? m : m && m.id) === wanted);
+        if (listed && entry.model !== wanted) {
+            entry.model = wanted;
+            try { mods.store.saveProfiles(localStorage, profiles); } catch (e) { /* selection only */ }
         }
+        return entry;
+    }
+
+    _agentOnModelChanged() {
+        const model = this._agentSelectedModel();
+        const profileId = this._agentSelectedProfileId();
+        const current = this._agentActiveProfile();
+        if (!model || !current) return;
+        if (current.id === profileId && current.model === model) return;
+        const mods = this._agentMods();
+        const profiles = this._agentProfiles();
+        const entry = profiles.find((p) => p.id === profileId);
+        if (!entry) { this._agentRenderModels(); return; }
+        entry.model = model;
+        mods.store.saveProfiles(localStorage, profiles);
+        const providerChanged = current.id !== entry.id;
+        this._agentState.activeProfileId = entry.id;
         this._agentPersistSelection();
+        // The open chat follows at its next model call, and remembers the
+        // pair so reopening it comes back to the same provider and model.
+        const harness = this._agentCurrentHarness();
+        if (harness) {
+            if (typeof harness.setProfile === 'function') harness.setProfile(entry);
+            else harness.profile = entry;
+        }
+        void this._agentPatchCurrentMeta({ provider: entry.id, model });
+        if (providerChanged) {
+            if (document.getElementById('agentProfilePicker')) {
+                this._agentSettingsRenderProfilePicker(profiles);
+                this._agentLoadProfileForm();
+            }
+            void this._agentRefreshKeyState();
+        }
+        this._agentRenderContextMeter();
         this._agentUpdateStatus();
     }
 
@@ -3154,12 +3291,19 @@
             if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
             return (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
         });
-        const visible = metas.filter((meta) => {
+        // Text found inside conversations (see _agentQueueTranscriptSearch),
+        // for the query the box holds right now.
+        const hits = search && state.searchHits
+            && String(state.searchHits.query || '').toLocaleLowerCase() === search
+            ? state.searchHits.byId : null;
+        const matching = metas.filter((meta) => {
             if (!search) return true;
             const hay = [meta.title, meta.preview, meta.model, meta.provider]
                 .filter(Boolean).join(' ').toLocaleLowerCase();
-            return hay.includes(search);
-        }).slice(0, 50);
+            return hay.includes(search) || !!(hits && hits.has(meta.id));
+        });
+        const limit = Math.max(50, Number(state.sessionListLimit) || 50);
+        const visible = matching.slice(0, limit);
         list.textContent = '';
         if (!visible.length) {
             const empty = document.createElement('div');
@@ -3205,11 +3349,26 @@
             open.setAttribute('aria-label', this._agentCurrentTitle(meta));
             const title = document.createElement('strong');
             title.className = 'agent-session-title';
-            title.textContent = this._agentCurrentTitle(meta);
+            if (state.sessionId === meta.id && state.running) {
+                // The chat that is working right now.
+                const dot = document.createElement('span');
+                dot.className = 'osan-session-running';
+                dot.title = this._agentT('agent_running');
+                dot.setAttribute('aria-label', this._agentT('agent_running'));
+                title.appendChild(dot);
+                row.classList.add('is-running');
+            }
+            title.appendChild(document.createTextNode(this._agentCurrentTitle(meta)));
             open.appendChild(title);
             const preview = document.createElement('span');
             preview.className = 'agent-session-preview';
-            preview.textContent = meta.preview && meta.title ? String(meta.preview) : '';
+            const hit = hits && hits.get(meta.id);
+            if (hit) {
+                preview.classList.add('is-search-hit');
+                preview.textContent = hit;
+            } else {
+                preview.textContent = meta.preview && meta.title ? String(meta.preview) : '';
+            }
             open.appendChild(preview);
             const metaLine = document.createElement('div');
             metaLine.className = 'osan-session-meta-line';
@@ -3234,6 +3393,12 @@
                 const sc = (meta.scope.sessionIds || []).length;
                 sChip.textContent = `🔒 ${dc}/${sc}`;
                 metaLine.appendChild(sChip);
+            }
+            if (meta.yolo === true) {
+                const aChip = document.createElement('span');
+                aChip.className = 'osan-session-chip is-auto';
+                aChip.textContent = this._agentT('agent_perm_mode_chat');
+                metaLine.appendChild(aChip);
             }
             open.appendChild(metaLine);
             open.addEventListener('click', () => { void this._agentSwitchSession(meta.id); });
@@ -3260,6 +3425,17 @@
                 () => { void this._agentDeleteSession(meta.id); }, this._agentT('agent_delete_chat')));
             row.appendChild(actions);
             list.appendChild(row);
+        }
+        if (matching.length > visible.length) {
+            const more = document.createElement('button');
+            more.type = 'button';
+            more.className = 'agent-session-more';
+            more.textContent = this._agentT('agent_show_more_chats', { n: matching.length - visible.length });
+            more.addEventListener('click', () => {
+                state.sessionListLimit = limit + 50;
+                this._agentRenderSessionList();
+            });
+            list.appendChild(more);
         }
     }
 
@@ -3641,7 +3817,9 @@
         this._agentSetActivity(null);
         const mods = this._agentMods();
         try {
-            const profile = this._agentProfiles().find((p) => p.id === meta.provider) || this._agentActiveProfile();
+            // The chat's own provider AND model: the model used to come from
+            // whatever was last selected for that provider in any chat.
+            const profile = this._agentProfileForMeta(meta) || this._agentActiveProfile();
             this._agentState.activeProfileId = profile ? profile.id : null;
             const events = options.draft ? [] : await this._agentStore.listEvents(id);
             const restored = mods.store.rebuildTranscript(events);
@@ -3667,6 +3845,14 @@
                 state: sharedState,
             });
             await this._agentLoadPlugins(registry, sharedState);
+            // Names only, for the prompt's environment section. Not awaited:
+            // a slow native bridge must not hold up opening the chat.
+            if (this._agentMcp && typeof this._agentMcp.listRegistry === 'function') {
+                Promise.resolve().then(() => this._agentMcp.listRegistry()).then((entries) => {
+                    sharedState.mcpServers = (Array.isArray(entries) ? entries : [])
+                        .map((entry) => entry && entry.name).filter((name) => typeof name === 'string' && name);
+                }, () => {});
+            }
             let harnessRef = null;
             const current = () => harnessRef && !harnessRef._agentUiDetached
                 && this._agentState && this._agentState.harness === harnessRef;
@@ -3676,7 +3862,31 @@
                     this._agentSetActivity('agent_activity_generating');
                     this._agentAppendDelta(detail && detail.text);
                 },
-                onUserMessage: (detail) => { if (current()) this._agentAppendUserLive(detail && detail.text); },
+                onUserMessage: (detail) => {
+                    if (current()) this._agentAppendUserLive(detail && detail.text, detail && detail.blocks);
+                },
+                onThinking: () => { if (current()) this._agentSetActivity('agent_activity_thinking'); },
+                onUsage: () => { if (current()) this._agentRenderContextMeter(); },
+                onYoloChanged: () => {
+                    if (!current()) return;
+                    this._agentRenderPermPill();
+                    this._agentUpdateStatus();
+                },
+                onImagesUnsupported: (detail) => {
+                    if (current()) {
+                        this._agentAppendNotice('⚠ ' + this._agentT('agent_images_unsupported_notice',
+                            { model: String((detail && detail.model) || '') }));
+                    }
+                },
+                onOutputContinued: () => {
+                    if (current()) this._agentSetActivity('agent_activity_continuing');
+                },
+                onPruned: (detail) => {
+                    if (current()) {
+                        this._agentAppendNotice(this._agentT('agent_pruned_notice',
+                            { n: Number(detail && detail.results) || 0 }));
+                    }
+                },
                 onAssistant: (detail) => {
                     if (!current()) return;
                     const blocks = detail && detail.blocks;
@@ -3742,7 +3952,9 @@
                     this._agentSetActivity('agent_activity_waiting');
                 },
                 onCompacted: () => {
-                    if (current()) this._agentSetActivity('agent_activity_waiting');
+                    if (!current()) return;
+                    this._agentSetActivity('agent_activity_waiting');
+                    this._agentRenderContextMeter();
                 },
                 onTurnStart: () => {
                     if (!current()) return;
@@ -3794,6 +4006,10 @@
                     scope: sessionScope,
                     state: sharedState,
                     directApiKey: this._agentState.directKey || null,
+                    // Auto-approve for this chat only, kept with the chat.
+                    sessionYolo: !!(meta && meta.yolo === true),
+                    maxIterations: this._agentBehavior().maxIterations,
+                    customPrompt: this._agentBehavior().customPrompt,
                 },
                 ui,
                 // What a remembered grant for an MCP server is bound to
@@ -3822,9 +4038,12 @@
             this._agentRenderPlan(harness.state ? harness.state.plan : restored.plan);
             this._agentRenderGoal(harness.goal);
             this._agentUpdateStatus();
+            this._agentRenderModels();
+            this._agentRenderPermPill();
+            this._agentRenderContextMeter();
             const input = document.getElementById('agentInput');
             if (input) input.focus();
-            if (this.isNarrowViewport()) this._agentToggleSessionSidebar(false);
+            if (this._agentCompactLayout()) this._agentToggleSessionSidebar(false);
             return true;
         } catch (e) {
             if (this._agentActivityTools) this._agentActivityTools.clear();
@@ -5020,7 +5239,14 @@
         const input = document.getElementById('agentInput');
         if (!input) return;
         const text = input.value.trim();
-        if (!text || this._agentSendBusy) return;
+        const staged = (this._agentState && this._agentState.attachments) || [];
+        if ((!text && !staged.length) || this._agentSendBusy) return;
+        // A file still being read would be left out of the message silently.
+        if (staged.some((item) => item.reading)) {
+            this.showMessageGuard(this._agentT('agent_attach_reading'));
+            return;
+        }
+        this._agentCloseSlashMenu();
         this._agentSendBusy = true;
         try {
             return await this._agentWithSessionOperation(() => this._agentSendUnlocked(input, text));
@@ -5060,12 +5286,36 @@
                 this._agentResizeInput(input);
             }
         };
+        // Attachments leave the composer together with the text, and come
+        // back with it when the message could not be handed over.
+        let attachments = null;
+        const takeAttachments = () => {
+            const staged = (this._agentState.attachments || []).filter((item) => !item.reading && !item.error);
+            attachments = staged.length ? staged.map((item) => (item.kind === 'image'
+                ? { kind: 'image', name: item.name, media_type: item.media_type, data: item.data }
+                : { kind: 'file', name: item.name, text: item.text })) : null;
+            this._agentTakenAttachments = this._agentState.attachments || [];
+            this._agentState.attachments = [];
+            this._agentRenderAttachments();
+        };
+        const restoreAttachments = () => {
+            const taken = this._agentTakenAttachments;
+            this._agentTakenAttachments = null;
+            if (taken && taken.length && !(this._agentState.attachments || []).length) {
+                this._agentState.attachments = taken;
+                this._agentRenderAttachments();
+            }
+        };
         const restoreInput = () => {
             if (!input.value.trim()) {
                 input.value = text;
                 this._agentResizeInput(input);
             }
+            restoreAttachments();
         };
+        // Composer commands that act on the chat instead of going to the
+        // model (/compact, /new, /status, /auto, /help).
+        if (await this._agentRunSlashCommand(text, harness, clearInput)) return;
         // /goal slash commands (P1b): set + run, pause, or inspect.
         if (text === '/goal stop') {
             clearInput();
@@ -5116,17 +5366,22 @@
         }
         if (harness.state.running) {
             clearInput();
-            harness.steer(text);
+            takeAttachments();
+            this._agentTakenAttachments = null;
+            if (attachments) harness.steer(text, attachments);
+            else harness.steer(text);
             this._agentSetQueueStatus((harness._steerQueue || []).length);
             return;
         }
+        const seedText = goalStart || text
+            || ((this._agentState.attachments || [])[0] || {}).name || '';
         const firstMessage = !(harness.messages || []).some((message) => {
             return message && message.role === 'user'
                 && (message.blocks || []).some((block) => block.type === 'text'
                     && !this._agentSystemStripKind(block.text));
         });
         try {
-            const persisted = await this._agentEnsureSessionPersisted(harness, goalStart || text);
+            const persisted = await this._agentEnsureSessionPersisted(harness, seedText);
             if (!persisted) {
                 restoreInput();
                 this.showMessageGuard(this._agentT('agent_session_deleted'));
@@ -5140,9 +5395,14 @@
         // Clear only after the transcript metadata is safely persisted. This
         // leaves the original prompt recoverable on storage failure.
         clearInput();
+        takeAttachments();
         // direct key applies to new turns (kept in page memory only)
         harness._directApiKey = this._agentState.directKey || null;
-        harness.profile = this._agentActiveProfile() || harness.profile;
+        const activeProfile = this._agentActiveProfile();
+        if (activeProfile) {
+            if (typeof harness.setProfile === 'function') harness.setProfile(activeProfile);
+            else harness.profile = activeProfile;
+        }
         if (goalStart && !goalResume) {
             await harness.setGoal(goalStart);
             this._agentRenderGoal(harness.goal);
@@ -5151,7 +5411,9 @@
         if (goalResume) this._agentRenderGoal(harness.goal);
         let turn;
         try {
-            turn = harness.sendUserMessage(turnText);
+            turn = attachments
+                ? harness.sendUserMessage(turnText, { attachments })
+                : harness.sendUserMessage(turnText);
         } catch (e) {
             restoreInput();
             throw e;
@@ -5159,8 +5421,9 @@
         harness._agentPanelTurnPromise = turn;
         Promise.resolve(turn).then((outcome) => {
             if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            this._agentTakenAttachments = null;
             if (firstMessage && outcome && outcome.status === 'done') {
-                void this._agentMaybeGenerateTitle(harness, goalStart || text);
+                void this._agentMaybeGenerateTitle(harness, seedText);
             }
         }, (e) => {
             if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
@@ -5195,6 +5458,7 @@
             running: false,
             directKey: '',
             renderLog: [],
+            attachments: [],
             activeProfileId: null,
         });
         this._agentRenderTranscript([]);
@@ -5226,6 +5490,9 @@
         const queue = this._agentCurrentHarness() && this._agentCurrentHarness()._steerQueue;
         this._agentSetQueueStatus(running ? ((queue && queue.length) || 0) : 0);
         this._agentUpdateStatus(running ? 'running' : null);
+        // The running mark in the chat list, and the meter after a turn.
+        if (document.getElementById('agentSessionList')) this._agentRenderSessionList();
+        this._agentRenderContextMeter();
     }
 
     _agentOnTurnEnd(outcome) {
@@ -5274,7 +5541,7 @@
 
     // A live user message stamps the turn's duration base (steering input
     // during a run restarts the base — it IS a new interaction).
-    _agentAppendUserLive(text) {
+    _agentAppendUserLive(text, blocks) {
         const transcript = document.getElementById('agentTranscript');
         const empty = transcript && transcript.firstElementChild;
         if (empty && (empty.classList.contains('agent-welcome')
@@ -5283,7 +5550,87 @@
         }
         const ts = Date.now();
         this._agentTurnUserTs = ts;
-        this._agentAppendMessage('user', text, { ts });
+        const hasAttachments = this._agentAppendUserAttachments(blocks, ts);
+        if (text || !hasAttachments) this._agentAppendMessage('user', text, { ts });
+    }
+
+    // The name of the file an attached-file text block carries (the form
+    // core.js attachedFileText writes), or null for any other text.
+    _agentAttachedFileName(text) {
+        const m = typeof text === 'string' ? /^\[attached file: ([^\]\n]*)\] /.exec(text) : null;
+        return m ? m[1] : null;
+    }
+
+    // One row of chips for what a user message carried besides its text:
+    // images as thumbnails, files by name. Returns whether there was any.
+    _agentAppendUserAttachments(blocks, ts) {
+        const items = [];
+        for (const block of blocks || []) {
+            if (!block) continue;
+            if (block.type === 'image') {
+                items.push({ kind: 'image', name: String(block.name || 'image'), media_type: block.media_type, data: block.data });
+            } else if (block.type === 'text') {
+                const name = this._agentAttachedFileName(block.text);
+                if (name !== null) items.push({ kind: 'file', name });
+            }
+        }
+        const transcript = document.getElementById('agentTranscript');
+        if (!items.length || !transcript) return false;
+        if (this._agentUi && this._agentUi.deltaNode) {
+            this._agentUi.deltaNode = null;
+            this._agentUi.deltaRaw = '';
+        }
+        const row = document.createElement('div');
+        row.className = 'agent-msg agent-msg-user agent-msg-attachments';
+        if (ts) row.dataset.ts = String(ts);
+        for (const item of items) {
+            const chip = document.createElement('span');
+            chip.className = 'agent-attach-chip is-sent is-' + item.kind;
+            if (item.kind === 'image' && item.data && /^image\/(png|jpeg|gif|webp)$/.test(String(item.media_type))
+                && !/[^A-Za-z0-9+/=]/.test(item.data)) {
+                const img = document.createElement('img');
+                img.className = 'agent-attach-thumb';
+                img.alt = item.name;
+                img.src = 'data:' + item.media_type + ';base64,' + item.data;
+                chip.appendChild(img);
+            } else {
+                const icon = document.createElement('span');
+                icon.className = 'agent-attach-icon';
+                icon.setAttribute('aria-hidden', 'true');
+                icon.textContent = item.kind === 'image' ? '🖼' : '📄';
+                chip.appendChild(icon);
+            }
+            const label = document.createElement('span');
+            label.className = 'agent-attach-name';
+            label.textContent = item.name;
+            chip.appendChild(label);
+            chip.title = item.name;
+            row.appendChild(chip);
+        }
+        this._agentAppendTranscriptNode(transcript, row);
+        this._agentScrollTranscript();
+        return true;
+    }
+
+    // The model's reasoning, folded: there for whoever wants to see how an
+    // answer came about, out of the way for everyone else. Plain text — it
+    // never goes through the markdown renderer.
+    _agentThinkingNode(text) {
+        const details = document.createElement('details');
+        details.className = 'agent-thinking';
+        const summary = document.createElement('summary');
+        summary.textContent = this._agentT('agent_thinking_label');
+        details.appendChild(summary);
+        const body = document.createElement('div');
+        body.className = 'agent-thinking-body';
+        body.textContent = text;
+        details.appendChild(body);
+        return details;
+    }
+
+    _agentThinkingText(blocks) {
+        return (blocks || []).filter((b) => b && b.type === 'thinking' && b.text)
+            .map((b) => b.text).join('\n').trim();
     }
 
     _agentFlashInput() {
@@ -5306,7 +5653,8 @@
         // to an idle chat header. Keep the status line for actionable state.
         let text = profile ? (running ? this._agentT('agent_running') : '')
             : this._agentT('agent_no_profile');
-        if (this._agentCurrentHarness() && this._agentCurrentHarness().yolo) {
+        if (this._agentCurrentHarness()
+            && (this._agentCurrentHarness().yolo || this._agentCurrentHarness().sessionYolo)) {
             text += (text ? ' · ' : '') + 'YOLO';
         }
         // §12 degradation notice: an omtn-managed secret cannot be used from
@@ -5436,8 +5784,17 @@
             for (const m of messages || []) {
                 // Aggregate an assistant message's text blocks into ONE
                 // bubble (block-per-bubble duplicated the meta line; review).
+                if (m.role === 'user' && this._agentAppendUserAttachmentsReplay(m, flushTools)) {
+                    if (m._ts) lastUserTs = m._ts;
+                }
                 if (m.role === 'assistant') {
                     const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+                    const thinking = this._agentThinkingText(m.blocks);
+                    if (thinking) {
+                        flushTools();
+                        this._agentAppendTranscriptNode(document.getElementById('agentTranscript'),
+                            this._agentThinkingNode(thinking));
+                    }
                     if (text) {
                         flushTools();
                         const durMs = (m._ts && lastUserTs && m._ts > lastUserTs) ? m._ts - lastUserTs : 0;
@@ -5447,6 +5804,10 @@
                 }
                 for (const b of m.blocks || []) {
                     if (b.type === 'text' && m.role === 'user') {
+                        // Attached files were drawn as chips above; a message
+                        // that was attachments only has no text to show.
+                        if (this._agentAttachedFileName(b.text) !== null) continue;
+                        if (!b.text && (m.blocks || []).length > 1) continue;
                         flushTools();
                         const sysKind = this._agentSystemStripKind(b.text);
                         if (sysKind) {
@@ -5633,6 +5994,16 @@
         const ui = this._agentUi;
         const delta = ui && ui.deltaNode;
         const ts = Date.now();
+        const thinking = this._agentThinkingText(blocks);
+        if (thinking) {
+            const transcript = document.getElementById('agentTranscript');
+            const streamed = delta && delta.isConnected ? delta.closest('.agent-msg') : null;
+            const node = this._agentThinkingNode(thinking);
+            // Reasoning comes before the reply it led to, also when the
+            // reply has already streamed in.
+            if (streamed && streamed.parentNode) streamed.parentNode.insertBefore(node, streamed);
+            else if (transcript) this._agentAppendTranscriptNode(transcript, node);
+        }
         if (delta && delta.isConnected) {
             // The streaming node already holds the text — finalize it (meta
             // line + buffer reset), then normalize the body to the final
@@ -6195,6 +6566,1033 @@
             const bottomBtn = document.getElementById('agentScrollBottom');
             if (bottomBtn) bottomBtn.hidden = false;
         }
+    }
+
+    // =====================================================================
+    // Composer toolbar, attachments, permission mode, context meter, slash
+    // commands and the docked (split) layout.
+    // =====================================================================
+
+    // The chat list collapses into a drawer on a narrow screen — and when
+    // Osan is docked beside the terminal, where it is as narrow as a phone.
+    _agentCompactLayout() {
+        return this._agentDocked === true
+            || (typeof this.isNarrowViewport === 'function' && this.isNarrowViewport());
+    }
+
+    // --- docked layout: Osan beside the terminal ---------------------------
+    //
+    // Orchestration is something to watch: the agent types into a terminal
+    // and the user wants to see that terminal. Full page hides it. Docked,
+    // #agentView becomes a column of #mainArea to the right of the terminal
+    // area, which keeps everything it had (sessions, files, split view).
+
+    _agentDockAllowed() {
+        if (typeof window === 'undefined' || this.isMobile) return false;
+        // The desktop shell's own Osan window is already a separate surface.
+        try {
+            if (new URLSearchParams(window.location.search).get('agent') === '1') return false;
+        } catch (e) { /* no location */ }
+        return (window.innerWidth || 0) >= 900;
+    }
+
+    _agentDockWanted() {
+        if (!this._agentDockAllowed()) return false;
+        try { return localStorage.getItem('omt_agent_dock') === '1'; } catch (e) { return false; }
+    }
+
+    _agentApplyDockWidth(width) {
+        let px = Number(width);
+        if (!px) {
+            try { px = Number(localStorage.getItem('omt_agent_dock_width')) || 0; } catch (e) { px = 0; }
+        }
+        const max = Math.max(340, Math.floor((window.innerWidth || 1280) * 0.7));
+        px = Math.min(Math.max(px || 440, 340), max);
+        document.body.style.setProperty('--osan-dock-width', px + 'px');
+        return px;
+    }
+
+    _agentShowDocked() {
+        const view = document.getElementById('agentView');
+        const main = document.getElementById('mainArea');
+        if (!view) return;
+        // Coming from full page: put the terminal views back first.
+        if (document.body.classList.contains('agent-mode')) {
+            this._agentDocked = false;
+            this.switchAgentViewFullPage(false);
+        }
+        if (main && view.parentNode !== main) main.appendChild(view);
+        this._agentApplyDockWidth();
+        this._agentEnsureDockHandle(view);
+        document.body.classList.add('agent-docked');
+        view.style.display = 'flex';
+        this._agentDocked = true;
+        const tab = document.getElementById('viewTabAgent');
+        if (tab) {
+            tab.classList.add('is-docked');
+            tab.setAttribute('aria-pressed', 'true');
+        }
+        this._agentToggleSessionSidebar(false);
+        this._agentRenderDockButton();
+        if (this._agentState) this._agentRenderSessionList();
+        this._agentScrollTranscript(true);
+        this._agentNotifyLayoutChanged();
+    }
+
+    _agentHideDocked() {
+        const view = document.getElementById('agentView');
+        this._agentClosePopover();
+        document.body.classList.remove('agent-docked');
+        if (view) view.style.display = 'none';
+        this._agentDocked = false;
+        const tab = document.getElementById('viewTabAgent');
+        if (tab) {
+            tab.classList.remove('is-docked');
+            tab.removeAttribute('aria-pressed');
+        }
+        this._agentNotifyLayoutChanged();
+    }
+
+    // The terminal area changed width: let the terminal refit its grid.
+    _agentNotifyLayoutChanged() {
+        try { window.dispatchEvent(new Event('resize')); } catch (e) { /* best-effort */ }
+    }
+
+    _agentToggleDock() {
+        const next = !this._agentDocked;
+        if (next && !this._agentDockAllowed()) {
+            this.showMessageGuard(this._agentT('agent_dock_unavailable'));
+            return;
+        }
+        try { localStorage.setItem('omt_agent_dock', next ? '1' : '0'); } catch (e) { /* preference only */ }
+        // Close in the current layout, reopen in the other one.
+        this.switchAgentView(false);
+        this.switchAgentView(true);
+        this._agentRenderDockButton();
+    }
+
+    _agentRenderDockButton() {
+        const btn = document.getElementById('agentDockBtn');
+        if (!btn) return;
+        const allowed = this._agentDockAllowed();
+        btn.hidden = !allowed && !this._agentDocked;
+        const key = this._agentDocked ? 'agent_dock_expand' : 'agent_dock_side';
+        btn.textContent = this._agentT(key);
+        btn.title = this._agentT(this._agentDocked ? 'agent_dock_expand_title' : 'agent_dock_side_title');
+        btn.setAttribute('aria-pressed', this._agentDocked ? 'true' : 'false');
+        const back = document.getElementById('agentBackBtn');
+        if (back) back.textContent = this._agentT(this._agentDocked ? 'agent_dock_close' : 'agent_back_omt');
+    }
+
+    _agentEnsureDockHandle(view) {
+        if (!view || view.querySelector('.agent-dock-resize')) return;
+        const handle = document.createElement('div');
+        handle.className = 'agent-dock-resize';
+        handle.setAttribute('role', 'separator');
+        handle.setAttribute('aria-orientation', 'vertical');
+        handle.setAttribute('aria-label', this._agentT('agent_dock_resize'));
+        handle.addEventListener('pointerdown', (down) => {
+            if (!this._agentDocked) return;
+            down.preventDefault();
+            let width = 0;
+            const move = (ev) => {
+                width = this._agentApplyDockWidth((window.innerWidth || 0) - ev.clientX);
+            };
+            const up = () => {
+                window.removeEventListener('pointermove', move);
+                window.removeEventListener('pointerup', up);
+                document.body.classList.remove('agent-dock-resizing');
+                if (width) {
+                    try { localStorage.setItem('omt_agent_dock_width', String(width)); } catch (e) { /* preference only */ }
+                }
+                this._agentNotifyLayoutChanged();
+            };
+            document.body.classList.add('agent-dock-resizing');
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+        });
+        view.appendChild(handle);
+    }
+
+    // Whether the session menu offers "Ask Osan": the agent is switched on
+    // and lives in this page (the desktop shell's separate Osan window has
+    // its own page, which this one cannot hand a session to).
+    _agentCanAskFromSession() {
+        if (!this._agentEnabled()) return false;
+        const info = this._shellInfo;
+        if (info && info.mobile_shell === true) return false;
+        if (info && info.desktop_shell === true && info.agent_window === true) return false;
+        return true;
+    }
+
+    // Open Osan beside a session the user picked ("Ask Osan" in the session
+    // menu): the session joins the chat's scope — the user named it — and
+    // the composer is ready for the question.
+    async openAgentForSession(sessionId) {
+        const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+        if (!sid || !this._agentEnabled()) return false;
+        if (this._agentDockAllowed()) {
+            try { localStorage.setItem('omt_agent_dock', '1'); } catch (e) { /* preference only */ }
+        }
+        this.switchAgentView(true);
+        if (!this._agentState) return false;
+        if (!this._agentCurrentHarness()) {
+            await this._agentNewSession();
+        }
+        const harness = this._agentCurrentHarness();
+        if (!harness) return false;
+        const scope = harness.scope || { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        if (scope.mode === 'scoped' && !scope.sessionIds.includes(sid)) {
+            harness.setScope({
+                mode: 'scoped',
+                deviceIds: scope.deviceIds.slice(),
+                sessionIds: scope.sessionIds.concat([sid]),
+            });
+        }
+        const record = (this.sessions || []).find((s) => s && s.id === sid);
+        const input = document.getElementById('agentInput');
+        if (input && !input.value.trim()) {
+            const name = record && record.name ? String(record.name).replace(/\s+/g, ' ').slice(0, 80) : '';
+            input.value = this._agentT('agent_ask_session_prefill', { name: name || sid, id: sid });
+            this._agentResizeInput(input);
+        }
+        if (input) input.focus();
+        return true;
+    }
+
+    // --- composer toolbar ----------------------------------------------------
+
+    _agentBuildComposerTools() {
+        const tools = document.createElement('div');
+        tools.className = 'agent-composer-tools';
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.id = 'agentFileInput';
+        fileInput.multiple = true;
+        fileInput.hidden = true;
+        fileInput.addEventListener('change', () => {
+            const files = Array.from(fileInput.files || []);
+            fileInput.value = '';
+            void this._agentAddFiles(files);
+        });
+        tools.appendChild(fileInput);
+
+        const attach = document.createElement('button');
+        attach.type = 'button';
+        attach.id = 'agentAttachBtn';
+        attach.className = 'agent-tool-btn agent-attach-btn';
+        attach.title = this._agentT('agent_attach_title');
+        attach.setAttribute('aria-label', this._agentT('agent_attach_title'));
+        attach.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>');
+        attach.addEventListener('click', () => fileInput.click());
+        tools.appendChild(attach);
+
+        const perm = document.createElement('button');
+        perm.type = 'button';
+        perm.id = 'agentPermBtn';
+        perm.className = 'agent-tool-btn agent-perm-pill';
+        perm.setAttribute('aria-haspopup', 'menu');
+        perm.addEventListener('click', () => this._agentOpenPermMenu(perm));
+        tools.appendChild(perm);
+
+        const ctx = document.createElement('button');
+        ctx.type = 'button';
+        ctx.id = 'agentCtxBtn';
+        ctx.className = 'agent-tool-btn agent-ctx-btn';
+        ctx.setAttribute('aria-haspopup', 'dialog');
+        const bar = document.createElement('span');
+        bar.className = 'agent-ctx-bar';
+        bar.setAttribute('aria-hidden', 'true');
+        const fill = document.createElement('span');
+        fill.className = 'agent-ctx-fill';
+        bar.appendChild(fill);
+        ctx.appendChild(bar);
+        const ctxText = document.createElement('span');
+        ctxText.className = 'agent-ctx-text';
+        ctx.appendChild(ctxText);
+        ctx.addEventListener('click', () => this._agentOpenContextPopover(ctx));
+        tools.appendChild(ctx);
+        return tools;
+    }
+
+    // --- attachments -------------------------------------------------------------
+
+    _agentFmtBytes(n) {
+        const bytes = Number(n) || 0;
+        if (bytes < 1024) return bytes + ' B';
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(bytes < 10240 ? 1 : 0) + ' KB';
+        return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    _agentReadBlob(file, how) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error || new Error('read failed'));
+            if (how === 'dataUrl') reader.readAsDataURL(file);
+            else reader.readAsArrayBuffer(file);
+        });
+    }
+
+    // Re-encode a large image at no more than `maxEdge` on its long side.
+    // Providers scale images down to about this size themselves; sending
+    // the original only costs upload time and room in the stored chat.
+    _agentDownscaleImage(dataUrl, maxEdge = 1568) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            const timer = setTimeout(() => reject(new Error('image decode timed out')), 8000);
+            img.onload = () => {
+                clearTimeout(timer);
+                try {
+                    const longest = Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
+                    if (!longest) throw new Error('empty image');
+                    const scale = Math.min(1, maxEdge / longest);
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+                    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) throw new Error('no canvas');
+                    // JPEG has no alpha: transparent areas go white, not black.
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    resolve(canvas.toDataURL('image/jpeg', 0.85));
+                } catch (e) { reject(e); }
+            };
+            img.onerror = () => { clearTimeout(timer); reject(new Error('image decode failed')); };
+            img.src = dataUrl;
+        });
+    }
+
+    // One picked file → what the harness takes: an image as base64, anything
+    // that decodes as UTF-8 text as text. Throws with a message for the user.
+    async _agentReadAttachment(file) {
+        const core = this._agentMods().core || {};
+        const type = String(file.type || '').toLowerCase();
+        if (type.indexOf('image/') === 0) {
+            if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(type)) {
+                throw new Error(this._agentT('agent_attach_image_type'));
+            }
+            if (file.size > 20 * 1024 * 1024) throw new Error(this._agentT('agent_attach_too_large'));
+            let dataUrl = String(await this._agentReadBlob(file, 'dataUrl'));
+            // Animated GIFs would lose their frames in a canvas; they go as they are.
+            if (file.size > 1200 * 1024 && type !== 'image/gif') {
+                try { dataUrl = await this._agentDownscaleImage(dataUrl); } catch (e) { /* send the original */ }
+            }
+            const comma = dataUrl.indexOf(',');
+            const head = /^data:([^;,]+)/.exec(dataUrl.slice(0, Math.max(comma, 0)));
+            const data = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+            if (!head || !data) throw new Error(this._agentT('agent_attach_unreadable'));
+            if (data.length > (core.ATTACHED_IMAGE_MAX_B64 || 5 * 1024 * 1024)) {
+                throw new Error(this._agentT('agent_attach_too_large'));
+            }
+            return { kind: 'image', media_type: head[1].toLowerCase(), data };
+        }
+        if (file.size > 1024 * 1024) throw new Error(this._agentT('agent_attach_too_large'));
+        const bytes = new Uint8Array(await this._agentReadBlob(file, 'buffer'));
+        if (bytes.subarray(0, 8192).indexOf(0) !== -1) throw new Error(this._agentT('agent_attach_binary'));
+        let text;
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+        catch (e) { throw new Error(this._agentT('agent_attach_binary')); }
+        return { kind: 'file', text };
+    }
+
+    async _agentAddFiles(fileList) {
+        const state = this._agentState;
+        if (!state) return;
+        const core = this._agentMods().core || {};
+        const max = core.MAX_USER_ATTACHMENTS || 8;
+        for (const file of Array.from(fileList || [])) {
+            if (!file) continue;
+            if ((state.attachments || []).length >= max) {
+                this.showMessageGuard(this._agentT('agent_attach_too_many', { n: max }));
+                break;
+            }
+            this._agentAttachSeq = (this._agentAttachSeq || 0) + 1;
+            const item = {
+                id: 'att-' + this._agentAttachSeq,
+                name: String(file.name || 'file').slice(0, 200),
+                size: Number(file.size) || 0,
+                kind: String(file.type || '').indexOf('image/') === 0 ? 'image' : 'file',
+                reading: true,
+            };
+            state.attachments = (state.attachments || []).concat([item]);
+            this._agentRenderAttachments();
+            try {
+                Object.assign(item, await this._agentReadAttachment(file));
+                item.reading = false;
+            } catch (e) {
+                state.attachments = (state.attachments || []).filter((other) => other !== item);
+                this.showMessageGuard(this._agentT('agent_attach_failed', {
+                    name: item.name, reason: String((e && e.message) || e),
+                }));
+            }
+            this._agentRenderAttachments();
+        }
+        const input = document.getElementById('agentInput');
+        if (input) input.focus();
+    }
+
+    _agentRenderAttachments() {
+        const row = document.getElementById('agentAttachments');
+        if (!row) return;
+        const items = (this._agentState && this._agentState.attachments) || [];
+        row.textContent = '';
+        row.hidden = !items.length;
+        for (const item of items) {
+            const chip = document.createElement('span');
+            chip.className = 'agent-attach-chip is-' + item.kind + (item.reading ? ' is-reading' : '');
+            chip.dataset.attachId = item.id;
+            if (item.kind === 'image' && item.data) {
+                const img = document.createElement('img');
+                img.className = 'agent-attach-thumb';
+                img.alt = '';
+                img.src = 'data:' + item.media_type + ';base64,' + item.data;
+                chip.appendChild(img);
+            } else {
+                const icon = document.createElement('span');
+                icon.className = 'agent-attach-icon';
+                icon.setAttribute('aria-hidden', 'true');
+                icon.textContent = item.kind === 'image' ? '🖼' : '📄';
+                chip.appendChild(icon);
+            }
+            const name = document.createElement('span');
+            name.className = 'agent-attach-name';
+            name.textContent = item.name;
+            chip.appendChild(name);
+            const size = document.createElement('span');
+            size.className = 'agent-attach-size';
+            size.textContent = item.reading ? this._agentT('agent_attach_reading_short') : this._agentFmtBytes(item.size);
+            chip.appendChild(size);
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'agent-attach-remove';
+            remove.textContent = '×';
+            remove.title = this._agentT('agent_attach_remove', { name: item.name });
+            remove.setAttribute('aria-label', remove.title);
+            remove.addEventListener('click', () => {
+                this._agentState.attachments = (this._agentState.attachments || [])
+                    .filter((other) => other.id !== item.id);
+                this._agentRenderAttachments();
+            });
+            chip.appendChild(remove);
+            row.appendChild(chip);
+        }
+    }
+
+    _agentAppendUserAttachmentsReplay(message, flushTools) {
+        const has = (message.blocks || []).some((b) => b && (b.type === 'image'
+            || (b.type === 'text' && this._agentAttachedFileName(b.text) !== null)));
+        if (!has) return false;
+        if (typeof flushTools === 'function') flushTools();
+        return this._agentAppendUserAttachments(message.blocks, message._ts);
+    }
+
+    // --- popover (permission menu, context details) -----------------------------
+
+    _agentOpenPopover(anchor, build) {
+        const host = document.getElementById('agentComposerBox');
+        if (!host || !anchor) return null;
+        const wasOpenFor = this._agentPopoverAnchor;
+        this._agentClosePopover();
+        if (wasOpenFor === anchor) return null;   // the button toggles
+        const pop = document.createElement('div');
+        pop.id = 'agentPopover';
+        pop.className = 'agent-popover';
+        build(pop);
+        host.appendChild(pop);
+        const hostRect = host.getBoundingClientRect();
+        const anchorRect = anchor.getBoundingClientRect();
+        pop.style.left = Math.max(0, Math.round(anchorRect.left - hostRect.left)) + 'px';
+        anchor.setAttribute('aria-expanded', 'true');
+        this._agentPopoverAnchor = anchor;
+        this._agentPopoverOutside = (ev) => {
+            if (pop.contains(ev.target) || anchor.contains(ev.target)) return;
+            this._agentClosePopover();
+        };
+        setTimeout(() => {
+            if (this._agentPopoverOutside) document.addEventListener('mousedown', this._agentPopoverOutside, true);
+        }, 0);
+        return pop;
+    }
+
+    _agentClosePopover() {
+        const pop = document.getElementById('agentPopover');
+        if (this._agentPopoverOutside) {
+            document.removeEventListener('mousedown', this._agentPopoverOutside, true);
+            this._agentPopoverOutside = null;
+        }
+        if (this._agentPopoverAnchor) {
+            this._agentPopoverAnchor.setAttribute('aria-expanded', 'false');
+            this._agentPopoverAnchor = null;
+        }
+        if (!pop) return false;
+        pop.remove();
+        return true;
+    }
+
+    // --- permission mode: ask / auto for this chat / auto for all chats ------------
+
+    _agentPermMode() {
+        const harness = this._agentCurrentHarness();
+        const perm = this._agentMods().perm;
+        const global = harness ? harness.yolo === true
+            : !!(perm && perm.loadYolo && perm.loadYolo(localStorage));
+        if (global) return 'all';
+        return harness && harness.sessionYolo === true ? 'chat' : 'ask';
+    }
+
+    _agentRenderPermPill() {
+        const btn = document.getElementById('agentPermBtn');
+        if (!btn) return;
+        const mode = this._agentPermMode();
+        btn.textContent = this._agentT('agent_perm_mode_' + mode);
+        btn.title = this._agentT('agent_perm_mode_' + mode + '_desc');
+        btn.setAttribute('aria-label', this._agentT('agent_perm_mode_title') + ': ' + btn.textContent);
+        btn.classList.toggle('is-auto', mode !== 'ask');
+        btn.classList.toggle('is-auto-all', mode === 'all');
+        btn.dataset.mode = mode;
+    }
+
+    _agentOpenPermMenu(anchor) {
+        const current = this._agentPermMode();
+        this._agentOpenPopover(anchor, (pop) => {
+            pop.setAttribute('role', 'menu');
+            pop.classList.add('agent-perm-menu');
+            const head = document.createElement('div');
+            head.className = 'agent-popover-title';
+            head.textContent = this._agentT('agent_perm_mode_title');
+            pop.appendChild(head);
+            for (const mode of ['ask', 'chat', 'all']) {
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.className = 'agent-popover-item' + (mode === current ? ' is-active' : '');
+                item.setAttribute('role', 'menuitemradio');
+                item.setAttribute('aria-checked', mode === current ? 'true' : 'false');
+                item.dataset.mode = mode;
+                const label = document.createElement('strong');
+                label.textContent = this._agentT('agent_perm_mode_' + mode);
+                item.appendChild(label);
+                const desc = document.createElement('span');
+                desc.textContent = this._agentT('agent_perm_mode_' + mode + '_desc');
+                item.appendChild(desc);
+                item.addEventListener('click', () => {
+                    this._agentClosePopover();
+                    void this._agentSetPermMode(mode);
+                });
+                pop.appendChild(item);
+            }
+        });
+    }
+
+    async _agentSetPermMode(mode) {
+        const perm = this._agentMods().perm;
+        if (!perm || !['ask', 'chat', 'all'].includes(mode)) return false;
+        if (mode === this._agentPermMode()) return true;
+        if (mode !== 'ask') {
+            // Turning asks off is confirmed every time, for one chat as for all.
+            const all = mode === 'all';
+            const ok = await this._agentModal(
+                this._agentT(all ? 'agent_yolo_confirm_title' : 'agent_yolo_chat_confirm_title'),
+                [Object.assign(document.createElement('p'), {
+                    textContent: this._agentT(all ? 'agent_yolo_confirm_body' : 'agent_yolo_chat_confirm_body'),
+                })],
+                [
+                    { label: this._agentT('agent_yolo_confirm_yes'), value: true, kind: 'danger' },
+                    { label: this._agentT('agent_yolo_confirm_no'), value: false, kind: 'primary' },
+                ],
+            );
+            if (!ok) return false;
+        }
+        let harness = this._agentCurrentHarness();
+        if (mode === 'chat' && !harness) {
+            // "This chat" needs a chat to belong to.
+            await this._agentNewSession();
+            harness = this._agentCurrentHarness();
+            if (!harness) return false;
+        }
+        const wantGlobal = mode === 'all';
+        const hadGlobal = !!(perm.loadYolo && perm.loadYolo(localStorage));
+        if (hadGlobal !== wantGlobal && perm.saveYolo) perm.saveYolo(localStorage, wantGlobal);
+        if (harness) {
+            if (harness.yolo !== wantGlobal && typeof harness.setYolo === 'function') harness.setYolo(wantGlobal);
+            if (typeof harness.setSessionYolo === 'function') harness.setSessionYolo(mode === 'chat');
+        }
+        await this._agentPatchCurrentMeta({ yolo: mode === 'chat' });
+        const check = document.getElementById('agentYoloCheck');
+        if (check) check.checked = wantGlobal;
+        this._agentRenderPermPill();
+        this._agentUpdateStatus();
+        return true;
+    }
+
+    // A change to the open chat's metadata row — or to the draft that
+    // becomes the row with the first message.
+    async _agentPatchCurrentMeta(patch) {
+        const state = this._agentState;
+        const id = state && state.sessionId;
+        if (!id) return null;
+        if (state.draftMeta && state.draftMeta.id === id) {
+            Object.assign(state.draftMeta, patch);
+            if (state.sessionMeta && state.sessionMeta.id === id) Object.assign(state.sessionMeta, patch);
+            this._agentRenderSessionList();
+            return state.draftMeta;
+        }
+        try {
+            const updated = await this._agentUpdateMeta(id, patch);
+            this._agentRenderSessionList();
+            return updated;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // --- context meter -----------------------------------------------------------
+
+    _agentFmtTokens(n) {
+        const v = Number(n) || 0;
+        if (v < 1000) return String(v);
+        if (v < 1000000) return (v / 1000).toFixed(v < 10000 ? 1 : 0) + 'k';
+        return (v / 1000000).toFixed(2) + 'M';
+    }
+
+    _agentContextUsage() {
+        const harness = this._agentCurrentHarness();
+        if (!harness || typeof harness.contextUsage !== 'function') return null;
+        try { return harness.contextUsage(); } catch (e) { return null; }
+    }
+
+    _agentRenderContextMeter() {
+        const btn = document.getElementById('agentCtxBtn');
+        if (!btn) return;
+        const usage = this._agentContextUsage();
+        const pct = usage ? usage.percent : 0;
+        const fill = btn.querySelector('.agent-ctx-fill');
+        const text = btn.querySelector('.agent-ctx-text');
+        if (fill) fill.style.width = pct + '%';
+        if (text) text.textContent = pct + '%';
+        btn.classList.toggle('is-warn', pct >= 70 && pct < 90);
+        btn.classList.toggle('is-danger', pct >= 90);
+        const label = usage
+            ? this._agentT('agent_ctx_title', {
+                used: this._agentFmtTokens(usage.used), limit: this._agentFmtTokens(usage.limit), pct,
+            })
+            : this._agentT('agent_ctx_title_empty');
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+    }
+
+    _agentOpenContextPopover(anchor) {
+        const usage = this._agentContextUsage();
+        const harness = this._agentCurrentHarness();
+        this._agentOpenPopover(anchor, (pop) => {
+            pop.setAttribute('role', 'dialog');
+            pop.classList.add('agent-ctx-popover');
+            const head = document.createElement('div');
+            head.className = 'agent-popover-title';
+            head.textContent = this._agentT('agent_ctx_heading');
+            pop.appendChild(head);
+            const row = (label, value) => {
+                const line = document.createElement('div');
+                line.className = 'agent-ctx-row';
+                const k = document.createElement('span');
+                k.textContent = label;
+                const v = document.createElement('strong');
+                v.textContent = value;
+                line.appendChild(k);
+                line.appendChild(v);
+                pop.appendChild(line);
+            };
+            if (!usage) {
+                const none = document.createElement('p');
+                none.className = 'agent-popover-note';
+                none.textContent = this._agentT('agent_ctx_title_empty');
+                pop.appendChild(none);
+                return;
+            }
+            row(this._agentT('agent_ctx_used'), this._agentFmtTokens(usage.used) + ' / '
+                + this._agentFmtTokens(usage.limit) + ' (' + usage.percent + '%)');
+            row(this._agentT('agent_ctx_source'), this._agentT(usage.measured
+                ? 'agent_ctx_source_measured' : 'agent_ctx_source_estimate'));
+            const totals = usage.totals || {};
+            row(this._agentT('agent_ctx_requests'), String(totals.requests || 0));
+            row(this._agentT('agent_ctx_tokens_in'), this._agentFmtTokens(totals.input_tokens));
+            row(this._agentT('agent_ctx_tokens_out'), this._agentFmtTokens(totals.output_tokens));
+            if (totals.cache_read_tokens) {
+                row(this._agentT('agent_ctx_tokens_cached'), this._agentFmtTokens(totals.cache_read_tokens));
+            }
+            const note = document.createElement('p');
+            note.className = 'agent-popover-note';
+            note.textContent = this._agentT('agent_ctx_note');
+            pop.appendChild(note);
+            const compact = document.createElement('button');
+            compact.type = 'button';
+            compact.id = 'agentCompactBtn';
+            compact.className = 'modal-btn';
+            compact.textContent = this._agentT('agent_compact_now');
+            compact.disabled = !!(harness && harness.state && harness.state.running);
+            compact.addEventListener('click', () => { void this._agentCompactNow(); });
+            pop.appendChild(compact);
+        });
+    }
+
+    async _agentCompactNow() {
+        const harness = this._agentCurrentHarness();
+        this._agentClosePopover();
+        if (!harness || typeof harness.compactNow !== 'function') return false;
+        this._agentSetActivity('agent_activity_compacting');
+        let result;
+        try { result = await harness.compactNow(); }
+        catch (e) { result = { ok: false, reason: 'failed', error: String((e && e.message) || e) }; }
+        if (this._agentCurrentHarness() !== harness) return false;
+        if (!(harness.state && harness.state.running)) this._agentSetActivity(null);
+        if (result && result.ok) {
+            // The summary replaced the older part of the conversation: show
+            // what the model now has.
+            this._agentRenderTranscript(harness.messages);
+            this._agentAppendNotice(this._agentT('agent_compact_done'));
+        } else if (result && result.reason === 'running') {
+            this._agentAppendNotice(this._agentT('agent_compact_running'));
+        } else if (result && result.reason === 'nothing') {
+            this._agentAppendNotice(this._agentT('agent_compact_nothing'));
+        } else {
+            this._agentAppendNotice('⚠ ' + this._agentT('agent_compact_failed',
+                { reason: String((result && result.error) || '') }));
+        }
+        this._agentRenderContextMeter();
+        return !!(result && result.ok);
+    }
+
+    // --- slash commands ------------------------------------------------------------
+
+    _agentSlashCommands() {
+        return [
+            { name: '/compact', desc: 'agent_slash_compact' },
+            { name: '/new', desc: 'agent_slash_new' },
+            { name: '/status', desc: 'agent_slash_status' },
+            { name: '/auto', desc: 'agent_slash_auto' },
+            { name: '/goal ', desc: 'agent_slash_goal', takesText: true },
+            { name: '/goal status', desc: 'agent_slash_goal_status' },
+            { name: '/goal pause', desc: 'agent_slash_goal_pause' },
+            { name: '/goal resume', desc: 'agent_slash_goal_resume' },
+            { name: '/goal stop', desc: 'agent_slash_goal_stop' },
+            { name: '/help', desc: 'agent_slash_help' },
+        ];
+    }
+
+    _agentSlashMatches() {
+        const input = document.getElementById('agentInput');
+        const value = input ? String(input.value) : '';
+        if (!/^\/[a-z]*( [a-z]*)?$/i.test(value)) return [];
+        const typed = value.toLowerCase();
+        const all = this._agentSlashCommands();
+        // A finished command needs no menu.
+        if (all.some((c) => !c.takesText && c.name === typed)) return [];
+        return all.filter((c) => c.name.indexOf(typed) === 0 && c.name !== typed);
+    }
+
+    _agentUpdateSlashMenu() {
+        const menu = document.getElementById('agentSlashMenu');
+        if (!menu) return;
+        const matches = this._agentSlashMatches();
+        menu.textContent = '';
+        menu.hidden = !matches.length;
+        if (!matches.length) { this._agentSlashIndex = 0; return; }
+        this._agentSlashIndex = Math.min(this._agentSlashIndex || 0, matches.length - 1);
+        matches.forEach((cmd, index) => {
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.className = 'agent-slash-item' + (index === this._agentSlashIndex ? ' is-active' : '');
+            item.setAttribute('role', 'option');
+            item.setAttribute('aria-selected', index === this._agentSlashIndex ? 'true' : 'false');
+            const name = document.createElement('code');
+            name.textContent = cmd.takesText ? cmd.name + '…' : cmd.name;
+            item.appendChild(name);
+            const desc = document.createElement('span');
+            desc.textContent = this._agentT(cmd.desc);
+            item.appendChild(desc);
+            // mousedown, not click: the textarea must keep its focus.
+            item.addEventListener('mousedown', (ev) => {
+                ev.preventDefault();
+                this._agentApplySlashCommand(cmd);
+            });
+            menu.appendChild(item);
+        });
+    }
+
+    _agentCloseSlashMenu() {
+        const menu = document.getElementById('agentSlashMenu');
+        if (menu) { menu.hidden = true; menu.textContent = ''; }
+        this._agentSlashIndex = 0;
+    }
+
+    _agentApplySlashCommand(cmd) {
+        const input = document.getElementById('agentInput');
+        if (!input || !cmd) return;
+        input.value = cmd.name;
+        this._agentResizeInput(input);
+        this._agentCloseSlashMenu();
+        input.focus();
+        if (!cmd.takesText) void this._agentSend();
+    }
+
+    // Keys the open menu takes before the composer sees them. True = handled.
+    _agentSlashMenuKey(ev) {
+        const menu = document.getElementById('agentSlashMenu');
+        if (!menu || menu.hidden || ev.isComposing || ev.keyCode === 229) return false;
+        const matches = this._agentSlashMatches();
+        if (!matches.length) return false;
+        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            const step = ev.key === 'ArrowDown' ? 1 : -1;
+            this._agentSlashIndex = ((this._agentSlashIndex || 0) + step + matches.length) % matches.length;
+            this._agentUpdateSlashMenu();
+            return true;
+        }
+        if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this._agentCloseSlashMenu();
+            return true;
+        }
+        if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey)) {
+            ev.preventDefault();
+            this._agentApplySlashCommand(matches[this._agentSlashIndex || 0]);
+            return true;
+        }
+        return false;
+    }
+
+    // Commands that act on the chat itself. True = handled, nothing is sent
+    // to the model. (/goal … stays with _agentSendUnlocked.)
+    async _agentRunSlashCommand(text, harness, clearInput) {
+        if (text === '/compact') {
+            clearInput();
+            await this._agentCompactNow();
+            return true;
+        }
+        if (text === '/new') {
+            clearInput();
+            await this._agentNewSessionUnlocked();
+            return true;
+        }
+        if (text === '/status') {
+            clearInput();
+            const usage = this._agentContextUsage();
+            const profile = harness.profile || {};
+            this._agentAppendNotice(this._agentT('agent_status_notice', {
+                model: String(profile.name || profile.id || '') + '/' + String(profile.model || ''),
+                used: usage ? this._agentFmtTokens(usage.used) : '0',
+                limit: usage ? this._agentFmtTokens(usage.limit) : '0',
+                pct: usage ? usage.percent : 0,
+                mode: this._agentT('agent_perm_mode_' + this._agentPermMode()),
+            }));
+            return true;
+        }
+        if (text === '/auto') {
+            clearInput();
+            // Not awaited: the confirmation must not hold the chat lock.
+            void this._agentSetPermMode(this._agentPermMode() === 'ask' ? 'chat' : 'ask');
+            return true;
+        }
+        if (text === '/help') {
+            clearInput();
+            this._agentAppendNotice(this._agentSlashCommands()
+                .map((c) => (c.takesText ? c.name + '…' : c.name) + ' — ' + this._agentT(c.desc)).join('\n'));
+            return true;
+        }
+        return false;
+    }
+
+    // --- behaviour settings (Settings → Osan → Behaviour) ----------------------------
+
+    _agentBehavior() {
+        let steps = 0;
+        let instructions = '';
+        try {
+            steps = Number(localStorage.getItem('omt_agent_max_steps')) || 0;
+            instructions = String(localStorage.getItem('omt_agent_instructions') || '').trim().slice(0, 4000);
+        } catch (e) { /* defaults */ }
+        return {
+            maxIterations: steps >= 8 && steps <= 200 ? Math.floor(steps) : 0,
+            instructions,
+            customPrompt: instructions
+                ? 'Standing instructions from the user (Settings → Osan; they apply to every chat):\n' + instructions
+                : null,
+        };
+    }
+
+    _agentSaveBehavior({ steps, instructions }) {
+        try {
+            const n = Number(steps);
+            if (n >= 8 && n <= 200) localStorage.setItem('omt_agent_max_steps', String(Math.floor(n)));
+            else localStorage.removeItem('omt_agent_max_steps');
+            const text = String(instructions || '').trim().slice(0, 4000);
+            if (text) localStorage.setItem('omt_agent_instructions', text);
+            else localStorage.removeItem('omt_agent_instructions');
+        } catch (e) {
+            return false;
+        }
+        // The open chat follows without being reopened.
+        const harness = this._agentCurrentHarness();
+        if (harness && harness.config) {
+            const behavior = this._agentBehavior();
+            const core = this._agentMods().core || {};
+            harness.config.maxIterations = behavior.maxIterations || core.MAX_ITERATIONS || harness.config.maxIterations;
+            harness.config.customPrompt = behavior.customPrompt;
+        }
+        return true;
+    }
+
+    _agentRenderBehaviorSection(el) {
+        const section = document.createElement('section');
+        section.className = 'agent-settings-section agent-behavior-section';
+        const title = document.createElement('h4');
+        title.textContent = this._agentT('agent_behavior_title');
+        section.appendChild(title);
+        const description = document.createElement('p');
+        description.className = 'agent-settings-section-description';
+        description.textContent = this._agentT('agent_behavior_desc');
+        section.appendChild(description);
+        const behavior = this._agentBehavior();
+        const core = this._agentMods().core || {};
+
+        const stepsField = document.createElement('label');
+        stepsField.className = 'agent-field agent-behavior-field';
+        const stepsLabel = document.createElement('span');
+        stepsLabel.textContent = this._agentT('agent_behavior_steps');
+        stepsField.appendChild(stepsLabel);
+        const steps = document.createElement('input');
+        steps.type = 'number';
+        steps.id = 'agentMaxSteps';
+        steps.min = '8';
+        steps.max = '200';
+        steps.step = '1';
+        steps.placeholder = String(core.MAX_ITERATIONS || 48);
+        steps.value = behavior.maxIterations ? String(behavior.maxIterations) : '';
+        stepsField.appendChild(steps);
+        section.appendChild(stepsField);
+        const stepsHint = document.createElement('p');
+        stepsHint.className = 'agent-settings-section-description';
+        stepsHint.textContent = this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 48 });
+        section.appendChild(stepsHint);
+
+        const instrField = document.createElement('label');
+        instrField.className = 'agent-field agent-behavior-field';
+        const instrLabel = document.createElement('span');
+        instrLabel.textContent = this._agentT('agent_behavior_instructions');
+        instrField.appendChild(instrLabel);
+        const instructions = document.createElement('textarea');
+        instructions.id = 'agentInstructions';
+        instructions.rows = 4;
+        instructions.maxLength = 4000;
+        instructions.placeholder = this._agentT('agent_behavior_instructions_placeholder');
+        instructions.value = behavior.instructions;
+        instrField.appendChild(instructions);
+        section.appendChild(instrField);
+
+        const status = document.createElement('span');
+        status.id = 'agentBehaviorStatus';
+        status.className = 'agent-settings-inline-status';
+        status.setAttribute('role', 'status');
+        section.appendChild(status);
+        // Applied when a field is left — like the switches above, these are
+        // not part of the provider form's unsaved draft.
+        const save = () => {
+            const ok = this._agentSaveBehavior({ steps: steps.value, instructions: instructions.value });
+            status.textContent = this._agentT(ok ? 'agent_behavior_saved' : 'agent_storage_error');
+        };
+        steps.addEventListener('change', save);
+        instructions.addEventListener('change', save);
+        el.appendChild(section);
+    }
+
+    // --- export ------------------------------------------------------------------------
+
+    // The whole stored conversation as Markdown — including what a
+    // compaction has since replaced with a summary in the model's context.
+    _agentTranscriptMarkdown(meta, events) {
+        const lines = ['# ' + this._agentCurrentTitle(meta), ''];
+        const fence = (text) => {
+            const body = String(text == null ? '' : text);
+            const ticks = '`'.repeat(Math.max(3, ((body.match(/`+/g) || []).reduce((m, s) => Math.max(m, s.length), 0)) + 1));
+            return ticks + '\n' + body + '\n' + ticks;
+        };
+        for (const ev of events || []) {
+            if (!ev || ev.kind !== 'message' || !ev.payload) continue;
+            const role = ev.payload.role;
+            for (const block of ev.payload.blocks || []) {
+                if (!block) continue;
+                if (block.type === 'text' && block.text) {
+                    const fileName = role === 'user' ? this._agentAttachedFileName(block.text) : null;
+                    if (fileName !== null) {
+                        lines.push('*' + this._agentT('agent_export_attached', { name: fileName }) + '*', '');
+                    } else if (role === 'user' && this._agentSystemStripKind(block.text)) {
+                        lines.push('> ' + block.text.split('\n')[0].slice(0, 200), '');
+                    } else {
+                        lines.push('## ' + (role === 'user' ? this._agentT('agent_export_you') : 'Osan')
+                            + (ev.ts ? ' · ' + this._agentFmtTs(ev.ts) : ''), '', block.text, '');
+                    }
+                } else if (block.type === 'image') {
+                    lines.push('*' + this._agentT('agent_export_attached', { name: String(block.name || 'image') }) + '*', '');
+                } else if (block.type === 'tool_use') {
+                    lines.push('**' + String(block.name) + '**', '', fence(JSON.stringify(block.input || {}, null, 2)), '');
+                } else if (block.type === 'tool_result') {
+                    const content = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
+                    lines.push(fence(content.length > 4000 ? content.slice(0, 4000) + '\n…' : content), '');
+                }
+            }
+        }
+        return lines.join('\n');
+    }
+
+    async _agentExportCurrentSession() {
+        const state = this._agentState;
+        const id = state && state.sessionId;
+        if (!id || !this._agentStore || (state.draftMeta && state.draftMeta.id === id)) {
+            this.showMessageGuard(this._agentT('agent_export_empty'));
+            return false;
+        }
+        try {
+            const events = await this._agentStore.listEvents(id);
+            const meta = state.sessionMeta || (await this._agentStore.getMeta(id));
+            const text = this._agentTranscriptMarkdown(meta, events);
+            const stem = this._agentCurrentTitle(meta).replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'osan-chat';
+            const blob = new Blob([text], { type: 'text/markdown' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = stem + '.md';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+            return true;
+        } catch (e) {
+            this.showMessageGuard(String((e && e.message) || e));
+            return false;
+        }
+    }
+
+    // --- chat list: search inside conversations -----------------------------------------
+
+    _agentQueueTranscriptSearch() {
+        const state = this._agentState;
+        if (!state) return;
+        const query = String((document.getElementById('agentSessionSearch') || {}).value || '').trim();
+        clearTimeout(this._agentSearchTimer);
+        if (query.length < 2 || !this._agentStore || typeof this._agentStore.searchMessages !== 'function') {
+            state.searchHits = null;
+            return;
+        }
+        this._agentSearchTimer = setTimeout(async () => {
+            let hits = [];
+            try { hits = await this._agentStore.searchMessages(query); } catch (e) { hits = []; }
+            const now = String((document.getElementById('agentSessionSearch') || {}).value || '').trim();
+            if (now !== query) return;   // the user kept typing
+            state.searchHits = { query, byId: new Map(hits.map((h) => [h.session_id, h.snippet])) };
+            this._agentRenderSessionList();
+        }, 250);
     }
 
     _dataActAgent() {

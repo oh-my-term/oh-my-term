@@ -379,10 +379,16 @@
             // restore terminal visibility when switching back). Optional-call:
             // switchView is exercised by standalone harnesses (kb-harness,
             // vitest fragments) that do not include agent_panel.js.
+            // Docked beside the terminal, the tab is a toggle.
+            if (this._agentDocked) {
+                this.switchAgentView?.(false);
+                return;
+            }
             this.switchAgentView?.(true);
             return;
         }
-        this.switchAgentView?.(false);
+        // A docked Osan stays where it is while the terminal area changes view.
+        if (!this._agentDocked) this.switchAgentView?.(false);
         const termEl = document.getElementById('terminal');
         const placeholder = document.getElementById('terminalPlaceholder');
         const filesView = document.getElementById('filesView');
