@@ -6012,11 +6012,22 @@ export class AcpSessionView {
             case 'session_ready':
                 this._responseModel = '';
                 if (!fromCache && !this.inSnapshot) {
+                    const completedLogin = this._loginActive;
                     this._loginResumable ||= ev.capabilities?.login_resume === true;
+                    if (completedLogin) {
+                        for (const item of this.transcript.items) {
+                            if (item.authIssue) item.loginResolved = true;
+                        }
+                    }
                     this._loginEvent({ state: 'ready' });
                     this.loginPanel.hidden = true;
+                    if (completedLogin) {
+                        this.streamStage.querySelectorAll('.acp-auth-guidance').forEach(el => {
+                            el.querySelectorAll('button').forEach(btn => btn.remove());
+                        });
+                    }
                 }
-                this.streamStage.querySelectorAll('.acp-auth-guidance').forEach(el => { el.hidden = true; });
+                this.streamStage.querySelectorAll('.acp-auth-guidance[data-inline-login="1"]').forEach(el => { el.hidden = true; });
                 this.startupPhase = 'ready';
                 this.startupDetail = '';
                 this._stopStartupTimer();
@@ -9990,14 +10001,135 @@ export class AcpSessionView {
         }
         // Collapse interleaved thoughts, tool calls, and resolved approvals while keeping assistant prose expanded.
         const isBackgroundResult = item => item?.kind === 'assistant' && Boolean(item.turnId?.startsWith('background-'));
+        const AUTO_RETRY_CONTINUE_TEXT = 'Continue from where you left off (the previous turn was interrupted by a transient error).';
+        const isRetryScheduleNotice = item =>
+            item?.kind === 'system' && item.level === 'muted'
+            && /^Transient error \(.+\); automatically retrying in \S+ \(\d+\/(?:\d+|∞)\)[….]/i.test(item.text || '');
+        const isRetryTerminalNotice = item =>
+            item?.kind === 'system' && item.level === 'muted' && (
+                item.autoRetry === true
+                || /^Auto-retry (?:cancelled|exhausted\b)/i.test(item.text || '')
+            );
+        const isRetryUser = (item, origUser, sawSchedule) => {
+            if (item?.kind !== 'user') return false;
+            if (item.autoRetryAttempt > 0 || item.autoRetryContinuation) return true;
+            if (!sawSchedule) return false;
+            const trimmed = (item.text || '').trim();
+            if (trimmed === AUTO_RETRY_CONTINUE_TEXT) return true;
+            return Boolean(origUser && trimmed === (origUser.text || '').trim());
+        };
         const intermediate = idx => !wizards.has(idx) && (
             items[idx].kind === 'thought'
             || items[idx].kind === 'tool'
             || (items[idx].kind === 'permission' && items[idx].resolved)
         );
+        const scanAutoRetryRun = (startIdx, origUser) => {
+            let j = startIdx;
+            let sawSchedule = false;
+            let retryCount = 0;
+            let lastBoundary = -1;
+            let cancelled = false;
+            let exhausted = false;
+            while (j < items.length) {
+                const it = items[j];
+                if (it.kind === 'history_gap') break;
+                if (it.kind === 'assistant') break;
+                if (it.kind === 'user') {
+                    if (isRetryUser(it, origUser, sawSchedule)) {
+                        retryCount++;
+                        sawSchedule = false;
+                        j++;
+                        lastBoundary = j;
+                        continue;
+                    }
+                    break;
+                }
+                if (isRetryScheduleNotice(it)) {
+                    sawSchedule = true;
+                    j++;
+                    lastBoundary = j;
+                    continue;
+                }
+                if (isRetryTerminalNotice(it)) {
+                    if (/cancelled/i.test(it.text || '')) cancelled = true;
+                    if (/exhausted/i.test(it.text || '')) exhausted = true;
+                    j++;
+                    lastBoundary = j;
+                    continue;
+                }
+                if (it.kind === 'thought' || it.kind === 'tool'
+                    || (it.kind === 'permission' && it.resolved)
+                    || (it.kind === 'system' && it.level === 'error')) {
+                    j++;
+                    if (retryCount > 0 && it.kind === 'system' && it.level === 'error') {
+                        lastBoundary = j;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (retryCount < 1 || lastBoundary <= startIdx) return null;
+            const slice = items.slice(startIdx, lastBoundary);
+            let look = lastBoundary;
+            while (look < items.length && (consumed.has(look) || intermediate(look))) look++;
+            const recovered = items[look]?.kind === 'assistant' && !items[look].turnId?.startsWith('background-');
+            return { endIdx: lastBoundary, slice, retryCount, recovered, cancelled, exhausted };
+        };
         let i = 0;
         while (i < items.length) {
             if (!intermediate(i)) {
+                if (!consumed.has(i) && items[i].kind === 'user') {
+                    const origUser = items[i];
+                    nodes.push({ type: 'item', item: origUser });
+                    i++;
+                    const retryRun = scanAutoRetryRun(i, origUser);
+                    if (retryRun) {
+                        const { endIdx, slice, retryCount, recovered, cancelled, exhausted } = retryRun;
+                        let trailingErr = null;
+                        if (!recovered) {
+                            for (let k = slice.length - 1; k >= 0; k--) {
+                                if (slice[k].kind === 'system' && slice[k].level === 'error') {
+                                    trailingErr = slice[k];
+                                    break;
+                                }
+                            }
+                        }
+                        let attemptSeq = 0;
+                        const folded = [];
+                        for (const it of slice) {
+                            if (it === trailingErr) continue;
+                            if (it.kind === 'user') {
+                                attemptSeq++;
+                                folded.push({
+                                    kind: 'retry_attempt',
+                                    key: it.key || `retry-${attemptSeq}`,
+                                    attempt: it.autoRetryAttempt || attemptSeq,
+                                    continuation: Boolean(it.autoRetryContinuation || (it.text || '').trim() === AUTO_RETRY_CONTINUE_TEXT),
+                                    ts: it.completedAt || it.ts,
+                                });
+                            } else {
+                                folded.push(it);
+                            }
+                        }
+                        if (folded.length) {
+                            nodes.push({
+                                type: 'fold_group',
+                                mode: 'auto_retry',
+                                key: 'retry-' + (slice[0].key || i),
+                                items: folded,
+                                retryCount,
+                                recovered,
+                                cancelled,
+                                exhausted,
+                            });
+                        }
+                        if (trailingErr) {
+                            nodes.push({ type: 'item', item: trailingErr });
+                        }
+                        i = endIdx;
+                    }
+                    continue;
+                }
                 if (!consumed.has(i) && isBackgroundResult(items[i])) {
                     const start = i;
                     while (i < items.length && !consumed.has(i) && isBackgroundResult(items[i])) i++;
@@ -10158,6 +10290,14 @@ export class AcpSessionView {
             this._messageRows.set(item, { row, text, completedAt, durationMs, canEdit });
             return row;
         }
+        if (item.kind === 'retry_attempt') {
+            const row = this._node('div', 'acp-retry-attempt-row');
+            row.appendChild(this._node('span', 'acp-retry-attempt-label',
+                this._tr('acp_retry_attempt_label', 'Auto-retry attempt #{n}', { n: item.attempt || 1 })));
+            const clock = formatAcpClockTime(item.ts);
+            if (clock) row.appendChild(this._node('span', 'acp-retry-attempt-time', clock.split(' ')[1] || clock));
+            return row;
+        }
         if (item.kind === 'thought') return this._renderThoughtItem(item);
         if (item.kind === 'tool') return this._renderToolItem(item);
         if (item.kind === 'permission') return this._renderPermissionItem(item);
@@ -10309,34 +10449,60 @@ export class AcpSessionView {
 
     _renderAuthIssue(el, item) {
         el.classList.add('acp-auth-guidance');
+        if (item.inlineLogin) el.dataset.inlineLogin = '1';
         const name = this.session?.agent_name || this.agentName || this.agentId;
-        const hint = item.authIssue === 'qoder_login_with_provider'
-            ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
-            : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
+        const keychainConflict = item.authIssue === 'claude_macos_keychain_conflict';
+        const hint = keychainConflict
+            ? this._tr('acp_auth_claude_keychain_conflict', 'A stale Claude login entry in macOS Keychain is overriding ~/.claude/.credentials.json (common after signing in over SSH). Clear the stale Keychain entry to resume without signing in again.')
+            : item.authIssue === 'qoder_login_with_provider'
+                ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
+                : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
         el.appendChild(this._node('div', 'acp-dependency-hint', hint));
-        if (!item.inlineLogin) {
+        const supportsInlineLogin = item.inlineLogin
+            || ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'qoder'].includes(this.agentId);
+        if (!supportsInlineLogin) {
             el.appendChild(this._node('div', 'acp-dependency-hint',
                 this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.')));
             return;
         }
-        const btn = this._node('button', 'acp-restart-btn primary', this._tr('acp_auth_login_action', 'Sign in'));
-        btn.type = 'button';
-        btn.disabled = !!this.reconnectState;
-        btn.addEventListener('click', () => this._beginLogin());
-        if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
-        if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && this._loginResumable) {
-            const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
-            retry.type = 'button';
-            retry.disabled = !!this.reconnectState;
-            retry.onclick = () => {
+        if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
+            const clearBtn = this._node('button', 'acp-restart-btn primary',
+                this._tr('acp_login_clear_keychain', 'Clear stale Keychain & retry'));
+            clearBtn.type = 'button';
+            clearBtn.disabled = !!this.reconnectState;
+            clearBtn.onclick = () => {
                 if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
                 this._loginActive = true;
-                this._loginEvent({state:'restarting'});
-                this._loginCommand('retry');
+                this._loginEvent({ state: 'restarting' });
+                this._loginCommand('clear_keychain');
             };
-            el.appendChild(retry);
+            el.appendChild(clearBtn);
+            const reloginBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_relogin', 'Sign in again'));
+            reloginBtn.type = 'button';
+            reloginBtn.disabled = !!this.reconnectState;
+            reloginBtn.addEventListener('click', () => this._beginLogin());
+            el.appendChild(reloginBtn);
+        } else {
+            const btn = this._node('button', 'acp-restart-btn primary', this._tr('acp_auth_login_action', 'Sign in'));
+            btn.type = 'button';
+            btn.disabled = !!this.reconnectState;
+            btn.addEventListener('click', () => this._beginLogin());
+            if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
+            if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && (this._loginResumable || !item.inlineLogin)) {
+                const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
+                retry.type = 'button';
+                retry.disabled = !!this.reconnectState;
+                retry.onclick = () => {
+                    if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                    this._loginActive = true;
+                    this._loginEvent({state:'restarting'});
+                    this._loginCommand('retry');
+                };
+                el.appendChild(retry);
+            }
         }
-        if (item.loginResolved) el.hidden = true;
+        if (item.loginResolved && item.inlineLogin) el.hidden = true;
     }
 
     _beginLogin() {
@@ -10632,10 +10798,13 @@ export class AcpSessionView {
                 reopen_failed: this._tr('acp_login_reopen_failed', 'Sign-in completed, but the agent could not reopen the session. Start a new session.'),
                 timeout: this._tr('acp_login_timeout', 'Sign-in timed out. Try again.'),
                 busy: this._tr('acp_login_busy', 'Sign-in already started.'),
+                keychain_locked: this._tr('acp_login_keychain_locked', 'macOS Keychain is locked, so the stale entry could not be cleared automatically. Unlock the Mac screen and retry, or sign in again.'),
+                keychain_failed: this._tr('acp_login_keychain_failed', 'Could not clear the stale macOS Keychain entry automatically. Run `security delete-generic-password -s "Claude Code-credentials"` on the device, or sign in again.'),
                 unavailable: expired ? this._tr('acp_login_timeout', 'Sign-in timed out. Try again.') : this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
             panel.appendChild(this._node('span', '', reason || message));
             if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
+            if (['keychain_locked', 'keychain_failed'].includes(state)) button(this._tr('acp_login_relogin', 'Sign in again'), () => this._beginLogin());
             if (!this._loginActive) button(this._tr('close', 'Close'), () => { panel.hidden = true; });
             return;
         }
@@ -10723,6 +10892,10 @@ export class AcpSessionView {
                 const { timeRange, preview } = this._backgroundGroupSummary(items);
                 return `c|${group.mode}|${items.length}|${timeRange}|${preview}`;
             }
+            if (group.mode === 'auto_retry') {
+                const { timeRange } = this._backgroundGroupSummary(items);
+                return `c|${group.mode}|${items.length}|${group.retryCount || 0}|${group.recovered ? 1 : 0}|${group.cancelled ? 1 : 0}|${group.exhausted ? 1 : 0}|${timeRange}`;
+            }
             let thoughts = 0;
             let tools = 0;
             let perms = 0;
@@ -10803,6 +10976,24 @@ export class AcpSessionView {
             if (preview) bgParts.push(preview);
             detail.textContent = bgParts.join(' · ');
             headerBtn.append(caret, lead, detail);
+        } else if (group.mode === 'auto_retry') {
+            const count = group.retryCount || 1;
+            lead.textContent = group.recovered
+                ? this._tr('acp_fold_auto_retry_recovered', 'Recovered after {n} retries', { n: count })
+                : this._tr('acp_fold_auto_retry', 'Auto-retry');
+            const { timeRange } = this._backgroundGroupSummary(group.items);
+            const retryParts = [];
+            if (!group.recovered) {
+                let label = this._tr('acp_fold_auto_retry_count', 'Retried {n} time(s)', { n: count });
+                if (group.cancelled) label += ` (${this._tr('acp_fold_auto_retry_cancelled', 'cancelled')})`;
+                else if (group.exhausted) label += ` (${this._tr('acp_fold_auto_retry_exhausted', 'exhausted')})`;
+                retryParts.push(label);
+            }
+            if (timeRange) retryParts.push(timeRange);
+            detail.textContent = retryParts.join(' · ');
+            const statusDot = this._node('span', 'acp-fold-status ' + (group.recovered ? 'done' : 'failed'));
+            statusDot.textContent = group.recovered ? '✓' : '!';
+            headerBtn.append(caret, lead, detail, statusDot);
         } else {
             const permOnly = tools.length === 0 && thoughts === 0 && perms > 0;
             lead.textContent = group.mode === 'turn_summary'

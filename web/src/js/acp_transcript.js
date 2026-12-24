@@ -112,6 +112,8 @@ export class AcpTranscript {
                         kind: 'system',
                         level: 'muted',
                         text,
+                        autoRetry: ev.auto_retry === true,
+                        retryAttempt: Number(ev.attempt) > 0 ? Number(ev.attempt) : 0,
                         prevCwd: typeof ev.prev_cwd === 'string' && ev.prev_cwd ? ev.prev_cwd : '',
                         nextCwd: typeof ev.cwd === 'string' && ev.cwd ? ev.cwd : '',
                         ts,
@@ -135,6 +137,8 @@ export class AcpTranscript {
                 this.items.push({
                     kind: 'user',
                     steering: ev.steering === true,
+                    autoRetryAttempt: Number(ev.auto_retry_attempt) > 0 ? Number(ev.auto_retry_attempt) : 0,
+                    autoRetryContinuation: ev.auto_retry_continuation === true,
                     turnId,
                     clientReqId: typeof ev.client_req_id === 'string' ? ev.client_req_id : '',
                     text: String(ev.text || ''),
@@ -277,6 +281,9 @@ export class AcpTranscript {
             }
 
             case 'turn_done': {
+                for (const item of this.items) {
+                    if (item.authIssue) item.loginResolved = true;
+                }
                 const last = this.items[this.items.length - 1];
                 if (last && last.kind === 'thought') last.sealed = true;
                 const turnId = ev.turn_id || '';
@@ -357,7 +364,7 @@ export class AcpTranscript {
                         ? 'legacy'
                         : (/^ACP request 'initialize' timed out\b/.test(message) ? 'legacy_timeout' : ''));
                 const authIssue = ev.auth_issue
-                    || (/^ACP '(?:initialize|session\/(?:new|load|fork))' error:.*(?:authentication required|not authenticated|login required|not logged in|please login|please sign in|sign in required)/i.test(message)
+                    || (/^ACP '(?:initialize|session\/(?:new|load|fork|prompt))' error:.*(?:authentication required|not authenticated|failed to authenticate|oauth session expired|oauth token expired|login required|not logged in|please login|please sign in|sign in required|re-authenticate)/i.test(message)
                         ? 'legacy_auth'
                         : '');
                 this.items.push({

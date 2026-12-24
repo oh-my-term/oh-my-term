@@ -3,6 +3,123 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Viewer = mpsc::Sender<TerminalMessage>;
 
+const CLAUDE_MACOS_KEYCHAIN_CONFLICT: &str = "claude_macos_keychain_conflict";
+
+enum ClearKeychainError {
+    Locked,
+    Failed,
+}
+
+enum LoginRunError {
+    Failed,
+    KeychainLocked,
+    KeychainFailed,
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_security_mdat_unix_secs(output: &str) -> Option<i64> {
+    let line = output
+        .lines()
+        .find(|line| line.contains("\"mdat\"") && line.contains("<timedate>"))?;
+    let bytes = line.as_bytes();
+    for start in 0..bytes.len() {
+        if bytes[start] != b'"' || start + 16 > bytes.len() {
+            continue;
+        }
+        let stamp = &bytes[start + 1..start + 15];
+        if bytes[start + 15] != b'Z' || !stamp.iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let text = std::str::from_utf8(stamp).ok()?;
+        let year: i64 = text[0..4].parse().ok()?;
+        let month: u32 = text[4..6].parse().ok()?;
+        let day: u32 = text[6..8].parse().ok()?;
+        let hour: i64 = text[8..10].parse().ok()?;
+        let min: i64 = text[10..12].parse().ok()?;
+        let sec: i64 = text[12..14].parse().ok()?;
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour >= 24 || min >= 60 || sec > 60 {
+            continue;
+        }
+        return Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec);
+    }
+    None
+}
+
+fn claude_credentials_location(extra_env: &HashMap<String, String>) -> Option<(PathBuf, String)> {
+    let custom_dir = extra_env
+        .get("CLAUDE_CONFIG_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("CLAUDE_CONFIG_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(dir) = custom_dir {
+        let digest = omt_common::crypto::sha256_hex(dir.as_bytes());
+        let service = format!("Claude Code-credentials-{}", &digest[..8]);
+        return Some((PathBuf::from(dir).join(".credentials.json"), service));
+    }
+    let home = extra_env
+        .get("HOME")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
+    Some((
+        PathBuf::from(home).join(".claude").join(".credentials.json"),
+        "Claude Code-credentials".to_string(),
+    ))
+}
+
+fn credentials_file_status(path: &Path, now_ms: i64) -> Option<(i64, bool)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_secs = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let oauth = parsed.get("claudeAiOauth")?.as_object()?;
+    let has_access = oauth
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_refresh = oauth
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let unexpired = has_access
+        && oauth
+            .get("expiresAt")
+            .and_then(Value::as_i64)
+            .is_some_and(|exp| exp > now_ms);
+    if !unexpired && !has_refresh {
+        return None;
+    }
+    Some((mtime_secs, unexpired))
+}
+
 pub(super) struct Request {
     viewer: Viewer,
     resume_key: String,
@@ -103,7 +220,9 @@ async fn interact(
                     let _ = send(viewer, sid, "resumed", &output).await;
                     continue;
                 }
-                if !viewer.same_channel(&req.viewer) || matches!(req.action.as_str(), "start" | "resume" | "retry") {
+                if !viewer.same_channel(&req.viewer)
+                    || matches!(req.action.as_str(), "start" | "resume" | "retry" | "clear_keychain")
+                {
                     let _ = send(&req.viewer,sid,"busy","").await;
                     continue;
                 }
@@ -155,6 +274,100 @@ async fn interact(
 }
 
 impl AcpSession {
+    fn keychain_security_bin(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = self
+            .test_descriptor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|d| d.env.get("TEST_KEYCHAIN_CLI"))
+        {
+            return Some(PathBuf::from(path));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return Some(PathBuf::from("/usr/bin/security"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    async fn detect_claude_macos_keychain_conflict(&self) -> bool {
+        if self.agent_id != "claude" {
+            return false;
+        }
+        let Some(security_bin) = self.keychain_security_bin() else {
+            return false;
+        };
+        let Some((cred_path, service)) = claude_credentials_location(&self.extra_env) else {
+            return false;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let Some((cred_mtime_secs, file_unexpired)) = credentials_file_status(&cred_path, now_ms)
+        else {
+            return false;
+        };
+        // Metadata-only lookup (never pass `-w`): never reads secrets or prompts macOS ACL.
+        let mut cmd = Command::new(security_bin);
+        cmd.args(["find-generic-password", "-s", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let keychain_mdat = parse_security_mdat_unix_secs(&stdout);
+        file_unexpired || keychain_mdat.is_none_or(|mdat| cred_mtime_secs > mdat)
+    }
+
+    async fn clear_claude_macos_keychain(&self) -> Result<(), ClearKeychainError> {
+        let Some(security_bin) = self.keychain_security_bin() else {
+            return Err(ClearKeychainError::Failed);
+        };
+        let Some((_, service)) = claude_credentials_location(&self.extra_env) else {
+            return Err(ClearKeychainError::Failed);
+        };
+        let mut deleted_any = false;
+        for _ in 0..5 {
+            let mut cmd = Command::new(&security_bin);
+            cmd.args(["delete-generic-password", "-s", &service])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+                .await
+                .map_err(|_| ClearKeychainError::Failed)?
+                .map_err(|_| ClearKeychainError::Failed)?;
+            if output.status.success() {
+                deleted_any = true;
+                continue;
+            }
+            match output.status.code() {
+                // errSecItemNotFound: already cleared.
+                Some(44) => return Ok(()),
+                // errSecInteractionNotAllowed: Keychain is locked.
+                Some(36) => return Err(ClearKeychainError::Locked),
+                _ if deleted_any => return Ok(()),
+                _ => return Err(ClearKeychainError::Failed),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn login_request(
         self: &Arc<Self>,
         viewer: &Viewer,
@@ -173,31 +386,43 @@ impl AcpSession {
             if tx.try_send(req).is_ok() {
                 return;
             }
-        } else if req.action == "start" && matches!(self.agent_id.as_str(), "pi" | "opencode") {
+        } else if login_command(&self.agent_id).is_some()
+            && (req.action == "start"
+                || (self.agent_id == "claude"
+                    && matches!(req.action.as_str(), "retry" | "clear_keychain")))
+        {
             let target = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.acp_session_id
-                    .clone()
-                    .filter(|_| {
-                        st.agent_state == "idle"
-                            && !st.provider_switching
-                            && st.provider_id.is_none()
-                            && st.supports_load_session
-                            && st.queued_prompts.is_empty()
-                    })
-                    .map(|id| {
-                        // Pi announces a session ID and a welcome message before
-                        // it has a session file. Only a complete, turn-free
-                        // history is safe to reopen with session/new.
-                        let fresh_pi = self.agent_id == "pi"
-                            && st.history.front().is_some_and(|(ev, _)| ev.seq == 1)
-                            && !st.history.iter().any(|(ev, _)| {
-                                ev.event["type"] == "user_message"
-                                    || ev.event["type"] == "turn_done"
-                                    || ev.event["turn_id"].as_str().is_some_and(|id| !id.is_empty())
-                            });
-                        (st.child_gen, (!fresh_pi).then_some((id, false)))
-                    })
+                let provider_ok = st.provider_id.is_none() || self.agent_id == "qoder";
+                let idle_ok = matches!(st.agent_state.as_str(), "idle" | "sleeping")
+                    && !st.provider_switching
+                    && !st.turn_active
+                    && !st.resuming
+                    && provider_ok
+                    && st.queued_prompts.is_empty();
+                if idle_ok {
+                    match st.acp_session_id.clone() {
+                        Some(id) if st.supports_load_session => {
+                            // Pi announces a session ID and a welcome message before
+                            // it has a session file. Only a complete, turn-free
+                            // history is safe to reopen with session/new.
+                            let fresh_pi = self.agent_id == "pi"
+                                && st.history.front().is_some_and(|(ev, _)| ev.seq == 1)
+                                && !st.history.iter().any(|(ev, _)| {
+                                    ev.event["type"] == "user_message"
+                                        || ev.event["type"] == "turn_done"
+                                        || ev.event["turn_id"]
+                                            .as_str()
+                                            .is_some_and(|id| !id.is_empty())
+                                });
+                            Some((st.child_gen, (!fresh_pi).then_some((id, false))))
+                        }
+                        None => Some((st.child_gen, None)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             };
             if let Some((generation, resume)) = target {
                 if self
@@ -242,6 +467,11 @@ impl AcpSession {
             && resume.is_some();
         let (tx, mut rx) = mpsc::channel::<Request>(8);
         let cwd = self.current_cwd();
+        let effective_issue = if !manual && self.detect_claude_macos_keychain_conflict().await {
+            CLAUDE_MACOS_KEYCHAIN_CONFLICT
+        } else {
+            issue
+        };
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.child_gen != expected_gen || st.explicit_kill || !st.running || st.turn_active {
@@ -259,13 +489,14 @@ impl AcpSession {
             if manual {
                 st.emit_event(json!({"type":"agent_status","state":"starting"}));
             } else {
-                st.emit_event(json!({"type":"turn_error","auth_issue":issue,"inline_login":true,"login_resume":true,"message":"Sign-in required"}));
+                st.emit_event(json!({"type":"turn_error","auth_issue":effective_issue,"inline_login":true,"login_resume":true,"message":"Sign-in required"}));
             }
         }
         // No login process until the user explicitly asks for it.
         while let Some(req) = rx.recv().await {
-            let external = !manual && self.agent_id == "claude" && req.action == "retry";
-            if !external && req.action != "start" {
+            let external = self.agent_id == "claude" && req.action == "retry";
+            let clear_keychain = self.agent_id == "claude" && req.action == "clear_keychain";
+            if !external && !clear_keychain && req.action != "start" {
                 if req.action == "resume" {
                     let _ = send(&req.viewer, &self.id, "unavailable", "").await;
                 }
@@ -276,9 +507,21 @@ impl AcpSession {
                 // Explicit retry after signing in outside OMT. Reopen the
                 // adapter to reload credentials; never request the token.
                 if external {
+                    return Ok::<bool, LoginRunError>(true);
+                }
+                if clear_keychain {
+                    send(&viewer, &self.id, "restarting", "")
+                        .await
+                        .map_err(|_| LoginRunError::Failed)?;
+                    self.clear_claude_macos_keychain().await.map_err(|err| match err {
+                        ClearKeychainError::Locked => LoginRunError::KeychainLocked,
+                        ClearKeychainError::Failed => LoginRunError::KeychainFailed,
+                    })?;
                     return Ok(true);
                 }
-                send(&viewer, &self.id, "starting", "").await?;
+                send(&viewer, &self.id, "starting", "")
+                    .await
+                    .map_err(|_| LoginRunError::Failed)?;
                 #[cfg(test)]
                 let test_cli = self
                     .test_descriptor
@@ -297,8 +540,10 @@ impl AcpSession {
                     {
                         Command::new(path)
                     } else {
-                        let mut cmd =
-                            Command::new(crate::acp_registry::find_executable("npx").ok_or(())?);
+                        let mut cmd = Command::new(
+                            crate::acp_registry::find_executable("npx")
+                                .ok_or(LoginRunError::Failed)?,
+                        );
                         cmd.args(["-y", "@openma/pi-acp"]);
                         cmd
                     }
@@ -309,7 +554,7 @@ impl AcpSession {
                                 .then(|| crate::acp_registry::find_executable("qoder"))
                                 .flatten()
                         })
-                        .ok_or(())?;
+                        .ok_or(LoginRunError::Failed)?;
                     Command::new(path)
                 };
                 command.args(args);
@@ -322,7 +567,7 @@ impl AcpSession {
                             .bytes()
                             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
                     {
-                        return Err(());
+                        return Err(LoginRunError::Failed);
                     }
                     command.args(["--provider", id]);
                 }
@@ -336,14 +581,18 @@ impl AcpSession {
                     .stderr(Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()
-                    .map_err(|_| ())?;
-                interact(child, bin == "opencode", &self.id, &mut viewer, &req.resume_key, &mut rx).await
+                    .map_err(|_| LoginRunError::Failed)?;
+                interact(child, bin == "opencode", &self.id, &mut viewer, &req.resume_key, &mut rx)
+                    .await
+                    .map_err(|_| LoginRunError::Failed)
             };
             match tokio::time::timeout(Duration::from_secs(600), run).await {
                 Ok(Ok(true)) => (),
                 result => {
                     let status = match result {
                         Ok(Ok(false)) => "cancelled",
+                        Ok(Err(LoginRunError::KeychainLocked)) => "keychain_locked",
+                        Ok(Err(LoginRunError::KeychainFailed)) => "keychain_failed",
                         Err(_) => "timeout",
                         _ => "failed",
                     };
@@ -422,9 +671,10 @@ impl AcpSession {
                     && !st.explicit_kill
                     && st.agent_state == "starting"
                 {
-                    st.agent_state = "idle".into();
-                    st.emit_event(json!({"type":"agent_status","state":"idle"}));
-                    true
+                    let next = if st.sleeping { "sleeping" } else { "idle" };
+                    st.agent_state = next.into();
+                    st.emit_event(json!({"type":"agent_status","state":next}));
+                    !st.sleeping
                 } else {
                     false
                 }
@@ -434,5 +684,60 @@ impl AcpSession {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod keychain_tests {
+    use super::*;
+
+    #[test]
+    fn parse_security_mdat_extracts_utc_seconds() {
+        let sample = r#"keychain: "/Users/test/Library/Keychains/login.keychain-db"
+attributes:
+    "mdat"<timedate>=0x32303236313231303232313735355A00  "20261210221755Z\000"
+    "svce"<blob>="Claude Code-credentials"
+"#;
+        // 2026-12-10T22:17:55Z
+        assert_eq!(parse_security_mdat_unix_secs(sample), Some(1_796_941_075));
+        assert_eq!(parse_security_mdat_unix_secs("no timestamp"), None);
+    }
+
+    #[test]
+    fn claude_credentials_location_handles_default_and_custom_config_dir() {
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), "/Users/tester".into());
+        let (path, service) = claude_credentials_location(&env).unwrap();
+        assert_eq!(path, PathBuf::from("/Users/tester/.claude/.credentials.json"));
+        assert_eq!(service, "Claude Code-credentials");
+
+        env.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/custom-claude".into());
+        let (custom_path, custom_service) = claude_credentials_location(&env).unwrap();
+        assert_eq!(custom_path, PathBuf::from("/tmp/custom-claude/.credentials.json"));
+        let expected_suffix = &omt_common::crypto::sha256_hex(b"/tmp/custom-claude")[..8];
+        assert_eq!(custom_service, format!("Claude Code-credentials-{expected_suffix}"));
+    }
+
+    #[test]
+    fn credentials_file_status_requires_usable_oauth_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        std::fs::write(
+            &path,
+            r#"{"claudeAiOauth":{"accessToken":"tok","refreshToken":"ref","expiresAt":2000000000000}}"#,
+        )
+        .unwrap();
+        let (_, unexpired) = credentials_file_status(&path, 1_700_000_000_000).unwrap();
+        assert!(unexpired);
+        let (_, expired_but_refreshable) =
+            credentials_file_status(&path, 2_100_000_000_000).unwrap();
+        assert!(!expired_but_refreshable);
+
+        std::fs::write(
+            &path,
+            r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1000}}"#,
+        )
+        .unwrap();
+        assert!(credentials_file_status(&path, 2_000).is_none());
     }
 }

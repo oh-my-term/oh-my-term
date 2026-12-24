@@ -113,6 +113,20 @@ pub(super) fn classify_transient_turn_error(raw: &str) -> Option<&'static str> {
         "model_not_found",
         "invalid_model",
         "authentication failed",
+        "failed to authenticate",
+        "authentication_error",
+        "authentication required",
+        "not authenticated",
+        "oauth session expired",
+        "oauth token expired",
+        "re-authenticate",
+        "login required",
+        "not logged in",
+        "not signed in",
+        "please login",
+        "please log in",
+        "please sign in",
+        "sign in required",
         "invalid_argument",
         "context_length_exceeded",
         "context window exceeded",
@@ -138,6 +152,11 @@ pub(super) fn classify_transient_turn_error(raw: &str) -> Option<&'static str> {
         "permission mode is awaiting confirmation",
     ];
     if NON_RETRYABLE.iter().any(|needle| lower.contains(needle)) {
+        return None;
+    }
+    if (lower.contains("session expired") || lower.contains("token expired"))
+        && lower.contains("refresh")
+    {
         return None;
     }
     let status = turn_error_http_status(&lower);

@@ -385,7 +385,7 @@ impl AcpSession {
                 })
             })
             .collect();
-        let user_message = json!({
+        let mut user_message = json!({
             "type": "user_message",
             "turn_id": ctx.turn_id,
             "steering": steering,
@@ -395,6 +395,12 @@ impl AcpSession {
             "attachments": attach_meta,
             "created_at_ms": started_at_ms,
         });
+        if prompt.auto_retry_attempt > 0 {
+            user_message["auto_retry_attempt"] = json!(prompt.auto_retry_attempt);
+            if prompt.text == ACP_AUTO_RETRY_CONTINUE_PROMPT {
+                user_message["auto_retry_continuation"] = json!(true);
+            }
+        }
         self.notify_catalog();
 
         let session = self.clone();
@@ -469,15 +475,17 @@ impl AcpSession {
             });
             let completed_at_ms = now_ms();
             let duration_ms = completed_at_ms.saturating_sub(started_at_ms);
-            // Some adapters only check authentication on the first prompt.
-            let auth_issue = res.as_ref().err().and_then(|err| {
+            // Adapters may hit auth expiry on the first prompt or mid-turn.
+            let (auth_issue, auth_had_progress) = res.as_ref().err().map_or((None, false), |err| {
                 let st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.turn_cancelled || st.turn_had_progress(&ctx.turn_id)
-                    || st.child_gen != ctx.child_gen || login::login_command(&session.agent_id).is_none()
+                if st.turn_cancelled
+                    || st.child_gen != ctx.child_gen
+                    || login::login_command(&session.agent_id).is_none()
                 {
-                    return None;
+                    return (None, false);
                 }
-                classify_startup_auth_issue(&session.agent_id, st.provider_id.is_some(), err)
+                let issue = classify_startup_auth_issue(&session.agent_id, st.provider_id.is_some(), err);
+                (issue, st.turn_had_progress(&ctx.turn_id))
             });
 
             let (leftover, retry_queue, auto_retry_plan) = {
@@ -526,6 +534,7 @@ impl AcpSession {
                 ).unwrap_or_default();
                 let mut auto_retry_plan = None;
                 if let Some(err_text) = transient_err
+                    && auth_issue.is_none()
                     && !waiting
                     && !was_cancelled
                     && st.running
@@ -570,6 +579,8 @@ impl AcpSession {
                         st.emit_event(ev);
                         st.emit_event(json!({
                             "type": "system_notice",
+                            "auto_retry": true,
+                            "attempt": next_attempt,
                             "text": format!(
                                 "Transient error ({summary}); automatically retrying in {} ({progress_label})…",
                                 format_retry_delay(delay),
@@ -595,6 +606,7 @@ impl AcpSession {
                         st.emit_event(ev);
                         st.emit_event(json!({
                             "type": "system_notice",
+                            "auto_retry": true,
                             "text": format!(
                                 "Auto-retry exhausted ({max_retries}/{max_retries}) after transient error: {summary}"
                             ),
@@ -639,8 +651,12 @@ impl AcpSession {
             }
             if let Some(issue) = auth_issue {
                 if session.await_login(issue, ctx.child_gen, Some((ctx.acp_sid, false))).await {
-                    if let Err(err) = session.queue_prompt(prompt.text, prompt.attachments, None, true, false) {
-                        session.emit_event(json!({"type":"turn_error","message":err}));
+                    if !auth_had_progress {
+                        if let Err(err) = session.queue_prompt(prompt.text, prompt.attachments, None, true, false) {
+                            session.emit_event(json!({"type":"turn_error","message":err}));
+                        }
+                    } else {
+                        session.set_agent_state("idle");
                     }
                     session.drain_next_queued_prompt();
                 }
@@ -1006,6 +1022,7 @@ impl AcpSession {
             self.auto_retry_cancel.notify_waiters();
             self.emit_event(json!({
                 "type": "system_notice",
+                "auto_retry": true,
                 "text": "Auto-retry cancelled.",
             }));
         }

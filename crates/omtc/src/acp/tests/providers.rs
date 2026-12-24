@@ -421,6 +421,22 @@ fn classify_startup_auth_issue_distinguishes_qoder_and_other_agents() {
         Some("agent_login")
     );
     assert_eq!(
+        classify_startup_auth_issue(
+            "claude",
+            false,
+            "ACP 'session/prompt' error: Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"
+        ),
+        Some("agent_login")
+    );
+    assert_eq!(
+        classify_startup_auth_issue(
+            "claude",
+            true,
+            "ACP 'session/prompt' error: Internal error: Failed to authenticate: invalid api key"
+        ),
+        None
+    );
+    assert_eq!(
         classify_startup_auth_issue("codex", false, "ACP request 'initialize' timed out"),
         None
     );

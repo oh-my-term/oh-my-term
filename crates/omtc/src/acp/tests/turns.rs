@@ -81,6 +81,16 @@ fn classify_transient_turn_error_separates_retryable_and_permanent() {
         Some("transport_transient")
     );
     assert_eq!(classify_transient_turn_error("401 Unauthorized: invalid api key"), None);
+    assert_eq!(
+        classify_transient_turn_error(
+            "ACP 'session/prompt' error: Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"
+        ),
+        None
+    );
+    assert_eq!(
+        classify_transient_turn_error("ACP 'session/prompt' error: Internal error: token expired and could not be refreshed"),
+        None
+    );
     assert_eq!(classify_transient_turn_error("403 PERMISSION_DENIED"), None);
     assert_eq!(classify_transient_turn_error("context_length_exceeded"), None);
     assert_eq!(classify_transient_turn_error("__omt_turn_cancelled__"), None);
