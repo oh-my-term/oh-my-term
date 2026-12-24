@@ -7016,6 +7016,7 @@ export class AcpSessionView {
 
         const drafts = new Map();
         const childExpandedGroups = new Set();
+        const childCollapsedGroups = new Set();
         const childExpandedTools = new Set();
         let selected = '', requestId, timer, confirmId, pending, unavailable;
         let children = [];
@@ -7133,8 +7134,10 @@ export class AcpSessionView {
             dismiss();
             this._triggerLoadExternalSession(selected,this.cwd,false);
         };
-        const renderChildFoldGroup = (groupKey, mode, toolItems) => {
-            const expanded = childExpandedGroups.has(groupKey);
+        const renderChildFoldGroup = (groupKey, mode, toolItems, defaultExpanded = false) => {
+            const expanded = defaultExpanded
+                ? !childCollapsedGroups.has(groupKey)
+                : childExpandedGroups.has(groupKey);
             const wrap = this._node('div', `acp-fold-group mode-${mode}${expanded ? ' expanded' : ''}`);
             const hasRunning = toolItems.some(it => it.status === 'in_progress' || it.status === 'pending');
             const hasFailed = toolItems.some(it => it.status === 'failed');
@@ -7155,8 +7158,13 @@ export class AcpSessionView {
                 hasFailed ? '✕' : hasRunning ? '⋯' : '✓');
             headerBtn.append(caret, lead, detail, statusDot);
             headerBtn.onclick = () => {
-                if (expanded) childExpandedGroups.delete(groupKey);
-                else childExpandedGroups.add(groupKey);
+                if (defaultExpanded) {
+                    if (expanded) childCollapsedGroups.add(groupKey);
+                    else childCollapsedGroups.delete(groupKey);
+                } else {
+                    if (expanded) childExpandedGroups.delete(groupKey);
+                    else childExpandedGroups.add(groupKey);
+                }
                 render();
             };
             wrap.appendChild(headerBtn);
@@ -7252,6 +7260,7 @@ export class AcpSessionView {
             if (task.messages === null || !normalized.length) {
                 stream.appendChild(this._node('p', 'ar-empty-state', task.messages === null ? t('childMissing') : task.description || t('childMissing')));
             } else {
+                const hasAssistantText = normalized.some(m => m.kind === 'assistant' && String(m.text || '').trim());
                 let idx = 0;
                 while (idx < normalized.length) {
                     const cur = normalized[idx];
@@ -7260,10 +7269,16 @@ export class AcpSessionView {
                         while (idx < normalized.length && normalized[idx].kind === 'tool') idx++;
                         const group = normalized.slice(start, idx);
                         const followedByAssistant = normalized[idx]?.kind === 'assistant';
+                        const isLastGroup = idx >= normalized.length;
                         if (followedByAssistant) {
-                            stream.appendChild(renderChildFoldGroup(`${task.id}:fold:${start}`, 'turn_summary', group));
+                            stream.appendChild(renderChildFoldGroup(`${task.id}:fold:${start}`, 'turn_summary', group, false));
                         } else if (group.length >= 2) {
-                            stream.appendChild(renderChildFoldGroup(`${task.id}:chain:${start}`, 'tool_chain', group));
+                            stream.appendChild(renderChildFoldGroup(
+                                `${task.id}:chain:${start}`,
+                                'tool_chain',
+                                group,
+                                isLastGroup && !hasAssistantText,
+                            ));
                         } else {
                             const single = group[0];
                             stream.appendChild(this._renderSubagentToolCard(single, () => {
