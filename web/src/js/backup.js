@@ -175,6 +175,7 @@
             // which mirror is reachable is a property of the network this
             // machine sits in, not a cross-device preference.
             omt_default_mirror: 'environment',
+            omt_auto_mirror_resolved: 'environment',
             omt_custom_mirrors: 'environment',
             // +Device mirror memory → RETIRED (sources simplification
             // 2026-09-26): the picker now defaults to the Sources & Updates
@@ -340,7 +341,7 @@
             {
                 expression: 'mirrorStorageKey',
                 files: ['settings.js'],
-                keys: ['omt_omtc_source', 'omt_mirror_pubkey', 'omt_omtc_pubkey', 'omt_default_mirror'],
+                keys: ['omt_omtc_source', 'omt_mirror_pubkey', 'omt_omtc_pubkey', 'omt_default_mirror', 'omt_auto_mirror_resolved'],
             },
             {
                 // soft_keyboard.js iterates its tunable table and reads each

@@ -1190,7 +1190,13 @@
         if (!element.contains(event.target) && !anchor.contains(event.target)) this._peerClosePopup();
     }, { ...opts, capture: true });
     document.addEventListener('scroll', (event) => {
-        if (!element.contains(event.target)) place();
+        const target = event.target;
+        if (element.contains(target)) return;
+        if (target && target !== document && target !== window
+            && typeof target.contains === 'function' && !target.contains(anchor)) {
+            return;
+        }
+        place();
     }, { ...opts, capture: true });
     window.addEventListener('resize', place, opts);
     window.visualViewport?.addEventListener('resize', place, opts);

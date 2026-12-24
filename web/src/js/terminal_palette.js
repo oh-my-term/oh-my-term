@@ -275,7 +275,13 @@ export function mountTerminalPalette(container, { t, onChange, canEdit, register
         for (const target of [window, window.visualViewport]) {
             target?.addEventListener('resize', position, { signal: listeners.signal });
             target?.addEventListener('scroll', event => {
-                if (!event.target?.nodeType || !popup.contains(event.target)) position();
+                const scroller = event.target;
+                if (scroller?.nodeType && popup.contains(scroller)) return;
+                if (scroller && scroller !== window && scroller !== document
+                    && typeof scroller.contains === 'function' && !scroller.contains(anchor)) {
+                    return;
+                }
+                position();
             }, { capture: true, signal: listeners.signal });
         }
         paint();
