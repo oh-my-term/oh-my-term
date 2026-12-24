@@ -96,13 +96,6 @@
         return ['windows', 'macos', 'android'].includes(platform) ? platform : '';
     }
 
-    // omtn-ios: no omtd artifact applies (App Store distribution only), so
-    // the version/update row follows the store instead of the catalog.
-    _isIosShell() {
-        return this._shellInfo?.mobile_shell === true
-            && String(this._shellInfo?.platform || '').toLowerCase() === 'ios';
-    }
-
     // Default download platform: inside omtn the shell reports its OS directly;
     // in a plain browser fall back to the user agent, defaulting to Windows.
     // Returns null inside omtn on an OS the catalog has no artifact for
@@ -624,27 +617,23 @@
                             ${canCheckOmtn && !storeKind ? this._omtnVersionPicker?.() || '' : ''}
                         </dd>
                     </div>` : ''}
-                    ${this._isIosShell() ? `
-                    <div class="version-modal-row">
-                        <dt class="version-modal-label">${this.tHtml('version_app_filing_label')}</dt>
-                        <dd class="version-modal-value">
-                            <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer" data-app-filing-link>京ICP备2026087473号-1A</a>
-                        </dd>
-                    </div>` : ''}
                 </dl>
                 <div class="version-downloads" data-version-downloads>
                     <div class="version-downloads-note">${this.tHtml('loading')}</div>
                 </div>
-                ${(canUpdateOmta || canCheckOmtn) && typeof this._allMirrors === 'function' ? this._renderVersionSourceBar() : ''}
+                ${(canUpdateOmta || canCheckOmtn) && typeof this._allMirrors === 'function'
+                    ? this._renderVersionSourceBar()
+                    : (typeof this.openOmtSourceSettings === 'function'
+                        ? `<div class="version-modal-footer"><button type="button" class="modal-btn" data-version-source-settings>${this.tHtml('version_source_manage')}</button></div>`
+                        : '')}
             </div>`);
         document.body.appendChild(overlay);
         this._bindVersionSourceBar(overlay, { canUpdateOmta, canCheckOmtn });
-
-        overlay.querySelector('[data-app-filing-link]')?.addEventListener('click', (event) => {
-            const bridge = window.__omtShellBridge;
-            if (!bridge?.openExternalUrl) return;
-            event.preventDefault();
-            void bridge.openExternalUrl(window, this._shellInfo, { url: event.currentTarget.href });
+        overlay.querySelectorAll('[data-version-source-settings]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this._closeVersionModal();
+                this.openOmtSourceSettings?.();
+            });
         });
 
         const closeHelpPopovers = () => {
@@ -1132,13 +1121,6 @@
         const select = bar.querySelector('[data-version-source-select]');
         const applyBtn = bar.querySelector('[data-version-source-apply]');
         const statusEl = bar.querySelector('[data-version-source-status]');
-        const settingsBtn = bar.querySelector('[data-version-source-settings]');
-        if (settingsBtn) {
-            settingsBtn.addEventListener('click', () => {
-                this._closeVersionModal();
-                this.openOmtSourceSettings?.();
-            });
-        }
         if (applyBtn && select) {
             applyBtn.addEventListener('click', async () => {
                 const picked = select.value;
@@ -1191,6 +1173,11 @@
         const invoke = this._omtaUpdateBridge();
         if (!status || !invoke) return;
         this._setVersionStatus(status, { text: this.t('version_update_checking') });
+        if (this._readDefaultMirrorId?.() === 'builtin:auto'
+            && this._shellInfo?.official_mirror_auto === true
+            && typeof this._ensureAutoMirrorReady === 'function') {
+            await this._ensureAutoMirrorReady().catch(() => {});
+        }
         let probe = null;
         let probeError = null;
         try {
@@ -1213,8 +1200,12 @@
                 hint: hasMirrorPicker ? this.t('version_update_err_guide') : '',
                 error: true,
             });
-            // Side-effect-free probe to suggest the fastest reachable official mirror.
-            if (hasMirrorPicker && typeof this._detectFastestMirror === 'function' && this._omtaValidateBridge?.()) {
+            // Side-effect-free probe to suggest the fastest reachable official
+            // mirror (only on shells that support silent official-mirror probe).
+            if (hasMirrorPicker
+                && this._shellInfo?.official_mirror_auto === true
+                && typeof this._detectFastestMirror === 'function'
+                && this._omtaValidateBridge?.()) {
                 const fastest = await this._detectFastestMirror();
                 if (fastest && overlay.isConnected && status.classList.contains('error')) {
                     const name = this._mirrorDisplayName?.(fastest.mirror) || fastest.mirror?.label || fastest.id;
@@ -1245,6 +1236,7 @@
             return;
         }
         if (state === 'available' || state === 'update_ready') {
+            this.setOmtaUpdateAvailable?.(probe, { silentGear: true });
             this._setVersionStatus(status, {
                 text: this.t('version_update_available', { version: probe.latest_version || probe.current_version || '' }),
                 actionLabel: this.t('version_omta_update_apply'),
@@ -1253,6 +1245,9 @@
                 }),
             });
             return;
+        }
+        if (state === 'up_to_date') {
+            this.setOmtaUpdateAvailable?.(null);
         }
         this._setVersionStatus(status, {
             text: state === 'quarantined'

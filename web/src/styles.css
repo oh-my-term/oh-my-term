@@ -5318,6 +5318,7 @@ svg[stroke="currentColor"] {
         /* Desktop default: hide the mobile-only session-info block inside the gear menu. */
         #menuSessionInfo { display: none; }
         .menu-btn {
+            position: relative;
             background: none;
             border: none;
             color: var(--omt-muted);
@@ -8423,6 +8424,37 @@ svg[stroke="currentColor"] {
             font-size: 12px;
             color: var(--omt-muted);
             font-weight: 400;
+        }
+        .menu-btn.has-update-badge::after {
+            content: '';
+            position: absolute;
+            top: 3px;
+            right: 3px;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #ef4444;
+            box-shadow: 0 0 0 1.5px var(--omt-surface, #161b22);
+            pointer-events: none;
+        }
+        body.theme-light .menu-btn.has-update-badge::after {
+            box-shadow: 0 0 0 1.5px var(--omt-surface, #ffffff);
+        }
+        #versionMenuItem.has-update-badge::after {
+            content: '';
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #ef4444;
+            margin-left: auto;
+            flex-shrink: 0;
+        }
+        .version-modal-footer {
+            margin-top: 12px;
+            padding-top: 10px;
+            border-top: 1px solid var(--omt-border-soft);
+            display: flex;
+            justify-content: flex-end;
         }
         .version-source-bar {
             margin-top: 12px;

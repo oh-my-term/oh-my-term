@@ -7020,12 +7020,27 @@ fn resolve_omtn_channel_candidate(
 /// (the startup toggle, retyping the identical value) applies directly.
 /// Pure value comparison — both sides are normalized snapshots, so no
 /// storage-shape quirk can flip the answer.
+const OFFICIAL_OMTN_CATALOG_URLS: &[&str] = &[
+    "https://github.com/oh-my-term/release-omtn/releases/latest/download/metainfo.json",
+    "https://gitee.com/oh-my-term/release-omtn/releases/download/latest/metainfo.json",
+    "https://gh-proxy.com/https://github.com/oh-my-term/release-omtn/releases/latest/download/metainfo.json",
+];
+
 fn omtn_channel_change_requires_confirm(
     current: &OmtnChannelState,
     candidate: &OmtnChannelCandidate,
 ) -> bool {
-    current.catalog_url != candidate.catalog_url
-        || current.pubkey_b64.as_deref() != candidate.pubkey_b64.as_deref()
+    if current.pubkey_b64.as_deref() != candidate.pubkey_b64.as_deref() {
+        return true;
+    }
+    if current.catalog_url != candidate.catalog_url {
+        let both_official = OFFICIAL_OMTN_CATALOG_URLS.contains(&current.catalog_url.trim())
+            && OFFICIAL_OMTN_CATALOG_URLS.contains(&candidate.catalog_url.trim());
+        if !both_official {
+            return true;
+        }
+    }
+    false
 }
 
 #[tauri::command]

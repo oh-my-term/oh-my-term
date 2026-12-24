@@ -818,6 +818,34 @@
         }
     }
 
+    // When Auto mirror is selected on a shell that supports silent official
+    // mirror switching (`official_mirror_auto`), race the built-in official
+    // mirrors and sync the shell's omta manifest URL before probing.
+    async _ensureAutoMirrorReady() {
+        if (this._shellInfo?.official_mirror_auto !== true) return null;
+        const omtaWrite = this._omtaUpdateBridge?.();
+        if (!omtaWrite) return null;
+        const fastest = await this._detectFastestMirror();
+        if (!fastest) return null;
+        try {
+            const cfg = await omtaWrite('omta_update_get_config');
+            const currentUrl = String(cfg?.manifest_url || '').trim();
+            const builtins = Object.values(this._builtinMirrors()).map((m) => m.omtaManifest);
+            const isOfficial = !currentUrl || builtins.includes(currentUrl);
+            if (isOfficial && cfg?.allow_http !== true && currentUrl !== fastest.mirror.omtaManifest) {
+                await omtaWrite('omta_update_set_config', {
+                    config: {
+                        update_enabled: true,
+                        manifest_url: fastest.mirror.omtaManifest,
+                        allow_http: false,
+                        pinned_pubkey_b64: null,
+                    },
+                });
+            }
+        } catch (_) {}
+        return fastest;
+    }
+
     // Mirror panel (replaces the preset chips, 2026-09-24): a radio list of
     // every mirror plus an explicit Apply. Selecting only marks the choice —
     // the WRITE must be a deliberate gesture (probes + shell confirm gates
@@ -1017,7 +1045,7 @@
 
             let autoResolvedId = null;
             let alreadyProbedOmta = false;
-            if (mirror.auto && probe) {
+            if (mirror.auto && probe && this._shellInfo?.official_mirror_auto === true) {
                 const fastest = await this._detectFastestMirror({ pubkey });
                 if (!fastest) {
                     setStatus(this.t('settings_mirror_auto_none'), true);
@@ -2791,15 +2819,12 @@
         const fingerprint = document.getElementById('settOmtaFingerprint');
         if (autoCheck) {
             try {
-                // gitea#27 (user call 2026-09-19): the startup auto-check is
-                // opt-IN — only an explicit '1' enables it. This reverts
-                // gitea#12's opt-out default ("if it works, don't update");
-                // the startup policy in shell_bridge.js reads the same way.
-                autoCheck.checked = localStorage.getItem('omt_omta_auto_check_enabled') === '1';
+                // Default ON (once per local day on startup); only an explicit
+                // '0' disables the daily startup check. Matches shell_bridge.js.
+                autoCheck.checked = localStorage.getItem('omt_omta_auto_check_enabled') !== '0';
             } catch (_) {
                 // Storage unavailable: the startup policy cannot read the
-                // preference either and stays conservative (no check), so
-                // show OFF — never advertise an update toggle that will not run.
+                // preference either, so keep the checkbox conservative (OFF).
                 autoCheck.checked = false;
             }
         }

@@ -17,6 +17,12 @@
             if (split?.sessionsWindow && !split.sessionsWindow.hidden) this._splitSetSessionsOpen(split, false);
             menu.classList.add('open');
             if (split) this._splitGearEscape = this._registerPopupEscape(menu, () => this.closeMenu());
+            // Opening the gear menu clears the gear-button dot immediately
+            // while keeping the dot on Version / Update inside the menu.
+            if (this._omtaUpdateAvailable && !this._omtaUpdateGearDismissed) {
+                this._omtaUpdateGearDismissed = true;
+            }
+            this._syncUpdateBadges?.();
             this._syncRemoteDebugIndicators();
             this._syncPasteFileMenuItem();
             // Billing shells must show the Plan shortcut on the FIRST open
@@ -54,6 +60,7 @@
         if (this._splitView?.geometry?.compact) this._splitView.cancelRename?.();
         this._splitGearEscape?.();
         this._splitGearEscape = null;
+        this._syncUpdateBadges?.();
         this._syncRemoteDebugIndicators();
         this._syncPasteFileMenuItem();
         if (this._menuClickAwayTimer) {
@@ -64,6 +71,35 @@
             window.removeEventListener('pointerdown', this._menuClickAway, true);
             this._menuClickAway = null;
         }
+    }
+
+    setOmtaUpdateAvailable(status, { silentGear = false } = {}) {
+        const state = String(status?.state || '');
+        if (status && (state === 'available' || state === 'update_ready')) {
+            const nextVersion = String(status.latest_version || status.current_version || '');
+            const prevVersion = this._omtaUpdateAvailable?.version || '';
+            if (!silentGear && (!this._omtaUpdateAvailable || (nextVersion && nextVersion !== prevVersion))) {
+                this._omtaUpdateGearDismissed = false;
+            } else if (silentGear && !this._omtaUpdateAvailable) {
+                this._omtaUpdateGearDismissed = true;
+            }
+            this._omtaUpdateAvailable = { version: nextVersion, state };
+        } else {
+            this._omtaUpdateAvailable = null;
+            this._omtaUpdateGearDismissed = false;
+        }
+        this._syncUpdateBadges();
+    }
+
+    _syncUpdateBadges() {
+        const hasUpdate = Boolean(this._omtaUpdateAvailable);
+        const showGearDot = hasUpdate && !this._omtaUpdateGearDismissed;
+        const menu = document.getElementById('headerMenu');
+        const menuBtn = menu?.parentElement?.querySelector('.menu-btn') || document.querySelector('.menu-btn');
+        if (menuBtn) menuBtn.classList.toggle('has-update-badge', showGearDot);
+        const versionItem = document.getElementById('versionMenuItem')
+            || document.querySelector('#headerMenu [data-act="open-version-modal"]');
+        if (versionItem) versionItem.classList.toggle('has-update-badge', hasUpdate);
     }
 
     // "Paste File" is visually disabled while no terminal session is

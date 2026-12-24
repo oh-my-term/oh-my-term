@@ -493,43 +493,87 @@ describe('shell bridge contract', () => {
     }
   });
 
-  it('lets omta policy request one startup update check on contract 4 shells', async () => {
-    const invoke = vi.fn(async () => ({ state: 'up_to_date' }));
-    const storage = new Map([
-      ['omt_omta_auto_check_enabled', '1'],
-    ]);
-    const win = {
-      __OMT_SHELL__: { contract_version: 4, local_assets: true },
-      __OMT_SHELL_INVOKE__: invoke,
-      localStorage: { getItem: (key) => storage.get(key) || null },
-      sessionStorage: {
-        getItem: (key) => storage.get(`session:${key}`) || null,
-        setItem: (key, value) => storage.set(`session:${key}`, value),
-      },
-    };
-
-    expect(await runOmtaStartupUpdatePolicy(win)).toEqual({ state: 'up_to_date' });
-    expect(await runOmtaStartupUpdatePolicy(win)).toBeNull();
-    expect(invoke).toHaveBeenCalledTimes(1);
-    expect(invoke).toHaveBeenCalledWith('omta_update_check');
+  it('strictly allowlists official_mirror_auto capability bit', () => {
+    expect(readShellInfo({ __OMT_SHELL__: { mobile_shell: true } }).official_mirror_auto).toBe(false);
+    expect(readShellInfo({ __OMT_SHELL__: { mobile_shell: true, official_mirror_auto: 'yes' } }).official_mirror_auto).toBe(false);
+    expect(readShellInfo({ __OMT_SHELL__: { mobile_shell: true, official_mirror_auto: true } }).official_mirror_auto).toBe(true);
   });
 
-  it('skips the startup check unless explicitly enabled (gitea#27: opt-in, absent = off)', async () => {
-    const invoke = vi.fn(async () => ({ state: 'up_to_date' }));
+  it('runs a daily startup update probe by default (once per local day) on contract 4 shells', async () => {
+    const invoke = vi.fn(async () => ({ state: 'available', latest_version: '5.12.0' }));
     const storage = new Map();
-    const win = {
+    const session = new Map();
+    const makeWin = () => ({
       __OMT_SHELL__: { contract_version: 4, local_assets: true },
       __OMT_SHELL_INVOKE__: invoke,
-      localStorage: { getItem: (key) => storage.get(key) || null },
+      localStorage: {
+        getItem: (key) => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, String(value)),
+      },
       sessionStorage: {
-        getItem: (key) => storage.get(`session:${key}`) || null,
-        setItem: (key, value) => storage.set(`session:${key}`, value),
+        getItem: (key) => session.get(key) ?? null,
+        setItem: (key, value) => session.set(key, String(value)),
+      },
+    });
+
+    // Absent preference => enabled by default; probes via omta_update_probe.
+    expect(await runOmtaStartupUpdatePolicy(makeWin())).toEqual({ state: 'available', latest_version: '5.12.0' });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith('omta_update_probe');
+
+    // Second launch on the SAME day (even with fresh sessionStorage) skips.
+    session.clear();
+    expect(await runOmtaStartupUpdatePolicy(makeWin())).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    // Next day (stored day is stale) runs again.
+    storage.set('omt_omta_auto_check_last_day', '2000-01-01');
+    expect(await runOmtaStartupUpdatePolicy(makeWin())).toEqual({ state: 'available', latest_version: '5.12.0' });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports Auto mirror selection during daily startup check when official_mirror_auto is set', async () => {
+    const calls = [];
+    const invoke = vi.fn(async (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'omta_update_channel_validate') {
+        if (String(args?.manifestUrl || '').includes('gitee.com')) {
+          return { latest_version: '5.12.0', pubkey_fingerprint: 'fp' };
+        }
+        throw new Error('github unreachable');
+      }
+      if (cmd === 'omta_update_get_config') {
+        return {
+          update_enabled: true,
+          manifest_url: 'https://github.com/oh-my-term/release-omta/releases/latest/download/omta-update.json',
+          allow_http: false,
+        };
+      }
+      if (cmd === 'omta_update_set_config') return { update_enabled: true };
+      if (cmd === 'omta_update_probe') return { state: 'available', latest_version: '5.12.0' };
+      return null;
+    });
+    const storage = new Map();
+    const session = new Map();
+    const win = {
+      __OMT_SHELL__: { contract_version: 4, local_assets: true, official_mirror_auto: true },
+      __OMT_SHELL_INVOKE__: invoke,
+      localStorage: {
+        getItem: (key) => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, String(value)),
+      },
+      sessionStorage: {
+        getItem: (key) => session.get(key) ?? null,
+        setItem: (key, value) => session.set(key, String(value)),
       },
     };
 
-    expect(await runOmtaStartupUpdatePolicy(win)).toBeNull();
-    expect(await runOmtaStartupUpdatePolicy(win)).toBeNull();
-    expect(invoke).not.toHaveBeenCalled();
+    const status = await runOmtaStartupUpdatePolicy(win);
+    expect(status).toEqual({ state: 'available', latest_version: '5.12.0' });
+    expect(storage.get('omt_auto_mirror_resolved')).toBe('builtin:gitee');
+    const setCfg = calls.find(([c]) => c === 'omta_update_set_config');
+    expect(setCfg?.[1]?.config?.manifest_url).toBe('https://gitee.com/oh-my-term/release-omta/releases/download/latest/omta-update.json');
+    expect(calls.some(([c]) => c === 'omta_update_probe')).toBe(true);
   });
 
   it('skips the startup auto-check on an explicit opt-out value', async () => {
@@ -545,23 +589,29 @@ describe('shell bridge contract', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it('does not burn the session auto-check on a failed attempt', async () => {
+  it('does not burn the daily auto-check on a failed attempt', async () => {
     const invoke = vi.fn()
       .mockRejectedValueOnce(new Error('manifest unreachable'))
       .mockResolvedValueOnce({ state: 'up_to_date' });
-    const storage = new Map([['omt_omta_auto_check_enabled', '1']]);
+    const storage = new Map();
+    const session = new Map();
     const win = {
       __OMT_SHELL__: { contract_version: 4, local_assets: true },
       __OMT_SHELL_INVOKE__: invoke,
-      localStorage: { getItem: (key) => storage.get(key) || null },
+      localStorage: {
+        getItem: (key) => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, String(value)),
+      },
       sessionStorage: {
-        getItem: (key) => storage.get(`session:${key}`) || null,
-        setItem: (key, value) => storage.set(`session:${key}`, value),
+        getItem: (key) => session.get(key) ?? null,
+        setItem: (key, value) => session.set(key, String(value)),
       },
     };
 
     expect(await runOmtaStartupUpdatePolicy(win)).toBeNull();
+    expect(storage.get('omt_omta_auto_check_last_day')).toBeUndefined();
     expect(await runOmtaStartupUpdatePolicy(win)).toEqual({ state: 'up_to_date' });
+    expect(storage.get('omt_omta_auto_check_last_day')).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(await runOmtaStartupUpdatePolicy(win)).toBeNull();
     expect(invoke).toHaveBeenCalledTimes(2);
   });

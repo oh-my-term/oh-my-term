@@ -788,4 +788,72 @@ describe('version popup copy affordances', () => {
         expect(card.querySelector('.download-modal-badge').classList.contains('target')).toBe(true);
         expect(modal.querySelector('[data-omtn-target-status]').textContent).toContain('target_omtn_ready');
     });
+
+    it('omits China ICP filing on iOS and provides a quick shortcut to Settings -> Sources & Updates', async () => {
+        const openOmtSourceSettings = vi.fn();
+        const app = makeApp({
+            shellInfo: {
+                contract_version: 7,
+                mobile_shell: true,
+                local_assets: true,
+                platform: 'ios',
+                omtn_version: '5.11.4',
+            },
+        });
+        app.openOmtSourceSettings = openOmtSourceSettings;
+
+        await app.openVersionModal();
+        const modal = document.querySelector('[data-version-modal]');
+        expect(modal).not.toBeNull();
+        expect(modal.querySelector('[data-app-filing-link]')).toBeNull();
+        expect(modal.textContent).not.toContain('ICP');
+
+        const jumpBtn = modal.querySelector('[data-version-source-settings]');
+        expect(jumpBtn).not.toBeNull();
+        jumpBtn.click();
+        expect(document.querySelector('[data-version-modal]')).toBeNull();
+        expect(openOmtSourceSettings).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows red dot on gear and Version menu item when an update is found, clearing gear dot on menu open', () => {
+        const sidebarSource = readSource('js/sidebar.js');
+        document.body.innerHTML = `
+            <div>
+                <button class="menu-btn" data-act="toggle-menu"></button>
+                <div id="headerMenu">
+                    <button type="button" id="versionMenuItem" class="menu-item" data-act="open-version-modal"></button>
+                </div>
+            </div>
+        `;
+        const app = new Function(`return new (class SidebarHost {
+            constructor() {
+                this._syncRemoteDebugIndicators = () => {};
+                this._syncPasteFileMenuItem = () => {};
+                this._syncPlanTabVisibility = () => {};
+            }
+            ${sidebarSource}
+        })();`)();
+
+        const gear = document.querySelector('.menu-btn');
+        const versionItem = document.getElementById('versionMenuItem');
+
+        app.setOmtaUpdateAvailable({ state: 'available', latest_version: '5.12.0' });
+        expect(gear.classList.contains('has-update-badge')).toBe(true);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(true);
+
+        // Opening the gear menu clears the gear dot immediately while keeping the item dot.
+        app.toggleMenu();
+        expect(gear.classList.contains('has-update-badge')).toBe(false);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(true);
+
+        // Closing the menu does not bring back the dismissed gear dot; item dot stays until updated.
+        app.closeMenu();
+        expect(gear.classList.contains('has-update-badge')).toBe(false);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(true);
+
+        // Clearing availability (up_to_date) removes both badges.
+        app.setOmtaUpdateAvailable(null);
+        expect(gear.classList.contains('has-update-badge')).toBe(false);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(false);
+    });
 });
