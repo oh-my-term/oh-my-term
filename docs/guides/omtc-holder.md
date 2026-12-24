@@ -1,62 +1,62 @@
-# omtc-holder 统一会话托管
+# omtc-holder 会话托管
 
-目标是让普通升级只替换网络进程。用户看到连接短暂断开时，原来的 shell、Agent、工具和模型请求继续运行。下文列出目标行为和验收要求，已验证范围见下表。
-
-## 当前验证范围
-
-2026-12-17 在隔离目录中用临时密钥签名，执行两次 `omtc upgrade`。测试构建号 5.8.20 → 5.8.21 → 5.8.22，三个构建均含统一 Holder。测试编号不表示对应的公开版本已经发布或具备此能力。首次迁移另用修改前的 5.8.20 构建（Holder 2.0.0）验证。
-
-三端都在运行 PTY 长命令和测试 ACP Agent 时完成签名校验、文件替换和接管。第二次升级后，测试脚本核对临时程序路径，强制结束 transport，再执行 `omtc takeover --keep-holder`。测试 Agent 在重连后才获准返回。另在 Linux 隔离网络用 omts 和两个 Chromium 窗口，执行两次升级，确认两个窗口都能收到同一在途请求的回复且只显示一次。
-
-这些结果覆盖进程交接、回放和浏览器重连。尚未逐个验证下文列出的六种真实 Agent、审批及登录中的升级场景。测试账户没有配置开机启动，Windows 未能查询计划任务，Linux 中继测试容器没有 crontab，开机启动迁移未验证。
+普通升级只替换网络进程。连接短暂断开时，原来的 shell、Agent、工具和模型请求继续运行。用户侧的升级步骤见[会话与升级](../deploy-omtc.md#会话与升级)，本文说明实现边界和修改时要保持的条件。
 
 ## 进程与状态归属
 
-每个安装实例只有一个 Holder。沿用现有的独占锁、进程身份校验、本机 IPC 端点和双向认证。启动命令改为 `omtc omtc-holder`，旧命令可作为同一入口的别名。锁和进程记录沿用原位置，避免两个版本各自取得不同的锁。无需额外安装文件或第三个守护进程。
+每个安装实例只有一个 holder，由独占锁、进程身份校验和本机 IPC 认证保证。启动命令是 `omtc omtc-holder`，旧名 `pty-holder` 是同一入口的别名。
 
 | 所属进程 | 持有的状态 | 网络重连时的行为 |
 | --- | --- | --- |
 | transport | 设备连接、用户认证、端到端加密、P2P 与中继、查看者连接 | 替换连接并重新订阅 |
-| omtc-holder | PTY、ConPTY、终端快照、ACP Manager、Agent 子进程、登录流程、模型代理和代理授权、工具、审批、重试及消息队列 | 只移除旧连接的订阅 |
+| omtc-holder | PTY、终端快照、ACP Manager、Agent 子进程、登录流程、模型代理、审批、重试及消息队列 | 只移除旧连接的订阅 |
 | omtc-holder | 会话目录、历史记录、回放序号、会话配额和休眠策略 | 保持唯一写入者，向新连接提供快照 |
 
-将 `cmd_terminal.rs` 中随 transport 创建的 `AcpManager` 移到 `cmd_pty_holder.rs`。在现有 Holder 进程内让同步 PTY 循环与异步 ACP 运行时并行。由 omtc 注入处理 ACP 的接口，避免 omtc-lib 反向依赖 omtc。不要把阻塞式 PTY 读写放到 ACP 异步执行线程上。
+| 职责 | 源码 |
+| --- | --- |
+| PTY、IPC 与退出判定 | [omtc-lib/src/holder.rs](../../crates/omtc-lib/src/holder.rs) |
+| 在 holder 内托管 ACP 和会话目录 | [holder_sessions.rs](../../crates/omtc/src/holder_sessions.rs) |
+| 升级决定 | [cmd_upgrade.rs](../../crates/omtc/src/cmd_upgrade.rs) |
+| 替换 transport | [cmd_takeover.rs](../../crates/omtc/src/cmd_takeover.rs) |
+| 版本常量及兼容下限 | [version.rs](../../crates/omt-common/src/version.rs) |
 
-`device_catalog.rs` 中涉及会话的读写、配额检查和休眠统一经 Holder 执行。设备连接、升级命令仍由 transport 处理。直接连接与中继共用同一个会话入口。Provider 配置改变后重新加载对应配置，不因升级重建活动的 LLM Proxy。密钥留在 Holder，IPC 仅传 Provider 标识和必要的非敏感配置。
+omtc-lib 通过 `SessionService` 接口调用会话服务，不反向依赖 omtc。同步 PTY 循环与异步 ACP 运行时并行，不要把阻塞式 PTY 读写放到 ACP 异步工作线程上；Provider 密钥留在 holder 本地配置中，不跨 IPC 传递。
 
 ## 连接交接
 
-1. 新 transport 在停掉旧进程前校验 Holder 身份、协议版本及 PTY 和 ACP 能力。预检不修改会话，不抢订阅。失败则维持原连接。
-2. 沿用本地认证通道。ACP 控制请求携带会话 ID、请求 ID 和连接代次，响应只返回请求者。每个查看者独立订阅，禁止把审批、登录或模型输出广播给无关连接。校验消息大小，使用有界队列，慢查看者断开后可回放。
-3. 在同一会话锁下注册订阅并记录历史上界，使用已有的 `history_epoch` 和 `after_seq` 补齐缺口，再发送上界之后的实时事件。历史代次不一致时重新同步快照。重连不得创建第二个 Agent 或重发用户提示。
-4. Holder 记录已经接收的请求和结果。重发相同请求只返回原结果，特别是创建、输入、插入、审批和停止。旧连接失效后不能提交新命令。新连接断开时只清理该连接，其他查看者不受影响。
-5. transport 退出路径不再调用 `AcpManager::shutdown_all()`。只有明确关闭 Holder 才允许全量结束。保留原有休眠政策，但交接期间不能因短暂没有查看者而回收运行中的任务。
+1. 新 transport 停掉旧进程前先校验 holder 的身份和版本。预检不修改会话，失败时保留原连接。
+2. 每条 IPC 连接有自己的有界输出队列。审批、登录和模型输出不能广播给无关连接，慢查看者断开后可以回放。
+3. 重新订阅时用 `history_epoch` 和序号补齐缺口，历史代次不一致则重新同步快照。重连不得创建第二个 Agent 或重发用户提示。
+4. 会话创建按会话 ID 和请求代次做幂等保护，不重复拉起已有会话；失效连接和过期代次的请求必须被拒绝，不能影响当前活跃会话。
+5. 连接断开只清理该连接的订阅。只有关闭 holder 才会结束全部会话。
 
-## 首次升级和后续升级
+## 升级决定
 
-首次允许一次协议断代。`HOLDER` 从 2.0.0 提升到 2.1.0。保留原有握手兼容范围用于诊断，接管时单独检查 Holder 是否支持 ACP。旧版只支持 PTY，无需实现双 Holder 共存、跨进程搬运管道或在线转移进行中的模型请求。
+新二进制通过 `omtc internal holder-upgrade` 返回决定。除非用户明确要求 `--restart-holder`，升级不会结束正在运行的 holder。
 
-- 旧升级器通过新二进制的 `internal holder-upgrade` 取得决定。识别到旧 Holder 且没有明确重启请求时返回 `KeepAndLeaveTransport`，提示已安装、尚未接管。展示运行中终端和 ACP 任务数量及影响。不能可靠枚举时显示未知，不能当作零。
-- 旧 transport 可能在没有 PTY Holder 时仍托管 ACP。判断首次迁移时必须同时检查 transport 能力。旧升级器可能因没有 Holder 而跳过询问，因此新 `takeover` 在终止旧 transport 前也要检查。无法证明空闲则保留原进程。
-- 用户选择重启时明确告知终端进程会结束、ACP 当前轮可能中断、已保存历史可以恢复。区分确认迁移与常规自动更新。升级期间禁止并发创建穿过空闲检查，无法锁定旧版则要求明确确认。
-- 迁移后，兼容版本仅交接 transport。Holder 更新等到无活动 PTY、Agent、待审批、重试、后台任务和排队消息后再进行。无法确认后台活动时保留旧 Holder。显示已安装版本、运行中的 transport 和 Holder 版本，避免将新 Agent 功能误报为已生效。
+| 正在运行的 holder | 结果 |
+| --- | --- |
+| 没有运行，或已是当前版本 | 无需处理 |
+| 2.1.0 及以上的旧版本 | 保留 holder 和会话，transport 可切换到新版 |
+| 低于 2.1.0（不托管 ACP）、低于兼容下限或版本无法读取 | holder 和旧 transport 都保留，直到用户重启 |
+| 指定了 `--restart-holder` 且不是当前版本 | 结束会话并启动新 holder |
 
-## 验收
+transport 接管后，holder 在没有活动终端、进行中的任务和待处理请求时才退出，由新版接替。可恢复的空闲 Agent 先保存再休眠，保存失败则继续使用原进程。各旧版本的等待条件见[用户文档](../deploy-omtc.md#会话与升级)。
 
-在 Linux、macOS 和 Windows 上同时启动 PTY 长命令与 ACP 流式任务，记录 Holder、shell、Agent PID 和进程启动时间。升级两次并模拟 transport 崩溃。确认只有 transport 身份变化，模型请求没有重发，工具的可计数副作用只发生一次，回放无缺口、无重复。覆盖直连、中继、多查看者、待审批、登录、子代理、后台命令、插入、队列及 Provider 切换。分别测试 Codex、Claude Code、Antigravity、Qoder、OpenCode 和 Pi。
+修改 holder IPC，或修改必须重启 holder 才能生效的行为时，提升 `HOLDER`。只有新客户端确实无法使用旧 holder 时，才提高 `HOLDER_COMPATIBLE_SINCE`。
 
-单独测试旧版有 PTY、有 ACP 但无 PTY、两者都有、无法读取旧版本、明确重启、取消升级和回滚。验证旧版本不会误把新协议识别为可用，且交接失败不终止原会话。Holder 自身崩溃或系统重启不在无损交接承诺内。
+## 验证
 
-### 三端实机验收记录
+```bash
+cargo test --locked -p omtc -p omtc-lib
+make check-formal
+```
 
-实现完成后须在三个系统分别安装并运行实际构建，使用真实升级命令交接，不能用交叉编译、模拟协议或单元测试代替。每端独立记录系统版本、升级前后构建号、进程身份、在途请求次数、事件序号范围及脱敏日志位置。缺少任何一端的证据时，三端验收仍未完成。
+相关模型是 `HolderSession` 和 `HolderRetirement`。改动交接流程后，还要在 Linux、macOS 和 Windows 上用真实升级命令验证，不能用交叉编译或模拟协议代替。
 
-每端旧版升级后都保留原网络进程和 PTY，执行 `omtc restart -y` 后才迁移到 2.1.0。重启会结束终端及在途 Agent 任务，日常使用请先等任务完成。下表为兼容升级实测，网络进程 PID 的最后一项为模拟崩溃后重新接管的进程。每端提示执行一次，回复出现一次，回放序号均为 1–10，无重复或缺口。
+- 同时运行 PTY 长命令和 ACP 流式任务，连续升级两次，再模拟 transport 崩溃。
+- 确认只有 transport 的进程身份变化，模型请求没有重发，回放无缺口、无重复。
+- 覆盖直连、中继、多查看者、待审批、登录中、子代理、排队消息和 Provider 切换。
+- 单独测试旧版 holder、版本无法读取、明确重启、取消升级和回滚。交接失败不能终止原会话。
 
-| 系统 | 网络进程 PID | Holder / PTY PID（全程不变） | 首次迁移 | 连续两次升级 | 崩溃后接管 |
-| --- | --- | --- | --- | --- | --- |
-| Linux 7.0.0-31 x86_64 | 2825239 → 2825446 → 2825547 → 2825597 | 2825264 / 2825286 | 通过 | 通过 | 通过 |
-| macOS 27.2.1 arm64 | 81864 → 81910 → 81925 → 81929 | 81871 / 81872 | 通过 | 通过 | 通过 |
-| Windows 11 26200.10251 x64（ConPTY） | 1776 → 584 → 9640 → 8056 | 9432 / 1240 | 通过 | 通过 | 通过 |
-
-回归脚本在 tests 仓的 `scripts/e2e/holder_upgrade.py`。本次脱敏记录位于工作区 `tmp/holder-runtime/evidence/`。
+最近一次记录的三端实测在 2026-12-17，使用测试构建 5.8.20 → 5.8.21 → 5.8.22 和测试 Agent。Linux x86_64、macOS arm64 和 Windows 11 x64 上，两次升级和崩溃后接管均通过，holder 与 PTY 进程不变。当时未覆盖六种真实 Agent、审批和登录中的升级，以及开机启动迁移。Holder 自身崩溃或系统重启不在无损交接范围内。

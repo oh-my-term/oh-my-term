@@ -1,44 +1,19 @@
 # Contributing to Oh My Term
 
-Thanks for helping improve Oh My Term.
+Thanks for helping improve Oh My Term. See [AGENTS.md](AGENTS.md) for the source layout and which checks to run, and [the documentation index](docs/README.md) for everything else.
 
 ## Before starting
 
 - Search existing issues before opening a duplicate.
-- Discuss large behavior, protocol, schema, or dependency changes in an issue
-  first.
-- Report vulnerabilities through the private process in [SECURITY.md](SECURITY.md),
-  not through a public issue.
-- Never commit credentials, tokens, private keys, private hostnames, personal
-  data, or production logs.
+- Discuss large behavior, protocol, schema or dependency changes in an issue first.
+- Report vulnerabilities through the private process in [SECURITY.md](SECURITY.md), not through a public issue.
+- Never commit credentials, tokens, private keys, private hostnames, personal data or production logs.
 
-## Development workflow
+## Making a change
 
-Create a focused branch and keep each commit reviewable. Avoid unrelated
-formatting or refactors. Add or update tests for behavior you change.
+Create a focused branch and keep each commit reviewable. Avoid unrelated formatting or refactors. Add or update tests for behavior you change. Use the component names from the [repository map](README.md#repository-map) in code, documentation and issues.
 
-The product component names are:
-
-- **omts**: Rust API and WebSocket relay;
-- **omtc**: device-side CLI agent (thin entry binary; runtime lives in
-  `omtc-lib`);
-- **omtc-lib**: reusable agent runtime (PTY sessions, holder, ingress flood
-  control, self-upgrade, TOFU trust anchors);
-- **omtc-launcher**: daemon lifecycle wrapper (service installation, upgrade
-  handover);
-- **omt-common**: shared protocol messages, metainfo, version constants;
-- **omt-p2p** / **omts-storage**: P2P data plane / MySQL storage layer.
-
-This repository is the full product monorepo: alongside the Rust crates it
-carries `web/` (the **omta** browser page app; `make assemble` builds the
-single-file terminal.html) and the **omtn** native host shells
-(`omtn-desktop`, `omtn-android` and support crates). Use these names in
-code, documentation, and issues.
-
-## Building and testing
-
-Prerequisites: Rust stable, `protoc` (for protocol code generation), and a
-reachable MySQL for the storage tests — see [docs/build.md](docs/build.md).
+Install the [build prerequisites](docs/build.md), then run the checks that match your change. The full set is:
 
 ```bash
 make check
@@ -47,32 +22,22 @@ make test
 make test-packaging
 ```
 
-Protocol message definitions live in `proto/omt_v3.proto` and are regenerated
-during the build.
+`make test` builds the native apps and needs a [test MySQL](docs/build.md#运行-rust-测试). Maintainers run the full release-gate suites, so you do not need to run those locally.
+
+When behavior changes, update the page that covers it in the same pull request. If you add or move a page, update [the index](docs/README.md).
 
 ## Pull requests
 
-A pull request should explain the user-visible outcome, security or
-compatibility impact, and tests run. Protocol changes must bump the
-`PROTOCOL` version constant (single source: `crates/omt-common/src/version.rs`)
-and describe the wire-semantics change. New Class B header fields (the
-plaintext header fields coordinated by omts) need a justification for why the
-data cannot travel in the encrypted Class A payload instead; schema changes
-and new dependencies need explicit maintainer approval.
+Explain the user-visible outcome, security or compatibility impact, and tests run.
 
-The full release-gate suites are run by the maintainers on the release
-tooling; you are not expected to run them locally.
+- Protocol changes must bump the `PROTOCOL` constant in `crates/omt-common/src/version.rs` and describe the wire-semantics change.
+- New Class B header fields (the plaintext header fields coordinated by omts) need a justification for why the data cannot travel in the encrypted Class A payload.
+- Schema changes and new dependencies need explicit maintainer approval.
 
-By contributing, you agree that your contribution is licensed under the
-repository's license.
+By contributing, you agree that your contribution is licensed under the repository's [license](LICENSE).
 
 ## Before pushing
 
-Stage the proposed files and run `make check-secrets` with Gitleaks 8.24.3 on PATH.
-Review each new match. The reviewed list is keyed by rule, path and SHA-256 of the exact matched lines. Never add an actual credential to the list. Review hostnames, user data, captures and generated files separately.
+Stage the proposed files and run `make check-secrets` with Gitleaks 8.24.3 on PATH. Review each new match. The reviewed list is keyed by rule, path and SHA-256 of the exact matched lines. Never add an actual credential to the list. Review hostnames, user data, captures and generated files separately.
 
-Use reserved example domains and synthetic data in tests. Keep any private
-search terms outside the repository, including test cases and scanner rules.
-For a local privacy check, use a trusted pre-push hook outside the checkout
-that scans outgoing Git objects, including filenames and commit messages.
-Do not pass private terms to pull request workflows or print matched text.
+Use reserved example domains and synthetic data in tests. Keep any private search terms outside the repository, including test cases and scanner rules. For a local privacy check, use a trusted pre-push hook outside the checkout that scans outgoing Git objects, including filenames and commit messages. Do not pass private terms to pull request workflows or print matched text.

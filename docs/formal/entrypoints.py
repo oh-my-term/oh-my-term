@@ -45,7 +45,7 @@ def http_routes():
 
 def native_commands(path):
     text = source(path)
-    match = re.search(r"^\s*\.invoke_handler\(tauri::generate_handler!\[\n(.*?)^\s*\]\)", text, re.M | re.S)
+    match = re.search(r"^\s*\.invoke_handler\((?:[\w:]+\()?tauri::generate_handler!\[\n(.*?)^\s*\]\)", text, re.M | re.S)
     return [f"`{name}`" for name in re.findall(r"^\s*([:\w]+),\s*(?://[^\n]*)?$", match[1], re.M)]
 
 

@@ -15,7 +15,7 @@ export OMT_RELEASE_PUBKEY_B64="$(cat "$key.pub.b64")"
 make dist-omta validate-omta
 ```
 
-The versioned archive, signed manifest and stable update manifest are written to `dist/`. Keep that directory out of Git. Run `make build` to compile the host platform binaries and web UI. Release shells require an explicit OTA public key.
+The versioned archive, signed manifest and stable update manifest are written to `dist/`. A pre-release `WEB_ASSETS` version such as `X.Y.Z-rc.1` leaves the stable manifest unchanged. Keep that directory out of Git. Run `make build` to compile the host platform binaries and web UI. Release shells require an explicit OTA public key.
 
 ## Platform targets
 
