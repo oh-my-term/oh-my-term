@@ -5280,7 +5280,7 @@
                     : null;
                 // Same missing-entry degradation as _errorCodeLine: a t() that
                 // returns the key must never replace the server's own message.
-                let loginError = data.error || 'Login failed';
+                let loginError = data.error || this.t('login_failed');
                 if (data.error === 'account disabled') loginError = this.t('oauth_account_disabled');
                 // issue #16 W1-03: the per-network ATTEMPT limit (Retry-After
                 // 300) carries a stable reason so this page shows its own
@@ -5300,7 +5300,7 @@
             }
         } catch (e) {
             if ((this._loginFlowSeq || 0) === flow) {
-                this._showLoginError('Network error: ' + e.message);
+                this._showLoginError(this.t('login_network_error', { message: e.message }));
             }
         } finally {
             btn.disabled = false;
@@ -5368,7 +5368,7 @@
                 // Launch BEFORE _showLoginError clears the stored password:
                 // the refresh must capture it while the flow is still alive.
                 if (resp.status !== 429) void this._refreshLoginTicket();
-                this._showLoginError(data.error || 'Verification failed');
+                this._showLoginError(data.error || this.t('login_verification_failed'));
             }
         } catch (e) {
             // Network error: the request may or may not have reached the
@@ -5379,7 +5379,7 @@
             // (codex r2 P1) — guard the whole display.
             if ((this._loginFlowSeq || 0) === flow) {
                 this._loginTicket = null;
-                this._showLoginError('Network error: ' + e.message);
+                this._showLoginError(this.t('login_network_error', { message: e.message }));
             }
         } finally {
             // Only the flow that owns the lock also restores the button:
@@ -5505,7 +5505,7 @@
             // cleared, staying on the TOTP step wedges the next submit on
             // the no-password bounce (codex r4 P2).
             this.showLoginStep();
-            this._showLoginError('Login failed: ' + (e && e.message ? e.message : e));
+            this._showLoginError(this.t('login_failed_detail', { message: e && e.message ? e.message : e }));
             return 'failed';
         }
         const genAtCompletion = this._loginFlowSeq || 0;
@@ -5519,7 +5519,7 @@
             if ((this._loginFlowSeq || 0) > genAtCompletion + 1) return 'stale';
             this._loginTicket = null;
             this._pendingPassword = null;
-            this._showLoginError('Login failed: ' + (e && e.message ? e.message : e));
+            this._showLoginError(this.t('login_failed_detail', { message: e && e.message ? e.message : e }));
             return 'failed';
         }
         return 'loggedin';
@@ -5604,11 +5604,11 @@
                 document.getElementById('loginPassword').value = password;
                 await this.handleLogin();
             } else {
-                this._showLoginError(data.error || 'Registration failed');
+                this._showLoginError(data.error || this.t('registration_failed'));
             }
         } catch (e) {
             if (this._loginFlowSeq === flow && button.isConnected) {
-                this._showLoginError('Network error: ' + e.message);
+                this._showLoginError(this.t('login_network_error', { message: e.message }));
             }
         } finally {
             button.disabled = false;

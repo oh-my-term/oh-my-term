@@ -838,7 +838,7 @@
             const addTip = g
                 ? this._deviceT('devices_group_add_account', { name: displayName })
                 : this._deviceT('devices_group_add_direct');
-            html += `<div class="group-header" data-group="${this.escAttr(g)}"
+            html += `<div class="group-header" role="button" tabindex="0" aria-expanded="${!collapsed}" data-group="${this.escAttr(g)}"
                 title="${this.escAttr(displayName)}"
                 data-act="device-group-header" data-arg-name="${this.escAttr(displayName)}" data-arg-group="${this.escAttr(g)}">
                 <span class="group-chevron">${chevron}</span>
@@ -886,6 +886,7 @@
             this._setupDeviceTouchDragDrop();
         }
         this._setupDeviceTooltipPositioning();
+        this._setupDeviceKeyboardAccess?.(list);
         this._syncOnlineOnlyButton();
         // Polling rebuilds the list under a reading pointer: re-pin the
         // detail tooltip on the new nodes (same device, same coordinates),
@@ -897,6 +898,25 @@
             else this._pinnedDeviceTooltipId = null;
         }
         this._syncOpenDeviceInfoModal?.();
+    }
+
+    _setupDeviceKeyboardAccess(list) {
+        if (!list || this._deviceKeyboardAccessList === list) return;
+        this._deviceKeyboardAccessList = list;
+        list.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            const header = event.target.closest('.group-header');
+            if (header && !this._deviceDragging && !event.target.closest('button')) {
+                event.preventDefault();
+                header.click();
+                return;
+            }
+            const row = event.target.closest('.device-item');
+            if (row && !this._deviceDragging && event.target.matches('.device-status-dot, .device-item')) {
+                event.preventDefault();
+                row.click();
+            }
+        });
     }
 
     // Online-only eye (field feedback 2026-09-23): the sessions-tab

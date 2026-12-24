@@ -3072,6 +3072,10 @@ pub mod ws {
         /// foreground entry checks this to write the stop marker and exit
         /// cleanly (no crash report).
         inactive_exit_code: std::sync::Mutex<Option<&'static str>>,
+        /// Timestamp when the most recent relay WS handshake completed; used to
+        /// reset reconnect backoff after a healthy connection (>= 30s uptime)
+        /// regardless of the disconnect error phrasing (issue #10 #1).
+        last_connected_at: std::sync::Mutex<Option<std::time::Instant>>,
         /// #622 P3: WS-leg proxy mode + custom URL, injected once from
         /// client.conf at transport start (`set_ws_proxy`). Every mode is
         /// re-resolved inside `connect_once` (follow/system read the env
@@ -3302,6 +3306,7 @@ pub mod ws {
                     inactive_episode_code: std::sync::Mutex::new(None),
                     inactive_budget: std::sync::Mutex::new(None),
                     inactive_exit_code: std::sync::Mutex::new(None),
+                    last_connected_at: std::sync::Mutex::new(None),
                     ws_proxy_mode: None,
                     ws_proxy_url: None,
                 },
@@ -3540,6 +3545,7 @@ pub mod ws {
                 // Each attempt is a new generation: snapshots collected for
                 // the previous connection (or for an attempt that never
                 // completed its handshake) are stale from here on.
+                *self.last_connected_at.lock().unwrap() = None;
                 self.snapshot_gen
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 match self
@@ -3578,13 +3584,15 @@ pub mod ws {
                                 flood
                             };
                             if hinted_flood {
+                                let sleep_dur = omt_common::reconnect::jitter_backoff(backoff);
                                 tracing::warn!(
-                                    "ws: reconnect_hint flood (>{} in {:?}) — applying backoff before reconnect",
+                                    "ws: reconnect_hint flood (>{} in {:?}) — applying backoff {:?} before reconnect",
                                     HINT_MAX_PER_WINDOW,
-                                    HINT_WINDOW
+                                    HINT_WINDOW,
+                                    sleep_dur
                                 );
                                 tokio::select! {
-                                    _ = tokio::time::sleep(backoff) => {}
+                                    _ = tokio::time::sleep(sleep_dur) => {}
                                     _ = cancel.cancelled() => return Ok(()),
                                 }
                                 backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
@@ -3652,14 +3660,22 @@ pub mod ws {
                             }
                             continue;
                         }
-                        // If the error mentions "read error" (connection was established
-                        // but then lost), reset backoff so reconnect is fast.
-                        if e.contains("read error") || e.contains("stream ended") {
+                        // Reset backoff after a healthy connection (>=30s uptime)
+                        // or clean established-stream read errors so a stale 30s
+                        // backoff does not stick after days of uptime (issue #10 #1).
+                        let healthy_uptime = self
+                            .last_connected_at
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(30));
+                        if healthy_uptime || e.contains("read error") || e.contains("stream ended") {
                             backoff = std::time::Duration::from_secs(1);
                         }
-                        tracing::warn!("ws: connection lost: {}, reconnecting in {:?}", e, backoff);
+                        let sleep_dur = omt_common::reconnect::jitter_backoff(backoff);
+                        tracing::warn!("ws: connection lost: {}, reconnecting in {:?}", e, sleep_dur);
                         tokio::select! {
-                            _ = tokio::time::sleep(backoff) => {}
+                            _ = tokio::time::sleep(sleep_dur) => {}
                             _ = cancel.cancelled() => return Ok(()),
                         }
                         backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
@@ -4436,7 +4452,12 @@ pub mod ws {
                     .map_err(|e| format!("ws proxy: {e}"))?;
                     tokio_tungstenite::client_async_tls_with_config(request, stream, config, connector).await
                 } else {
-                    tokio_tungstenite::connect_async_tls_with_config(request, config, true, connector).await
+                    let stream = omt_common::reconnect::connect_tcp_happy_eyeballs(
+                        &target_host, port, HANDSHAKE_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|e| format!("websocket connect: {e}"))?;
+                    tokio_tungstenite::client_async_tls_with_config(request, stream, config, connector).await
                 };
                 result.map_err(|e| self.note_handshake_error(e))
             };
@@ -4499,6 +4520,7 @@ pub mod ws {
             }
 
             on_connect();
+            *self.last_connected_at.lock().unwrap() = Some(std::time::Instant::now());
             // #28: a completed handshake means the account is fine again
             // (or never was inactive) — reset the cooldown episode.
             *self.inactive_denial.lock().unwrap() = None;

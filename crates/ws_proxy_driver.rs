@@ -156,31 +156,26 @@ impl Dial {
     }
 
     async fn connect(self) -> Result<Route, String> {
-        let socket = if let Some(proxy) = self.proxy {
-            let uri = self.request.uri();
-            let stream = tunnel_stream(
-                &proxy,
-                uri.host().unwrap_or_default(),
-                port(uri),
+        let uri = self.request.uri();
+        let target_host = uri.host().unwrap_or_default().to_string();
+        let target_port = port(uri);
+        let stream = if let Some(proxy) = self.proxy {
+            tunnel_stream(&proxy, &target_host, target_port, WS_CONNECT_TIMEOUT).await?
+        } else {
+            omt_common::reconnect::connect_tcp_happy_eyeballs(
+                &target_host,
+                target_port,
                 WS_CONNECT_TIMEOUT,
             )
-            .await?;
-            tokio_tungstenite::client_async_tls_with_config(
-                self.request,
-                stream,
-                None,
-                self.connector,
-            )
-            .await
-        } else {
-            tokio_tungstenite::connect_async_tls_with_config(
-                self.request,
-                None,
-                true,
-                self.connector,
-            )
-            .await
+            .await?
         };
+        let socket = tokio_tungstenite::client_async_tls_with_config(
+            self.request,
+            stream,
+            None,
+            self.connector,
+        )
+        .await;
         socket
             .map(|(ws, _)| Route::Socket(Box::new(ws)))
             .map_err(|e| e.to_string())

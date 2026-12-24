@@ -3628,7 +3628,7 @@
                 ? all.filter(s => this._sessionSearchableText(s).includes(query))
                 : all;
             if (query && sessions.length === 0) continue;
-            html += `<div class="group-header" data-group="${this.escAttr(g)}"
+            html += `<div class="group-header" role="button" tabindex="0" aria-expanded="${!collapsed}" data-group="${this.escAttr(g)}"
                 title="${this.escAttr(displayName)}"
                 data-act="group-header" data-arg-name="${this.escAttr(displayName)}" data-arg-group="${this.escAttr(g)}">
                 <span class="group-chevron">${chevron}</span>
@@ -3681,6 +3681,20 @@
         if (this._sessionKeyboardMenuList === list) return;
         this._sessionKeyboardMenuList = list;
         list.addEventListener('keydown', event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                const header = event.target.closest('.group-header');
+                if (header && !this._sessionDragging) {
+                    event.preventDefault();
+                    header.click();
+                    return;
+                }
+                const row = event.target.closest('.session-item');
+                if (row && !this._sessionDragging && event.target.matches('.status-badge, .session-item')) {
+                    event.preventDefault();
+                    row.click();
+                    return;
+                }
+            }
             if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
             const row = event.target.closest('.session-item');
             if (!row || this._sessionDragging) return;
