@@ -21164,3 +21164,8 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 .agent-memory-text { margin: 0 0 4px; overflow-wrap: anywhere; }
 .agent-memory-meta { color: var(--omt-muted); font-size: 12px; }
 .agent-memory-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.agent-schedule-form { display: grid; gap: 4px; }
+.agent-schedule-form:not(:empty) { margin-top: 8px; padding: 10px; border: 1px solid var(--omt-border-soft); border-radius: 8px; }
+.agent-schedule-form [hidden] { display: none; }
+.agent-schedule-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
+.agent-schedule-task { white-space: pre-wrap; max-height: 4.5em; overflow: auto; }

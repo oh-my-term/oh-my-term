@@ -2535,6 +2535,7 @@ export function createBuiltinTools({ app, state }) {
 
     registerSelfTools(registry, { app, state });
     registerMemoryTools(registry, { app, state });
+    registerScheduleTools(registry, { app });
     registerWorkspaceTools(registry, { app, state });
     registerMcpTools(registry, { app });
     registerSandboxTool(registry, { app, state });
@@ -2623,6 +2624,78 @@ function registerMemoryTools(registry, { app, state }) {
             }
             await memory.removeMemory(store, entry.id);
             return { deleted: entry.id, text: entry.text };
+        },
+    });
+}
+
+// --- schedules (schedule.js) ----------------------------------------------------
+//
+// Osan may draft a schedule; only the user turns one on, in Settings, where
+// its scope and what it may do unasked are chosen.
+function registerScheduleTools(registry, { app }) {
+    const schedules = (typeof window !== 'undefined' && window.__omtAgentSchedule) || null;
+    if (!schedules) return;
+    const brief = (s) => ({
+        id: s.id, name: s.name, when: s.spec, enabled: s.enabled, paused_after_failures: s.paused,
+        approval: s.approval, last_run: s.last_run,
+    });
+
+    registry.register({
+        name: 'schedule_list',
+        description: 'List the scheduled Osan tasks: when they run, whether they are on, and how the last run ended.',
+        risk: 'readonly',
+        input_schema: { type: 'object', properties: {} },
+        async run() {
+            return { schedules: schedules.loadSchedules(localStorage).map(brief),
+                note: 'Schedules run only while an oh-my-term page is open.' };
+        },
+    });
+
+    registry.register({
+        name: 'schedule_create',
+        description: 'Draft a recurring or one-time Osan task when the user asks for one. It is created turned off, limited to the devices of this chat, with everything that needs approval refused; the user reviews and turns it on in Settings > Osan > Schedules. Write the task so that it stands on its own: a run does not see this chat.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                name: { type: 'string' },
+                task: { type: 'string', description: 'what Osan is told at each run' },
+                kind: { type: 'string', enum: ['interval', 'daily', 'once'] },
+                minutes: { type: 'integer', description: 'interval: 15 to 10080' },
+                time: { type: 'string', description: 'daily: HH:MM, local time' },
+                days: { type: 'array', items: { type: 'integer' }, description: 'daily: 0 (Sunday) to 6; default every day' },
+                at: { type: 'string', description: 'once: local date and time, YYYY-MM-DDTHH:MM' },
+            },
+            required: ['name', 'task', 'kind'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const profile = (ctx && ctx.agent && ctx.agent.profile) || {};
+            const made = await schedules.saveSchedule(localStorage, {
+                name: args.name, prompt: args.task,
+                spec: { kind: args.kind, minutes: args.minutes, time: args.time, days: args.days,
+                    at: args.kind === 'once' ? new Date(String(args.at)).getTime() : undefined },
+                // "All devices" is not copied: that is chosen, not inherited.
+                scope: ctx && ctx.scope && ctx.scope.mode === 'scoped' ? ctx.scope : { mode: 'scoped' },
+                provider: profile.id, model: profile.model,
+                account: app && typeof app._agentScheduleAccount === 'function' ? app._agentScheduleAccount() : '',
+                approval: 'deny', enabled: false, source: 'chat',
+            });
+            return { ...brief(made), note: 'Created turned off. The user turns it on in Settings > Osan > Schedules.' };
+        },
+    });
+
+    registry.register({
+        name: 'schedule_delete',
+        description: 'Delete a scheduled task by id, when the user asks for it.',
+        risk: 'mutating',
+        input_schema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+        async run(args, ctx) {
+            if (!(ctx && ctx.approvedByUser)) {
+                throw new Error('deleting a schedule needs the user: ask them to remove it in Settings > Osan > Schedules');
+            }
+            const gone = await schedules.removeSchedule(localStorage, String(args.id));
+            return { deleted: gone.id, name: gone.name };
         },
     });
 }

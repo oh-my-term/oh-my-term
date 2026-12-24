@@ -285,6 +285,10 @@ assemble: proto-js
 		printf '\nwindow.__omtAgentMemory = { MEMORY_KEY, MEMORY_LIMITS, cleanMemoryText, loadMemory, memoryEnabled, addMemory, updateMemory, removeMemory, memoryInScope, memoryScopeFor, recallMemory, searchMemory };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
+	sed 's/^export //' $(JS_DIR)/agent/schedule.js; \
+		printf '\nwindow.__omtAgentSchedule = { SCHEDULES_KEY, SCHEDULE_LIMITS, normalizeSpec, normalizeSchedule, nextFireAfter, dueSlot, loadSchedules, saveSchedule, removeSchedule, claimSlot, recordRun };\n'; \
+		printf '})();\n</script>\n'; \
+	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/tools.js; \
 		printf '\nwindow.__omtAgentTools = { ToolRegistry, createBuiltinTools, ensureAttached, readTerminalTail, keySequenceFor, TERMINAL_WRITE_MAX_BYTES, registerPendingCreate, agentPendingCreateFor, handleAgentCreateAck, markCreateAbandoned, isCreateAbandoned, normalizeScope, isDeviceInScope, isSessionInScope };\n'; \
 		printf '})();\n</script>\n'; \

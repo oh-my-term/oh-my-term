@@ -198,6 +198,8 @@
             // Notes are recalled into the prompt as well, and hold what the
             // user told Osan about their machines.
             omt_agent_memory: 'security-policy',
+            // A schedule acts on its own; it is set up on each device.
+            omt_agent_schedules: 'security-policy',
             omt_acp_permission_mode_v1: 'security-policy',
             omt_device_acp_perm_v1: 'security-policy',
             omt_device_acp_yolo: 'security-policy',
