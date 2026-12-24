@@ -20,14 +20,15 @@
 | 替换 transport | [cmd_takeover.rs](../../crates/omtc/src/cmd_takeover.rs) |
 | 版本常量及兼容下限 | [version.rs](../../crates/omt-common/src/version.rs) |
 
-omtc-lib 通过 `SessionService` 接口调用会话服务，不反向依赖 omtc。
+omtc-lib 通过 `SessionService` 接口调用会话服务，不反向依赖 omtc。同步 PTY 循环与异步 ACP 运行时并行，不要把阻塞式 PTY 读写放到 ACP 异步工作线程上；Provider 密钥留在 holder 本地配置中，不跨 IPC 传递。
 
 ## 连接交接
 
 1. 新 transport 停掉旧进程前先校验 holder 的身份和版本。预检不修改会话，失败时保留原连接。
 2. 每条 IPC 连接有自己的有界输出队列。审批、登录和模型输出不能广播给无关连接，慢查看者断开后可以回放。
 3. 重新订阅时用 `history_epoch` 和序号补齐缺口，历史代次不一致则重新同步快照。重连不得创建第二个 Agent 或重发用户提示。
-4. 连接断开只清理该连接的订阅。只有关闭 holder 才会结束全部会话。
+4. 会话创建按会话 ID 和请求代次做幂等保护，不重复拉起已有会话；失效连接和过期代次的请求必须被拒绝，不能影响当前活跃会话。
+5. 连接断开只清理该连接的订阅。只有关闭 holder 才会结束全部会话。
 
 ## 升级决定
 
