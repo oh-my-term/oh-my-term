@@ -31,7 +31,7 @@ check-android-output-paths:
 DESKTOP_OS := $(shell uname -s | tr A-Z a-z)
 DESKTOP_ARCH := $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
 dist-desktop: assemble
-	$(CARGO) build --locked --release -p omtn-desktop
+	OMT_OMTN_VERSION="$(PROJECT_VERSION)" $(CARGO) build --locked --release -p omtn-desktop
 	mkdir -p dist
 	cp $(TARGET_DIR)/release/omtn-desktop dist/omtn-desktop-$(DESKTOP_OS)-$(DESKTOP_ARCH)-v$(PROJECT_VERSION)
 	@echo "dist-desktop: wrote dist/omtn-desktop-$(DESKTOP_OS)-$(DESKTOP_ARCH)-v$(PROJECT_VERSION)"
@@ -169,7 +169,7 @@ dist-macos-appstore:
 
 WIN_TARGET := x86_64-pc-windows-gnu
 dist-desktop-windows: assemble
-	$(CARGO) build --locked --release -p omtn-desktop --target $(WIN_TARGET)
+	OMT_OMTN_VERSION="$(PROJECT_VERSION)" $(CARGO) build --locked --release -p omtn-desktop --target $(WIN_TARGET)
 	mkdir -p dist
 	cp $(TARGET_DIR)/$(WIN_TARGET)/release/omtn-desktop.exe dist/omtn-desktop.exe
 	winwebview2dll=$$(find $(TARGET_DIR)/$(WIN_TARGET)/release/build/webview2-com-sys-*/out/x64 -name 'WebView2Loader.dll' 2>/dev/null | head -1); \
@@ -189,6 +189,7 @@ dist-desktop-windows-arm64: assemble
 	PATH="$(OMT_LLVM_MINGW_HOME)/bin:$$PATH" \
 		CC_$(subst -,_,$(WIN_ARM64_TARGET))=aarch64-w64-mingw32-clang \
 		CARGO_TARGET_$(shell echo $(WIN_ARM64_TARGET) | tr 'a-z-' 'A-Z_')_LINKER=aarch64-w64-mingw32-clang \
+		OMT_OMTN_VERSION="$(PROJECT_VERSION)" \
 		$(CARGO) build --locked --release -p omtn-desktop --target $(WIN_ARM64_TARGET)
 	mkdir -p dist
 	cp $(TARGET_DIR)/$(WIN_ARM64_TARGET)/release/omtn-desktop.exe dist/omtn-desktop.exe
@@ -200,7 +201,7 @@ dist-desktop-windows-arm64: assemble
 	@echo "dist-desktop-windows-arm64: wrote dist/omtn-desktop-windows-arm64-v$(PROJECT_VERSION).zip"
 
 dist-desktop-macos-arm64: assemble
-	bash scripts/release/build_macos_desktop_bin.sh "$(TARGET_DIR)/aarch64-apple-darwin/release/omtn-desktop"
+	OMT_OMTN_VERSION="$(PROJECT_VERSION)" bash scripts/release/build_macos_desktop_bin.sh "$(TARGET_DIR)/aarch64-apple-darwin/release/omtn-desktop"
 	rm -rf "dist/Oh My Term.app"
 	mkdir -p "dist/Oh My Term.app/Contents/MacOS" "dist/Oh My Term.app/Contents/Resources"
 	cp $(TARGET_DIR)/aarch64-apple-darwin/release/omtn-desktop "dist/Oh My Term.app/Contents/MacOS/omtn-desktop"
@@ -257,6 +258,7 @@ dist-desktop-linux-amd64: assemble omt-deb12-desktop-build-image
 		-e CARGO_BUILD_JOBS="$(OMT_OMTN_CARGO_JOBS)" \
 		-e OMTA_RELEASE_PUBKEY_B64=$(OMTA_RELEASE_PUBKEY_B64) \
 		-e OMT_ALLOW_DEV_RELEASE_KEY=$(OMT_ALLOW_DEV_RELEASE_KEY) \
+		-e OMT_OMTN_VERSION=$(PROJECT_VERSION) \
 		-e http_proxy=$(http_proxy) -e https_proxy=$(https_proxy) \
 		-e no_proxy=$(no_proxy) -e HTTP_PROXY=$(HTTP_PROXY) -e HTTPS_PROXY=$(HTTPS_PROXY) \
 		-w /src $(OMT_LINUX_BUILD_IMAGE) \
@@ -307,6 +309,7 @@ dist-desktop-linux-arm64: assemble omt-deb12-desktop-build-image-arm64
 		-e PKG_CONFIG_LIBDIR=/sysroot/usr/lib/aarch64-linux-gnu/pkgconfig:/sysroot/usr/share/pkgconfig \
 		-e OMTA_RELEASE_PUBKEY_B64=$(OMTA_RELEASE_PUBKEY_B64) \
 		-e OMT_ALLOW_DEV_RELEASE_KEY=$(OMT_ALLOW_DEV_RELEASE_KEY) \
+		-e OMT_OMTN_VERSION=$(PROJECT_VERSION) \
 		-e http_proxy=$(http_proxy) -e https_proxy=$(https_proxy) \
 		-e no_proxy=$(no_proxy) -e HTTP_PROXY=$(HTTP_PROXY) -e HTTPS_PROXY=$(HTTPS_PROXY) \
 		-w /src $(OMT_LINUX_ARM64_IMAGE) \

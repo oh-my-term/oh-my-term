@@ -47,17 +47,44 @@
     }
 
     _downloadCardVersion(projectVersion, binaryKey) {
-        const match = String(binaryKey || '').match(/-v(\d+\.\d+\.\d+)(?:\.zip|\.app\.tar\.gz|\.apk|\.ipa)$/);
+        const match = String(binaryKey || '').match(/-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\.zip|\.app\.tar\.gz|\.apk|\.ipa)$/);
         return match ? match[1] : String(projectVersion || '').trim();
     }
 
     _compareVersions(a, b) {
-        const parse = (value) => String(value || '').split('.').map((part) => parseInt(part, 10) || 0);
-        const left = parse(a);
-        const right = parse(b);
-        for (let i = 0; i < Math.max(left.length, right.length); i++) {
-            const diff = (left[i] || 0) - (right[i] || 0);
+        const split = (value) => {
+            const raw = String(value || '').trim().replace(/^v/, '');
+            const dash = raw.indexOf('-');
+            const coreStr = dash === -1 ? raw : raw.slice(0, dash);
+            const preStr = dash === -1 ? '' : raw.slice(dash + 1);
+            const core = coreStr.split('.').map((part) => parseInt(part, 10) || 0);
+            const pre = preStr ? preStr.split('.') : [];
+            return { core, pre };
+        };
+        const left = split(a);
+        const right = split(b);
+        for (let i = 0; i < Math.max(left.core.length, right.core.length); i++) {
+            const diff = (left.core[i] || 0) - (right.core[i] || 0);
             if (diff) return diff;
+        }
+        if (left.pre.length === 0 && right.pre.length === 0) return 0;
+        if (left.pre.length === 0) return 1;
+        if (right.pre.length === 0) return -1;
+        for (let i = 0; i < Math.max(left.pre.length, right.pre.length); i++) {
+            const lp = left.pre[i];
+            const rp = right.pre[i];
+            if (lp === undefined) return -1;
+            if (rp === undefined) return 1;
+            const lNum = /^\d+$/.test(lp);
+            const rNum = /^\d+$/.test(rp);
+            if (lNum && rNum) {
+                const diff = parseInt(lp, 10) - parseInt(rp, 10);
+                if (diff) return diff;
+            } else if (lNum !== rNum) {
+                return lNum ? -1 : 1;
+            } else if (lp !== rp) {
+                return lp < rp ? -1 : 1;
+            }
         }
         return 0;
     }
@@ -212,15 +239,25 @@
 
     // Shared card renderer for both data sources (the bridge check inside
     // a shell, the fetched catalog everywhere else). updateState is
-    // 'update_available' | 'current' | '' — only the bridge path knows the
-    // running shell's verdict, so the badge appears there alone.
+    // 'update_available' | 'current' | 'older' | 'target' | '' — only the
+    // bridge/target paths know the running shell's verdict, so the badge
+    // appears there alone.
     _renderVersionDownloadCard(overlay, card, updateState) {
         const host = overlay.querySelector('[data-version-downloads]');
         if (!host) return;
         const url = card.available && window.__omtShellBridge?.validateExternalUrl?.(card.url);
         const generatedAtLabel = card.generatedAtLabel || this._formatDownloadGeneratedAt(card.generatedAt);
-        const badge = updateState
-            ? `<span class="download-modal-badge ${updateState === 'update_available' ? 'available' : 'current'}">${this.tHtml(updateState === 'update_available' ? 'download_update_available' : 'download_up_to_date')}</span>`
+        const badgeMeta = updateState === 'update_available'
+            ? { cls: 'available', key: 'download_update_available' }
+            : updateState === 'current'
+                ? { cls: 'current', key: 'download_up_to_date' }
+                : updateState === 'older'
+                    ? { cls: 'older', key: 'download_older_than_current' }
+                    : updateState === 'target'
+                        ? { cls: 'target', key: 'download_target_version' }
+                        : null;
+        const badge = badgeMeta
+            ? `<span class="download-modal-badge ${badgeMeta.cls}">${this.tHtml(badgeMeta.key)}</span>`
             : '';
         host.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <div class="version-downloads-title">${this.tHtml('version_downloads_title', { platform: this.tHtml(card.titleKey) })}</div>
@@ -584,6 +621,7 @@
                         <dd class="version-modal-value" data-version-value="omtn">
                             <span class="version-number">${this.escHtml(omtnVersion)}</span>
                             ${canCheckOmtn ? '<span class="version-omtn-status" data-version-omtn-status role="status"></span>' : ''}
+                            ${canCheckOmtn && !storeKind ? this._omtnVersionPicker?.() || '' : ''}
                         </dd>
                     </div>` : ''}
                     ${this._isIosShell() ? `
@@ -636,6 +674,7 @@
             if (event.target === overlay) this._closeVersionModal();
         });
         this._bindOmtaVersionPicker?.(overlay);
+        this._bindOmtnVersionPicker?.(overlay);
         overlay.querySelector('[data-version-close]').onclick = () => this._closeVersionModal();
         // Copy affordances: tap a version number to copy "name version" for
         // that component; the header button copies every listed component,
@@ -882,7 +921,128 @@
     // Only a resolved version string is copyable — the loading/unknown
     // placeholders must never leak into the clipboard as a "version".
     _isVersionText(text) {
-        return /^\d+(?:\.\d+)+$/.test(String(text || '').trim());
+        return /^\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?$/.test(String(text || '').trim());
+    }
+
+    _omtnVersionPicker() {
+        if (!this._developerMode?.()) return '';
+        const hasDesktopBridge = !!this._omtnUpdateBridge?.();
+        const hasAndroidDirect = this._shellInfo?.mobile_shell === true
+            && this._shellInfo?.installer_apk === true
+            && this._shellPlatform() === 'android'
+            && !!this._shellDownloadInvoke?.();
+        if (!hasDesktopBridge && !hasAndroidDirect) return '';
+        return `<div class="omta-target">
+            <label>${this.tHtml('target_omtn_version')}<input data-omtn-version maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="5.11.1-beta.2"></label>
+            <button class="modal-btn" type="button" data-omtn-fetch>${this.tHtml('target_omtn_fetch')}</button>
+            <small>${this.tHtml('target_omtn_hint')}</small>
+            <span role="status" data-omtn-target-status></span>
+        </div>`;
+    }
+
+    _omtnTargetCatalogUrlForAndroid(version) {
+        const mirror = this._resolveMirror?.(this._readDefaultMirrorId());
+        const baseCatalog = String(mirror?.omtnCatalog || (this._officialChannelBase('omtn') + '/metainfo.json'))
+            .split(/[?#]/)[0];
+        if (baseCatalog.endsWith('/releases/latest/download/metainfo.json')) {
+            return baseCatalog.slice(0, -'/releases/latest/download/metainfo.json'.length)
+                + '/releases/download/v' + version + '/metainfo.json';
+        }
+        if (baseCatalog.endsWith('/releases/download/latest/metainfo.json')) {
+            return baseCatalog.slice(0, -'/releases/download/latest/metainfo.json'.length)
+                + '/releases/download/v' + version + '/metainfo.json';
+        }
+        if (baseCatalog.endsWith('/metainfo.json')) {
+            return baseCatalog.slice(0, -'/metainfo.json'.length) + '/metainfo-v' + version + '.json';
+        }
+        return baseCatalog;
+    }
+
+    _bindOmtnVersionPicker(overlay) {
+        const button = overlay?.querySelector?.('[data-omtn-fetch]');
+        if (!button) return;
+        const field = overlay.querySelector('[data-omtn-version]');
+        const statusEl = overlay.querySelector('[data-omtn-target-status]');
+        const report = (message, error) => {
+            if (!statusEl) return;
+            statusEl.textContent = message;
+            statusEl.classList.toggle('is-error', !!error);
+        };
+        button.onclick = async () => {
+            if (!this._developerMode?.() || button.disabled) return;
+            const version = field.value.trim().replace(/^v/, '');
+            if (!/^\d+\.\d+\.\d+(?:-[\w-]+(?:\.[\w-]+)*)?$/.test(version)) {
+                report(this.t('target_invalid'), true);
+                return;
+            }
+            const platform = this._shellPlatform();
+            const current = String(this._shellInfo?.omtn_version || '').trim();
+            button.disabled = field.disabled = true;
+            report(this.t('target_omtn_checking'));
+            try {
+                const bridgeInvoke = this._omtnUpdateBridge?.() || null;
+                if (bridgeInvoke) {
+                    const check = await bridgeInvoke('omtn_update_check_now', { version });
+                    const actual = String((check && check.latest_version) || '').trim();
+                    if (actual !== version) {
+                        report(this.t('target_omtn_mismatch', { version, actual: actual || '?' }), true);
+                        return;
+                    }
+                    const artifact = check && check.platform_artifact;
+                    const cardPlatform = artifact ? this._cardPlatformForArtifact(artifact.platform) : '';
+                    if (!artifact || cardPlatform !== platform || !artifact.url) {
+                        report(this.t('target_omtn_no_artifact', { version }), true);
+                        return;
+                    }
+                    const badgeState = current && this._compareVersions(version, current) === 0 ? 'current' : 'target';
+                    this._renderVersionDownloadCard(overlay, {
+                        platform: cardPlatform,
+                        titleKey: this._downloadTitleKey(cardPlatform),
+                        available: true,
+                        binaryKey: artifact.key || '',
+                        version: artifact.version || version,
+                        generatedAt: artifact.generated_at || '',
+                        generatedAtLabel: this._formatDownloadGeneratedAt(artifact.generated_at || ''),
+                        url: artifact.url,
+                        catalogUrl: (check && check.catalog_url) || '',
+                    }, badgeState);
+                    report(this.t('target_omtn_ready', { version }), false);
+                    overlay.querySelector('[data-version-downloads]')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+                    return;
+                }
+                const invoke = this._shellDownloadInvoke?.();
+                if (!invoke || platform !== 'android') return;
+                const catalogUrl = this._omtnTargetCatalogUrlForAndroid(version);
+                const meta = await invoke('installer_metainfo_verify', { metainfoUrl: catalogUrl });
+                const actual = String((meta && meta.project_version) || '').trim();
+                if (actual !== version) {
+                    report(this.t('target_omtn_mismatch', { version, actual: actual || '?' }), true);
+                    return;
+                }
+                const key = 'omtn-android-v' + version + '.apk';
+                if (!meta.binaries?.some((entry) => entry.key === key)) {
+                    report(this.t('target_omtn_no_artifact', { version }), true);
+                    return;
+                }
+                const base = catalogUrl.slice(0, catalogUrl.lastIndexOf('/'));
+                const badgeState = current && this._compareVersions(version, current) === 0 ? 'current' : 'target';
+                this._renderVersionDownloadCard(overlay, {
+                    platform: 'android',
+                    titleKey: 'download_platform_android',
+                    available: true,
+                    binaryKey: key,
+                    version,
+                    url: base + '/' + encodeURIComponent(key),
+                    catalogUrl,
+                }, badgeState);
+                report(this.t('target_omtn_ready', { version }), false);
+                overlay.querySelector('[data-version-downloads]')?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+            } catch (err) {
+                report(String(err?.message || err), true);
+            } finally {
+                button.disabled = field.disabled = false;
+            }
+        };
     }
 
     // Copy label for a version row. The shell rows carry their OS — "omtn"
@@ -1085,12 +1245,14 @@
                     this._renderVersionDownloadsNote(overlay, this.tHtml('download_not_available'));
                     return;
                 }
-                const newer = this._compareVersions(meta.project_version, current) > 0;
+                const cmp = this._compareVersions(meta.project_version, current);
+                const newer = cmp > 0;
+                const cardState = newer ? 'update_available' : (cmp < 0 ? 'older' : 'current');
                 this._renderVersionDownloadCard(overlay, {
                     platform: 'android', titleKey: 'download_platform_android', available: true,
                     binaryKey: key, version: meta.project_version, url: this._downloadBinaryUrl(key),
                     catalogUrl,
-                }, newer ? 'update_available' : 'current');
+                }, cardState);
                 this._setVersionStatus(status, newer ? {
                     text: this.t('version_update_available', { version: meta.project_version }),
                     actionLabel: this.t('version_omtn_update_download'),
@@ -1210,6 +1372,12 @@
             this._setVersionStatus(status, { text: this.t('version_update_up_to_date') });
         }
         if (hasCard) {
+            const current = String((check && check.current_version)
+                || (this._shellInfo && this._shellInfo.omtn_version) || '').trim();
+            const catalogVer = String((check && check.latest_version) || artifact.version || '').trim();
+            const cardState = state === 'update_available'
+                ? 'update_available'
+                : (current && catalogVer && this._compareVersions(catalogVer, current) < 0 ? 'older' : 'current');
             this._renderVersionDownloadCard(overlay, {
                 platform: cardPlatform,
                 titleKey: this._downloadTitleKey(cardPlatform),
@@ -1219,7 +1387,8 @@
                 generatedAt: artifact.generated_at || '',
                 generatedAtLabel: this._formatDownloadGeneratedAt(artifact.generated_at || ''),
                 url: artifact.url,
-            }, state === 'update_available' ? 'update_available' : 'current');
+                catalogUrl: (check && check.catalog_url) || '',
+            }, cardState);
             return;
         }
         // A missing platform_artifact means two different things and only

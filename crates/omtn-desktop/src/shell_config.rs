@@ -366,6 +366,17 @@ pub fn desktop_shell_info() -> ShellInfo {
     desktop_shell_info_for(None)
 }
 
+/// The omtn build version reported to omta and self-update checks. Release
+/// pre-release builds (e.g. `5.11.1-beta.2`) pass `OMT_OMTN_VERSION` at
+/// compile time so the shell identifies itself honestly without bumping
+/// `omt_common::version::PROJECT` on the main train.
+pub fn omtn_build_version() -> &'static str {
+    match option_env!("OMT_OMTN_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => omt_common::version::PROJECT,
+    }
+}
+
 /// Per-window shell info. `profile` is the window's bound profile (issue #18);
 /// the capability bits themselves stay uniform across profiles.
 pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
@@ -376,7 +387,7 @@ pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
         proxy_restart_reporting: true,
         profile,
         contract_version: omt_common::version::OMTN_CONTRACT,
-        omtn_version: omt_common::version::PROJECT.to_string(),
+        omtn_version: omtn_build_version().to_string(),
         platform: std::env::consts::OS.to_string(),
         mobile_shell: false,
         desktop_shell: true,

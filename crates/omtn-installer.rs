@@ -160,13 +160,27 @@ pub(crate) fn effective_release_pin() -> Result<[u8; 32], String> {
 /// cutting the `/metainfo.json` tail, or the whole URL (query included)
 /// rides into channel B as the release host and fails register's
 /// validation (codex review P1).
+fn is_valid_metainfo_filename(file: &str) -> bool {
+    if file == "metainfo.json" {
+        return true;
+    }
+    file.strip_prefix("metainfo-v")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|ver| omt_common::metainfo::release_version(ver).is_some())
+}
+
 fn metainfo_base_url(url: &str) -> String {
-    url.split(['?', '#'])
+    let trimmed = url
+        .split(['?', '#'])
         .next()
         .unwrap_or("")
-        .trim_end_matches('/')
-        .trim_end_matches("/metainfo.json")
-        .to_string()
+        .trim_end_matches('/');
+    if let Some((base, file)) = trimmed.rsplit_once('/') {
+        if is_valid_metainfo_filename(file) {
+            return base.to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 pub(crate) fn resolve_verified_download(
@@ -340,7 +354,8 @@ pub(crate) fn assert_page_catalog_url(
             "metainfo_url_has_fragment: the catalog address must not carry a fragment".to_string(),
         );
     }
-    if !url.path().ends_with("/metainfo.json") {
+    let path_file = url.path().rsplit('/').next().unwrap_or("");
+    if !url.path().contains('/') || !is_valid_metainfo_filename(path_file) {
         return Err(
             "metainfo_url_bad_file: the catalog address must point at a metainfo.json".to_string(),
         );
@@ -579,9 +594,19 @@ fn derive_artifact_url(metainfo_url: &str, artifact_key: &str) -> Result<String,
         }
         None => {
             let base = artifact_base_url(metainfo_url).ok_or("invalid metainfo URL")?;
-            // Android mirrors serve APKs beside the signed catalog, including
-            // the GitHub URL-prefix mirror and custom /dist base URLs.
-            if artifact_key.starts_with("omtn-android-") && artifact_key.ends_with(".apk") {
+            let catalog_file = metainfo_url
+                .split(['?', '#'])
+                .next()
+                .and_then(|u| u.rsplit('/').next())
+                .unwrap_or("");
+            // Android mirrors, flat `/dist` catalogs, versioned `metainfo-v*.json`
+            // catalogs, and `/releases/download/v<ver>/metainfo.json` symlinks all
+            // host artifacts directly beside the verified catalog.
+            if (artifact_key.starts_with("omtn-android-") && artifact_key.ends_with(".apk"))
+                || base.ends_with("/dist")
+                || base.contains("/releases/download/")
+                || catalog_file.starts_with("metainfo-v")
+            {
                 return Ok(format!("{base}/{artifact_key}"));
             }
             Ok(format!("{base}/dist/{artifact_key}"))
@@ -1601,6 +1626,46 @@ mod tests {
         );
         // No slash in the URL: still an error, exactly as before.
         assert!(derive_artifact_url("no-slash", "omtc-linux-amd64-v1.gz").is_err());
+        // Flat `/dist` and versioned `metainfo-v<ver>.json` catalogs serve
+        // artifacts alongside the catalog without duplicating `/dist/dist/`.
+        assert_eq!(
+            derive_artifact_url(
+                "https://mirror.example.com/share/omtd/dist/metainfo-v5.11.1-beta.2.json",
+                "omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz"
+            )
+            .unwrap(),
+            "https://mirror.example.com/share/omtd/dist/omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz"
+        );
+        assert_eq!(
+            derive_artifact_url(
+                "https://mirror.example.com/share/omtd/releases/download/v5.11.1-beta.2/metainfo.json",
+                "omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz"
+            )
+            .unwrap(),
+            "https://mirror.example.com/share/omtd/releases/download/v5.11.1-beta.2/omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz"
+        );
+        assert_eq!(
+            derive_artifact_url(
+                "https://github.com/oh-my-term/release-omtn/releases/download/v5.11.1-beta.2/metainfo.json",
+                "omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz"
+            )
+            .unwrap(),
+            "https://github.com/oh-my-term/release-omtn/releases/download/v5.11.1-beta.2/omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz"
+        );
+        assert!(assert_page_catalog_url(
+            &url::Url::parse("https://mirror.example.com/share/omtd/dist/metainfo-v5.11.1-beta.2.json").unwrap(),
+            &["https://mirror.example.com".to_string()]
+        )
+        .is_ok());
+        assert!(assert_page_catalog_url(
+            &url::Url::parse("https://mirror.example.com/share/omtd/dist/metainfo-vbad.json").unwrap(),
+            &["https://mirror.example.com".to_string()]
+        )
+        .is_err());
+        assert_eq!(
+            metainfo_base_url("https://mirror.example.com/share/omtd/dist/metainfo-v5.11.1-beta.2.json?nocache=1"),
+            "https://mirror.example.com/share/omtd/dist"
+        );
     }
 
     /// Endless stream: hands out as many bytes as asked, counts what was

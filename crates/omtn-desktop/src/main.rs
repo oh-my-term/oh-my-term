@@ -4242,6 +4242,64 @@ mod tests {
         assert!(is_newer_train_version(" 4.0.0 ", "3.87.0"));
         // A malformed CURRENT version also fails closed (no update prompt).
         assert!(!is_newer_train_version("3.87.0", "4.x.0"));
+        // Pre-release SemVer comparisons.
+        assert!(is_newer_train_version("5.11.1", "5.11.1-beta.1"));
+        assert!(is_newer_train_version("5.11.1-beta.2", "5.11.1-beta.1"));
+        assert!(is_newer_train_version("5.11.1-beta.10", "5.11.1-beta.2"));
+        assert!(!is_newer_train_version("5.11.1-beta.1", "5.11.1"));
+        assert!(!is_newer_train_version("5.9.0", "5.11.1-beta.1"));
+    }
+
+    #[test]
+    fn omtn_catalog_urls_resolve_for_target_versions() {
+        assert_eq!(
+            resolve_omtn_catalog_urls_for_version(
+                "https://github.com/oh-my-term/release-omtn/releases/latest/download/metainfo.json",
+                "v5.11.1-beta.2"
+            )
+            .unwrap(),
+            (
+                "5.11.1-beta.2".to_string(),
+                vec![
+                    "https://github.com/oh-my-term/release-omtn/releases/download/v5.11.1-beta.2/metainfo.json"
+                        .to_string()
+                ]
+            )
+        );
+        assert_eq!(
+            resolve_omtn_catalog_urls_for_version(
+                "https://mirror.example/share/omtd/dist/metainfo.json",
+                "5.11.1-beta.2"
+            )
+            .unwrap(),
+            (
+                "5.11.1-beta.2".to_string(),
+                vec![
+                    "https://mirror.example/share/omtd/dist/metainfo-v5.11.1-beta.2.json".to_string(),
+                    "https://mirror.example/share/omtd/dist/metainfo.json".to_string(),
+                ]
+            )
+        );
+        assert_eq!(
+            resolve_omtn_catalog_urls_for_version(
+                "https://mirror.example/share/omtd/metainfo.json",
+                "5.11.1-beta.2"
+            )
+            .unwrap(),
+            (
+                "5.11.1-beta.2".to_string(),
+                vec![
+                    "https://mirror.example/share/omtd/metainfo-v5.11.1-beta.2.json".to_string(),
+                    "https://mirror.example/share/omtd/dist/metainfo-v5.11.1-beta.2.json".to_string(),
+                    "https://mirror.example/share/omtd/metainfo.json".to_string(),
+                ]
+            )
+        );
+        assert!(resolve_omtn_catalog_urls_for_version(
+            "https://mirror.example/share/omtd/dist/metainfo.json",
+            "../evil"
+        )
+        .is_err());
     }
 
     /// gitea#27: the update-channel command faces (omtn self-check trio +
@@ -6688,13 +6746,7 @@ async fn omta_update_probe(
 }
 
 fn valid_omta_version(version: &str) -> bool {
-    let version = version.trim();
-    !version.is_empty()
-        && version.len() <= 64
-        && version.split('.').count() == 3
-        && version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    omtn_shell::valid_omta_version(version)
 }
 
 // ---- omtn self-update check (gitea#27) --------------------------------------
@@ -6728,6 +6780,11 @@ struct OmtnUpdateCheckStatus {
     /// None when the catalog lists no desktop artifact for this platform.
     #[serde(skip_serializing_if = "Option::is_none")]
     platform_artifact: Option<OmtnUpdateArtifact>,
+    /// The verified catalog URL that produced `platform_artifact` so the
+    /// installer download pipeline verifies the exact same catalog (including
+    /// custom mirrors and versioned `metainfo-v<ver>.json` catalogs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_url: Option<String>,
 }
 
 /// One downloadable installer entry, derived from the verified metainfo.
@@ -6771,10 +6828,21 @@ fn current_platform_artifact(
     if platform.is_empty() {
         return None;
     }
+    let expected_suffix = format!("-v{}", metainfo.project_version);
     let (key, entry) = metainfo
         .binaries
         .iter()
-        .find(|(key, entry)| entry.platform == platform && key.starts_with("omtn-desktop-"))?;
+        .find(|(key, entry)| {
+            entry.platform == platform
+                && key.starts_with("omtn-desktop-")
+                && key.contains(&expected_suffix)
+        })
+        .or_else(|| {
+            metainfo
+                .binaries
+                .iter()
+                .find(|(key, entry)| entry.platform == platform && key.starts_with("omtn-desktop-"))
+        })?;
     let version = metainfo.project_version.clone();
     let url = installer::derive_artifact_url_for_page(catalog_url, key).ok()?;
     Some(OmtnUpdateArtifact {
@@ -6846,11 +6914,17 @@ fn parse_train_version(value: &str) -> Option<Vec<u64>> {
         .collect()
 }
 
-/// Dotted-numeric train version comparison ("3.86.33"). Missing segments
-/// compare as 0 (so "3.86" == "3.86.0" — equal is NOT newer). A version that
-/// fails `parse_train_version` on EITHER side reads as NOT newer: a malformed
-/// catalog entry can never surface an update prompt.
+/// Compare release versions: SemVer (including pre-releases like
+/// `5.11.1-beta.2 < 5.11.1`) first via `omt_common::metainfo::release_version`,
+/// falling back to dotted-numeric parsing for 4-segment versions (`3.86.33.1`).
+/// Malformed versions on either side fail closed (return `false`).
 fn is_newer_train_version(latest: &str, current: &str) -> bool {
+    if let (Some(l), Some(c)) = (
+        omt_common::metainfo::release_version(latest.trim()),
+        omt_common::metainfo::release_version(current.trim()),
+    ) {
+        return l > c;
+    }
     let (latest_parts, current_parts) =
         match (parse_train_version(latest), parse_train_version(current)) {
             (Some(latest_parts), Some(current_parts)) => (latest_parts, current_parts),
@@ -7282,31 +7356,100 @@ async fn omta_update_channel_validate(
     .map_err(|error| error.to_string())?
 }
 
+fn resolve_omtn_catalog_urls_for_version(
+    catalog_url: &str,
+    version: &str,
+) -> Result<(String, Vec<String>), String> {
+    let target = omt_common::metainfo::requested_version(version)?;
+    let trimmed = catalog_url.split(['?', '#']).next().unwrap_or(catalog_url);
+    let (base, file) = trimmed
+        .rsplit_once('/')
+        .ok_or_else(|| "invalid omtn catalog URL".to_string())?;
+    let channel = omt_common::metainfo::release_channel_for_version(base, &target)?;
+    if channel != base {
+        return Ok((target, vec![format!("{channel}/{file}")]));
+    }
+    let mut candidates = Vec::new();
+    if file == "metainfo.json" {
+        candidates.push(format!("{base}/metainfo-v{target}.json"));
+        if !base.ends_with("/dist") {
+            candidates.push(format!("{base}/dist/metainfo-v{target}.json"));
+        }
+    }
+    candidates.push(trimmed.to_string());
+    Ok((target, candidates))
+}
+
+fn current_omtn_version(app: &tauri::AppHandle) -> String {
+    match option_env!("OMT_OMTN_VERSION") {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => app.package_info().version.to_string(),
+    }
+}
+
 /// "Check now": fetch + verify the signed catalog, compare the train version
-/// against THIS build's package version (tauri.conf.json — kept equal to
-/// PROJECT by the release bump script; deliberately NOT omt-common's PROJECT
-/// constant, which follows the tag-pinned dependency and can lag behind the
-/// shell's own train). Notify-only — never downloads.
+/// against THIS build's package version (or `OMT_OMTN_VERSION` for pre-release
+/// builds). When `version` is supplied (developer mode), fetch and verify that
+/// exact signed release's catalog (`metainfo-v<ver>.json` or
+/// `releases/download/v<ver>/metainfo.json`). Notify-only — never downloads.
 #[tauri::command]
-async fn omtn_update_check_now(app: tauri::AppHandle) -> Result<OmtnUpdateCheckStatus, String> {
-    let current_version = app.package_info().version.to_string();
+async fn omtn_update_check_now(
+    app: tauri::AppHandle,
+    version: Option<String>,
+) -> Result<OmtnUpdateCheckStatus, String> {
+    let current_version = current_omtn_version(&app);
     let cfg = read_config();
     let catalog_url = shell_config::omtn_update_catalog_url_from_value(&cfg).to_string();
     let catalog_configured = shell_config::omtn_update_catalog_url_configured_from_value(&cfg);
+    let target_version = version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
     tauri::async_runtime::spawn_blocking(move || {
         let pin = effective_omtn_release_pin(&cfg)?;
-        let metainfo = installer::fetch_and_verify_metainfo(
-            &catalog_url,
-            &pin,
-            &crate::proxy_config::egress_for_updater(), // #3 §4
-        )?;
+        let egress = crate::proxy_config::egress_for_updater(); // #3 §4
+        let (used_catalog_url, metainfo) = if let Some(raw_target) = target_version.as_deref() {
+            let (target, candidates) = resolve_omtn_catalog_urls_for_version(&catalog_url, raw_target)?;
+            let mut found = None;
+            let mut last_err = None;
+            for candidate in &candidates {
+                match installer::fetch_and_verify_metainfo(candidate, &pin, &egress) {
+                    Ok(meta) => {
+                        if meta.project_version == target {
+                            found = Some((candidate.clone(), meta));
+                            break;
+                        }
+                        last_err = Some(format!(
+                            "requested omtn {target}, signed catalog offers {}",
+                            meta.project_version
+                        ));
+                    }
+                    Err(err) if err.contains("404") => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            match found {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        format!("signed catalog for omtn {target} not found")
+                    }))
+                }
+            }
+        } else {
+            let meta = installer::fetch_and_verify_metainfo(&catalog_url, &pin, &egress)?;
+            (catalog_url.clone(), meta)
+        };
         let latest_version = metainfo.project_version.clone();
         let state = if is_newer_train_version(&latest_version, &current_version) {
             "update_available"
         } else {
             "up_to_date"
         };
-        let platform_artifact = current_platform_artifact(&metainfo, &catalog_url);
+        let platform_artifact = current_platform_artifact(&metainfo, &used_catalog_url);
         Ok(OmtnUpdateCheckStatus {
             state: state.to_string(),
             current_version,
@@ -7321,6 +7464,7 @@ async fn omtn_update_check_now(app: tauri::AppHandle) -> Result<OmtnUpdateCheckS
                 OMTN_UPDATE_DOWNLOAD_PAGE.to_string()
             },
             platform_artifact,
+            catalog_url: Some(used_catalog_url),
         })
     })
     .await
@@ -7334,7 +7478,7 @@ async fn omtn_store_update_check(
     if !cfg!(feature = "app-store") {
         return Err("not a store-managed build".to_string());
     }
-    let current_version = app.package_info().version.to_string();
+    let current_version = current_omtn_version(&app);
     let client = omta_updater::http::apply_egress_async(
         omtn_store_update::client_builder(),
         &crate::proxy_config::egress_for_updater(),
@@ -7414,6 +7558,10 @@ async fn omta_ready(
     version: String,
 ) -> Result<bool, String> {
     if !valid_omta_version(&version) {
+        omtn_shell::diag_log(
+            "ready_invalid",
+            &format!("version={version} reporter={}", window.label()),
+        );
         return Err("invalid omta version".to_string());
     }
     // mark_ready is a try_lock tri-state: during a hot swap (or a concurrent
@@ -8672,6 +8820,34 @@ fn split_window_state(
             if let Err(error) = history.save(path.as_deref()) {
                 tracing::warn!(%error, "could not save Split View windows");
             }
+            drop(profiles);
+            #[cfg(target_os = "macos")]
+            mac_window_state::persist_live(window.app_handle());
+            let mut profiles = state.split_windows.lock().unwrap();
+            let history = profiles
+                .entry(profile.id.clone())
+                .or_insert_with(|| SplitWindowHistory::from_disk(path.as_deref()));
+            let previous = if restore == Some(true) && can_bind_layout {
+                history.previous.take()
+            } else {
+                None
+            };
+            #[cfg(target_os = "macos")]
+            let (restored_window_state, restored_main_layout) = {
+                let windows = window.app_handle().state::<mac_window_state::WindowState>();
+                let saved = (label == "main").then(|| windows.main_for_profile(&profile.id)).flatten();
+                (saved.is_some(), saved.and_then(|entry| entry.split_layout))
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (restored_window_state, restored_main_layout) = (false, None);
+            return Ok(SplitWindowState {
+                current: history.layouts(),
+                previous,
+                startup_layout_supported: can_bind_layout,
+                startup_layout: history.layout(label).filter(|_| can_bind_layout).map(str::to_owned),
+                restored_window_state,
+                restored_main_layout,
+            });
         }
     }
     let previous = if restore == Some(true) && can_bind_layout {
@@ -8683,7 +8859,7 @@ fn split_window_state(
     let (restored_window_state, restored_main_layout) = {
         let windows = window.app_handle().state::<mac_window_state::WindowState>();
         let saved = (label == "main").then(|| windows.main_for_profile(&profile.id)).flatten();
-        (saved.is_some(), saved.and_then(|entry| entry.split_layout.clone()))
+        (saved.is_some(), saved.and_then(|entry| entry.split_layout))
     };
     #[cfg(not(target_os = "macos"))]
     let (restored_window_state, restored_main_layout) = (false, None);
@@ -8918,7 +9094,10 @@ fn create_terminal_window(
     track_split_window(app, &label, true);
     configure_windows_webview(&window);
     #[cfg(target_os = "macos")]
-    mac_window_state::track_new_window(&window, saved_window.as_ref());
+    {
+        mac_window_state::track_new_window(&window, saved_window.as_ref());
+        mac_window_state::persist_live(app);
+    }
     if restored_label.is_none() && !window.is_fullscreen().unwrap_or(false) {
         let _ = window.set_focus();
     }
@@ -9043,11 +9222,15 @@ fn toggle_main_window_visibility(app: &tauri::AppHandle) {
         let focused = window.is_focused().unwrap_or(false);
         if visible && focused {
             let _ = window.hide();
+            #[cfg(target_os = "macos")]
+            mac_window_state::mark_hidden(app, "main");
         } else {
             // A minimized window reports visible-but-unfocused; show/focus
             // alone do not restore it on Windows (the hotkey would appear
             // dead), so unminimize first.
             let _ = window.unminimize();
+            #[cfg(target_os = "macos")]
+            mac_window_state::mark_shown(app, "main");
             let _ = window.show();
             let _ = window.set_focus();
         }
@@ -9463,13 +9646,15 @@ fn main() {
             }
             #[cfg(not(feature = "app-store"))]
             {
+                let app_data_dir = app.path().app_data_dir()?;
+                omtn_shell::set_diag_log_path(Some(app_data_dir.join("web/omta-diag.log")));
                 // Activation-time re-verification needs the effective (possibly
                 // rotated) release pin from the persisted config (issue #184 N1).
                 let pinned_pubkey_b64 = current_omta_update_config()
                     .ok()
                     .and_then(|config| config.pinned_pubkey_b64);
                 let runtime = omtn_shell::OmtaRuntime::initialize(
-                    &app.path().app_data_dir()?,
+                    &app_data_dir,
                     omt_common::version::WEB_ASSETS,
                     None,
                     pinned_pubkey_b64.as_deref(),
@@ -9496,17 +9681,17 @@ fn main() {
             }
             local_device::resume(app.handle());
             #[cfg(target_os = "macos")]
-            let restored_split_only = if cdp_port.is_none()
-                && mac_window_state::has_only_split_windows(app.handle())
+            let restored_without_main = if cdp_port.is_none()
+                && mac_window_state::has_saved_windows_without_main(app.handle())
             {
                 mac_window_state::restore_secondary_windows(app.handle()) > 0
             } else {
                 false
             };
             #[cfg(not(target_os = "macos"))]
-            let restored_split_only = false;
+            let restored_without_main = false;
 
-            if !restored_split_only {
+            if !restored_without_main {
                 app.state::<ProfilesState>().bind_window(
                     "main",
                     &startup_profile_id,
@@ -9598,6 +9783,8 @@ fn main() {
                     let _ = mac_window_state::restore_secondary_windows(app.handle());
                 }
             }
+            #[cfg(target_os = "macos")]
+            mac_window_state::finish_startup(app.handle());
 
             if tray_enabled() {
                 let show_item = MenuItemBuilder::with_id("show", "Show").build(app)?;
@@ -9620,6 +9807,8 @@ fn main() {
                     .on_menu_event(|app, event| match event.id().as_ref() {
                         "show" => {
                             if let Some(window) = focused_terminal_window(app) {
+                                #[cfg(target_os = "macos")]
+                                mac_window_state::mark_shown(app, window.label());
                                 let _ = window.show();
                                 let _ = window.set_focus();
                             }
@@ -9644,6 +9833,8 @@ fn main() {
                             });
                         }
                         "quit" => {
+                            #[cfg(target_os = "macos")]
+                            mac_window_state::save(app);
                             app.exit(0);
                         }
                         _ => {}
@@ -9652,6 +9843,8 @@ fn main() {
                         if let tauri::tray::TrayIconEvent::DoubleClick { .. } = event {
                             let app = tray.app_handle();
                             if let Some(window) = focused_terminal_window(app) {
+                                #[cfg(target_os = "macos")]
+                                mac_window_state::mark_shown(app, window.label());
                                 let _ = window.show();
                                 let _ = window.set_focus();
                             }
@@ -9685,6 +9878,8 @@ fn main() {
                         mac_window_state::forget(window.app_handle(), window.label());
                         state.forget_window(window.label());
                         crate::proxy_config::forget_window_webview_args(window.label());
+                        #[cfg(target_os = "macos")]
+                        mac_window_state::persist_live(window.app_handle());
                     }
                 }
             }
@@ -9713,11 +9908,15 @@ fn main() {
                     window_close_behavior(window.label(), other_terminal_windows_live)
                 else {
                     track_split_window(window.app_handle(), window.label(), false);
+                    #[cfg(target_os = "macos")]
+                    mac_window_state::mark_closing(window.app_handle(), window.label());
                     return;
                 };
                 match close_behavior {
                     MainWindowCloseBehavior::HideToTray => {
                         let _ = window.hide();
+                        #[cfg(target_os = "macos")]
+                        mac_window_state::mark_hidden(window.app_handle(), window.label());
                         api.prevent_close();
                     }
                     MainWindowCloseBehavior::ExitApp => {
@@ -9752,6 +9951,7 @@ fn main() {
             if let tauri::RunEvent::Reopen { .. } = event {
                 if let Some(window) = focused_terminal_window(app) {
                     if !mac_window_state::is_restoring(app, window.label()) {
+                        mac_window_state::mark_shown(app, window.label());
                         let _ = window.show();
                         let _ = window.set_focus();
                     }

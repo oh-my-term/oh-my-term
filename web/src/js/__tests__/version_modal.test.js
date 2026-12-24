@@ -684,4 +684,108 @@ describe('version popup copy affordances', () => {
         expect(modal.querySelector('.version-omts-sub')?.textContent).toContain('Prod US 5.7.2');
         expect(app._serverVersion).toBe('5.8.0');
     });
+
+    it('bridge path: an older mirror artifact renders the older badge instead of current', async () => {
+        vi.stubGlobal('fetch', vi.fn());
+        const invoke = vi.fn(async (command) => {
+            if (command === 'omtn_update_check_now') {
+                return {
+                    state: 'up_to_date',
+                    current_version: '5.11.1-beta.2',
+                    latest_version: '5.9.0',
+                    catalog_url: 'https://mirror.example/share/omtd/dist/metainfo.json',
+                    platform_artifact: {
+                        key: 'omtn-desktop-macos-arm64-v5.9.0.app.tar.gz',
+                        platform: 'macos/arm64',
+                        version: '5.9.0',
+                        size: 4096,
+                        sha256: 'a'.repeat(64),
+                        url: 'https://mirror.example/share/omtd/dist/omtn-desktop-macos-arm64-v5.9.0.app.tar.gz',
+                    },
+                };
+            }
+            return { state: 'up_to_date', current_version: '5.11.3-beta.2' };
+        });
+        const app = makeApp({
+            shellInfo: { contract_version: 7, desktop_shell: true, local_assets: true, platform: 'macos', omtn_version: '5.11.1-beta.2' },
+            invoke,
+        });
+        app._omtnUpdateBridge = () => invoke;
+
+        await app.openVersionModal();
+        await flush();
+
+        const modal = document.querySelector('[data-version-modal]');
+        const badge = modal.querySelector('[data-download-card="macos"] .download-modal-badge');
+        expect(badge).not.toBeNull();
+        expect(badge.classList.contains('older')).toBe(true);
+        expect(badge.classList.contains('current')).toBe(false);
+        expect(app._isVersionText('5.11.1-beta.2')).toBe(true);
+        expect(app._compareVersions('5.11.1', '5.11.1-beta.2')).toBeGreaterThan(0);
+        expect(app._compareVersions('5.11.1-beta.2', '5.11.1-beta.1')).toBeGreaterThan(0);
+        expect(app._compareVersions('5.11.1-beta.10', '5.11.1-beta.2')).toBeGreaterThan(0);
+    });
+
+    it('developer mode omtn target picker fetches a verified versioned build and updates the card', async () => {
+        vi.stubGlobal('fetch', vi.fn());
+        const invoke = vi.fn(async (command, args) => {
+            if (command === 'omtn_update_check_now' && args?.version === '5.11.1-beta.2') {
+                return {
+                    state: 'update_available',
+                    current_version: '5.11.0',
+                    latest_version: '5.11.1-beta.2',
+                    catalog_url: 'https://mirror.example/share/omtd/dist/metainfo-v5.11.1-beta.2.json',
+                    platform_artifact: {
+                        key: 'omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz',
+                        platform: 'macos/arm64',
+                        version: '5.11.1-beta.2',
+                        size: 4096,
+                        sha256: 'b'.repeat(64),
+                        url: 'https://mirror.example/share/omtd/dist/omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz',
+                    },
+                };
+            }
+            if (command === 'omtn_update_check_now') {
+                return {
+                    state: 'up_to_date',
+                    current_version: '5.11.0',
+                    latest_version: '5.9.0',
+                    platform_artifact: {
+                        key: 'omtn-desktop-macos-arm64-v5.9.0.app.tar.gz',
+                        platform: 'macos/arm64',
+                        version: '5.9.0',
+                        size: 4096,
+                        sha256: 'a'.repeat(64),
+                        url: 'https://mirror.example/share/omtd/dist/omtn-desktop-macos-arm64-v5.9.0.app.tar.gz',
+                    },
+                };
+            }
+            return { state: 'up_to_date', current_version: '5.11.2' };
+        });
+        const app = makeApp({
+            shellInfo: { contract_version: 7, desktop_shell: true, local_assets: true, platform: 'macos', omtn_version: '5.11.0' },
+            invoke,
+        });
+        app._omtnUpdateBridge = () => invoke;
+        app._developerMode = () => true;
+
+        await app.openVersionModal();
+        await flush();
+
+        const modal = document.querySelector('[data-version-modal]');
+        const input = modal.querySelector('[data-omtn-version]');
+        const btn = modal.querySelector('[data-omtn-fetch]');
+        expect(input).not.toBeNull();
+        expect(btn).not.toBeNull();
+
+        input.value = 'v5.11.1-beta.2';
+        btn.click();
+        await flush();
+
+        expect(invoke).toHaveBeenCalledWith('omtn_update_check_now', { version: '5.11.1-beta.2' });
+        const card = modal.querySelector('[data-download-card="macos"]');
+        expect(card.textContent).toContain('omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz');
+        expect(card.querySelector('.download-modal-badge').classList.contains('target')).toBe(true);
+        expect(modal.querySelector('[data-omtn-target-status]').textContent).toContain('target_omtn_ready');
+    });
 });

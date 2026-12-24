@@ -73,7 +73,7 @@ if [ -n "$remote_ssh" ]; then
     "$REPO_ROOT/" "${remote_ssh}:${remote_run}/src/"
 
   env_fwd=""
-  for v in OMTA_RELEASE_PUBKEY_B64 OMT_ALLOW_DEV_RELEASE_KEY OMT_MAC_APP_STORE; do
+  for v in OMTA_RELEASE_PUBKEY_B64 OMT_ALLOW_DEV_RELEASE_KEY OMT_MAC_APP_STORE OMT_OMTN_VERSION; do
     if [ -n "${!v:-}" ]; then
       env_fwd+="${v}=$(printf '%q' "${!v}") "
     fi

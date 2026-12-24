@@ -598,6 +598,13 @@ impl OmtaRuntime {
             return Ok(ReadyOutcome::NotHealthCheck);
         }
         if state.persisted.current_version != version {
+            diag_log(
+                "ready_mismatch",
+                &format!(
+                    "expected={} got={version} reporter={}",
+                    state.persisted.current_version, report.reporter
+                ),
+            );
             return Err(format!(
                 "omta ready version mismatch: expected {}, got {version}",
                 state.persisted.current_version
@@ -607,6 +614,13 @@ impl OmtaRuntime {
             // The window moved while this report waited for the lock: its
             // evidence was captured for an OLDER window and must not commit
             // the new one (the new window's own reload reports for itself).
+            diag_log(
+                "ready_suppressed",
+                &format!(
+                    "reason=gen_moved version={version} reporter={} captured={} current={}",
+                    report.reporter, report.generation, state.generation
+                ),
+            );
             tracing::warn!(
                 version,
                 reporter = %report.reporter,
@@ -618,6 +632,13 @@ impl OmtaRuntime {
             return Ok(ReadyOutcome::SuppressedFallbackServe);
         }
         if !report.is_on_active_ready_entry {
+            diag_log(
+                "ready_suppressed",
+                &format!(
+                    "reason=not_active_entry version={version} reporter={} gen={}",
+                    report.reporter, report.generation
+                ),
+            );
             tracing::warn!(
                 version,
                 reporter = %report.reporter,
@@ -631,6 +652,10 @@ impl OmtaRuntime {
         omta_updater::mark_healthy(&store, &mut state.persisted)
             .map_err(|error| error.to_string())
             .map(|rotated| {
+                diag_log(
+                    "ready_committed",
+                    &format!("version={version} reporter={} gen={}", report.reporter, state.generation),
+                );
                 tracing::debug!(version, "omtn: omta marked healthy");
                 ReadyOutcome::Committed(rotated.map(|key| BASE64.encode(key)))
             })
@@ -744,7 +769,12 @@ impl OmtaRuntime {
         if !activated {
             return Ok(None);
         }
-        Ok(Some(self.open_new_window(&mut rs)))
+        let gen = self.open_new_window(&mut rs);
+        diag_log(
+            "activated",
+            &format!("gen={gen} version={}", rs.persisted.current_version),
+        );
+        Ok(Some(gen))
     }
 
     pub fn check_for_update(
@@ -996,16 +1026,19 @@ fn checksum_for_entry(checksums: &str, entry: &str) -> Result<String, String> {
 /// was the activated bundle vouch for that bundle's health check.
 const ASSETS_VERSION_STAMP_IDENT: &str = "window.__OMT_WEB_ASSETS_VERSION__";
 
-/// `<major>.<minor>.<patch>`, digits only — the shape `omta_ready` accepts
-/// and the updater persists as `current_version`.
-fn plausible_assets_version(version: &str) -> bool {
+/// Valid omta version accepted by `omta_ready`, the embedded assets stamp
+/// check, and the updater's persisted `current_version`. Follows the same
+/// strict SemVer contract as `omt_common::metainfo::release_version` (both
+/// stable `X.Y.Z` and pre-release tags such as `5.11.3-beta.1` / `5.11.3-beta1`).
+pub fn valid_omta_version(version: &str) -> bool {
     let version = version.trim();
     !version.is_empty()
         && version.len() <= 64
-        && version.split('.').count() == 3
-        && version
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && omt_common::metainfo::release_version(version).is_some()
+}
+
+fn plausible_assets_version(version: &str) -> bool {
+    valid_omta_version(version)
 }
 
 /// The literal-string assignment `ws = ws <quote> <version> <quote>` that
@@ -1111,7 +1144,7 @@ static DIAG_LOG_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::
 
 /// Install the diagnostics sink (best-effort; None disables file output —
 /// host/test builds keep working, events then go nowhere).
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(dead_code)]
 pub fn set_diag_log_path(path: Option<std::path::PathBuf>) {
     *DIAG_LOG_PATH.lock().unwrap() = path;
 }
@@ -1902,6 +1935,54 @@ mod tests {
         // scripts/minify-assembled-html.js emits exactly this shape.
         let html = "<script>window.__OMT_WEB_ASSETS_VERSION__=\"3.86.30\";</script>";
         assert_eq!(embedded_assets_stamp(html), Some("3.86.30"));
+    }
+
+    #[test]
+    fn valid_omta_version_and_stamp_accept_prerelease_semver() {
+        for ok in ["5.11.2", "5.11.3-beta.1", "5.11.3-beta1", "5.11.3-rc.2"] {
+            assert!(valid_omta_version(ok), "should accept {ok}");
+            let html = format!("<script>window.__OMT_WEB_ASSETS_VERSION__=\"{ok}\";</script>");
+            assert_eq!(embedded_assets_stamp(&html), Some(ok));
+        }
+        for bad in ["", "5.11", "v5.11.3", "5.11.3+build1", "../5.11.3", "5.11.3-"] {
+            assert!(!valid_omta_version(bad), "should reject {bad}");
+        }
+        let td = TempDir::new().unwrap();
+        write_state(td.path(), "5.11.3-beta.1");
+        assert_eq!(read_live_version(td.path()).as_deref(), Some("5.11.3-beta.1"));
+    }
+
+    #[test]
+    fn prerelease_hotswap_commits_ready_and_disarms_watchdog() {
+        let temp = TempDir::new().unwrap();
+        let runtime = OmtaRuntime::initialize(temp.path(), "5.11.2", None, None).unwrap();
+        write_active(
+            temp.path(),
+            "terminal.html",
+            r#"<html><head><meta name="omt-omta-caps" content="multi-profile-v1 direct-profile-v1 workspace-first-v1 remote-debug-direct-v1"></head><script>window.__OMT_WEB_ASSETS_VERSION__="5.11.3-beta.1";</script></html>"#,
+        );
+        runtime.enter_health_check_for_test("5.11.3-beta.1");
+        let gen = runtime.current_generation().unwrap();
+        let served_html = read_active_entry(temp.path(), "terminal.html")
+            .unwrap()
+            .expect("active terminal.html must be readable");
+        assert!(declares_omta_capability(&served_html, "workspace-first-v1"));
+        assert!(declares_omta_capability(&served_html, "remote-debug-direct-v1"));
+        assert_eq!(embedded_assets_stamp(&served_html), Some("5.11.3-beta.1"));
+        assert!(valid_omta_version("5.11.3-beta.1"));
+        serve_entry(&runtime, gen, "main", "terminal.html", ServedEntrySource::Active);
+        let report = ready_report(&runtime, "main");
+        assert_eq!(
+            runtime.mark_ready("5.11.3-beta.1", Some(&report)).unwrap(),
+            ReadyOutcome::Committed(None)
+        );
+        assert_eq!(
+            runtime.mark_failed_if_health_check("5.11.2", gen).unwrap(),
+            Some(false)
+        );
+        let snap = runtime.snapshot().unwrap();
+        assert_eq!(snap.state, omta_updater::StateMachine::Active);
+        assert_eq!(snap.current_version, "5.11.3-beta.1");
     }
 
     #[test]

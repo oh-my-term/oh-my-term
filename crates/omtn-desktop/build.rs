@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../crates/omta-loader");
     println!("cargo:rerun-if-changed=../../web/static");
     println!("cargo:rerun-if-changed=../../crates/omtn-loader.html");
+    println!("cargo:rerun-if-env-changed=OMT_OMTN_VERSION");
     assert_macos_distribution_config();
     tauri_build::build();
     assert_local_omta_assets();
