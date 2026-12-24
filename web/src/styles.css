@@ -21169,3 +21169,4 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 .agent-schedule-form [hidden] { display: none; }
 .agent-schedule-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
 .agent-schedule-task { white-space: pre-wrap; max-height: 4.5em; overflow: auto; }
+.agent-chat-header .agent-status { display: block; line-height: 26px; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
