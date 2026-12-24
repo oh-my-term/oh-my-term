@@ -9,14 +9,14 @@ Connect to your terminal from the mobile or desktop app. Commands and coding age
 | What you need | Where to start |
 |---|---|
 | Both devices are on one LAN or VPN | Run [omtc](docs/deploy-omtc.md) on the remote machine and add it as a direct device in the native app. No account is required. |
-| The devices are on different networks | For an unregistered device, [configure DERP](docs/deploy-omtc.md). Switching a registered device to standalone mode cancels its registration. The public servers help establish a direct path. [Run a relay](docs/deploy-omts-single-node.md) if your network also needs traffic forwarding. |
-| Sign-in or a shared device list | [Deploy omts](docs/deploy-omts-single-node.md) on a private network or VPN. The [two-node guide](docs/deploy-omts-cluster.md) covers rolling upgrades. |
+| The devices are on different networks | For an unregistered device, [configure DERP](docs/deploy-omtc.md#跨网络访问). Switching a registered device to standalone mode cancels its registration. The public servers help establish a direct path. [Run a relay](docs/deploy-omts-single-node.md#只需要中继) if your network also needs traffic forwarding. |
+| Sign-in or a shared device list | [Deploy omts](docs/deploy-omts-single-node.md#部署账号服务) on a private network or VPN. The [two-node guide](docs/deploy-omts-cluster.md) covers rolling upgrades. |
 
 ## Try a direct connection
 
 On the remote computer, install stable Rust, a C toolchain, CMake and `protoc`. Run these commands from the repository root. If you already have omtc installed, skip the build and use the installed command.
 
-Use the commands below on a new, unregistered device. For an existing account device, [keep its registration when enabling direct access](docs/deploy-omtc.md). To use an app public key instead of a password, [authorize it before starting omtc](docs/deploy-omtc.md).
+Use the commands below on a new, unregistered device. For an existing account device, [keep its registration when enabling direct access](docs/deploy-omtc.md#保存连接方式). To use an app public key instead of a password, [authorize it before starting omtc](docs/deploy-omtc.md#2-选择谁能连接再启动服务).
 
 ```bash
 cargo build --locked --release -p omtc
@@ -40,10 +40,10 @@ If the app cannot connect, run `./target/release/omtc status` to check the proce
 | omts | [Service](crates/omts) · [MySQL storage](crates/omts-storage) | Sign-in, device registration and relay |
 | Shared code | [Protocol](proto/omt_v3.proto) · [types](crates/omt-common) · [P2P](crates/omt-p2p) · [peer sessions](crates/omt-peer) · [password authentication](crates/omt-pake-wasm) | Negotiate connections, verify identity and exchange data |
 
-## Agent skills
+## Working with coding agents
 
-Use the repository skills for [packaging and releases](.agents/skills/deploy/SKILL.md), [self-hosting omts](.agents/skills/omts-deploy/SKILL.md), [integration tests](.agents/skills/e2e-test/SKILL.md) and [remote diagnostics](.agents/skills/remote-debug/SKILL.md). Ask your agent to read the relevant file if it does not discover skills automatically.
+Point your agent at [AGENTS.md](AGENTS.md). It covers the source layout, the checks for each kind of change, and the repository skills for [releases](.agents/skills/deploy/SKILL.md), [self-hosting omts](.agents/skills/omts-deploy/SKILL.md), [integration tests](.agents/skills/e2e-test/SKILL.md) and [remote diagnostics](.agents/skills/remote-debug/SKILL.md).
 
-[Build and test](docs/build.md) · [Mobile builds](docs/packaging.md) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0 (MIT + NO CLAUDE) license](LICENSE)
+[All documentation](docs/README.md) · [Build and test](docs/build.md) · [Mobile builds](docs/packaging.md) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0 (MIT + NO CLAUDE) license](LICENSE)
 
 This project is independent of Oh My Zsh and other `oh-my-*` projects.

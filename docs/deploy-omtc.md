@@ -195,14 +195,27 @@ omtc mode tailscale --derp https://192.0.2.10:3443 --ip-derp \
 - `omtc ls` 查看本机会话。`omtc attach` 选择并接入，依次按 `Ctrl+A` 和 `D` 退出查看。`max_alive_sessions` 默认限制为 64 个会话，设为 0 表示不限。
 - `omtc takeover` 只替换连接进程，保留管理终端的会话进程。`omtc stop` 和 `omtc restart` 会结束所有会话，先保存工作。
 - 在 macOS 上，用启动时的用户和相同的 `HOME`、`OMT_DIR` 运行 `omtc stop` 或 `omtc restart`。`-y` 只跳过交互确认。升级替换程序后，仍可停止原有进程。若系统缺少按进程身份发信号的接口，或无法确认进程归属，命令会保留相关进程和记录。先运行 `omtc status` 核对状态，必要时在“活动监视器”中核对程序路径和用户后手动退出对应进程，再重试。
+
+### 升级来源与签名
+
 - `omtc upgrade` 使用 `~/.omt/client.conf` 中的 `release_pubkey_b64` 验证发布签名，并核对二进制的 SHA-256。仅执行过 `init --bootstrap-only` 时，先从可信发布方获取公钥，用 `omtc init --release-pubkey "$RELEASE_PUBKEY_B64"` 保存，或继续自行构建。
 - 指定升级源的优先级为 `--release-host`、`SC_RELEASE_HOST`、配置文件中的 `release_host`。前两项临时覆盖。自建源可用 `omtc init --release-pubkey "$RELEASE_PUBKEY_B64" --release-host https://downloads.example.com/omtc` 保存。发布端将 `metainfo.json`、对应版本的二进制及签名清单放在同一目录。`server_url_cache` 保存账号服务器地址，请勿用它切换升级源。
 - 未指定升级源时默认并行检查 GitHub、Gitee 和 gh-proxy。全部失败且存在账号服务器地址时，再尝试该地址下的 `metainfo.json` 和 `dist/`。验签失败先核对来源及发布公钥，勿跳过校验。
 - 签名清单中的 `next_pubkey` 可用于轮换发布公钥。只有准备好可信安装程序、确实需要手动更换公钥时才使用 `omtc re-register`。它会清除已保存的发布公钥，保留设备注册。重新配置公钥前无法自升级。
-- 升级后用 `omtc status` 核对运行版本。连接进程先切到新版，已有终端和 Agent 继续由原进程托管。终端一直由原进程持有，关闭最后一个终端后才可更换托管进程。
-- 正在运行的 holder 为 2.1.9 或以上时，连接进程接管后立即检查能否更换 holder，条件不满足时每 5 秒重试。可恢复的空闲 Agent 会自动保存并休眠，无需等待日常休眠超时。仍有任务、排队消息、待授权操作或常驻 Agent，或保存失败时，继续使用原进程。
-- 正在运行的 holder 为 2.1.5–2.1.8 时，需要等所有终端和 Agent 结束、待处理请求完成。旧版会把已休眠的 Agent 也算作存活。
-- 从托管版本 2.1.0–2.1.4 首次升级时，还需要断开所有查看连接，等待旧进程空闲至少 5 分钟。需要立即切换时，可在保存工作后运行 `omtc restart`，或升级时指定 `--restart-holder`。两种操作都会结束会话。
+
+### 升级后更换会话进程
+
+升级后用 `omtc status` 核对运行版本。连接进程先切到新版，已有终端和 Agent 继续由原进程托管。终端一直由原进程持有，关闭最后一个终端后才可更换托管进程。
+
+能否更换取决于**正在运行的** holder 版本。
+
+| holder 版本 | 更换条件 |
+|---|---|
+| 2.1.9 或以上 | 连接进程接管后立即检查能否更换 holder，条件不满足时每 5 秒重试。可恢复的空闲 Agent 会自动保存并休眠，无需等待日常休眠超时。仍有任务、排队消息、待授权操作或常驻 Agent，或保存失败时，继续使用原进程。 |
+| 2.1.5–2.1.8 | 需要等所有终端和 Agent 结束、待处理请求完成。旧版会把已休眠的 Agent 也算作存活。 |
+| 2.1.0–2.1.4 | 除上一行的条件外，还需要断开所有查看连接，等待旧进程空闲至少 5 分钟。 |
+
+需要立即切换时，可在保存工作后运行 `omtc restart`，或升级时指定 `--restart-holder`。两种操作都会结束会话。
 
 ## 卸载
 

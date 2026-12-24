@@ -1,6 +1,6 @@
 # Oh My Term 状态转换审计
 
-以产品提交 `ef9b49d` 为审计基线。清单按持有状态的代码组织，每行记录入口、主要转换和应保持的条件。可重跑的源代码索引覆盖 57 个 WebSocket 消息值、97 个 HTTP 路由声明、121 个桌面 IPC、113 个移动 IPC、24 个 omtc 顶层命令与别名、299 个 omta 静态界面动作。
+清单按持有状态的代码组织，每行记录入口、主要转换和应保持的条件。源代码索引列出 WebSocket 消息、HTTP 路由、桌面与移动 IPC、omtc 顶层命令和 omta 静态界面动作，需要当前条目和数量时重新生成。
 
 - [状态转换清单](inventory.md)
 - [TLA+ 模型与 TLC 配置](models/)
@@ -8,7 +8,7 @@
 
 ## 运行
 
-在产品仓根目录运行 `make check-formal`。首次运行下载固定版本的 `tla2tools.jar`，每次执行前校验 SHA-256。CI 使用 Java 21，TLC 使用单 worker，Java 堆上限 512 MiB。 [TLA+ v1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
+在仓库根目录运行 `make check-formal`。首次运行下载固定版本的 `tla2tools.jar`，每次执行前校验 SHA-256。CI 使用 Java 21，TLC 使用单 worker，Java 堆上限 512 MiB。 [TLA+ v1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
 
 ```bash
 make check-formal
@@ -16,7 +16,7 @@ make check-formal TLA2TOOLS_JAR=/path/to/tla2tools.jar FORMAL_RESULTS=/path/to/r
 python3 docs/formal/entrypoints.py
 ```
 
-提供本地 jar 可离线运行。每次运行在结果路径下新建目录保存日志。GitHub Actions 在 PR、master 推送和手动触发时执行同一个目标，日志保留 14 天。
+提供本地 jar 可离线运行。每次运行在结果路径下新建目录保存日志。GitHub Actions 在 PR、main 推送和手动触发时执行同一个目标，日志保留 14 天。
 
 ## 维护
 
@@ -32,10 +32,10 @@ python3 docs/formal/entrypoints.py
 | 登录与切换服务器 | 验证地址时用户已修改输入，或旧服务器的登录方式、身份和节点信息晚于切换返回 | 输入有变化就取消检查，保存新地址前移除旧凭据，旧响应不能改写新资料或把请求重发到另一台服务器。回归见 `onboarding_redirect.test.js`、`server_url_switch_refreshes_providers.test.js` 和 `multi_node_routing.test.js` |
 | 会话待处理与分组 | 读取列表 → 修改成功 → 旧列表覆盖刚写入的字段。另一条路径是修改完成后撤销，复用已结束的保存任务 | 重叠读取保留其间确认的同一字段；撤销使用进行中的保存任务，或启动新任务。真实 omts 与 Chromium 回归见 `tests/e2e_session_metadata_undo.py` |
 | 创建会话的工作目录 | 进入目录后直接创建，或切换设备后收到上次浏览的结果 | 只使用当前浏览请求的结果，读取成功才允许在该目录创建。回归见 `session_device_name.test.js` |
-| Files 新建目录 | 打开确认框 → 跳到另一目录 → 确认，操作落在新目录。另一条路径是发送请求 → 打开其他视图 → 旧响应重绘当前界面 | 提交和应用响应都核对发起时的目录版本。回归在 tests 仓 `files_nav_back.test.js` |
+| Files 新建目录 | 打开确认框 → 跳到另一目录 → 确认，操作落在新目录。另一条路径是发送请求 → 打开其他视图 → 旧响应重绘当前界面 | 提交和应用响应都核对发起时的目录版本。回归见 `files_nav_back.test.js` |
 | Agent 启动诊断 | 进程退出先于诊断，错误事件把已退出状态改成错误状态 | 在同一把锁下检查退出标记并追加诊断，回归见 `late_startup_error_keeps_final_exit_status` |
 | Agent 适配器修复 | 下载期间外部 npx 已补齐原安装，过期的检查结果导致替换健康目录 | 握手通过后再次核对原目录，回归见 `npx_repair.rs` |
-| Agent 目标续跑 | 第一轮结束 → 保存下一轮 → 第二次发送开始，两个驱动流程共用同一个运行状态 | 从首轮到最后一轮持续持有运行状态，期间输入进入当前队列。回归在 tests 仓 `agent_core.test.js` |
+| Agent 目标续跑 | 第一轮结束 → 保存下一轮 → 第二次发送开始，两个驱动流程共用同一个运行状态 | 从首轮到最后一轮持续持有运行状态，期间输入进入当前队列。回归见 `agent_core.test.js` |
 | Agent 暂停、停止 | 第一轮结束 → 保存下一轮 → 暂停 → 保存完成后仍续跑 | 保存返回后重新判断是否停止、是否仍是同一个激活目标。一条回归用可控的 Promise 暂停此次保存 |
 | 设备换节点 | 请求读到设备的旧节点 → 新节点接管并刷新在线时间 → 请求误用新连接的在线状态，将浏览器引向旧节点 | 在同一条 SQL 中读取归属、心跳和设备在线状态。回归见 `multi_node_tests.rs` 和 `node_tick_tests.rs` |
 | DERP 节点订阅 | TXT 同时返回 `/A` 和 `/a`，整个地址转小写会漏掉一个节点。撤销 `/A` 后再添加，旧握手或写任务可能仍在运行 | 按实际握手地址去重，保留路径大小写。撤销时中断握手，等待旧连接及写任务退出。回归见 `derp.rs` |
@@ -105,9 +105,11 @@ python3 docs/formal/entrypoints.py
 
 这些模型验证列出的性质和有限状态域。模型与源码的对应关系由定向测试和清单维护，尚无逐步精化证明。网络公平性、OS 和磁盘硬件故障、密码学构造、全部 UI 和同一设备多会话的交叉组合仍需单独建模。原生壳保存新信任 pin 与 updater 提交健康状态横跨两个持久化文件，镜像有发布事务日志，原生壳的这一边界仍需单独验证。状态转换从入口传到外部世界时，例如 PTY 执行与第三方 OAuth provider 行为，模型将它们视作接受、拒绝或超时的外部结果。 [TLA+ 工具说明](https://lamport.org/tla/tools.html)
 
-### HolderSession
+### HolderSession 与 HolderRetirement
 
 对应 omtc 的 holder_sessions.rs 和 cmd_terminal.rs。枚举三代连接与三次输出，检验断连不会终止 Agent，按序回放结束后看到所有已生成输出。模型将订阅与回放视为原子操作，具体序号和连接隔离需实测。旧实现反例在首次断连时违反 AgentSurvives。
+
+HolderRetirement 检查旧 holder 只在没有待处理或运行中的任务时退出，并且空闲后新 holder 最终接替。
 
 ### 移动端后台连接
 

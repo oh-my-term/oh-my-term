@@ -9,14 +9,14 @@
 | 使用场景 | 从哪里开始 |
 |---|---|
 | 手机和电脑在同一局域网或 VPN | 在电脑上运行 [omtc](docs/deploy-omtc.md)，在手机应用里添加直连设备。无需注册账号。 |
-| 两端不在同一网络 | 未注册设备可按[组网说明](docs/deploy-omtc.md)配置 DERP 节点。已注册设备切换到独立模式会注销原注册。公共节点只帮两端建立直连。需要持续转发时，请[自建中继](docs/deploy-omts-single-node.md)。 |
-| 需要登录或共享设备列表 | 在内网或 VPN 内[部署 omts](docs/deploy-omts-single-node.md)。需要逐节点升级时再看[双节点部署](docs/deploy-omts-cluster.md)。 |
+| 两端不在同一网络 | 未注册设备可按[组网说明](docs/deploy-omtc.md#跨网络访问)配置 DERP 节点。已注册设备切换到独立模式会注销原注册。公共节点只帮两端建立直连。需要持续转发时，请[自建中继](docs/deploy-omts-single-node.md#只需要中继)。 |
+| 需要登录或共享设备列表 | 在内网或 VPN 内[部署 omts](docs/deploy-omts-single-node.md#部署账号服务)。需要逐节点升级时再看[双节点部署](docs/deploy-omts-cluster.md)。 |
 
 ## 在局域网里试一次
 
 在被连接的电脑上安装 Rust stable、C 编译工具、CMake 和 `protoc`，然后在仓库根目录执行以下命令。已有 omtc 时可以跳过编译，直接使用安装好的命令。
 
-以下示例适用于全新、未注册的设备，使用设备密码。已有账号注册时，先看[保留注册的直连方式](docs/deploy-omtc.md)，不要直接执行这组命令。如需用应用公钥连接，请在启动前按[公钥授权步骤](docs/deploy-omtc.md)操作。
+以下示例适用于全新、未注册的设备，使用设备密码。已有账号注册时，先看[保留注册的直连方式](docs/deploy-omtc.md#保存连接方式)，不要直接执行这组命令。如需用应用公钥连接，请在启动前按[公钥授权步骤](docs/deploy-omtc.md#2-选择谁能连接再启动服务)操作。
 
 ```bash
 cargo build --locked --release -p omtc
@@ -30,7 +30,7 @@ cargo build --locked --release -p omtc
 
 如果连不上，先看 `./target/release/omtc status`，确认进程正在运行，再用 `./target/release/omtc tofu` 核对实际监听端口。默认从 4222 开始尝试，端口被占用时会顺延到 4242。
 
-## 从源码构建
+## 仓库结构
 
 | 组件 | 源码 | 用途 |
 |---|---|---|
@@ -40,10 +40,10 @@ cargo build --locked --release -p omtc
 | omts | [服务](crates/omts) · [MySQL 存储](crates/omts-storage) | 登录、设备注册和连接中继 |
 | 共享代码 | [协议](proto/omt_v3.proto) · [通用类型](crates/omt-common) · [P2P](crates/omt-p2p) · [设备互联](crates/omt-peer) · [密码认证](crates/omt-pake-wasm) | 两端协商连接、验证身份并交换数据 |
 
-## Agent 技能
+## 使用编码助手参与开发
 
-仓库内提供[打包与发布](.agents/skills/deploy/SKILL.md)、[自建 omts](.agents/skills/omts-deploy/SKILL.md)、[端到端测试](.agents/skills/e2e-test/SKILL.md)和[远程诊断](.agents/skills/remote-debug/SKILL.md)四个技能。如果 Agent 没有自动识别，可以直接让它读取对应的 SKILL.md。
+让编码助手先读 [AGENTS.md](AGENTS.md)。其中有源码布局、各类改动对应的检查，以及[打包与发布](.agents/skills/deploy/SKILL.md)、[自建 omts](.agents/skills/omts-deploy/SKILL.md)、[集成测试](.agents/skills/e2e-test/SKILL.md)和[远程诊断](.agents/skills/remote-debug/SKILL.md)四个技能的入口。
 
-[构建和测试](docs/build.md) · [移动端构建](docs/packaging.md) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.0 (MIT + NO CLAUDE) 许可证](LICENSE)
+[全部文档](docs/README.md) · [构建和测试](docs/build.md) · [移动端构建](docs/packaging.md) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.0 (MIT + NO CLAUDE) 许可证](LICENSE)
 
 项目与 Oh My Zsh 等其他 `oh-my-*` 项目没有隶属关系。

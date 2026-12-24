@@ -38,6 +38,16 @@ bash tests/e2e_lease_helper.sh
 
 For live takeover, use a dedicated, authorized Linux test account. Review [the takeover runner](../../../tests/e2e-takeover.sh) and [environment loader](../../../scripts/load-env.sh) first. The runner changes autostart and replaces the test transport. Confirm the selected environment has role `testing`, the target's actual client configuration points to that test service, the test credentials are scoped to it and the candidate is deployed. Never print exported secrets. If those prerequisites are absent, report live coverage as pending.
 
+For takeover regressions, [test_takeover.sh](../../../tests/test_takeover.sh) runs on the test device itself against a server with test authentication enabled. It stops the transport and holder of the current user's `~/.omt`, so use a dedicated account. It covers these cases.
+
+| Case | Expected result |
+|---|---|
+| TC1 | The new transport connects and the old one exits. Check duplicate output separately. |
+| TC2, TC3 | One and then three running sessions survive |
+| TC4 | After the holder is killed, its session is reported as exited or still running, never another state |
+| TC5 | A session survives three rapid takeovers and one transport remains |
+| TC6 | Takeover completes after the calling shell is closed |
+
 The browser step in `tests/e2e_browser_pty.py` expects a lab harness that serves an authenticated UI at the base URL. A stock omts API endpoint cannot run that step. Without the harness, use the isolated PTY test above and verify takeover separately in two native app windows on a dedicated device. Send a unique marker from each window, check both receive it, then confirm session continuity after transport replacement.
 
 The runner acquires its own [lease](../../../scripts/e2e/e2e_lease.sh). Do not bypass contention or wrap it in another lease. Confirm the expected device, terminal marker and session continuity across takeover. Check the lease is released and autostart restored. Clean up only resources created by this run. Record local, simulated, and real-device results separately.
