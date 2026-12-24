@@ -10452,11 +10452,14 @@ export class AcpSessionView {
         if (item.inlineLogin) el.dataset.inlineLogin = '1';
         const name = this.session?.agent_name || this.agentName || this.agentId;
         const keychainConflict = item.authIssue === 'claude_macos_keychain_conflict';
+        const keychainLocked = item.authIssue === 'claude_macos_keychain_locked';
         const hint = keychainConflict
             ? this._tr('acp_auth_claude_keychain_conflict', 'A stale Claude login entry in macOS Keychain is overriding ~/.claude/.credentials.json (common after signing in over SSH). Clear the stale Keychain entry to resume without signing in again.')
-            : item.authIssue === 'qoder_login_with_provider'
-                ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
-                : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
+            : keychainLocked
+                ? this._tr('acp_auth_claude_keychain_locked', 'macOS Keychain is locked, so Claude Code cannot read your saved login credentials (you are still signed in). Unlock Keychain here with your Mac login password to resume automatically without opening a terminal.')
+                : item.authIssue === 'qoder_login_with_provider'
+                    ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
+                    : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
         el.appendChild(this._node('div', 'acp-dependency-hint', hint));
         const supportsInlineLogin = item.inlineLogin
             || ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'qoder'].includes(this.agentId);
@@ -10465,7 +10468,31 @@ export class AcpSessionView {
                 this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.')));
             return;
         }
-        if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
+        if (keychainLocked && !item.loginResolved && !this.isFrozen()) {
+            const unlockBtn = this._node('button', 'acp-restart-btn primary acp-unlock-keychain-btn',
+                this._tr('acp_login_unlock_keychain', 'Unlock Keychain & retry'));
+            unlockBtn.type = 'button';
+            unlockBtn.disabled = !!this.reconnectState;
+            unlockBtn.onclick = () => this._openKeychainUnlockPrompt();
+            el.appendChild(unlockBtn);
+            const retryBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_unlocked_external', 'Already unlocked · Retry'));
+            retryBtn.type = 'button';
+            retryBtn.disabled = !!this.reconnectState;
+            retryBtn.onclick = () => {
+                if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                this._loginActive = true;
+                this._loginEvent({ state: 'restarting' });
+                this._loginCommand('retry');
+            };
+            el.appendChild(retryBtn);
+            const reloginBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_relogin', 'Sign in again'));
+            reloginBtn.type = 'button';
+            reloginBtn.disabled = !!this.reconnectState;
+            reloginBtn.addEventListener('click', () => this._beginLogin());
+            el.appendChild(reloginBtn);
+        } else if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
             const clearBtn = this._node('button', 'acp-restart-btn primary',
                 this._tr('acp_login_clear_keychain', 'Clear stale Keychain & retry'));
             clearBtn.type = 'button';
@@ -10503,6 +10530,47 @@ export class AcpSessionView {
             }
         }
         if (item.loginResolved && item.inlineLogin) el.hidden = true;
+    }
+
+    _openKeychainUnlockPrompt() {
+        if (this.reconnectState || this._destroyed || this.isFrozen() || this._loginActive || this._isRunningTurn()) return;
+        const panel = this.loginPanel;
+        panel.replaceChildren();
+        panel.hidden = false;
+        panel.appendChild(this._node('span', '',
+            this._tr('acp_login_unlock_keychain_title', 'Enter your Mac login password to unlock Keychain and resume Claude Code. The password is sent directly over the encrypted channel and is never stored.')));
+        const input = this._node('input', 'acp-keychain-password-input');
+        input.type = 'password';
+        input.autocomplete = 'off';
+        input.placeholder = this._tr('acp_login_unlock_keychain_placeholder', 'Mac login password');
+        input.setAttribute('aria-label', input.placeholder);
+        const submit = () => {
+            const pw = input.value;
+            if (!pw || this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+            input.value = '';
+            this._loginActive = true;
+            this._loginEvent({ state: 'restarting' });
+            this._loginCommand('unlock_keychain', pw);
+        };
+        const submitBtn = this._node('button', 'acp-restart-btn primary acp-keychain-unlock-submit',
+            this._tr('acp_login_unlock_keychain_submit', 'Unlock & Resume'));
+        submitBtn.type = 'button';
+        submitBtn.disabled = true;
+        submitBtn.addEventListener('click', submit);
+        input.addEventListener('input', () => { submitBtn.disabled = !input.value; });
+        input.addEventListener('keydown', e => {
+            e.stopPropagation();
+            if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); }
+            if (e.key === 'Escape') { e.preventDefault(); input.value = ''; panel.hidden = true; }
+        });
+        const cancelBtn = this._node('button', 'acp-restart-btn', this._tr('cancel', 'Cancel'));
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+            input.value = '';
+            panel.hidden = true;
+        });
+        panel.append(input, submitBtn, cancelBtn);
+        input.focus();
     }
 
     _beginLogin() {
@@ -10800,11 +10868,24 @@ export class AcpSessionView {
                 busy: this._tr('acp_login_busy', 'Sign-in already started.'),
                 keychain_locked: this._tr('acp_login_keychain_locked', 'macOS Keychain is locked, so the stale entry could not be cleared automatically. Unlock the Mac screen and retry, or sign in again.'),
                 keychain_failed: this._tr('acp_login_keychain_failed', 'Could not clear the stale macOS Keychain entry automatically. Run `security delete-generic-password -s "Claude Code-credentials"` on the device, or sign in again.'),
+                keychain_wrong_password: this._tr('acp_login_keychain_wrong_password', 'Incorrect macOS Keychain password. Please try again.'),
+                keychain_unlock_failed: this._tr('acp_login_keychain_unlock_failed', 'Could not unlock macOS Keychain automatically. Unlock the Mac screen or run `security unlock-keychain` in a terminal, then retry.'),
                 unavailable: expired ? this._tr('acp_login_timeout', 'Sign-in timed out. Try again.') : this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
             panel.appendChild(this._node('span', '', reason || message));
             if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
             if (['keychain_locked', 'keychain_failed'].includes(state)) button(this._tr('acp_login_relogin', 'Sign in again'), () => this._beginLogin());
+            if (['keychain_locked', 'keychain_wrong_password', 'keychain_unlock_failed'].includes(state)) {
+                button(this._tr('acp_login_unlock_keychain', 'Unlock Keychain & retry'), () => this._openKeychainUnlockPrompt());
+            }
+            if (state === 'keychain_unlock_failed') {
+                button(this._tr('acp_login_unlocked_external', 'Already unlocked · Retry'), () => {
+                    if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                    this._loginActive = true;
+                    this._loginEvent({ state: 'restarting' });
+                    this._loginCommand('retry');
+                });
+            }
             if (!this._loginActive) button(this._tr('close', 'Close'), () => { panel.hidden = true; });
             return;
         }

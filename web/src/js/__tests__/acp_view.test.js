@@ -471,6 +471,55 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.querySelector('.acp-auth-guidance button')).toBeNull();
     });
 
+    it('guides inline macOS Keychain unlock for Claude without opening a terminal and handles wrong password', () => {
+        view.session.agent_id = view.agentId = 'claude';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, {
+            type: 'turn_error',
+            auth_issue: 'claude_macos_keychain_locked',
+            inline_login: true,
+            login_resume: true,
+        });
+        view.render();
+        const card = host.querySelector('.acp-auth-guidance');
+        expect(card).not.toBeNull();
+        expect(card.textContent).toContain('Keychain is locked');
+        const unlockBtn = card.querySelector('.acp-unlock-keychain-btn');
+        expect(unlockBtn).not.toBeNull();
+
+        unlockBtn.click();
+        expect(view.loginPanel.hidden).toBe(false);
+        const pwInput = view.loginPanel.querySelector('.acp-keychain-password-input');
+        const submitBtn = view.loginPanel.querySelector('.acp-keychain-unlock-submit');
+        expect(pwInput?.type).toBe('password');
+        expect(submitBtn?.disabled).toBe(true);
+
+        pwInput.value = 'wrong-pw';
+        pwInput.dispatchEvent(new Event('input'));
+        expect(submitBtn.disabled).toBe(false);
+        submitBtn.click();
+        expect(pwInput.value).toBe('');
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'unlock_keychain', reply: 'wrong-pw' });
+
+        emit(0, { type: 'agent_login', state: 'keychain_wrong_password' });
+        expect(view.loginPanel.hidden).toBe(false);
+        expect(view.loginPanel.textContent).toContain('Incorrect');
+
+        // Re-open prompt and submit valid password.
+        view.loginPanel.querySelector('button').click();
+        const pwInput2 = view.loginPanel.querySelector('.acp-keychain-password-input');
+        const submitBtn2 = view.loginPanel.querySelector('.acp-keychain-unlock-submit');
+        pwInput2.value = 'real-pw';
+        pwInput2.dispatchEvent(new Event('input'));
+        submitBtn2.click();
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'unlock_keychain', reply: 'real-pw' });
+
+        emit(0, { type: 'agent_login', state: 'restarting' });
+        emit(2, { type: 'session_ready', acp_session_id: 'resumed-after-unlock' });
+        expect(view.loginPanel.hidden).toBe(true);
+        expect(host.querySelector('.acp-auth-guidance')?.hidden).toBe(true);
+    });
+
     it('offers guided inline sign-in and retry buttons on legacy session/prompt OAuth expiry for supported agents', () => {
         view.session.agent_id = view.agentId = 'claude';
         view.sendCommand = vi.fn(() => true);
