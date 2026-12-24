@@ -5870,7 +5870,8 @@
         this.initNavDropdownClickAway();
         const params = new URLSearchParams(location.search);
         const splitWindow = this._shellInfo?.split_view && this._shellInfo.desktop_shell && params.get('split') === '1';
-        const agentWindow = this._shellInfo?.desktop_shell && params.get('agent') === '1';
+        const agentWindow = params.get('agent') === '1' && (this._shellInfo?.desktop_shell
+            || (!this._shellInfo?.mobile_shell && this._agentEnabled?.() === true));
         if (!this._workspaceReloadHook) {
             this._workspaceReloadHook = true;
             window.addEventListener('pagehide', () => this._saveWorkspaceForReload());

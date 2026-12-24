@@ -492,7 +492,7 @@ describe('slash commands', () => {
 describe('docked beside the terminal', () => {
     it('opens as a column of the main area and leaves the terminal alone', () => {
         const app = makeApp();
-        localStorage.setItem('omt_agent_dock', '1');
+        localStorage.setItem('omt_agent_placement', 'dock');
         const resized = vi.fn();
         window.addEventListener('resize', resized);
         app.switchAgentView(true);
@@ -518,26 +518,26 @@ describe('docked beside the terminal', () => {
         const app = makeApp();
         app.switchAgentView(true);
         expect(document.body.classList.contains('agent-mode')).toBe(true);
-        const btn = document.getElementById('agentDockBtn');
-        expect(btn.hidden).toBe(false);
-        btn.click();
+        const btn = (name) => document.querySelector(`#agentPlacement [data-placement="${name}"]`);
+        expect(btn('page').getAttribute('aria-pressed')).toBe('true');
+        btn('dock').click();
         expect(document.body.classList.contains('agent-docked')).toBe(true);
         expect(document.body.classList.contains('agent-mode')).toBe(false);
-        expect(localStorage.getItem('omt_agent_dock')).toBe('1');
+        expect(localStorage.getItem('omt_agent_placement')).toBe('dock');
         expect(document.getElementById('agentBackBtn').textContent).toBe('agent_dock_close');
-        btn.click();
+        btn('page').click();
         expect(document.body.classList.contains('agent-docked')).toBe(false);
         expect(document.body.classList.contains('agent-mode')).toBe(true);
-        expect(localStorage.getItem('omt_agent_dock')).toBe('0');
+        expect(localStorage.getItem('omt_agent_placement')).toBe('page');
     });
 
     it('stays full page where there is no room, and in the separate Osan window', () => {
         const narrow = makeApp({ width: 700 });
-        localStorage.setItem('omt_agent_dock', '1');
+        localStorage.setItem('omt_agent_placement', 'dock');
         expect(narrow._agentDockAllowed()).toBe(false);
         narrow.switchAgentView(true);
         expect(document.body.classList.contains('agent-mode')).toBe(true);
-        expect(document.getElementById('agentDockBtn').hidden).toBe(true);
+        expect(document.querySelector('#agentPlacement [data-placement="dock"]').disabled).toBe(true);
         const mobile = makeApp();
         mobile.isMobile = true;
         expect(mobile._agentDockAllowed()).toBe(false);
@@ -586,6 +586,9 @@ describe('docked beside the terminal', () => {
         localStorage.setItem('omt_agent_enabled', '1');
         app._shellInfo = { desktop_shell: true, agent_window: true };
         expect(app._agentCanAskFromSession()).toBe(false);
+        // The user chose the dock instead of the shell's Osan window.
+        localStorage.setItem('omt_agent_placement', 'dock');
+        expect(app._agentCanAskFromSession()).toBe(true);
         app._shellInfo = { mobile_shell: true };
         expect(app._agentCanAskFromSession()).toBe(false);
     });

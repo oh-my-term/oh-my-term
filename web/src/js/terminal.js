@@ -5460,7 +5460,8 @@
             && (this._shellInfo.mobile_shell === true
                 || this._shellInfo.desktop_shell === true));
         window.addEventListener('beforeunload', (e) => {
-            if (this.connected && !inNativeShell()) {
+            const osanWorking = !!this._agentState && this._agentRunningCount() > 0;
+            if ((this.connected || osanWorking) && !inNativeShell()) {
                 e.preventDefault();
                 e.returnValue = '';
             }

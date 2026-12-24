@@ -21122,7 +21122,6 @@ body.agent-docked .agent-welcome-tasks { grid-template-columns: 1fr; }
 body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 @media (max-width: 640px) {
     .agent-composer-tools { order: 0; }
-    .agent-dock-btn { display: none; }
 }
 .agent-image-refusal { border: 1px solid var(--omt-border-soft); border-radius: 8px; padding: 10px 12px; color: var(--omt-text); }
 .agent-image-refusal-title { font-weight: 600; }
@@ -21147,3 +21146,12 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 .osan-session-status.is-approval, .osan-session-status.is-question { background: #ffb454; color: #1c1405; }
 .agent-tab-badge { margin-left: 4px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 15px; background: var(--omt-border-soft); color: var(--omt-text); }
 .agent-tab-badge.is-waiting { background: #ffb454; color: #1c1405; }
+.agent-placement { display: inline-flex; flex: 0 0 auto; border: 1px solid var(--omt-border-soft); border-radius: 8px; overflow: hidden; }
+.agent-placement[hidden], .agent-placement-btn[hidden] { display: none; }
+.agent-placement-btn { display: inline-grid; place-items: center; width: 32px; height: 30px; padding: 0; border: 0; background: transparent; color: var(--omt-muted); cursor: pointer; }
+.agent-placement-btn:hover:not(:disabled) { color: var(--omt-text); background: var(--omt-accent-soft); }
+.agent-placement-btn[aria-pressed="true"] { color: var(--omt-accent); background: var(--omt-accent-soft); }
+.agent-placement-btn:disabled { opacity: .4; cursor: default; }
+.agent-placement-btn:focus-visible { outline: 2px solid var(--omt-accent); outline-offset: -2px; }
+.agent-locked-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin: 8px 12px; padding: 8px 12px; border: 1px solid var(--omt-border-soft); border-radius: 8px; color: var(--omt-text); }
+.agent-view.is-chat-locked .agent-composer { display: none; }

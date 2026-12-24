@@ -39,6 +39,8 @@
         const mobile = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
         const enabled = this._agentEnabled() && !mobile;
         tab.style.display = enabled ? '' : 'none';
+        // Osan's own window may ask this page to take a chat back.
+        if (enabled) this._agentOpenChannel();
         if (!enabled && (document.body.classList.contains('agent-mode') || this._agentDocked)) {
             this.switchAgentView(false);
         }
@@ -183,6 +185,8 @@
         this._agentRenderProfiles();
         this._agentRefreshSessionList();
         this._agentUpdateStatus();
+        this._agentOpenChannel();
+        if (this._agentInOwnWindow()) this._agentPost({ type: 'ready' });
         return true;
     }
 
@@ -198,7 +202,7 @@
             if (!show) return;
         }
         this.switchAgentViewFullPage(show);
-        if (show) this._agentRenderDockButton();
+        if (show) this._agentRenderPlacement();
     }
 
     // Osan as the whole page: the terminal chrome stays mounted underneath
@@ -332,13 +336,28 @@
         topNew.appendChild(topNewLabel);
         topNew.addEventListener('click', () => { void this._agentNewSession(); });
         headerActions.appendChild(topNew);
-        // Split entry: dock Osan beside the terminal (and back to full page).
-        const dock = document.createElement('button');
-        dock.type = 'button';
-        dock.id = 'agentDockBtn';
-        dock.className = 'agent-header-btn agent-dock-btn';
-        dock.addEventListener('click', () => this._agentToggleDock());
-        headerActions.appendChild(dock);
+        // Where Osan lives: beside the terminal, the whole page, or a
+        // window of its own.
+        const placement = document.createElement('div');
+        placement.id = 'agentPlacement';
+        placement.className = 'agent-placement';
+        placement.setAttribute('role', 'group');
+        placement.setAttribute('aria-label', this._agentT('agent_placement'));
+        const shapes = {
+            dock: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>',
+            page: '<rect x="3" y="4" width="18" height="16" rx="2"/>',
+            window: '<path d="M14 4h6v6M20 4l-8 8M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
+        };
+        for (const name of ['dock', 'page', 'window']) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.placement = name;
+            btn.className = 'agent-placement-btn';
+            btn.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + shapes[name] + '</svg>');
+            btn.addEventListener('click', () => { void this._agentSetPlacement(name); });
+            placement.appendChild(btn);
+        }
+        headerActions.appendChild(placement);
         const back = document.createElement('button');
         back.type = 'button';
         back.id = 'agentBackBtn';
@@ -584,7 +603,7 @@
         this._agentBindEscapeHandler();
         this._agentResizeInput(input);
         window.__omtDropdowns?.mountOmtDropdownsIn(controls);
-        this._agentRenderDockButton();
+        this._agentRenderPlacement();
         this._agentRenderPermPill();
         this._agentRenderContextMeter();
     }
@@ -3966,6 +3985,7 @@
             this._agentState.harness = null;
             this._agentState.sessionId = null;
             this._agentState.sessionMeta = null;
+            this._agentSetLocked(null);
             this._agentRenderTranscript([]);
             this._agentRenderPlan([]);
             this._agentRenderGoal(null);
@@ -4326,6 +4346,7 @@
 
     async _agentNewSessionUnlocked() {
         await this._agentDetachForeground();
+        this._agentSetLocked(null);
         const profile = this._agentActiveProfile();
         if (!profile) {
             this._agentRenderTranscript([]);
@@ -4354,11 +4375,11 @@
         return activated;
     }
 
-    async _agentSwitchSession(id) {
-        return await this._agentWithSessionOperation(() => this._agentSwitchSessionUnlocked(id));
+    async _agentSwitchSession(id, options) {
+        return await this._agentWithSessionOperation(() => this._agentSwitchSessionUnlocked(id, options));
     }
 
-    async _agentSwitchSessionUnlocked(id) {
+    async _agentSwitchSessionUnlocked(id, options = {}) {
         if (!id) {
             return await this._agentNewSessionUnlocked();
         }
@@ -4377,6 +4398,7 @@
         }
         const meta = await this._agentStore.getMeta(id);
         if (!meta) return false;
+        if (options.waitMs) await this._agentWaitForChatLock(id, options.waitMs);
         return await this._agentActivate(id, meta);
     }
 
@@ -4437,8 +4459,8 @@
         if (!lock) {
             const unsupported = !!this._agentLockUnsupported;
             this._agentUpdateStatus(unsupported ? 'lock-unsupported' : 'lock-unavailable');
-            this.showMessageGuard(this._agentT(unsupported
-                ? 'agent_lock_existing_unsupported' : 'agent_lock_unavailable'));
+            if (unsupported) this.showMessageGuard(this._agentT('agent_lock_existing_unsupported'));
+            else await this._agentShowLockedChat(id, meta);
             return false;
         }
         if (this._agentActivityTools) this._agentActivityTools.clear();
@@ -4552,6 +4574,7 @@
                     this._agentResolveHarnessTurn(harnessRef, outcome);
                     if (current()) this._agentOnTurnEnd(outcome);
                     else this._agentFinishRun(id, harnessRef, outcome);
+                    this._agentPost({ type: 'turnEnd', chatId: id });
                 },
                 onModelRequest: (detail) => {
                     if (!current()) return;
@@ -4680,6 +4703,7 @@
     }
 
     _agentShowActiveChat(harness, meta) {
+        this._agentSetLocked(null);
         this._agentUpdateChatTitle(meta);
         this._agentRenderScopeBadge(harness.scope);
         this._agentRenderTranscript(harness.messages);
@@ -5936,6 +5960,10 @@
 
     async _agentSendUnlocked(input, text) {
         let harness = this._agentCurrentHarness();
+        if (!harness && this._agentState.lockedId) {
+            this.showMessageGuard(this._agentT('agent_locked_banner'));
+            return;
+        }
         if (!harness) {
             const activated = await this._agentNewSessionUnlocked();
             if (!activated) return;
@@ -7475,16 +7503,332 @@
 
     _agentDockAllowed() {
         if (typeof window === 'undefined' || this.isMobile) return false;
-        // The desktop shell's own Osan window is already a separate surface.
-        try {
-            if (new URLSearchParams(window.location.search).get('agent') === '1') return false;
-        } catch (e) { /* no location */ }
+        // Osan's own window is already a separate surface.
+        if (this._agentInOwnWindow()) return false;
         return (window.innerWidth || 0) >= 900;
     }
 
     _agentDockWanted() {
         if (!this._agentDockAllowed()) return false;
-        try { return localStorage.getItem('omt_agent_dock') === '1'; } catch (e) { return false; }
+        return this._agentDockOnce === true || this._agentPlacement() === 'dock';
+    }
+
+    // --- where Osan lives ------------------------------------------------------
+
+    _agentInOwnWindow() {
+        if (this._shellInfo && this._shellInfo.mobile_shell === true) return false;
+        try {
+            return new URLSearchParams(window.location.search).get('agent') === '1';
+        } catch (e) { return false; }
+    }
+
+    _agentPlacementAllowed(placement) {
+        if (placement === 'page') return true;
+        if (placement === 'dock') return this._agentDockAllowed();
+        if (placement !== 'window' || this.isMobile) return false;
+        const info = this._shellInfo || {};
+        if (info.mobile_shell === true) return false;
+        if (info.desktop_shell === true) return info.agent_window === true;
+        return typeof window !== 'undefined' && typeof window.open === 'function';
+    }
+
+    _agentPlacement() {
+        const info = this._shellInfo || {};
+        const nativeWindow = info.desktop_shell === true && info.agent_window === true;
+        let chosen = null;
+        try {
+            chosen = localStorage.getItem('omt_agent_placement');
+            // The earlier on/off switch. Shells with an Osan window never
+            // looked at it.
+            if (!chosen && !nativeWindow && localStorage.getItem('omt_agent_dock') === '1') chosen = 'dock';
+        } catch (e) { /* default */ }
+        if (!['dock', 'page', 'window'].includes(chosen)) chosen = nativeWindow ? 'window' : 'page';
+        return chosen === 'window' && !this._agentPlacementAllowed('window') ? 'page' : chosen;
+    }
+
+    _agentStorePlacement(placement) {
+        try {
+            localStorage.setItem('omt_agent_placement', placement);
+            localStorage.removeItem('omt_agent_dock');
+            return true;
+        } catch (e) { return false; }
+    }
+
+    async _agentSetPlacement(next) {
+        if (this._agentInOwnWindow()) {
+            if (next !== 'window') await this._agentMoveToMain(next);
+            return;
+        }
+        if (!this._agentPlacementAllowed(next)) {
+            this.showMessageGuard(this._agentT(next === 'dock' ? 'agent_dock_unavailable' : 'agent_window_unavailable'));
+            return;
+        }
+        if (next === 'window') {
+            // Before anything asynchronous: a browser opens a window only
+            // from the click itself.
+            if (!this._agentOpenOwnWindow()) return;
+            this._agentStorePlacement(next);
+            this._agentDockOnce = false;
+            this.switchAgentView(false);
+            return;
+        }
+        this._agentStorePlacement(next);
+        this._agentDockOnce = false;
+        // Close in the current layout, reopen in the other one.
+        this.switchAgentView(false);
+        this.switchAgentView(true);
+        this._agentRenderPlacement();
+    }
+
+    // The Osan tab, when Osan lives in its own window. False: show it here.
+    _agentOpenPreferredWindow() {
+        if (this._agentInOwnWindow() || this._agentPlacement() !== 'window') return false;
+        return this._agentOpenOwnWindow();
+    }
+
+    _agentOpenOwnWindow() {
+        this._agentOpenChannel();
+        if (this._shellInfo && this._shellInfo.desktop_shell === true) {
+            const sb = window.__omtShellBridge;
+            if (!sb || typeof sb.openAgentWindow !== 'function') return false;
+            Promise.resolve(sb.openAgentWindow(window, this._shellInfo)).catch((err) => {
+                console.warn('openAgentWindow failed:', err);
+                this.showMessageGuard(String((err && err.message) || err || this._agentT('agent_window_unavailable')));
+            });
+        } else {
+            let own = this._agentOwnWindowRef;
+            if (!own || own.closed) {
+                try {
+                    // An empty address finds a window left open by an earlier
+                    // page load without reloading it — and the chats in it.
+                    own = window.open('', 'omt-osan', 'popup,width=560,height=860');
+                    if (own && !/[?&]agent=1(&|$)/.test(own.location.search || '')) {
+                        own.location.replace(window.location.origin + window.location.pathname + '?agent=1');
+                    }
+                } catch (e) { own = null; }
+            }
+            if (!own) {
+                this.showMessageGuard(this._agentT('agent_window_blocked'));
+                return false;
+            }
+            this._agentOwnWindowRef = own;
+            try { own.focus(); } catch (e) { /* the browser decides */ }
+        }
+        this._agentHandOff();
+        return true;
+    }
+
+    // The idle chat on screen goes along to the other window. One that is
+    // working stays with the page that runs it.
+    _agentHandOff() {
+        const harness = this._agentCurrentHarness();
+        const state = this._agentState;
+        if (!harness || this._agentIsRunning(harness) || (state.draftMeta && state.draftMeta.id === state.sessionId)) return;
+        const id = state.sessionId;
+        void this._agentWithSessionOperation(async () => {
+            if (state.sessionId !== id || this._agentIsRunning(this._agentCurrentHarness())) return;
+            await this._agentStopCurrentHarness();
+            this._agentClearChat();
+            this._agentHandoffId = id;
+            this._agentPost({ type: 'open', to: 'window', chatId: id });
+        });
+    }
+
+    _agentClearChat() {
+        Object.assign(this._agentState, { harness: null, sessionId: null, sessionMeta: null, draftMeta: null });
+        this._agentSetLocked(null);
+        this._agentRenderTranscript([]);
+        this._agentRenderPlan([]);
+        this._agentRenderGoal(null);
+        this._agentUpdateChatTitle(null);
+        this._agentRenderScopeBadge({ mode: 'scoped', deviceIds: [], sessionIds: [] });
+        this._agentRenderSessionList();
+    }
+
+    // From Osan's own window back into a page with terminals.
+    async _agentMoveToMain(placement) {
+        if (this._agentRunningCount() > 0) {
+            this.showMessageGuard(this._agentT('agent_move_running'));
+            return false;
+        }
+        const target = await this._agentFindMain();
+        if (!target) {
+            this.showMessageGuard(this._agentT('agent_move_no_main'));
+            return false;
+        }
+        const state = this._agentState;
+        const draft = state.draftMeta && state.draftMeta.id === state.sessionId;
+        const id = draft ? null : state.sessionId;
+        await this._agentWithSessionOperation(async () => {
+            await this._agentStopCurrentHarness();
+            this._agentClearChat();
+        });
+        this._agentStorePlacement(placement);
+        this._agentPost({ type: 'open', to: target, chatId: id });
+        this.showMessageGuard(this._agentT('agent_move_done'));
+        try { window.close(); } catch (e) { /* the notice says it moved */ }
+        return true;
+    }
+
+    _agentFindMain() {
+        if (!this._agentOpenChannel()) return Promise.resolve(null);
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => { this._agentMainFound = null; resolve(null); }, 500);
+            this._agentMainFound = (from) => {
+                clearTimeout(timer);
+                this._agentMainFound = null;
+                resolve(from);
+            };
+            this._agentPost({ type: 'who' });
+        });
+    }
+
+    // --- between windows -------------------------------------------------------
+    //
+    // Messages are hints between pages of one origin. Which page may write a
+    // chat is decided by the chat's Web Lock alone.
+
+    _agentOpenChannel() {
+        if (this._agentChannel) return true;
+        if (typeof window === 'undefined' || typeof window.BroadcastChannel !== 'function') return false;
+        try {
+            this._agentWindowId = 'w' + Math.random().toString(36).slice(2, 12);
+            this._agentChannel = new window.BroadcastChannel('omt_agent_ui');
+            this._agentChannel.onmessage = (event) => {
+                Promise.resolve(this._agentOnMessage(event && event.data)).catch((e) => console.warn('Osan window message failed:', e));
+            };
+            return true;
+        } catch (e) { this._agentChannel = null; return false; }
+    }
+
+    _agentPost(message) {
+        if (!this._agentOpenChannel()) return false;
+        try {
+            this._agentChannel.postMessage({ ...message, from: this._agentWindowId });
+            return true;
+        } catch (e) { return false; }
+    }
+
+    async _agentOnMessage(message) {
+        if (!message || typeof message !== 'object' || !this._agentEnabled()) return;
+        const chatId = typeof message.chatId === 'string' ? message.chatId : '';
+        const own = this._agentInOwnWindow();
+        if (message.type === 'who') {
+            if (!own) this._agentPost({ type: 'here', to: message.from });
+        } else if (message.type === 'here') {
+            if (message.to === this._agentWindowId && this._agentMainFound) this._agentMainFound(message.from);
+        } else if (message.type === 'ready') {
+            if (this._agentHandoffId) this._agentPost({ type: 'open', to: 'window', chatId: this._agentHandoffId });
+        } else if (message.type === 'opened') {
+            if (chatId && chatId === this._agentHandoffId) this._agentHandoffId = null;
+        } else if (message.type === 'open') {
+            if (message.to !== this._agentWindowId && !(own && message.to === 'window')) return;
+            if (!this._agentEnsureInited()) return;
+            if (!own) {
+                this._agentDockOnce = false;
+                this.switchAgentView(true);
+                try { window.focus(); } catch (e) { /* the browser decides */ }
+            }
+            if (!chatId) return;
+            if (own) this._agentPost({ type: 'opened', chatId });
+            await this._agentSwitchSession(chatId, { waitMs: 5000 });
+        } else if (message.type === 'release') {
+            if (chatId && this._agentState) await this._agentYieldChat(chatId);
+        } else if (message.type === 'turnEnd') {
+            if (!this._agentState) return;
+            void this._agentRefreshSessionList();
+            if (chatId && this._agentState.lockedId === chatId) await this._agentShowLockedChat(chatId);
+        }
+    }
+
+    // Another window takes this chat over: the user confirmed it there.
+    async _agentYieldChat(id) {
+        await this._agentWithSessionOperation(async () => {
+            const run = this._agentRunMap().get(id);
+            if (run) {
+                await this._agentStopRun(run);
+                this._agentRenderSessionList();
+                this._agentRenderAttention();
+                return;
+            }
+            if (this._agentState.sessionId !== id || !this._agentCurrentHarness()) return;
+            await this._agentStopCurrentHarness();
+            await this._agentShowLockedChat(id);
+        });
+    }
+
+    // A chat another window has open: readable here, not writable.
+    async _agentShowLockedChat(id, known) {
+        const store = this._agentStore;
+        if (!store) return;
+        const meta = known || await store.getMeta(id);
+        const restored = this._agentMods().store.rebuildTranscript(await store.listEvents(id));
+        const state = this._agentState;
+        // Another chat was opened while this one was being read.
+        if (!meta || state.harness) return;
+        Object.assign(state, { sessionId: id, sessionMeta: Object.assign({}, meta), draftMeta: null, running: false });
+        this._agentSetRunning(false);
+        this._agentUpdateChatTitle(meta);
+        this._agentRenderScopeBadge(meta.scope || { mode: 'scoped', deviceIds: [], sessionIds: [] });
+        this._agentRenderTranscript(restored.messages);
+        this._agentRenderPlan(restored.plan || []);
+        this._agentRenderGoal(null);
+        this._agentSetLocked(id);
+        this._agentRenderSessionList();
+    }
+
+    _agentSetLocked(id) {
+        if (this._agentState) this._agentState.lockedId = id || null;
+        const root = document.getElementById('agentView');
+        if (root) root.classList.toggle('is-chat-locked', !!id);
+        let banner = document.getElementById('agentLockedBanner');
+        if (!id) { if (banner) banner.remove(); return; }
+        if (banner) return;
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        banner = document.createElement('div');
+        banner.id = 'agentLockedBanner';
+        banner.className = 'agent-locked-banner';
+        banner.setAttribute('role', 'status');
+        const text = document.createElement('span');
+        text.textContent = this._agentT('agent_locked_banner');
+        banner.appendChild(text);
+        const take = document.createElement('button');
+        take.type = 'button';
+        take.className = 'agent-header-btn';
+        take.textContent = this._agentT('agent_takeover');
+        take.addEventListener('click', async () => {
+            take.disabled = true;
+            try { await this._agentTakeOver(this._agentState.lockedId); } finally { take.disabled = false; }
+        });
+        banner.appendChild(take);
+        transcript.parentNode.insertBefore(banner, transcript);
+    }
+
+    async _agentTakeOver(id) {
+        if (!id) return false;
+        // The other window may have let go of it since.
+        if (await this._agentSwitchSession(id)) return true;
+        if (this._agentState.lockedId !== id) return false;
+        const p = document.createElement('p');
+        p.textContent = this._agentT('agent_takeover_body');
+        const confirmed = await this._agentModal(this._agentT('agent_takeover'), [p], [
+            { label: this._agentT('agent_takeover'), value: true, kind: 'primary' },
+            { label: this._agentT('agent_cancel'), value: false },
+        ]);
+        if (confirmed !== true || this._agentState.lockedId !== id) return false;
+        this._agentPost({ type: 'release', chatId: id });
+        const ok = await this._agentSwitchSession(id, { waitMs: 5000 });
+        if (!ok) this.showMessageGuard(this._agentT('agent_takeover_failed'));
+        return ok;
+    }
+
+    // A window that was asked to let go needs a moment to stop its run.
+    async _agentWaitForChatLock(id, waitMs) {
+        const until = Date.now() + waitMs;
+        while (!await this._agentAcquireSessionLock(id) && !this._agentLockUnsupported && Date.now() < until) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
     }
 
     _agentApplyDockWidth(width) {
@@ -7519,7 +7863,7 @@
             tab.setAttribute('aria-pressed', 'true');
         }
         this._agentToggleSessionSidebar(false);
-        this._agentRenderDockButton();
+        this._agentRenderPlacement();
         if (this._agentState) this._agentRenderSessionList();
         this._agentScrollTranscript(true);
         this._agentNotifyLayoutChanged();
@@ -7531,6 +7875,7 @@
         document.body.classList.remove('agent-docked');
         if (view) view.style.display = 'none';
         this._agentDocked = false;
+        this._agentDockOnce = false;
         const tab = document.getElementById('viewTabAgent');
         if (tab) {
             tab.classList.remove('is-docked');
@@ -7544,30 +7889,28 @@
         try { window.dispatchEvent(new Event('resize')); } catch (e) { /* best-effort */ }
     }
 
-    _agentToggleDock() {
-        const next = !this._agentDocked;
-        if (next && !this._agentDockAllowed()) {
-            this.showMessageGuard(this._agentT('agent_dock_unavailable'));
-            return;
+    _agentRenderPlacement() {
+        const group = document.getElementById('agentPlacement');
+        if (!group) return;
+        const own = this._agentInOwnWindow();
+        const now = own ? 'window' : this._agentDocked ? 'dock' : 'page';
+        // On a phone there is only one place.
+        group.hidden = !own && !this._agentPlacementAllowed('window') && !this._agentPlacementAllowed('dock');
+        for (const btn of group.querySelectorAll('button')) {
+            const name = btn.dataset.placement;
+            const allowed = own || name === now || this._agentPlacementAllowed(name);
+            btn.disabled = !allowed;
+            btn.hidden = name === 'window' && !allowed;
+            btn.setAttribute('aria-pressed', name === now ? 'true' : 'false');
+            const label = this._agentT(!allowed ? 'agent_dock_unavailable' : 'agent_place_' + name);
+            btn.title = label;
+            btn.setAttribute('aria-label', label);
         }
-        try { localStorage.setItem('omt_agent_dock', next ? '1' : '0'); } catch (e) { /* preference only */ }
-        // Close in the current layout, reopen in the other one.
-        this.switchAgentView(false);
-        this.switchAgentView(true);
-        this._agentRenderDockButton();
-    }
-
-    _agentRenderDockButton() {
-        const btn = document.getElementById('agentDockBtn');
-        if (!btn) return;
-        const allowed = this._agentDockAllowed();
-        btn.hidden = !allowed && !this._agentDocked;
-        const key = this._agentDocked ? 'agent_dock_expand' : 'agent_dock_side';
-        btn.textContent = this._agentT(key);
-        btn.title = this._agentT(this._agentDocked ? 'agent_dock_expand_title' : 'agent_dock_side_title');
-        btn.setAttribute('aria-pressed', this._agentDocked ? 'true' : 'false');
         const back = document.getElementById('agentBackBtn');
-        if (back) back.textContent = this._agentT(this._agentDocked ? 'agent_dock_close' : 'agent_back_omt');
+        if (back) {
+            back.hidden = own;
+            back.textContent = this._agentT(this._agentDocked ? 'agent_dock_close' : 'agent_back_omt');
+        }
     }
 
     _agentEnsureDockHandle(view) {
@@ -7607,8 +7950,8 @@
         if (!this._agentEnabled()) return false;
         const info = this._shellInfo;
         if (info && info.mobile_shell === true) return false;
-        if (info && info.desktop_shell === true && info.agent_window === true) return false;
-        return true;
+        // Osan's own window cannot show it beside the session.
+        return this._agentPlacement() !== 'window';
     }
 
     // Open Osan beside a session the user picked ("Ask Osan" in the session
@@ -7617,9 +7960,8 @@
     async openAgentForSession(sessionId) {
         const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
         if (!sid || !this._agentEnabled()) return false;
-        if (this._agentDockAllowed()) {
-            try { localStorage.setItem('omt_agent_dock', '1'); } catch (e) { /* preference only */ }
-        }
+        // Beside the session this once; the preference stays the user's.
+        if (this._agentDockAllowed()) this._agentDockOnce = true;
         this.switchAgentView(true);
         if (!this._agentState) return false;
         if (!this._agentCurrentHarness()) {
@@ -8384,6 +8726,29 @@
             let ok = true;
             try { localStorage.setItem('omt_agent_max_parallel', String(n)); } catch (e) { ok = false; }
             status.textContent = this._agentT(ok ? 'agent_behavior_saved' : 'agent_storage_error');
+        });
+
+        const placeField = document.createElement('label');
+        placeField.className = 'agent-field agent-behavior-field';
+        const placeLabel = document.createElement('span');
+        placeLabel.textContent = this._agentT('agent_placement');
+        placeField.appendChild(placeLabel);
+        const place = document.createElement('select');
+        place.id = 'agentPlacementSelect';
+        place.className = 'agent-select';
+        for (const name of ['dock', 'page', 'window']) {
+            if (name === 'window' && !this._agentPlacementAllowed(name)) continue;
+            const option = document.createElement('option');
+            option.value = name;
+            option.textContent = this._agentT('agent_place_' + name);
+            place.appendChild(option);
+        }
+        place.value = this._agentPlacement();
+        placeField.appendChild(place);
+        if (!this.isMobile) section.appendChild(placeField);
+        place.addEventListener('change', () => {
+            const ok = this._agentStorePlacement(place.value);
+            status.textContent = this._agentT(ok ? 'agent_place_saved' : 'agent_storage_error');
         });
 
         const instrField = document.createElement('label');

@@ -365,16 +365,6 @@
             this._fileState()._filesPathNavSeq = (this._fileState()._filesPathNavSeq || 0) + 1;
         }
         if (view === 'agent') {
-            const isAlreadyAgentWin = new URLSearchParams(location.search).get('agent') === '1';
-            const sb = window.__omtShellBridge;
-            if (this._shellInfo?.desktop_shell === true && this._shellInfo?.agent_window === true
-                && !isAlreadyAgentWin && sb && typeof sb.openAgentWindow === 'function') {
-                void sb.openAgentWindow(window, this._shellInfo).catch((err) => {
-                    console.warn('openAgentWindow failed:', err);
-                    this.showToast?.(String(err?.message || err || 'Failed to open Osan window'), 2500);
-                });
-                return;
-            }
             // The agent panel manages its own show/hide (it also needs to
             // restore terminal visibility when switching back). Optional-call:
             // switchView is exercised by standalone harnesses (kb-harness,
@@ -384,6 +374,7 @@
                 this.switchAgentView?.(false);
                 return;
             }
+            if (this._agentOpenPreferredWindow?.()) return;
             this.switchAgentView?.(true);
             return;
         }
