@@ -1984,12 +1984,15 @@
 
     _omtaVersionPicker() {
         if (!this._developerMode() || !this._omtaUpdateBridge()) return '';
-        return `<div class="omta-target">
-            <label>${this.tHtml('target_version')}<input data-omta-version maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="5.9.0-beta.1"></label>
-            <button class="modal-btn" type="button" data-omta-install>${this.tHtml('target_install')}</button>
-            <small>${this.tHtml('target_hint')}</small>
-            <span role="status" data-target-status></span>
-        </div>`;
+        return `<details class="omta-target-disclosure">
+            <summary class="omta-target-summary">${this.tHtml('target_version')}</summary>
+            <div class="omta-target">
+                <input data-omta-version maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="5.9.0-beta.1" aria-label="${this.escAttr(this.t('target_version'))}">
+                <button class="modal-btn" type="button" data-omta-install>${this.tHtml('target_install')}</button>
+                <small>${this.tHtml('target_hint')}</small>
+                <span role="status" data-target-status></span>
+            </div>
+        </details>`;
     }
 
     _bindOmtaVersionPicker(root) {

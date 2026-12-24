@@ -357,7 +357,7 @@ describe('version menu and popup', () => {
         expect(card.querySelector('.download-modal-badge').classList.contains('available')).toBe(true);
     });
 
-    it('bridge path: an up-to-date shell still renders the card, badged current', async () => {
+    it('bridge path: an up-to-date shell hides the bottom download block', async () => {
         vi.stubGlobal('fetch', vi.fn());
         const app = makeBridgeApp({
             state: 'up_to_date',
@@ -372,8 +372,8 @@ describe('version menu and popup', () => {
         const modal = document.querySelector('[data-version-modal]');
         expect(modal.querySelector('[data-version-omtn-status]').textContent)
             .toContain('version_update_up_to_date');
-        const badge = modal.querySelector('[data-download-card="windows"] .download-modal-badge');
-        expect(badge.classList.contains('current')).toBe(true);
+        expect(modal.querySelector('[data-version-downloads]').hidden).toBe(true);
+        expect(modal.querySelector('[data-download-card="windows"]')).toBeNull();
     });
 
     it('bridge path: a failed check surfaces on both the status line and the downloads note', async () => {
@@ -716,10 +716,9 @@ describe('version popup copy affordances', () => {
         await flush();
 
         const modal = document.querySelector('[data-version-modal]');
-        const badge = modal.querySelector('[data-download-card="macos"] .download-modal-badge');
-        expect(badge).not.toBeNull();
-        expect(badge.classList.contains('older')).toBe(true);
-        expect(badge.classList.contains('current')).toBe(false);
+        expect(modal.querySelector('[data-version-omtn-status]').textContent).toContain('version_update_up_to_date');
+        expect(modal.querySelector('[data-version-downloads]').hidden).toBe(true);
+        expect(modal.querySelector('[data-download-card="macos"]')).toBeNull();
         expect(app._isVersionText('5.11.1-beta.2')).toBe(true);
         expect(app._compareVersions('5.11.1', '5.11.1-beta.2')).toBeGreaterThan(0);
         expect(app._compareVersions('5.11.1-beta.2', '5.11.1-beta.1')).toBeGreaterThan(0);
@@ -773,6 +772,9 @@ describe('version popup copy affordances', () => {
         await flush();
 
         const modal = document.querySelector('[data-version-modal]');
+        const disclosure = modal.querySelector('.omta-target-disclosure');
+        expect(disclosure).not.toBeNull();
+        expect(disclosure.open).toBe(false);
         const input = modal.querySelector('[data-omtn-version]');
         const btn = modal.querySelector('[data-omtn-fetch]');
         expect(input).not.toBeNull();
@@ -783,6 +785,7 @@ describe('version popup copy affordances', () => {
         await flush();
 
         expect(invoke).toHaveBeenCalledWith('omtn_update_check_now', { version: '5.11.1-beta.2' });
+        expect(modal.querySelector('[data-version-downloads]').hidden).toBe(false);
         const card = modal.querySelector('[data-download-card="macos"]');
         expect(card.textContent).toContain('omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz');
         expect(card.querySelector('.download-modal-badge').classList.contains('target')).toBe(true);
