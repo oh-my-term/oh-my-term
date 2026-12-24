@@ -173,31 +173,41 @@ impl AcpSession {
             if tx.try_send(req).is_ok() {
                 return;
             }
-        } else if req.action == "start" && matches!(self.agent_id.as_str(), "pi" | "opencode") {
+        } else if login_command(&self.agent_id).is_some()
+            && (req.action == "start"
+                || (self.agent_id == "claude" && req.action == "retry"))
+        {
             let target = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.acp_session_id
-                    .clone()
-                    .filter(|_| {
-                        st.agent_state == "idle"
-                            && !st.provider_switching
-                            && st.provider_id.is_none()
-                            && st.supports_load_session
-                            && st.queued_prompts.is_empty()
-                    })
-                    .map(|id| {
-                        // Pi announces a session ID and a welcome message before
-                        // it has a session file. Only a complete, turn-free
-                        // history is safe to reopen with session/new.
-                        let fresh_pi = self.agent_id == "pi"
-                            && st.history.front().is_some_and(|(ev, _)| ev.seq == 1)
-                            && !st.history.iter().any(|(ev, _)| {
-                                ev.event["type"] == "user_message"
-                                    || ev.event["type"] == "turn_done"
-                                    || ev.event["turn_id"].as_str().is_some_and(|id| !id.is_empty())
-                            });
-                        (st.child_gen, (!fresh_pi).then_some((id, false)))
-                    })
+                let provider_ok = st.provider_id.is_none() || self.agent_id == "qoder";
+                let idle_ok = st.agent_state == "idle"
+                    && !st.provider_switching
+                    && !st.turn_active
+                    && provider_ok
+                    && st.queued_prompts.is_empty();
+                if idle_ok {
+                    match st.acp_session_id.clone() {
+                        Some(id) if st.supports_load_session => {
+                            // Pi announces a session ID and a welcome message before
+                            // it has a session file. Only a complete, turn-free
+                            // history is safe to reopen with session/new.
+                            let fresh_pi = self.agent_id == "pi"
+                                && st.history.front().is_some_and(|(ev, _)| ev.seq == 1)
+                                && !st.history.iter().any(|(ev, _)| {
+                                    ev.event["type"] == "user_message"
+                                        || ev.event["type"] == "turn_done"
+                                        || ev.event["turn_id"]
+                                            .as_str()
+                                            .is_some_and(|id| !id.is_empty())
+                                });
+                            Some((st.child_gen, (!fresh_pi).then_some((id, false))))
+                        }
+                        None => Some((st.child_gen, None)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             };
             if let Some((generation, resume)) = target {
                 if self
@@ -264,7 +274,7 @@ impl AcpSession {
         }
         // No login process until the user explicitly asks for it.
         while let Some(req) = rx.recv().await {
-            let external = !manual && self.agent_id == "claude" && req.action == "retry";
+            let external = self.agent_id == "claude" && req.action == "retry";
             if !external && req.action != "start" {
                 if req.action == "resume" {
                     let _ = send(&req.viewer, &self.id, "unavailable", "").await;

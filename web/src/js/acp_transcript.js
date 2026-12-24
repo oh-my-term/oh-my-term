@@ -98,7 +98,7 @@ export class AcpTranscript {
         switch (ev.type) {
             case 'session_ready':
                 for (const item of this.items) {
-                    if (item.inlineLogin) item.loginResolved = true;
+                    if (item.inlineLogin || item.authIssue) item.loginResolved = true;
                 }
                 return false;
             case 'system_banner':

@@ -72,7 +72,7 @@ fn enforce_wire_event_budget_keeps_oversized_tool_event_under_512k() {
                 cases.extend(["manual-empty", "manual-existing"]);
             }
             if agent == "claude" {
-                cases.push("external");
+                cases.extend(["external", "manual-existing"]);
             }
             for case in cases {
                 let external = case == "external";

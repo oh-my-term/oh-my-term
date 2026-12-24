@@ -10044,7 +10044,9 @@ export class AcpSessionView {
             ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
             : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
         el.appendChild(this._node('div', 'acp-dependency-hint', hint));
-        if (!item.inlineLogin) {
+        const supportsInlineLogin = item.inlineLogin
+            || ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'qoder'].includes(this.agentId);
+        if (!supportsInlineLogin) {
             el.appendChild(this._node('div', 'acp-dependency-hint',
                 this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.')));
             return;
@@ -10054,7 +10056,7 @@ export class AcpSessionView {
         btn.disabled = !!this.reconnectState;
         btn.addEventListener('click', () => this._beginLogin());
         if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
-        if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && this._loginResumable) {
+        if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && (this._loginResumable || !item.inlineLogin)) {
             const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
             retry.type = 'button';
             retry.disabled = !!this.reconnectState;
@@ -10066,7 +10068,7 @@ export class AcpSessionView {
             };
             el.appendChild(retry);
         }
-        if (item.loginResolved) el.hidden = true;
+        if (item.loginResolved && item.inlineLogin) el.hidden = true;
     }
 
     _beginLogin() {

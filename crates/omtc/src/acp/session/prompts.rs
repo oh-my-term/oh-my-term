@@ -475,15 +475,17 @@ impl AcpSession {
             });
             let completed_at_ms = now_ms();
             let duration_ms = completed_at_ms.saturating_sub(started_at_ms);
-            // Some adapters only check authentication on the first prompt.
-            let auth_issue = res.as_ref().err().and_then(|err| {
+            // Adapters may hit auth expiry on the first prompt or mid-turn.
+            let (auth_issue, auth_had_progress) = res.as_ref().err().map_or((None, false), |err| {
                 let st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.turn_cancelled || st.turn_had_progress(&ctx.turn_id)
-                    || st.child_gen != ctx.child_gen || login::login_command(&session.agent_id).is_none()
+                if st.turn_cancelled
+                    || st.child_gen != ctx.child_gen
+                    || login::login_command(&session.agent_id).is_none()
                 {
-                    return None;
+                    return (None, false);
                 }
-                classify_startup_auth_issue(&session.agent_id, st.provider_id.is_some(), err)
+                let issue = classify_startup_auth_issue(&session.agent_id, st.provider_id.is_some(), err);
+                (issue, st.turn_had_progress(&ctx.turn_id))
             });
 
             let (leftover, retry_queue, auto_retry_plan) = {
@@ -649,8 +651,12 @@ impl AcpSession {
             }
             if let Some(issue) = auth_issue {
                 if session.await_login(issue, ctx.child_gen, Some((ctx.acp_sid, false))).await {
-                    if let Err(err) = session.queue_prompt(prompt.text, prompt.attachments, None, true, false) {
-                        session.emit_event(json!({"type":"turn_error","message":err}));
+                    if !auth_had_progress {
+                        if let Err(err) = session.queue_prompt(prompt.text, prompt.attachments, None, true, false) {
+                            session.emit_event(json!({"type":"turn_error","message":err}));
+                        }
+                    } else {
+                        session.set_agent_state("idle");
                     }
                     session.drain_next_queued_prompt();
                 }

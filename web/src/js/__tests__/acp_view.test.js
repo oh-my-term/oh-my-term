@@ -436,6 +436,32 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.sendCommand).toHaveBeenCalledWith({op:'agent_login',action:'retry'});
     });
 
+    it('offers guided inline sign-in and retry buttons on legacy session/prompt OAuth expiry for supported agents', () => {
+        view.session.agent_id = view.agentId = 'claude';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, {
+            type: 'turn_error',
+            message: "ACP 'session/prompt' error: Internal error: Failed to authenticate: OAuth session expired and could not be refreshed",
+        });
+        view.render();
+        const card = host.querySelector('.acp-auth-guidance');
+        expect(card).not.toBeNull();
+        expect(card.textContent).not.toContain('Update omtc');
+        const loginBtn = card.querySelector('button.primary');
+        const retryBtn = card.querySelector('button:not(.primary)');
+        expect(loginBtn).not.toBeNull();
+        expect(retryBtn).not.toBeNull();
+        loginBtn.click();
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'start' });
+        emit(0, { type: 'agent_login', state: 'output', text: 'Open https://claude.ai/oauth/authorize?code=1 to sign in' });
+        expect(view.loginPanel.hidden).toBe(false);
+        expect(view.loginPanel.querySelector('a')?.href).toBe('https://claude.ai/oauth/authorize?code=1');
+        emit(0, { type: 'agent_login', state: 'restarting' });
+        emit(2, { type: 'session_ready', acp_session_id: 'resumed' });
+        expect(view.loginPanel.hidden).toBe(true);
+        expect(host.querySelector('.acp-auth-guidance button')).toBeNull();
+    });
+
     it('restores a private login after a reconnect and historical ready event', () => {
         view.session.agent_id = view.agentId = 'claude';
         view.sendCommand = vi.fn(() => true);
