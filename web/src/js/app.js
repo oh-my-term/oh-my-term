@@ -957,9 +957,16 @@
         const navBtn = document.getElementById('desktopNavBtn');
         if (navBtn) navBtn.disabled = !hasSession;
         const terminalTab = document.getElementById('viewTabTerminal');
+        const subTermTab = document.getElementById('viewTabSubTerm');
         const filesTab = document.getElementById('viewTabFiles');
         const pageFilesOpen = document.getElementById('filesView')?.style.display === 'flex';
         const narrow = this.isNarrowViewport();
+        if (subTermTab) {
+            const subOpen = Boolean(this._subTermPanelOpen && this._activeSubTermSessionId === this.currentSessionId);
+            subTermTab.hidden = !isAcp || (narrow && pageFilesOpen);
+            subTermTab.setAttribute('aria-pressed', String(subOpen));
+            subTermTab.classList.toggle('active', subOpen);
+        }
         if (terminalTab) {
             terminalTab.hidden = !pageFilesOpen && (narrow || !!this._filesPanelAvailable?.());
             const termIcon = terminalTab.querySelector('.view-tab-icon-term');

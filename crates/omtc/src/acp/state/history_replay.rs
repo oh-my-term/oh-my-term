@@ -14,6 +14,9 @@ impl SessionState {
         self.replay_user_ts_ms = None;
         self.replay_turn_seq = 0;
         self.replay_active_turn_id.clear();
+        self.replay_fork_user_turns = 0;
+        self.replay_fork_prev_point = None;
+        self.replay_fork_last_msg_id = None;
     }
 
     fn push_replay_event(&mut self, ev: Value) {
@@ -74,6 +77,16 @@ impl SessionState {
         self.replay_turn_seq += 1;
         let turn_id = format!("replay-{}", self.replay_turn_seq);
         self.replay_active_turn_id = turn_id.clone();
+        if self.replay_fork_user_turns == 0 {
+            self.replay_fork_prev_point = Some(ForkEditPoint::FreshSession);
+        } else {
+            self.replay_fork_prev_point = self
+                .replay_fork_last_msg_id
+                .clone()
+                .map(ForkEditPoint::AtMessage);
+        }
+        self.replay_fork_last_msg_id = None;
+        self.replay_fork_user_turns = self.replay_fork_user_turns.saturating_add(1);
         let mut ev = json!({
             "type": "user_message",
             "turn_id": turn_id,
@@ -103,6 +116,9 @@ impl SessionState {
         self.replay_buffer_bytes = 0;
         self.replay_user_buf.clear();
         self.replay_user_ts_ms = None;
+        self.replay_fork_user_turns = 0;
+        self.replay_fork_prev_point = None;
+        self.replay_fork_last_msg_id = None;
     }
 
     pub(in crate::acp) fn record_replay_update(&mut self, child_gen: u64, kind: &str, update: &Value) -> bool {
@@ -124,6 +140,15 @@ impl SessionState {
             }
             "agent_message_chunk" => {
                 self.flush_replay_user_buf();
+                if let Some(mid) = update
+                    .get("messageId")
+                    .or_else(|| update.get("message_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                {
+                    self.replay_fork_last_msg_id = Some(mid.to_string());
+                }
                 let text = extract_content_text(update.get("content"));
                 if !text.is_empty() {
                     let tid = self.replay_active_turn_id.clone();
@@ -142,6 +167,15 @@ impl SessionState {
             }
             "agent_thought_chunk" => {
                 self.flush_replay_user_buf();
+                if let Some(mid) = update
+                    .get("messageId")
+                    .or_else(|| update.get("message_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                {
+                    self.replay_fork_last_msg_id = Some(mid.to_string());
+                }
                 let text = extract_content_text(update.get("content"));
                 if !text.is_empty() {
                     let tid = self.replay_active_turn_id.clone();
@@ -254,6 +288,18 @@ impl SessionState {
         children.retain(|row| row["root"] == resolved_sid);
         self.clear_background_tasks();
         self.subagents = children;
+        self.last_rewind_cursor_id = None;
+        self.fork_edit_current_turn_msg_id = None;
+        if self.replay_fork_user_turns > 0 {
+            self.fork_edit_user_turns = self.replay_fork_user_turns;
+            self.fork_edit_prev_point = self.replay_fork_prev_point.take();
+            self.fork_edit_last_completed_msg_id = self.replay_fork_last_msg_id.take();
+            self.replay_fork_user_turns = 0;
+        } else if !preserve_history {
+            self.fork_edit_user_turns = 0;
+            self.fork_edit_prev_point = None;
+            self.fork_edit_last_completed_msg_id = None;
+        }
         self.running = true;
         self.exit_emitted = false;
         self.exit_code = None;
@@ -416,6 +462,7 @@ impl SessionState {
     }
 
     pub(in crate::acp) fn commit_cwd_live(&mut self, target_cwd: String, new_sid: String, ready_ev: Value) {
+        let switched_sid = self.acp_session_id.as_deref() != Some(new_sid.as_str());
         self.cwd = target_cwd;
         self.acp_session_id = Some(new_sid);
         self.ready_event = Some(ready_ev);
@@ -423,6 +470,13 @@ impl SessionState {
         self.pending_model_id = None;
         self.sleeping = false;
         self.agent_state = "idle".into();
+        if switched_sid {
+            self.last_rewind_cursor_id = None;
+            self.fork_edit_user_turns = 0;
+            self.fork_edit_prev_point = None;
+            self.fork_edit_last_completed_msg_id = None;
+            self.fork_edit_current_turn_msg_id = None;
+        }
     }
 
     pub(in crate::acp) fn commit_respawn_child_caps(&mut self, caps: RespawnCaps) {

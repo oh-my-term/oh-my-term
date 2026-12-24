@@ -763,6 +763,7 @@ export function renderSafeMarkdown(text, options = {}) {
     const openExternalUrl = options.openExternalUrl || null;
     const openFilePath = options.openFilePath || null;
     const copyText = options.copyText || null;
+    const sendToTerminal = typeof options.sendToTerminal === 'function' ? options.sendToTerminal : null;
     const t = options.t || ((k, fb) => fb || k);
     const frag = doc.createDocumentFragment();
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
@@ -925,6 +926,8 @@ export function renderSafeMarkdown(text, options = {}) {
         return m ? { marker: m[1], lang: m[2] || '', indent: measureIndent(line) } : null;
     };
 
+    const SHELL_CODE_LANG_RE = /^(?:sh|bash|zsh|shell|console|fish|ksh|dash|ash|powershell|pwsh|ps1|cmd|bat|dos)$/i;
+
     const buildCodeBlock = (lang, codeContent) => {
         const wrap = doc.createElement('div');
         wrap.className = 'acp-code-block';
@@ -933,6 +936,19 @@ export function renderSafeMarkdown(text, options = {}) {
         const langEl = doc.createElement('span');
         langEl.className = 'acp-code-lang';
         langEl.textContent = lang || 'code';
+        const actions = doc.createElement('div');
+        actions.className = 'acp-code-actions';
+        if (sendToTerminal && SHELL_CODE_LANG_RE.test(String(lang || '').trim()) && String(codeContent || '').trim()) {
+            const sendBtn = doc.createElement('button');
+            sendBtn.type = 'button';
+            sendBtn.className = 'acp-code-send-btn';
+            sendBtn.title = t('sub_term_send', 'Send to Terminal');
+            sendBtn.textContent = '>_ ' + t('sub_term_send', 'Send to Terminal');
+            sendBtn.addEventListener('click', () => {
+                sendToTerminal(codeContent);
+            });
+            actions.appendChild(sendBtn);
+        }
         const copyBtn = doc.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'acp-code-copy-btn';
@@ -948,8 +964,9 @@ export function renderSafeMarkdown(text, options = {}) {
                 navigator.clipboard.writeText(codeContent).then(done).catch(() => {});
             }
         });
+        actions.appendChild(copyBtn);
         bar.appendChild(langEl);
-        bar.appendChild(copyBtn);
+        bar.appendChild(actions);
         const pre = doc.createElement('pre');
         const code = doc.createElement('code');
         code.textContent = codeContent;
@@ -1944,7 +1961,9 @@ export class AcpSessionView {
         this.autoRetryStatus = null;
         this._retryCountdownTimer = null;
         this.canEditLastMessage = false;
+        this.editLastMessageMode = '';
         this.editingLastMessage = null;
+        this._editForkConfirmOpen = false;
         this.stateReason = '';
         this.sendCommand = options.sendCommand || (() => false);
         this.isFrozen = options.isFrozen || (() => false);
@@ -1966,6 +1985,8 @@ export class AcpSessionView {
         this.showToast = typeof options.showToast === 'function' ? options.showToast : null;
         this.onSelectionContextMenu = options.onSelectionContextMenu || null;
         this.onImageContextMenu = options.onImageContextMenu || null;
+        this.onSubTermEvent = typeof options.onSubTermEvent === 'function' ? options.onSubTermEvent : null;
+        this.onSendToSubTerm = typeof options.onSendToSubTerm === 'function' ? options.onSendToSubTerm : null;
         this.onAgentSelectionChange = typeof options.onAgentSelectionChange === 'function' ? options.onAgentSelectionChange : null;
         this.onSyncStalled = typeof options.onSyncStalled === 'function' ? options.onSyncStalled : null;
         this.registerPopupEscape = typeof options.registerPopupEscape === 'function' ? options.registerPopupEscape : null;
@@ -2475,6 +2496,7 @@ export class AcpSessionView {
             openExternalUrl: this.openExternalUrl,
             openFilePath: this.openFilePath,
             copyText: this.copyText,
+            sendToTerminal: this.onSendToSubTerm,
             t: (k, fb) => this._tr(k, fb),
         });
         const raw = () => item.showSource ?? (item.kind === 'user');
@@ -2578,7 +2600,7 @@ export class AcpSessionView {
     _extractCleanRichHtml(containerEl) {
         if (!containerEl) return '';
         const clone = containerEl.cloneNode(true);
-        for (const el of clone.querySelectorAll('.acp-code-copy-btn, .acp-copy-btn, .acp-bubble-copy-actions')) {
+        for (const el of clone.querySelectorAll('.acp-code-copy-btn, .acp-code-send-btn, .acp-copy-btn, .acp-bubble-copy-actions')) {
             el.remove();
         }
         return clone.innerHTML;
@@ -4569,6 +4591,7 @@ export class AcpSessionView {
     _closeSidePanel() {
         clearTimeout(this._sideTimer);
         this._sideRequest = null;
+        this._editForkConfirmOpen = false;
         this.sidePanel.hidden = true;
         this.sidePanel.onkeydown = null;
         this.sidePanel.replaceChildren();
@@ -4675,7 +4698,49 @@ export class AcpSessionView {
         return false;
     }
 
-    _submitPrompt(overrideText = null, deliveryOverride = null) {
+    _confirmForkEditLastMessage() {
+        if (!this.editingLastMessage || this._isRunningTurn() || this.isFrozen()) return false;
+        const panel = this.sidePanel;
+        const title = this._node('strong', '', this._tr('acp_edit_fork_confirm_title', 'Branch to edit previous message'));
+        const close = this._node('button', 'acp-popover-btn', '×');
+        close.type = 'button';
+        close.setAttribute('aria-label', this._tr('close', 'Close'));
+        close.onclick = () => {
+            this._closeSidePanel();
+            this.textarea.focus();
+        };
+        panel.onkeydown = e => {
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                this._closeSidePanel();
+                this.textarea.focus();
+            }
+        };
+        const body = this._node('div', 'acp-side-body acp-assistant-body', this._tr(
+            'acp_edit_fork_confirm_body',
+            'Editing the previous message will branch into a new session from before that turn. The original session remains in History, and local file edits will not be reverted automatically.'
+        ));
+        const cancelBtn = this._node('button', 'acp-popover-btn', this._tr('cancel', 'Cancel'));
+        cancelBtn.type = 'button';
+        cancelBtn.onclick = () => {
+            this._closeSidePanel();
+            this.textarea.focus();
+        };
+        const confirmBtn = this._node('button', 'acp-popover-btn primary acp-edit-fork-confirm-btn', this._tr('acp_edit_fork_confirm_btn', 'Branch & Send'));
+        confirmBtn.type = 'button';
+        confirmBtn.onclick = () => {
+            this._closeSidePanel();
+            void this._submitPrompt(null, null, true);
+        };
+        panel.replaceChildren(title, close, body, cancelBtn, confirmBtn);
+        panel.hidden = false;
+        this._editForkConfirmOpen = true;
+        this.slashPopup.hidden = true;
+        confirmBtn.focus();
+        return false;
+    }
+
+    _submitPrompt(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         if (overrideText === null && (this._uploadingBatch || this.pendingAttachments.some(a => a.uploading || a.reading))) {
@@ -4702,13 +4767,18 @@ export class AcpSessionView {
             this.showError(this._tr('acp_queue_unsupported_hint', 'Upgrade omtc on this device to queue messages while running'));
             return false;
         }
+        if (overrideText === null && Boolean(this.editingLastMessage) && !this._isRunningTurn()
+            && this.editLastMessageMode === 'fork' && !confirmFork
+            && (text || this.pendingAttachments.length > 0)) {
+            return this._confirmForkEditLastMessage();
+        }
         if (overrideText === null && this.pendingAttachments.length > 0) {
             const needUpload = this.pendingAttachments.filter(a => !a.path && a.file);
             if (needUpload.length > 0) {
                 if (typeof this.uploadAttachment === 'function') {
                     return this._uploadPendingAttachmentsBeforeSend(needUpload).then((ok) => {
                         if (!ok) return false;
-                        return this._submitPromptAfterUploads(overrideText, deliveryOverride);
+                        return this._submitPromptAfterUploads(overrideText, deliveryOverride, confirmFork);
                     });
                 }
                 const unsupported = needUpload.find(a => !a.data_b64);
@@ -4718,10 +4788,10 @@ export class AcpSessionView {
                 }
             }
         }
-        return this._submitPromptAfterUploads(overrideText, deliveryOverride);
+        return this._submitPromptAfterUploads(overrideText, deliveryOverride, confirmFork);
     }
 
-    _submitPromptAfterUploads(overrideText = null, deliveryOverride = null) {
+    _submitPromptAfterUploads(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         const selectedAttachments = overrideText !== null
@@ -4769,9 +4839,17 @@ export class AcpSessionView {
             ? rewriteCodexSlashSkills(text, this.commands)
             : text;
         const isEditingLast = overrideText === null && Boolean(this.editingLastMessage) && !this._isRunningTurn();
+        if (isEditingLast && this.editLastMessageMode === 'fork' && !confirmFork) {
+            return this._confirmForkEditLastMessage();
+        }
         const uiReqId = 'ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
         const payload = isEditingLast
-            ? { op: 'edit_last_message', text: finalText, client_req_id: uiReqId }
+            ? {
+                op: 'edit_last_message',
+                text: finalText,
+                client_req_id: uiReqId,
+                ...(this.editLastMessageMode === 'fork' ? { confirm_fork: true } : {}),
+            }
             : { op: 'prompt', text: finalText, client_req_id: uiReqId };
         if (readyAttachments.length) {
             if (this.omtcCapabilities?.attachments) {
@@ -5792,6 +5870,12 @@ export class AcpSessionView {
             if (!seq && !fromCache) this._loginEvent(ev);
             return;
         }
+        if (ev.type === 'sub_term_ready' || ev.type === 'sub_term_output'
+            || ev.type === 'sub_term_exited' || ev.type === 'sub_term_closed'
+            || ev.type === 'sub_term_error') {
+            if (!seq && !fromCache) this.onSubTermEvent?.(ev);
+            return;
+        }
         if (ev.type === 'history_page' || ev.type === 'history_detail') {
             if (!seq) this._history.receive(ev);
             return;
@@ -5892,6 +5976,7 @@ export class AcpSessionView {
                     attachments: Boolean(ev.capabilities.attachments),
                     queue: Boolean(ev.capabilities.queue),
                     subagents: ev.capabilities.subagents === true,
+                    subTerm: ev.capabilities.sub_term === true,
                     newSession: ev.capabilities.new_session === true,
                 };
                 this._omtcCapabilitiesKnown = true;
@@ -6169,6 +6254,7 @@ export class AcpSessionView {
                         attachments: Boolean(ev.capabilities.attachments),
                         queue: Boolean(ev.capabilities.queue),
                         subagents: ev.capabilities.subagents === true,
+                        subTerm: ev.capabilities.sub_term === true,
                         newSession: ev.capabilities.new_session ?? this.omtcCapabilities.newSession,
                     };
                     this._omtcCapabilitiesKnown = true;
@@ -6254,8 +6340,21 @@ export class AcpSessionView {
                 this._renderRetryBar();
                 return;
 
+            case 'turn_rewound':
+                if (typeof ev.acp_session_id === 'string' && ev.acp_session_id) {
+                    this.acpSessionId = ev.acp_session_id;
+                }
+                break;
+
             case 'edit_capability_update':
                 this.canEditLastMessage = Boolean(ev.can_edit_last_message);
+                this.editLastMessageMode = typeof ev.edit_mode === 'string'
+                    ? ev.edit_mode
+                    : (this.canEditLastMessage ? 'rewind' : '');
+                if (!this.canEditLastMessage && this._editForkConfirmOpen) {
+                    this._closeSidePanel();
+                }
+                this._renderEditLastBar();
                 this._renderStream();
                 return;
 
@@ -6292,6 +6391,7 @@ export class AcpSessionView {
                     return n === 'undo' || n === 'rewind';
                 })) {
                     this.canEditLastMessage = true;
+                    if (!this.editLastMessageMode) this.editLastMessageMode = 'slash_undo';
                 }
                 break;
 
@@ -8609,6 +8709,7 @@ export class AcpSessionView {
         if (!this.editingLastMessage) return;
         const restore = this.editingLastMessage.savedDraft || '';
         this.editingLastMessage = null;
+        if (this._editForkConfirmOpen) this._closeSidePanel();
         this.textarea.value = restore;
         this._renderEditLastBar();
         this._autoResizeTextarea();
@@ -8625,7 +8726,10 @@ export class AcpSessionView {
         }
         this.editLastBar.hidden = false;
         this.editLastBar.textContent = '';
-        const txt = this._node('span', 'acp-edit-last-text', this._tr('acp_editing_last_banner', 'Editing previous message'));
+        const bannerText = this.editLastMessageMode === 'fork'
+            ? this._tr('acp_editing_last_fork_banner', 'Editing previous message (will branch into a new session)')
+            : this._tr('acp_editing_last_banner', 'Editing previous message');
+        const txt = this._node('span', 'acp-edit-last-text', bannerText);
         const cancelBtn = this._node('button', 'acp-edit-last-cancel-btn', this._tr('cancel', 'Cancel'));
         cancelBtn.type = 'button';
         cancelBtn.addEventListener('click', () => this._cancelEditLastMessage());
@@ -10684,11 +10788,14 @@ export class AcpSessionView {
         if (item.inlineLogin) el.dataset.inlineLogin = '1';
         const name = this.session?.agent_name || this.agentName || this.agentId;
         const keychainConflict = item.authIssue === 'claude_macos_keychain_conflict';
+        const keychainLocked = item.authIssue === 'claude_macos_keychain_locked';
         const hint = keychainConflict
             ? this._tr('acp_auth_claude_keychain_conflict', 'A stale Claude login entry in macOS Keychain is overriding ~/.claude/.credentials.json (common after signing in over SSH). Clear the stale Keychain entry to resume without signing in again.')
-            : item.authIssue === 'qoder_login_with_provider'
-                ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
-                : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
+            : keychainLocked
+                ? this._tr('acp_auth_claude_keychain_locked', 'macOS Keychain is locked, so Claude Code cannot read your saved login credentials (you are still signed in). Unlock Keychain here with your Mac login password to resume automatically without opening a terminal.')
+                : item.authIssue === 'qoder_login_with_provider'
+                    ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
+                    : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
         el.appendChild(this._node('div', 'acp-dependency-hint', hint));
         const supportsInlineLogin = item.inlineLogin
             || ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'qoder'].includes(this.agentId);
@@ -10697,7 +10804,31 @@ export class AcpSessionView {
                 this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.')));
             return;
         }
-        if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
+        if (keychainLocked && !item.loginResolved && !this.isFrozen()) {
+            const unlockBtn = this._node('button', 'acp-restart-btn primary acp-unlock-keychain-btn',
+                this._tr('acp_login_unlock_keychain', 'Unlock Keychain & retry'));
+            unlockBtn.type = 'button';
+            unlockBtn.disabled = !!this.reconnectState;
+            unlockBtn.onclick = () => this._openKeychainUnlockPrompt();
+            el.appendChild(unlockBtn);
+            const retryBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_unlocked_external', 'Already unlocked · Retry'));
+            retryBtn.type = 'button';
+            retryBtn.disabled = !!this.reconnectState;
+            retryBtn.onclick = () => {
+                if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                this._loginActive = true;
+                this._loginEvent({ state: 'restarting' });
+                this._loginCommand('retry');
+            };
+            el.appendChild(retryBtn);
+            const reloginBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_relogin', 'Sign in again'));
+            reloginBtn.type = 'button';
+            reloginBtn.disabled = !!this.reconnectState;
+            reloginBtn.addEventListener('click', () => this._beginLogin());
+            el.appendChild(reloginBtn);
+        } else if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
             const clearBtn = this._node('button', 'acp-restart-btn primary',
                 this._tr('acp_login_clear_keychain', 'Clear stale Keychain & retry'));
             clearBtn.type = 'button';
@@ -10735,6 +10866,47 @@ export class AcpSessionView {
             }
         }
         if (item.loginResolved && item.inlineLogin) el.hidden = true;
+    }
+
+    _openKeychainUnlockPrompt() {
+        if (this.reconnectState || this._destroyed || this.isFrozen() || this._loginActive || this._isRunningTurn()) return;
+        const panel = this.loginPanel;
+        panel.replaceChildren();
+        panel.hidden = false;
+        panel.appendChild(this._node('span', '',
+            this._tr('acp_login_unlock_keychain_title', 'Enter your Mac login password to unlock Keychain and resume Claude Code. The password is sent directly over the encrypted channel and is never stored.')));
+        const input = this._node('input', 'acp-keychain-password-input');
+        input.type = 'password';
+        input.autocomplete = 'off';
+        input.placeholder = this._tr('acp_login_unlock_keychain_placeholder', 'Mac login password');
+        input.setAttribute('aria-label', input.placeholder);
+        const submit = () => {
+            const pw = input.value;
+            if (!pw || this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+            input.value = '';
+            this._loginActive = true;
+            this._loginEvent({ state: 'restarting' });
+            this._loginCommand('unlock_keychain', pw);
+        };
+        const submitBtn = this._node('button', 'acp-restart-btn primary acp-keychain-unlock-submit',
+            this._tr('acp_login_unlock_keychain_submit', 'Unlock & Resume'));
+        submitBtn.type = 'button';
+        submitBtn.disabled = true;
+        submitBtn.addEventListener('click', submit);
+        input.addEventListener('input', () => { submitBtn.disabled = !input.value; });
+        input.addEventListener('keydown', e => {
+            e.stopPropagation();
+            if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); }
+            if (e.key === 'Escape') { e.preventDefault(); input.value = ''; panel.hidden = true; }
+        });
+        const cancelBtn = this._node('button', 'acp-restart-btn', this._tr('cancel', 'Cancel'));
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+            input.value = '';
+            panel.hidden = true;
+        });
+        panel.append(input, submitBtn, cancelBtn);
+        input.focus();
     }
 
     _beginLogin() {
@@ -11032,11 +11204,24 @@ export class AcpSessionView {
                 busy: this._tr('acp_login_busy', 'Sign-in already started.'),
                 keychain_locked: this._tr('acp_login_keychain_locked', 'macOS Keychain is locked, so the stale entry could not be cleared automatically. Unlock the Mac screen and retry, or sign in again.'),
                 keychain_failed: this._tr('acp_login_keychain_failed', 'Could not clear the stale macOS Keychain entry automatically. Run `security delete-generic-password -s "Claude Code-credentials"` on the device, or sign in again.'),
+                keychain_wrong_password: this._tr('acp_login_keychain_wrong_password', 'Incorrect macOS Keychain password. Please try again.'),
+                keychain_unlock_failed: this._tr('acp_login_keychain_unlock_failed', 'Could not unlock macOS Keychain automatically. Unlock the Mac screen or run `security unlock-keychain` in a terminal, then retry.'),
                 unavailable: expired ? this._tr('acp_login_timeout', 'Sign-in timed out. Try again.') : this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
             panel.appendChild(this._node('span', '', reason || message));
             if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
             if (['keychain_locked', 'keychain_failed'].includes(state)) button(this._tr('acp_login_relogin', 'Sign in again'), () => this._beginLogin());
+            if (['keychain_locked', 'keychain_wrong_password', 'keychain_unlock_failed'].includes(state)) {
+                button(this._tr('acp_login_unlock_keychain', 'Unlock Keychain & retry'), () => this._openKeychainUnlockPrompt());
+            }
+            if (state === 'keychain_unlock_failed') {
+                button(this._tr('acp_login_unlocked_external', 'Already unlocked · Retry'), () => {
+                    if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                    this._loginActive = true;
+                    this._loginEvent({ state: 'restarting' });
+                    this._loginCommand('retry');
+                });
+            }
             if (!this._loginActive) button(this._tr('close', 'Close'), () => { panel.hidden = true; });
             return;
         }

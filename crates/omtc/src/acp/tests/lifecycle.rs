@@ -385,6 +385,156 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn claude_macos_keychain_locked_guides_and_unlocks_inline_without_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude-cfg");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        // No .credentials.json — credentials live only in macOS Keychain.
+        let lock_marker = dir.path().join("keychain-locked");
+        let argv_log = dir.path().join("argv.log");
+        let kc_path = dir.path().join("login.keychain-db");
+        std::fs::write(&lock_marker, "1").unwrap();
+
+        let security_cli = dir.path().join("mock-security");
+        std::fs::write(
+            &security_cli,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{argv}"
+cmd="$1"
+if [ "$cmd" = "find-generic-password" ]; then
+    printf 'keychain: "{kc}"\n'
+    printf '"mdat"<timedate>=0x00 "20261224140725Z\\000"\n'
+    exit 0
+fi
+if [ "$cmd" = "show-keychain-info" ]; then
+    if [ -f "{locked}" ]; then
+        printf 'security: SecKeychainCopySettings %s: User interaction is not allowed.\n' "$2" >&2
+        exit 36
+    fi
+    exit 0
+fi
+if [ "$cmd" = "unlock-keychain-stdin" ]; then
+    pw="$(cat)"
+    if [ "$pw" = "my-secret-pass!" ]; then
+        rm -f "{locked}"
+        exit 0
+    fi
+    exit 51
+fi
+exit 1
+"#,
+                argv = argv_log.display(),
+                kc = kc_path.display(),
+                locked = lock_marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = dir.path().join("claude_locked_adapter.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import sys,json,os
+for line in sys.stdin:
+    req=json.loads(line)
+    if "id" not in req: continue
+    msg={{"jsonrpc":"2.0","id":req["id"]}}
+    if req["method"]=="initialize":
+        msg["result"]={{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}
+    elif req["method"]=="session/prompt" and os.path.exists("{locked}"):
+        msg["error"]={{"code":-32603,"message":"Internal error: Not logged in · Please run /login"}}
+    elif req["method"]=="session/prompt":
+        msg["result"]={{"stopReason":"end_turn"}}
+    else:
+        msg["result"]={{"sessionId":"kc-locked-session"}}
+    print(json.dumps(msg),flush=True)
+"#,
+                locked = lock_marker.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut desc = python_agent("claude", "Claude Code", &script);
+        desc.env.insert(
+            "TEST_KEYCHAIN_CLI".into(),
+            security_cli.to_string_lossy().into_owned(),
+        );
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            claude_dir.to_string_lossy().into_owned(),
+        );
+        let mgr = Arc::new(AcpManager::new(None));
+        let (tx, mut rx) = mpsc::channel(128);
+        let sess = mgr
+            .create_session_with_descriptor(
+                "kc-locked-test".into(),
+                "test".into(),
+                dir.path().to_string_lossy().into_owned(),
+                desc,
+                String::new(),
+                extra_env,
+                Some(tx.clone()),
+            )
+            .await
+            .unwrap();
+        recv_lifecycle_through(&sess, &mut rx, "initial ready", |ev| {
+            ev["type"] == "session_ready"
+        })
+        .await;
+
+        mgr.handle_input("kc-locked-test", r#"{"op":"prompt","text":"continue"}"#, &tx)
+            .await;
+        let events = recv_lifecycle_through(&sess, &mut rx, "keychain locked issue", |ev| {
+            ev["auth_issue"] == "claude_macos_keychain_locked"
+        })
+        .await;
+        assert!(events.iter().any(|ev| {
+            ev["event"]["auth_issue"] == "claude_macos_keychain_locked"
+                && ev["event"]["inline_login"] == true
+        }));
+
+        // Wrong password reports keychain_wrong_password and keeps login flow open.
+        let (viewer, mut viewer_rx) = mpsc::channel(16);
+        mgr.handle_input(
+            "kc-locked-test",
+            r#"{"op":"agent_login","action":"unlock_keychain","reply":"wrong-pass"}"#,
+            &viewer,
+        )
+        .await;
+        recv_lifecycle_through(&sess, &mut viewer_rx, "wrong password", |ev| {
+            ev["state"] == "keychain_wrong_password"
+        })
+        .await;
+        assert!(lock_marker.exists());
+
+        // Correct password unlocks Keychain via stdin (never argv), restarts adapter, and finishes the turn.
+        mgr.handle_input(
+            "kc-locked-test",
+            r#"{"op":"agent_login","action":"unlock_keychain","reply":"my-secret-pass!"}"#,
+            &viewer,
+        )
+        .await;
+        recv_lifecycle_through(&sess, &mut rx, "reopened ready", |ev| {
+            ev["type"] == "session_ready"
+        })
+        .await;
+        recv_lifecycle_through(&sess, &mut rx, "replayed turn done", |ev| {
+            ev["type"] == "turn_done"
+        })
+        .await;
+        assert!(!lock_marker.exists());
+        let logged_argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
+        assert!(!logged_argv.contains("my-secret-pass!"), "password must never appear in argv");
+        assert!(!logged_argv.contains("wrong-pass"), "password must never appear in argv");
+        sess.kill().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn acp_full_lifecycle_streaming_tools_diff_permission_and_replay() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("workspace_agent.py");

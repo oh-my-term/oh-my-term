@@ -5251,6 +5251,8 @@
                 },
                 onSelectionContextMenu: (text, x, y, opts) => this._showAcpSelectionMenu(sessionId, text, x, y, opts),
                 onImageContextMenu: (opts) => this._showImageContextMenu?.(opts),
+                onSubTermEvent: (ev) => this._onSubTermEvent?.(sessionId, ev),
+                onSendToSubTerm: (cmd) => this.sendTextToSubTerm?.(sessionId, cmd),
                 onAgentSelectionChange: (change) => {
                     const sess = (this.sessions || []).find(s => s.id === sessionId);
                     const devId = sess?.device_id || '';
@@ -5267,7 +5269,10 @@
                 registerPopupEscape: (el, onEscape) => this._registerPopupEscape?.(el, onEscape),
                 isFrozen: () => false,
                 sendCommand: (cmd) => {
-                    const readOnly = ['sync', 'history_page', 'history_detail', 'refresh_quota'].includes(cmd?.op);
+                    const readOnly = [
+                        'sync', 'history_page', 'history_detail', 'refresh_quota',
+                        'sub_term_open', 'sub_term_input', 'sub_term_resize', 'sub_term_close',
+                    ].includes(cmd?.op);
                     const payload = JSON.stringify(cmd);
                     return new Promise((resolve) => {
                         const queued = readOnly
@@ -5394,6 +5399,7 @@
             entry.el.remove();
         }
         this._removeFilesInstance(sessionId);
+        this._removeSubTermInstance?.(sessionId);
         delete this.terminals[sessionId];
         delete this._inputboxDrafts[sessionId];
         delete this._inputboxOpenStates[sessionId];
@@ -5786,6 +5792,15 @@
             this._fileViewMode = 'view';
             this._fileRawContent = null;
             this._currentFileItems = {};
+        }
+        if (this._subTermPanelOpen) {
+            if (this._subTermPanelSessions?.has(sessionId) && this._isAcpSession?.(sessionId)) {
+                this.openSubTermPanel?.({ sessionId, focus: false });
+            } else {
+                this._hideSubTermPanelForSessionSwitch?.();
+            }
+        } else if (this._subTermPanelSessions?.has(sessionId) && this._isAcpSession?.(sessionId)) {
+            this.openSubTermPanel?.({ sessionId, focus: false });
         }
         if (this._filesPanelOpen) {
             // The panel is per-session visible state (like the terminal
@@ -6508,6 +6523,24 @@
                 this.showToast?.(this._terminalT('open_link_failed'));
             }
         };
+
+        if (!fromPoint && sessionId && this._isAcpSession?.(sessionId) && typeof this.sendTextToSubTerm === 'function') {
+            const sendToTerm = document.createElement('div');
+            sendToTerm.className = 'ctx-item';
+            sendToTerm.id = 'terminalSelectionSendToTerm';
+            sendToTerm.setAttribute('role', 'button');
+            sendToTerm.tabIndex = 0;
+            sendToTerm.textContent = this._terminalT('sub_term_send');
+            const activateSendToTerm = () => {
+                closeMenu();
+                this.sendTextToSubTerm(sessionId, text);
+            };
+            sendToTerm.onclick = activateSendToTerm;
+            sendToTerm.onkeydown = (e) => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateSendToTerm(); }
+            };
+            menu.querySelector('#terminalSelectionCopy').after(sendToTerm);
+        }
 
         if (urls.length) {
             const url = urls.length === 1 ? urls[0] : null;
@@ -13876,11 +13909,16 @@
             // attach/switch flows that flip false→true within the window.
             this._armConnDotReconnecting?.();
         }
-        // Enable/disable Files tab
+        // Enable/disable Files tab & Companion Terminal tab
         const tabFiles = document.getElementById('viewTabFiles');
         if (tabFiles) {
             tabFiles.disabled = !val;
             tabFiles.title = val ? this._terminalT('browse_files') : this._terminalT('connect_session_first');
+        }
+        const tabSubTerm = document.getElementById('viewTabSubTerm');
+        if (tabSubTerm) {
+            tabSubTerm.disabled = !val;
+            tabSubTerm.title = val ? this._terminalT('sub_term_toggle') : this._terminalT('connect_session_first');
         }
         if (val) {
             const entry = this.currentSessionId ? this.terminals[this.currentSessionId] : null;
