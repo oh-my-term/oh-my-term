@@ -425,3 +425,61 @@ it('keeps a single background result expanded with secondary styling and folds c
     emitAt(base + 29000, { type: 'agent_message_chunk', turn_id: 'background-5', text: '回执 B' });
     expect(host.querySelectorAll('.acp-fold-group.mode-background_results')).toHaveLength(2);
 });
+
+it('folds repeated auto-retry attempts cleanly for both legacy cancelled logs and recovered turns', () => {
+    const { v, host } = setup('claude');
+    const lang = createOmtI18n(OMT_I18N_DICTIONARIES);
+    lang.setLanguage('zh');
+    v.t = lang.t;
+    let seq = 0;
+    const emitAt = (ts, event) => {
+        v.handleWireEvent({ seq: ++seq, ts, event });
+        v.render();
+    };
+    const base = new Date(2026, 11, 24, 11, 22, 29).getTime();
+
+    // Case 1: Legacy history replay matching mbp-aniu session (duplicate user bubbles + auth error + cancelled)
+    const errMsg = "ACP 'session/prompt' error: Internal error: Failed to authenticate: OAuth session expired and could not be refreshed";
+    emitAt(base, { type: 'user_message', turn_id: 't-15', text: '好的，推送 PR，给我 PR 列表' });
+    emitAt(base + 27, { type: 'turn_error', turn_id: 't-15', message: errMsg, duration_ms: 27 });
+    emitAt(base + 27, { type: 'system_notice', text: `Transient error (${errMsg}); automatically retrying in 5s (2/10)…` });
+    emitAt(base + 3000, { type: 'user_message', turn_id: 't-16', text: '好的，推送 PR，给我 PR 列表' });
+    emitAt(base + 3022, { type: 'turn_error', turn_id: 't-16', message: errMsg, duration_ms: 22 });
+    emitAt(base + 3022, { type: 'system_notice', text: `Transient error (${errMsg}); automatically retrying in 10s (3/10)…` });
+    emitAt(base + 13000, { type: 'user_message', turn_id: 't-17', text: '好的，推送 PR，给我 PR 列表' });
+    emitAt(base + 13021, { type: 'turn_error', turn_id: 't-17', message: errMsg, duration_ms: 21 });
+    emitAt(base + 13021, { type: 'system_notice', text: `Transient error (${errMsg}); automatically retrying in 20s (4/10)…` });
+    emitAt(base + 15000, { type: 'system_notice', text: 'Auto-retry cancelled.' });
+
+    // Only ONE green user bubble should be visible; retry attempts fold into one compact bar; final error stays visible with auth guidance.
+    expect(host.querySelectorAll('.acp-user-bubble')).toHaveLength(1);
+    const retryGroups = host.querySelectorAll('.acp-fold-group.mode-auto_retry');
+    expect(retryGroups).toHaveLength(1);
+    expect(retryGroups[0].querySelector('.acp-fold-lead').textContent).toBe('自动重试');
+    expect(retryGroups[0].querySelector('.acp-fold-detail').textContent).toContain('已重试 2 次');
+    expect(retryGroups[0].querySelector('.acp-fold-detail').textContent).toContain('已取消');
+    const authBanner = host.querySelector('.acp-system-banner.level-error.acp-auth-guidance');
+    expect(authBanner).not.toBeNull();
+    expect(authBanner.textContent).toContain('OAuth session expired');
+
+    // Expanding shows attempt dividers instead of duplicate user bubbles.
+    retryGroups[0].querySelector('.acp-fold-toggle').click();
+    expect(host.querySelectorAll('.acp-user-bubble')).toHaveLength(1);
+    expect(host.querySelectorAll('.acp-fold-group.mode-auto_retry .acp-retry-attempt-row')).toHaveLength(2);
+
+    // Case 2: Tagged auto-retry that recovers on attempt #1 with a tool call + final reply
+    emitAt(base + 30000, { type: 'user_message', turn_id: 't-20', text: '帮我跑单测' });
+    emitAt(base + 31000, { type: 'turn_error', turn_id: 't-20', message: 'ACP error: 503 Service Unavailable' });
+    emitAt(base + 31000, { type: 'system_notice', auto_retry: true, attempt: 1, text: 'Transient error (503); automatically retrying in 2s (1/10)…' });
+    emitAt(base + 33000, { type: 'user_message', turn_id: 't-21', auto_retry_attempt: 1, text: '帮我跑单测' });
+    emitAt(base + 34000, { type: 'tool_call', turn_id: 't-21', tool_call_id: 'tc-ok', title: 'cargo test', kind: 'execute', status: 'completed' });
+    emitAt(base + 35000, { type: 'agent_message_chunk', turn_id: 't-21', text: '全部通过！' });
+    emitAt(base + 35000, { type: 'turn_done', turn_id: 't-21', stop_reason: 'end_turn' });
+
+    expect(host.querySelectorAll('.acp-user-bubble')).toHaveLength(2);
+    const allRetryGroups = host.querySelectorAll('.acp-fold-group.mode-auto_retry');
+    expect(allRetryGroups).toHaveLength(2);
+    expect(allRetryGroups[1].querySelector('.acp-fold-lead').textContent).toBe('自动重试 1 次后恢复');
+    expect(allRetryGroups[1].querySelector('.acp-fold-status.done')).not.toBeNull();
+    expect(host.querySelector('.acp-assistant-body').textContent).toContain('全部通过！');
+});

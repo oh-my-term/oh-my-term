@@ -385,7 +385,7 @@ impl AcpSession {
                 })
             })
             .collect();
-        let user_message = json!({
+        let mut user_message = json!({
             "type": "user_message",
             "turn_id": ctx.turn_id,
             "steering": steering,
@@ -395,6 +395,12 @@ impl AcpSession {
             "attachments": attach_meta,
             "created_at_ms": started_at_ms,
         });
+        if prompt.auto_retry_attempt > 0 {
+            user_message["auto_retry_attempt"] = json!(prompt.auto_retry_attempt);
+            if prompt.text == ACP_AUTO_RETRY_CONTINUE_PROMPT {
+                user_message["auto_retry_continuation"] = json!(true);
+            }
+        }
         self.notify_catalog();
 
         let session = self.clone();
@@ -526,6 +532,7 @@ impl AcpSession {
                 ).unwrap_or_default();
                 let mut auto_retry_plan = None;
                 if let Some(err_text) = transient_err
+                    && auth_issue.is_none()
                     && !waiting
                     && !was_cancelled
                     && st.running
@@ -570,6 +577,8 @@ impl AcpSession {
                         st.emit_event(ev);
                         st.emit_event(json!({
                             "type": "system_notice",
+                            "auto_retry": true,
+                            "attempt": next_attempt,
                             "text": format!(
                                 "Transient error ({summary}); automatically retrying in {} ({progress_label})…",
                                 format_retry_delay(delay),
@@ -595,6 +604,7 @@ impl AcpSession {
                         st.emit_event(ev);
                         st.emit_event(json!({
                             "type": "system_notice",
+                            "auto_retry": true,
                             "text": format!(
                                 "Auto-retry exhausted ({max_retries}/{max_retries}) after transient error: {summary}"
                             ),
@@ -1006,6 +1016,7 @@ impl AcpSession {
             self.auto_retry_cancel.notify_waiters();
             self.emit_event(json!({
                 "type": "system_notice",
+                "auto_retry": true,
                 "text": "Auto-retry cancelled.",
             }));
         }

@@ -1407,7 +1407,16 @@ fn classify_startup_auth_issue(
         || lower.contains("use /login") || lower.contains("authenticate first")
         || lower.contains("providerautherror") || lower.contains("api key is missing")
     );
-    let is_auth = provider_missing || lower.contains("authentication required")
+    let native_oauth_expired = !has_provider && (
+        lower.contains("failed to authenticate")
+        || lower.contains("oauth session expired")
+        || lower.contains("oauth token expired")
+        || lower.contains("authentication_error")
+        || lower.contains("re-authenticate")
+        || (lower.contains("session expired") && lower.contains("refresh"))
+        || (lower.contains("token expired") && lower.contains("refresh"))
+    );
+    let is_auth = provider_missing || native_oauth_expired || lower.contains("authentication required")
         || lower.contains("not authenticated")
         || lower.contains("login required")
         || lower.contains("not logged in")
