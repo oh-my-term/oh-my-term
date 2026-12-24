@@ -642,3 +642,115 @@ describe('Peers message delivery', () => {
         expect(document.querySelector('.peers-msg-tick.is-delivered')).toBeTruthy();
     });
 });
+
+describe('background online startup, red dot badge, and top-right message bubble', () => {
+    it('auto-starts peer service at launch when online is enabled (default) without opening the Peers tab', async () => {
+        document.body.innerHTML = '<button id="tabPeers" style="display:none"></button><div id="peersPanel"></div>';
+        let listener = null;
+        window.__omtListenEvent = vi.fn((name, cb) => {
+            if (name === 'peer-event') listener = cb;
+            return () => {};
+        });
+        const invoke = vi.fn((cmd) => {
+            if (cmd === 'peer_service_start') {
+                return Promise.resolve({ device_name: 'MacBook', fingerprint: 'ab'.repeat(32), listen_addrs: ['192.0.2.5:7451'], discovered: [], connections: [] });
+            }
+            if (cmd === 'peer_paired_list') return Promise.resolve([]);
+            return Promise.resolve();
+        });
+        app._shellInfo = { peer_transfer: true, peer_local: true };
+        app._activeTab = 'sessions';
+        app._hostInvoke = invoke;
+
+        app._initPeersTab();
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('peer_service_start', { jwt: '', sourceId: 'local' }));
+        expect(document.getElementById('tabPeers').style.display).toBe('');
+        expect(listener).toBeTypeOf('function');
+        expect(app._activeTab).toBe('sessions');
+        expect(app._peerMode).toBe('workspace');
+
+        // Incoming peer connection + message while user is still on Sessions tab.
+        const normalIcon = document.createElement('button');
+        const splitIcon = document.createElement('button');
+        app._normalWorkspaceButtons = { peers: normalIcon };
+        app._splitView = { workspaceButtons: { peers: splitIcon }, sessionsWindow: { hidden: true } };
+        app.switchTab = vi.fn((tab) => { app._activeTab = tab; app.openPeersTab(); });
+        app._splitSetSessionsOpen = vi.fn((view, open) => { view.sessionsWindow.hidden = !open; });
+
+        listener({ payload: { kind: 'connected', connection_id: 'c-phone', pubkey: 'cd'.repeat(32), name: 'My Phone' } });
+        listener({ payload: { kind: 'text', connection_id: 'c-phone', from: 'peer', text: 'hello from phone', msg_id: 'm-1' } });
+
+        // Red dot lights up on all Peers triggers.
+        expect(document.getElementById('tabPeers').classList.contains('has-peer-unread-badge')).toBe(true);
+        expect(normalIcon.classList.contains('has-peer-unread-badge')).toBe(true);
+        expect(splitIcon.classList.contains('has-peer-unread-badge')).toBe(true);
+
+        // Top-right bubble appears with sender + message preview.
+        const bubble = document.getElementById('omtPeerNotifBubble');
+        expect(bubble).not.toBeNull();
+        expect(bubble.textContent).toContain('My Phone');
+        expect(bubble.textContent).toContain('hello from phone');
+
+        // Even if the phone disconnects before the user clicks, unread message is kept.
+        listener({ payload: { kind: 'closed', connection_id: 'c-phone' } });
+        expect(app._peerConnections['c-phone']).toBeTruthy();
+        expect(app._peerMessages['c-phone']).toHaveLength(1);
+
+        // Clicking the bubble switches to Peers, opens the conversation, dismisses bubble, and clears red dot.
+        bubble.click();
+        expect(app.switchTab).toHaveBeenCalledWith('peers');
+        expect(app._splitSetSessionsOpen).toHaveBeenCalledWith(app._splitView, true);
+        expect(app._peerActiveSessionId).toBe('c-phone');
+        expect(document.getElementById('omtPeerNotifBubble')).toBeNull();
+        expect(document.getElementById('tabPeers').classList.contains('has-peer-unread-badge')).toBe(false);
+        expect(normalIcon.classList.contains('has-peer-unread-badge')).toBe(false);
+    });
+
+    it('respects turning Peers offline and stops auto-starting on next launch', async () => {
+        document.body.innerHTML = '<button id="tabPeers"></button><div id="peersPanel"></div>';
+        const invoke = vi.fn(() => Promise.resolve({ device_name: 'MacBook', fingerprint: 'ab'.repeat(32), listen_addrs: [], discovered: [], connections: [] }));
+        app._shellInfo = { peer_transfer: true, peer_local: true };
+        app._hostInvoke = invoke;
+
+        app.peerToggleOnline(false);
+        expect(localStorage.getItem('omt_peers_online_enabled')).toBe('0');
+        expect(invoke).toHaveBeenCalledWith('peer_service_stop');
+        expect(app._peerMode).toBe('offline');
+        expect(document.querySelector('[data-act="peer-go-online"]')).toBeTruthy();
+
+        // Fresh startup while offline does not invoke peer_service_start.
+        const app2 = loadApp();
+        const invoke2 = vi.fn(() => Promise.resolve({}));
+        app2._shellInfo = { peer_transfer: true, peer_local: true };
+        app2._hostInvoke = invoke2;
+        app2._initPeersTab();
+        await Promise.resolve();
+        expect(invoke2).not.toHaveBeenCalled();
+    });
+
+    it('allows disabling bubble and red dot badge independently', () => {
+        document.body.innerHTML = '<button id="tabPeers"></button><div id="peersPanel"></div>';
+        app._activeTab = 'sessions';
+        app._peerConnections['c1'] = { id: 'c1', name: 'Phone', status: 'ready' };
+
+        app.peerSetNotifyBubble(false);
+        app._onPeerEvent({ kind: 'text', connection_id: 'c1', from: 'peer', text: 'first', msg_id: 'm1' });
+        expect(document.getElementById('omtPeerNotifBubble')).toBeNull();
+        expect(document.getElementById('tabPeers').classList.contains('has-peer-unread-badge')).toBe(true);
+
+        app.peerSetNotifyBadge(false);
+        expect(document.getElementById('tabPeers').classList.contains('has-peer-unread-badge')).toBe(false);
+
+        app.peerSetNotifyBubble(true);
+        app._onPeerEvent({ kind: 'file_done', connection_id: 'c1', transfer_id: 't1', direction: 'in', name: 'photo.png' });
+        const bubble = document.getElementById('omtPeerNotifBubble');
+        expect(bubble).not.toBeNull();
+        expect(bubble.textContent).toContain('photo.png');
+        expect(document.getElementById('tabPeers').classList.contains('has-peer-unread-badge')).toBe(false);
+
+        // Mute button on the bubble disables future popups immediately.
+        bubble.querySelector('.omt-peer-bubble-mute').click();
+        expect(localStorage.getItem('omt_peers_notify_bubble')).toBe('0');
+        expect(document.getElementById('omtPeerNotifBubble')).toBeNull();
+    });
+});

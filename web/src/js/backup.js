@@ -177,6 +177,9 @@
             omt_default_mirror: 'environment',
             omt_auto_mirror_resolved: 'environment',
             omt_omta_auto_check_last_day: 'environment',
+            omt_peers_online_enabled: 'environment',
+            omt_peers_notify_bubble: 'environment',
+            omt_peers_notify_badge: 'environment',
             omt_custom_mirrors: 'environment',
             // +Device mirror memory → RETIRED (sources simplification
             // 2026-09-26): the picker now defaults to the Sources & Updates
