@@ -133,7 +133,7 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 5.11.0
+        CFBundleShortVersionString: 5.11.1
         # Build number references CURRENT_PROJECT_VERSION instead of a hand-
         # written literal: App Store Connect reassigns it per upload via
         # manageAppVersionAndBuildNumber in ExportOptions-appstore.plist
