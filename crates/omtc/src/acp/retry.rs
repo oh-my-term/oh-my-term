@@ -139,10 +139,51 @@ pub(super) fn classify_transient_turn_error(raw: &str) -> Option<&'static str> {
         "token limit",
         "bad request",
         "insufficient_quota",
+        "quota_exceeded",
+        "quota exceeded",
+        "quota exhausted",
+        "exceeded your current quota",
+        "out of quota",
+        "no remaining quota",
+        "quota limit",
+        "daily quota",
+        "hourly quota",
+        "weekly quota",
+        "monthly quota",
+        "model quota",
+        "free tier quota",
+        "quota will reset",
+        "exhausted your capacity",
+        "capacity exhausted",
+        "5-hour limit",
+        "5 hour limit",
+        "daily limit",
+        "weekly limit",
+        "monthly limit",
+        "session limit",
+        "spending limit",
+        "subscription limit",
+        "usage cap",
+        "out of extra usage",
+        "out of credits",
+        "insufficient credits",
+        "credits exhausted",
+        "credit limit",
         "credit balance",
+        "insufficient balance",
+        "account balance",
+        "budget exceeded",
         "billing",
         "plan limit",
         "usage limit",
+        "额度已用完",
+        "配额已用完",
+        "额度不足",
+        "余额不足",
+        "达到限额",
+        "超出限额",
+        "超出配额",
+        "已达上限",
         "agent selected model ",
         "agent model could not be confirmed",
         "agent settings are awaiting confirmation",
@@ -152,6 +193,16 @@ pub(super) fn classify_transient_turn_error(raw: &str) -> Option<&'static str> {
         "permission mode is awaiting confirmation",
     ];
     if NON_RETRYABLE.iter().any(|needle| lower.contains(needle)) {
+        return None;
+    }
+    // Explicit account / window quota limits with a reset time (e.g. Claude
+    // "You've hit your 5-hour limit · resets 1:50pm", Codex/Gemini "reached
+    // your ... limit / resets at ..."). Short-burst RPM/429 errors without an
+    // account/window limit phrase still classify as transient below.
+    if ((lower.contains("hit your") || lower.contains("reached your")) && lower.contains("limit"))
+        || ((lower.contains("resets ") || lower.contains("resets at") || lower.contains("reset in "))
+            && (lower.contains("limit") || lower.contains("quota") || lower.contains("capacity")))
+    {
         return None;
     }
     if (lower.contains("session expired") || lower.contains("token expired"))

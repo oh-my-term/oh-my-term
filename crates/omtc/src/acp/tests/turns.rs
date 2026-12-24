@@ -95,6 +95,24 @@ fn classify_transient_turn_error_separates_retryable_and_permanent() {
     assert_eq!(classify_transient_turn_error("context_length_exceeded"), None);
     assert_eq!(classify_transient_turn_error("__omt_turn_cancelled__"), None);
     assert_eq!(classify_transient_turn_error("insufficient_quota: billing required"), None);
+    // Hard account/window quota stops across Claude, Codex, Gemini/Antigravity, Qoder, OpenCode.
+    for hard_limit in [
+        "ACP 'session/prompt' error: Internal error: You've hit your 5-hour limit · resets 1:50pm (America/Los_Angeles)",
+        "You've hit your weekly limit · resets Monday",
+        "You've reached your usage limit. Upgrade to Pro or try again at 3:00 PM.",
+        "RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 4h.",
+        "HTTP 429: You exceeded your current quota, please check your plan and billing details.",
+        "Error: daily quota exceeded for model gemini-2.5-pro",
+        "Error 500: out of credits — please top up your account",
+        "Internal error: 账户余额不足，请充值后重试",
+        "ACP 'session/prompt' error: 已达到限额，请稍后再试",
+    ] {
+        assert_eq!(
+            classify_transient_turn_error(hard_limit),
+            None,
+            "hard quota limit must never auto-retry: {hard_limit}"
+        );
+    }
 }
 
     #[cfg(unix)]
