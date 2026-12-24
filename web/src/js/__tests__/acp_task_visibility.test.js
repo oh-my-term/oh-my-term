@@ -358,3 +358,70 @@ it('separates subagents and background tasks into two tabs with orthogonal statu
     toolCards[0].querySelector('.acp-tool-header').click();
     expect(document.querySelector('.ar-child-stream .acp-tool-pre.acp-tool-output').textContent).toBe('ok 12/12');
 });
+
+it('keeps a single background result expanded with secondary styling and folds consecutive ones', () => {
+    const { v, host } = setup('claude');
+    const lang = createOmtI18n(OMT_I18N_DICTIONARIES);
+    lang.setLanguage('zh');
+    v.t = lang.t;
+    let seq = 0;
+    const emitAt = (ts, event) => {
+        v.handleWireEvent({ seq: ++seq, ts, event });
+        v.render();
+    };
+    const base = new Date(2026, 11, 24, 3, 55, 28).getTime();
+
+    emitAt(base, { type: 'user_message', turn_id: 't-26', text: '汇报阶段性进展' });
+    emitAt(base + 1000, { type: 'agent_message_chunk', turn_id: 't-26', text: '完整对比报告' });
+    emitAt(base + 1000, { type: 'turn_done', turn_id: 't-26', stop_reason: 'end_turn' });
+
+    // A single background task result stays expanded with secondary styling.
+    emitAt(base + 5000, {
+        type: 'agent_message_chunk',
+        turn_id: 'background-1',
+        text: '收到：任务 1 完成，已写入 `AGENTS.md`。',
+    });
+    expect(host.querySelectorAll('.acp-fold-group.mode-background_results')).toHaveLength(0);
+    const singleBgCards = host.querySelectorAll('.acp-assistant-card.is-background');
+    expect(singleBgCards).toHaveLength(1);
+    expect(singleBgCards[0].querySelector('.acp-msg-meta').textContent).toBe('后台任务结果');
+
+    // A second consecutive background result folds both into a collapsed group.
+    emitAt(base + 9000, {
+        type: 'agent_message_chunk',
+        turn_id: 'background-2',
+        text: '收到：任务 2 完成，结果见 `bench.jsonl`。',
+    });
+    let bgGroups = host.querySelectorAll('.acp-fold-group.mode-background_results');
+    expect(bgGroups).toHaveLength(1);
+    expect(host.querySelectorAll('.acp-assistant-card')).toHaveLength(1); // only the main reply is visible
+    expect(bgGroups[0].querySelector('.acp-fold-lead').textContent).toBe('后台任务结果');
+    const detailText = bgGroups[0].querySelector('.acp-fold-detail').textContent;
+    expect(detailText).toContain('2 条');
+    expect(detailText).toContain('03:55:33–03:55:37');
+    expect(detailText).toContain('收到：任务 2 完成，结果见 bench.jsonl。');
+    expect(detailText).not.toContain('`');
+
+    // Expanding stays open even as a third consecutive background result arrives.
+    bgGroups[0].querySelector('.acp-fold-toggle').click();
+    expect(host.querySelectorAll('.acp-fold-group.mode-background_results .acp-assistant-card.is-background')).toHaveLength(2);
+    emitAt(base + 14000, {
+        type: 'agent_message_chunk',
+        turn_id: 'background-3',
+        text: '收到：任务 3 完成。无待办。',
+    });
+    bgGroups = host.querySelectorAll('.acp-fold-group.mode-background_results');
+    expect(bgGroups).toHaveLength(1);
+    expect(bgGroups[0].classList.contains('expanded')).toBe(true);
+    expect(bgGroups[0].querySelectorAll('.acp-assistant-card.is-background')).toHaveLength(3);
+    expect(bgGroups[0].querySelector('.acp-fold-detail').textContent).toContain('3 条');
+    expect(bgGroups[0].querySelector('.acp-fold-detail').textContent).toContain('03:55:33–03:55:42');
+
+    // A new foreground turn splits subsequent background bursts into a separate group.
+    emitAt(base + 20000, { type: 'user_message', turn_id: 't-27', text: '继续' });
+    emitAt(base + 21000, { type: 'agent_message_chunk', turn_id: 't-27', text: '好的' });
+    emitAt(base + 21000, { type: 'turn_done', turn_id: 't-27', stop_reason: 'end_turn' });
+    emitAt(base + 25000, { type: 'agent_message_chunk', turn_id: 'background-4', text: '回执 A' });
+    emitAt(base + 29000, { type: 'agent_message_chunk', turn_id: 'background-5', text: '回执 B' });
+    expect(host.querySelectorAll('.acp-fold-group.mode-background_results')).toHaveLength(2);
+});

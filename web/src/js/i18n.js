@@ -2223,6 +2223,8 @@ export const OMT_I18N_DICTIONARIES = {
         ar_relayPrompt: { en: "Use only this tool and target, then report the outcome. If unavailable, explain and stop.", zh: "请仅按以下工具和指定目标执行，反馈执行结果。如果工具或目标不可用，请说明并停止。" },
         ar_child: { en: "Subagent", zh: "子 Agent" },
         acp_background_result: { en: "Background task result", zh: "后台任务结果" },
+        acp_fold_background_results: { en: "Background task results", zh: "后台任务结果" },
+        acp_fold_background_count: { en: "{n} updates", zh: "{n} 条" },
         ar_background: { en: "Background command", zh: "后台命令" },
         ar_command: { en: "Command", zh: "命令" },
         ar_submitted: { en: "Submitted, outcome unknown", zh: "已提交，结果未知" },

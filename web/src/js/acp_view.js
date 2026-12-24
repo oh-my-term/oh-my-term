@@ -9590,6 +9590,7 @@ export class AcpSessionView {
             }
         }
         // Collapse interleaved thoughts, tool calls, and resolved approvals while keeping assistant prose expanded.
+        const isBackgroundResult = item => item?.kind === 'assistant' && Boolean(item.turnId?.startsWith('background-'));
         const intermediate = idx => !wizards.has(idx) && (
             items[idx].kind === 'thought'
             || items[idx].kind === 'tool'
@@ -9598,6 +9599,22 @@ export class AcpSessionView {
         let i = 0;
         while (i < items.length) {
             if (!intermediate(i)) {
+                if (!consumed.has(i) && isBackgroundResult(items[i])) {
+                    const start = i;
+                    while (i < items.length && !consumed.has(i) && isBackgroundResult(items[i])) i++;
+                    const block = items.slice(start, i);
+                    if (block.length >= 2) {
+                        nodes.push({
+                            type: 'fold_group',
+                            mode: 'background_results',
+                            key: 'bg-' + (block[0].key || start),
+                            items: block,
+                        });
+                    } else {
+                        nodes.push({ type: 'item', item: block[0] });
+                    }
+                    continue;
+                }
                 if (!consumed.has(i)) nodes.push(wizards.get(i) || { type: 'item', item: items[i] });
                 i++;
                 continue;
@@ -9734,7 +9751,8 @@ export class AcpSessionView {
             if (cached && text === cached.text && completedAt === cached.completedAt && durationMs === cached.durationMs && canEdit === Boolean(cached.canEdit)) {
                 return cached.row;
             }
-            const row = this._node('div', `acp-msg-row acp-msg-${item.kind}`);
+            const isBackground = item.kind === 'assistant' && Boolean(item.turnId?.startsWith('background-'));
+            const row = this._node('div', `acp-msg-row acp-msg-${item.kind}${isBackground ? ' is-background' : ''}`);
             row.appendChild(item.kind === 'user' ? this._renderUserBubble(item, canEdit) : this._renderAssistantCard(item));
             const meta = this._renderMsgMeta(completedAt || item.ts, durationMs);
             if (meta) row.appendChild(meta);
@@ -10270,9 +10288,42 @@ export class AcpSessionView {
         button(this._tr('cancel', 'Cancel'), () => this._loginCommand('cancel'));
     }
 
+    _backgroundGroupSummary(items) {
+        const firstClock = formatAcpClockTime(items[0]?.completedAt || items[0]?.ts);
+        const lastItem = items[items.length - 1];
+        const lastClock = formatAcpClockTime(lastItem?.completedAt || lastItem?.ts);
+        let timeRange = '';
+        if (firstClock && lastClock) {
+            const [d1, t1] = firstClock.split(' ');
+            const [d2, t2] = lastClock.split(' ');
+            if (d1 && t1 && d1 === d2) {
+                timeRange = t1 === t2 ? t1 : `${t1}–${t2}`;
+            } else {
+                timeRange = `${firstClock}–${lastClock}`;
+            }
+        } else {
+            const single = lastClock || firstClock;
+            timeRange = single ? (single.split(' ')[1] || single) : '';
+        }
+        let preview = '';
+        for (let idx = items.length - 1; idx >= 0; idx--) {
+            const raw = extractGoalMarkers(items[idx]?.text || '').text;
+            const line = raw.split('\n').map(s => s.replace(/`/g, '').trim()).find(Boolean);
+            if (line) {
+                preview = line.length > 80 ? line.slice(0, 79) + '…' : line;
+                break;
+            }
+        }
+        return { timeRange, preview };
+    }
+
     _foldGroupSignature(group, expanded, start) {
         const items = group.items;
         if (!expanded) {
+            if (group.mode === 'background_results') {
+                const { timeRange, preview } = this._backgroundGroupSummary(items);
+                return `c|${group.mode}|${items.length}|${timeRange}|${preview}`;
+            }
             let thoughts = 0;
             let tools = 0;
             let perms = 0;
@@ -10344,23 +10395,32 @@ export class AcpSessionView {
         headerBtn.dataset.detailKey = group.key;
         const caret = this._node('span', 'acp-fold-caret', expanded ? '▾' : '▸');
         const lead = this._node('span', 'acp-fold-lead');
-        const permOnly = tools.length === 0 && thoughts === 0 && perms > 0;
-        lead.textContent = group.mode === 'turn_summary'
-            ? this._tr('acp_fold_process_label', 'Process')
-            : (permOnly
-                ? (permItems.every(p => p.autoApproved)
-                    ? this._tr('acp_fold_auto_approvals', 'Auto-approved')
-                    : this._tr('acp_fold_approvals', 'Approvals'))
-                : (hasRunning
-                    ? this._tr('acp_fold_running_tools', 'Running tools')
-                    : this._tr('acp_fold_tool_chain', 'Tool steps')));
         const detail = this._node('span', 'acp-fold-detail');
-        detail.textContent = summaryParts.join(' · ')
-            + (group.mode === 'tool_chain' && lastToolTitle ? ` · ${lastToolTitle}` : '');
-        const statusDot = this._node('span', 'acp-fold-status ' + (hasFailed ? 'failed' : hasRunning ? 'running' : 'done'));
-        statusDot.textContent = hasFailed ? '✕' : hasRunning ? '⋯' : '✓';
-
-        headerBtn.append(caret, lead, detail, statusDot);
+        if (group.mode === 'background_results') {
+            lead.textContent = this._tr('acp_fold_background_results', 'Background task results');
+            const { timeRange, preview } = this._backgroundGroupSummary(group.items);
+            const bgParts = [this._tr('acp_fold_background_count', '{n} updates', { n: group.items.length })];
+            if (timeRange) bgParts.push(timeRange);
+            if (preview) bgParts.push(preview);
+            detail.textContent = bgParts.join(' · ');
+            headerBtn.append(caret, lead, detail);
+        } else {
+            const permOnly = tools.length === 0 && thoughts === 0 && perms > 0;
+            lead.textContent = group.mode === 'turn_summary'
+                ? this._tr('acp_fold_process_label', 'Process')
+                : (permOnly
+                    ? (permItems.every(p => p.autoApproved)
+                        ? this._tr('acp_fold_auto_approvals', 'Auto-approved')
+                        : this._tr('acp_fold_approvals', 'Approvals'))
+                    : (hasRunning
+                        ? this._tr('acp_fold_running_tools', 'Running tools')
+                        : this._tr('acp_fold_tool_chain', 'Tool steps')));
+            detail.textContent = summaryParts.join(' · ')
+                + (group.mode === 'tool_chain' && lastToolTitle ? ` · ${lastToolTitle}` : '');
+            const statusDot = this._node('span', 'acp-fold-status ' + (hasFailed ? 'failed' : hasRunning ? 'running' : 'done'));
+            statusDot.textContent = hasFailed ? '✕' : hasRunning ? '⋯' : '✓';
+            headerBtn.append(caret, lead, detail, statusDot);
+        }
         headerBtn.addEventListener('click', () => {
             if (expanded) {
                 this.expandedGroups.delete(group.key);
@@ -10941,9 +11001,10 @@ export class AcpSessionView {
     }
 
     _renderAssistantCard(item) {
-        const card = this._node('div', 'acp-assistant-card');
-        if (item.turnId?.startsWith('background-')) {
-            card.appendChild(this._node('div', 'acp-msg-meta', this._tr('acp_background_result', 'Background task result')));
+        const isBackground = Boolean(item.turnId?.startsWith('background-'));
+        const card = this._node('div', `acp-assistant-card${isBackground ? ' is-background' : ''}`);
+        if (isBackground) {
+            card.appendChild(this._node('div', 'acp-msg-meta acp-bg-result-label', this._tr('acp_background_result', 'Background task result')));
         }
         const { text: cleanText, markers } = extractGoalMarkers(item.text || '');
         const message = cleanText.trim() ? this._messageBody(item, cleanText) : null;

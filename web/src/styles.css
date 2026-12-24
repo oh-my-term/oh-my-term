@@ -15779,6 +15779,37 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     padding: 11px 14px;
     width: 100%;
 }
+.acp-assistant-card.is-background {
+    border-color: var(--omt-border-soft);
+    border-left: 3px solid color-mix(in srgb, var(--omt-subtle) 55%, var(--omt-border-soft));
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--omt-surface) 72%, var(--omt-bg));
+    padding: 8px 12px 22px;
+}
+.acp-assistant-card.is-background .acp-bg-result-label {
+    margin-bottom: 4px;
+    font-weight: 500;
+}
+.acp-assistant-card.is-background .acp-assistant-body {
+    font-size: 13px;
+    line-height: 1.5;
+    opacity: 0.9;
+}
+:where(.acp-assistant-card.is-background) .acp-bubble-copy-btn {
+    opacity: 0.36;
+}
+.acp-fold-group.mode-background_results {
+    border-left: 3px solid color-mix(in srgb, var(--omt-subtle) 55%, var(--omt-border-soft));
+}
+.acp-fold-group.mode-background_results .acp-fold-body {
+    gap: 6px;
+}
+.acp-fold-group.mode-background_results .acp-assistant-card.is-background {
+    border-left-width: 1px;
+}
+.acp-fold-group.mode-background_results .acp-bg-result-label {
+    display: none;
+}
 .acp-msg-meta {
     font-size: 11px;
     color: var(--omt-subtle);
