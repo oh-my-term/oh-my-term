@@ -12,6 +12,7 @@ mod cli_help;
 mod derp_config;
 mod cmd_agent;
 mod cmd_attach;
+mod cmd_device;
 mod cmd_init;
 mod cmd_internal;
 mod cmd_lifecycle;
@@ -27,6 +28,8 @@ mod cmd_tailscale;
 mod cmd_takeover;
 mod cmd_terminal;
 mod device_catalog;
+mod device_exec;
+mod device_store;
 mod cmd_tofu_code;
 mod cmd_uninstall;
 mod cmd_upgrade;
@@ -133,6 +136,7 @@ fn main() {
     let subcommand = args.get(2).map(String::as_str);
     let parses_help = match (command, subcommand) {
         ("register", _)
+        | ("device", _)
         | ("mode", Some("omts" | "server" | "direct" | "local" | "tailscale" | "ts"))
         | ("tailscale" | "ts", Some("test" | "probe" | "set-derp")) => true,
         ("llm", Some("add" | "update")) => !matches!(args.get(3).map(String::as_str), Some("-h" | "--help")),
@@ -190,6 +194,11 @@ fn main() {
         "omtc-holder" | "pty-holder" => {
             init_tracing();
             cmd_pty_holder::cmd_pty_holder();
+            return;
+        }
+        #[cfg(unix)]
+        "internal" if args.get(2).map(String::as_str) == Some("exec") => {
+            device_exec::run_internal_exec_helper();
             return;
         }
         _ => {}
@@ -253,6 +262,7 @@ async fn async_main(mut args: Vec<String>) {
         "status" => cmd_lifecycle::cmd_status().await,
         "ls" => cmd_attach::cmd_ls().await,
         "attach" => cmd_attach::cmd_attach(&args[2..]).await,
+        "device" => cmd_device::cmd_device(&args[2..]).await,
         "register" => cmd_register::cmd_register(&args[2..]).await,
         "mode" => cmd_mode::cmd_mode(&args[2..]).await,
         "tailscale" | "ts" => cmd_tailscale::cmd_tailscale(&args[2..]).await,

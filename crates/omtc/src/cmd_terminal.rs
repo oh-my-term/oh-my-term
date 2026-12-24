@@ -3359,6 +3359,9 @@ async fn run_terminal_link(
     // viewer_id against the AUTH-recorded fingerprints for the sid.
     let v2_viewer_gate = client.key_store_handle();
     let file_operations = file_ops::FileOperationQueue::new(dispatch_ws.clone());
+    let exec_registry = Arc::new(crate::device_exec::ExecRegistry::new());
+    let dispatch_exec_cancel = cancel.clone();
+    let dispatch_exec_sock = sock_path_str.clone();
     #[cfg(target_os = "macos")]
     let dispatch_cancel = cancel.clone();
     let on_ws_message = move |msg: TerminalMessage| {
@@ -3808,24 +3811,49 @@ async fn run_terminal_link(
                 }
                 // The holder may still be the previous executable. Always
                 // run the upgrade from the installed transport.
-                if let Ok(request) = serde_json::from_str::<serde_json::Value>(&msg.data)
-                    && matches!(request["op"].as_str(), Some("upgrade_omtc" | "upgrade_omtc_status" | "restart_omtc"))
-                {
-                    tokio::spawn(async move {
-                        let response = async {
-                            tokio::task::spawn_blocking(move || {
-                                crate::device_catalog::remote_upgrade::maintenance_request(&request)
-                            }).await.map_err(|e| e.to_string())?
-                        }.await.unwrap_or_else(|error| serde_json::json!({"error": error}));
-                        let _ = ws_tx.send(TerminalMessage {
-                            msg_type: "list_sessions_reply".into(),
-                            session_id: msg.session_id,
-                            req_id: msg.req_id,
-                            data: response.to_string(),
-                            ..Default::default()
-                        }).await;
-                    });
-                    return;
+                if let Ok(request) = serde_json::from_str::<serde_json::Value>(&msg.data) {
+                    match request["op"].as_str() {
+                        Some("upgrade_omtc" | "upgrade_omtc_status" | "restart_omtc") => {
+                            tokio::spawn(async move {
+                                let response = async {
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::device_catalog::remote_upgrade::maintenance_request(&request)
+                                    }).await.map_err(|e| e.to_string())?
+                                }.await.unwrap_or_else(|error| serde_json::json!({"error": error}));
+                                let _ = ws_tx.send(TerminalMessage {
+                                    msg_type: "list_sessions_reply".into(),
+                                    session_id: msg.session_id,
+                                    req_id: msg.req_id,
+                                    data: response.to_string(),
+                                    ..Default::default()
+                                }).await;
+                            });
+                            return;
+                        }
+                        Some("exec_start") => {
+                            crate::device_exec::handle_exec_start(
+                                exec_registry.clone(),
+                                dispatch_exec_sock.clone(),
+                                ws_tx,
+                                msg.session_id,
+                                msg.req_id,
+                                request,
+                                dispatch_exec_cancel.clone(),
+                            );
+                            return;
+                        }
+                        Some("exec_cancel") => {
+                            crate::device_exec::handle_exec_cancel(
+                                &exec_registry,
+                                ws_tx,
+                                msg.session_id,
+                                msg.req_id,
+                                &request,
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if let Err(e) = h_tx.try_send(holder::HolderMessage {
                     msg_type: "session_catalog".into(),

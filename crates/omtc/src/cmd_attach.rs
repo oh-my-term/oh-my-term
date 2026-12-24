@@ -93,7 +93,7 @@ fn display_label(s: &SessionInfo) -> &str {
 
 /// First ≤8 chars of a session id, char-boundary safe (ids are ASCII UUIDs
 /// in practice, but a hostile create must not panic the listing).
-fn id_prefix(id: &str) -> String {
+pub(crate) fn id_prefix(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
@@ -107,7 +107,7 @@ fn sorted_sessions(sessions: &[SessionInfo]) -> Vec<&SessionInfo> {
 /// spaces, then cap at `max` chars on a char boundary with an ellipsis.
 /// Wide CJK glyphs are counted as one char — long wide-char cells may wrap;
 /// accepted for a local listing.
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     let cleaned: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -325,7 +325,7 @@ fn resolve_session_id(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EscapeAction {
+pub(crate) enum EscapeAction {
     Forward(u8),
     ForwardBoth(u8, u8),
     Detach,
@@ -343,18 +343,18 @@ enum EscapeState {
 /// prefix may be followed by any later key; unknown commands pass both
 /// keys through so nothing is silently lost.
 #[derive(Debug)]
-struct EscapeMachine {
+pub(crate) struct EscapeMachine {
     state: EscapeState,
 }
 
 impl EscapeMachine {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: EscapeState::Normal,
         }
     }
 
-    fn feed(&mut self, b: u8) -> Option<EscapeAction> {
+    pub(crate) fn feed(&mut self, b: u8) -> Option<EscapeAction> {
         match self.state {
             EscapeState::Normal => {
                 if b == CTRL_A {
@@ -407,7 +407,7 @@ struct AttachState {
 
 /// stderr notice while the terminal is raw: OPOST is off, so a bare `\n`
 /// staircases. Printed AFTER restore, plain `eprintln!` is fine.
-fn raw_notice(msg: &str) {
+pub(crate) fn raw_notice(msg: &str) {
     let mut err = std::io::stderr();
     let _ = write!(err, "\r\n[omtc] {msg}\r\n");
     let _ = err.flush();
@@ -826,19 +826,19 @@ async fn run_picker(sock: &str, initial: Vec<SessionInfo>) -> Option<String> {
 /// Hides the cursor; `Drop` clears the picker frame and restores the cursor
 /// (also on panic/early return, so a crashed picker never strands a hidden
 /// cursor).
-struct PickerScreen {
+pub(crate) struct PickerScreen {
     drawn_lines: usize,
 }
 
 impl PickerScreen {
-    fn hide_cursor() -> Self {
+    pub(crate) fn hide_cursor() -> Self {
         let mut out = std::io::stdout();
         let _ = write!(out, "\x1b[?25l"); // hide cursor, no stray newline
         let _ = out.flush();
         Self { drawn_lines: 0 }
     }
 
-    fn set_drawn(&mut self, lines: usize) {
+    pub(crate) fn set_drawn(&mut self, lines: usize) {
         self.drawn_lines = lines;
     }
 }
@@ -952,7 +952,7 @@ fn render_picker(sessions: &[SessionInfo], selected: usize, drawn_lines: usize) 
     out.lines().count()
 }
 
-enum PickerKey {
+pub(crate) enum PickerKey {
     Up,
     Down,
     Enter,
@@ -965,7 +965,7 @@ enum PickerKey {
 /// drop them all). Arrow keys are ESC [ A/B, possibly split across reads.
 /// Anything unrecognized (Alt+key, F-keys, unknown CSI) is a no-op — only a
 /// lone ESC (nothing follows within 50ms) quits.
-async fn read_picker_key() -> PickerKey {
+pub(crate) async fn read_picker_key() -> PickerKey {
     use tokio::io::AsyncReadExt;
     let mut stdin = tokio::io::stdin();
     let mut chunk = [0u8; 32];

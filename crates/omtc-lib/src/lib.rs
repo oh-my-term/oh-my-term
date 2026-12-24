@@ -408,6 +408,7 @@ pub mod trusted_users;
 pub mod uds_client;
 pub mod updater;
 pub mod verify_manifest;
+pub mod viewer_client;
 
 // Convenience re-export so callers can `use omtc_lib::verify_manifest;`
 // and the call site reads naturally (function + module share a name).

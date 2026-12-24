@@ -114,6 +114,7 @@ fingerprint. You can run this while omtc is online.",
 
 Reproduce the eight-digit trust code for a test challenge.",
         "tailscale" | "ts" => TAILSCALE_USAGE,
+        "device" => crate::cmd_device::DEVICE_USAGE,
         "proxy" => crate::cmd_proxy::USAGE,
         "passwd" => "omtc passwd [--clear]
 
@@ -141,6 +142,7 @@ Sessions
   status        Show processes, versions and autostart settings
   ls            List local sessions
   attach [id]   Open a local session (detach with Ctrl+A then D)
+  device        Manage remote omtc devices and sessions (add/new/attach/run/close)
   takeover      Restart the transport and keep sessions
   restart [-y]  Restart everything and end sessions
   stop [-y]     Stop everything and end sessions
