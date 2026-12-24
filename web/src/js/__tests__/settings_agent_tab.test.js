@@ -227,7 +227,7 @@ describe('agent settings render (real panel fragment)', () => {
         // legacy bare string degrades to id-only structured entry
         const legacyInputs = rows[1].querySelectorAll('input');
         expect(legacyInputs[0].value).toBe('m-b');
-        expect(legacyInputs[2].value).toBe('0');
+        expect(legacyInputs[2].value).toBe('');
         // yolo reads the persisted flag, not a harness (none exists here)
         expect(document.getElementById('agentYoloCheck').checked).toBe(false);
     });
@@ -649,6 +649,7 @@ describe('agent goal slash commands', () => {
             agent_welcome_coordinate_prompt: '协调接下来的步骤。',
         };
         app.t = (key) => translations[key] || key;
+        app._agentActiveProfile = () => ({ id: 'p' });
 
         app._agentRenderTranscript([]);
         const tasks = document.querySelectorAll('.agent-welcome-task');
@@ -821,9 +822,10 @@ describe('Osan native key status, header-only probe, and consent errors', () => 
         baseInput.dispatchEvent(new window.Event('input', { bubbles: true }));
         await new Promise((r) => setTimeout(r, 10));
         await app._agentTestProfileConnection();
-        expect(fetchCalls).toHaveLength(1);
+        expect(fetchCalls).toHaveLength(2);
         expect(fetchCalls[0].url).toBe('https://api.a.test/hub/v1/models?region=test');
         expect(fetchCalls[0].headers_only).toBe(true);
+        expect(fetchCalls[1].url).toBe('https://api.a.test/hub/v1/chat/completions?region=test');
         expect(document.getElementById('agentSettingsStatus').textContent).toContain('200');
     });
 
@@ -913,8 +915,7 @@ describe('Osan list and editor navigation', () => {
         document.querySelector('.osan-provider-card.is-new').click();
         expect(form.hidden).toBe(false);
         const menu = form.querySelector('details');
-        expect(menu.open).toBe(false);
-        menu.querySelector('summary').click();
+        expect(menu.open).toBe(true);
         menu.querySelector('.osan-preset-chip').click();
         expect(menu.open).toBe(false);
         expect(document.getElementById('agentProfileBaseUrl').value).toBeTruthy();

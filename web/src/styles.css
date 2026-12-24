@@ -21131,3 +21131,15 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 .agent-image-refusal-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .agent-image-refusal-actions:empty { display: none; }
 .agent-continue-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.agent-provider-advanced > summary { cursor: pointer; padding: 6px 0; color: var(--omt-muted); }
+.agent-provider-advanced[open] > summary { margin-bottom: 8px; }
+.agent-key-link { display: inline-block; margin-top: 4px; font-size: 12px; color: var(--omt-accent); }
+.agent-key-link[hidden] { display: none; }
+.agent-key-keep { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }
+.agent-model-fetch-row { margin-top: 8px; }
+.agent-model-catalog { margin-top: 8px; border: 1px solid var(--omt-border-soft); border-radius: 8px; padding: 8px; }
+.agent-model-catalog-list { max-height: 240px; overflow: auto; margin-top: 6px; }
+.agent-model-catalog-item { display: flex; align-items: center; gap: 8px; padding: 4px 2px; overflow-wrap: anywhere; }
+.agent-setup-card { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 12px; }
+.agent-setup-card p { margin: 0; color: var(--omt-muted); }
+.agent-setup-card .osan-preset-bar { justify-content: center; }

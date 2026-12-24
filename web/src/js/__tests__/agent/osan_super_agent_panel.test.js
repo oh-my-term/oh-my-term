@@ -742,3 +742,88 @@ describe('export and behaviour settings', () => {
         expect(host.querySelector('#agentBehaviorStatus').textContent).toBe('agent_behavior_saved');
     });
 });
+
+describe('provider setup', () => {
+    const open = (app) => {
+        const host = document.createElement('div');
+        host.id = 'settingsContent';
+        document.body.appendChild(host);
+        app._agentRenderAgentSettingsInto(host);
+        return host;
+    };
+
+    it('starts an empty chat with choosing a provider, and carries the choice to the form', () => {
+        const app = makeApp();
+        storeMod.saveProfiles(localStorage, []);
+        app._agentState.activeProfileId = null;
+        app.openSettingsTab = vi.fn();
+        app._agentRenderTranscript([]);
+        const chips = [...document.querySelectorAll('.agent-setup-card .osan-preset-chip')];
+        chips.find((c) => c.textContent === 'DeepSeek').click();
+        expect(app.openSettingsTab).toHaveBeenCalledWith('agent');
+        open(app);
+        expect(document.getElementById('agentProfileBaseUrl').value).toBe('https://api.deepseek.com/v1');
+        expect(document.getElementById('agentKeyLink').href).toBe('https://platform.deepseek.com/api_keys');
+        expect(document.getElementById('agentProviderTarget').textContent).toContain('https://api.deepseek.com');
+        expect(document.getElementById('agentProfileAdvanced').open).toBe(false);
+        expect(document.getElementById('agentProfileAdvanced').contains(document.getElementById('agentProfileBaseUrl'))).toBe(true);
+        expect(document.getElementById('agentProfileAdvanced').contains(document.getElementById('agentProfileApiKey'))).toBe(false);
+    });
+
+    it('lists the provider models and adds the ticked ones with their limits', async () => {
+        const app = makeApp();
+        open(app);
+        document.querySelector('.osan-provider-card').click();
+        globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ data: [
+            { id: 'z-new', context_length: 64000, architecture: { input_modalities: ['text', 'image'] } }, { id: 'a-large' },
+        ] })));
+        await app._agentFetchModels();
+        expect(String(fetch.mock.calls[0][0])).toBe('https://a.example.com/v1/models');
+        const boxes = [...document.querySelectorAll('#agentModelCatalog input[type=checkbox]')];
+        expect(boxes.map((b) => [b.value, b.checked])).toEqual([['a-large', true], ['z-new', false]]);
+        boxes[1].checked = true;
+        boxes[1].dispatchEvent(new window.Event('change'));
+        expect(app._agentReadModelRows().find((m) => m.id === 'z-new')).toMatchObject({ max_context: 64000, vision: true });
+    });
+
+    it('keeps a browser key in memory, bound to its provider, unless told to keep it for the tab', async () => {
+        const app = makeApp();
+        const [a, b] = storeMod.loadProfiles(localStorage);
+        globalThis.sessionStorage = window.sessionStorage;
+        expect(await app._agentSaveProviderSecret(a, 'EXAMPLE', 'https://a.example.com')).toBe(true);
+        expect(app._agentDirectKeyFor(a)).toBe('EXAMPLE');
+        expect(app._agentDirectKeyFor(b)).toBeNull();
+        expect(app._agentDirectKeyFor({ ...a, base_url: 'https://elsewhere.example.com' })).toBeNull();
+        expect(sessionStorage.length).toBe(0);
+        expect(JSON.stringify({ ...localStorage })).not.toContain('EXAMPLE');
+        // Switching the chat's provider takes the key away with it.
+        const harness = openChat(app, fakeHarness({ _directApiKey: 'EXAMPLE' }));
+        app._agentApplyProfile(harness, b);
+        expect(harness._directApiKey).toBeNull();
+        app._agentSetTabKey(a.id, 'EXAMPLE', 'https://a.example.com', true);
+        app._agentTabKeyMap = null;
+        expect(app._agentDirectKeyFor(a)).toBe('EXAMPLE');
+        app._agentSetTabKey(a.id, null);
+        expect(sessionStorage.length).toBe(0);
+    });
+
+    it('tests the key and the model apart', async () => {
+        const app = makeApp();
+        open(app);
+        document.querySelector('.osan-provider-card').click();
+        const status = () => document.getElementById('agentSettingsStatus').textContent;
+        globalThis.fetch = vi.fn(async (url) => (String(url).endsWith('/models') ? new Response('{}')
+            : new Response('{"error":"no such model"}', { status: 404 })));
+        await app._agentTestProfileConnection();
+        expect(status()).toContain('no such model');
+        expect(status()).toContain('agent_advice_not_found');
+        globalThis.fetch = vi.fn(async () => new Response('', { status: 401 }));
+        await app._agentTestProfileConnection();
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(status()).toContain('agent_advice_key');
+        globalThis.fetch = vi.fn(async (url) => (String(url).endsWith('/models') ? new Response('{}')
+            : new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')));
+        await app._agentTestProfileConnection();
+        expect(status()).toContain('osan_test_model_ok model=a-large');
+    });
+});

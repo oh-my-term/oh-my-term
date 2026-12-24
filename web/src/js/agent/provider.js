@@ -477,6 +477,27 @@ export function createSSEParser() {
 export function createDirectTransport(fetchImpl = (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null)) {
     return {
         kind: 'direct',
+        async get({ url, headers, signal, onText, headersOnly = false }) {
+            if (typeof fetchImpl !== 'function') throw new Error('direct transport unavailable (no fetch)');
+            const resp = await fetchImpl(url, { method: 'GET', headers, signal, credentials: 'omit', redirect: 'error' });
+            if (headersOnly || !resp.body) {
+                void resp.body?.cancel().catch(() => {});
+                return { status: resp.status };
+            }
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            try {
+                for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    onText && onText(decoder.decode(value, { stream: true }));
+                }
+            } catch (e) {
+                void reader.cancel().catch(() => {});
+                throw e;
+            }
+            return { status: resp.status };
+        },
         async postStream({ url, headers, body, signal, onText, rejectRedirects = false }) {
             if (typeof fetchImpl !== 'function') throw new Error('direct transport unavailable (no fetch)');
             const resp = await fetchImpl(url, {
@@ -615,9 +636,20 @@ export function createOmtnTransport(invoke, listen, opts = {}) {
             return request({ ...options, method: 'GET', body: undefined });
         },
         async postStream(options) {
-            const result = await request({ ...options, method: 'POST' });
+            // The status comes last, after the body went by: its start is
+            // kept, or the provider's reason for a refusal would be lost.
+            let head = '';
+            const result = await request({
+                ...options,
+                method: 'POST',
+                onText: (text) => {
+                    if (head.length < 500) head += text;
+                    if (options.onText) options.onText(text);
+                },
+            });
             if (result.status >= 400) {
-                const error = new Error('provider HTTP ' + result.status + ' (omtn)');
+                const detail = head.trim().slice(0, 500);
+                const error = new Error('provider HTTP ' + result.status + ' (omtn)' + (detail ? ': ' + detail : ''));
                 error.status = result.status;
                 throw error;
             }
@@ -722,6 +754,66 @@ export function imageRejection(err) {
         return 'unsupported';
     }
     return null;
+}
+
+// The models a provider lists, as model entries. Limits and image input are
+// filled in where the provider states them (OpenRouter, Anthropic, Gemini and
+// others do; OpenAI does not). Nothing here is trusted beyond being shown.
+const MODEL_LIST_MAX_CHARS = 2 * 1024 * 1024;
+const MODEL_LIST_MAX = 1000;
+
+export function parseModelList(text) {
+    let data;
+    try { data = JSON.parse(text); } catch (e) { throw new Error('the provider did not answer with a model list'); }
+    const rows = Array.isArray(data) ? data : Array.isArray(data && data.data) ? data.data
+        : Array.isArray(data && data.models) ? data.models : null;
+    if (!rows) throw new Error('the provider did not answer with a model list');
+    const number = (...values) => values.map(Number).find((n) => Number.isFinite(n) && n > 0) || 0;
+    const out = [];
+    const seen = new Set();
+    for (const row of rows) {
+        const id = String((row && typeof row === 'object' ? row.id || row.name : row) || '')
+            .replace(/^models\//, '').trim();
+        if (!id || id.length > 200 || seen.has(id)) continue;
+        seen.add(id);
+        const top = (row && row.top_provider) || {};
+        const input = (row && row.architecture && row.architecture.input_modalities)
+            || (row && row.input_modalities);
+        const imageCap = row && row.capabilities && row.capabilities.image_input;
+        const vision = Array.isArray(input) ? input.includes('image')
+            : typeof (imageCap && imageCap.supported) === 'boolean' ? imageCap.supported : null;
+        out.push({
+            id,
+            display_name: String((row && (row.display_name || (row.id && row.name))) || id).slice(0, 200),
+            max_context: number(row && row.context_length, row && row.max_input_tokens,
+                row && row.context_window, top.context_length),
+            max_output: number(top.max_completion_tokens, row && row.max_tokens, row && row.max_completion_tokens),
+            ...(vision === null ? {} : { vision }),
+        });
+        if (out.length >= MODEL_LIST_MAX) break;
+    }
+    return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export async function listModels({ profile, transport, directApiKey, sessionId, signal }) {
+    const anthropic = profile.protocol === 'anthropic';
+    const url = new URL(joinEndpoint(profile.base_url, '/v1/models'));
+    if (anthropic) url.searchParams.set('limit', '1000');
+    let text = '';
+    const { status } = await transport.get({
+        url: url.href,
+        headers: providerHeaders(profile, { directApiKey, sessionId, transportKind: transport.kind }),
+        signal,
+        secretName: profile.secret_name || null,
+        secretScheme: profile.secret_name
+            ? (profile.secret_scheme || (anthropic ? 'x-api-key' : 'bearer')) : null,
+        onText: (chunk) => { if (text.length <= MODEL_LIST_MAX_CHARS) text += chunk; },
+    });
+    if (status >= 400) {
+        throw Object.assign(new Error('provider HTTP ' + status + (text ? ': ' + text.slice(0, 300) : '')), { status });
+    }
+    if (text.length > MODEL_LIST_MAX_CHARS) throw new Error('the model list is too large');
+    return parseModelList(text);
 }
 
 // Error classes a request may be sent again for, as long as nothing of the

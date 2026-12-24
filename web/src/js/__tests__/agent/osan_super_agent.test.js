@@ -9,7 +9,7 @@ import {
     MAX_USER_ATTACHMENTS, MAX_OUTPUT_CONTINUATIONS, MAX_ITERATIONS, LOOP_STOP_ROUNDS,
 } from '../../agent/core.js';
 import * as providerMod from '../../agent/provider.js';
-import { imageRejection } from '../../agent/provider.js';
+import { imageRejection, parseModelList, createOmtnTransport } from '../../agent/provider.js';
 import * as skillsMod from '../../agent/skills.js';
 import { createBuiltinTools } from '../../agent/tools.js';
 import { AgentStore, openAgentDb, rebuildTranscript } from '../../agent/store.js';
@@ -762,5 +762,33 @@ describe('search inside stored chats', () => {
         expect(hits[0].snippet).toContain('Nginx service');
         expect(await store.searchMessages('x')).toEqual([]);
         expect(await store.searchMessages('no such words')).toEqual([]);
+    });
+});
+
+describe('provider: model list and native errors', () => {
+    it('reads the shapes providers answer with', () => {
+        expect(parseModelList(JSON.stringify({ data: [
+            { id: 'b' }, { id: 'b' }, { id: 'a', name: 'A', context_length: 1000, top_provider: { max_completion_tokens: 50 } },
+            { id: 'c', max_input_tokens: 7, max_tokens: 5, capabilities: { image_input: { supported: false } } },
+        ] }))).toEqual([
+            { id: 'a', display_name: 'A', max_context: 1000, max_output: 50 },
+            { id: 'b', display_name: 'b', max_context: 0, max_output: 0 },
+            { id: 'c', display_name: 'c', max_context: 7, max_output: 5, vision: false },
+        ]);
+        expect(parseModelList('{"models":[{"name":"models/g"}]}')[0].id).toBe('g');
+        expect(() => parseModelList('<html>')).toThrow(/model list/);
+    });
+
+    it('keeps the reason a provider gives through the native transport', async () => {
+        const on = {};
+        const transport = createOmtnTransport(async (_, args) => {
+            queueMicrotask(() => {
+                on['agent-http:' + args.request_id + ':chunk']({ payload: { data_b64: btoa('{"error":"image input is not supported"}') } });
+                on['agent-http:' + args.request_id + ':done']({ payload: { status: 400 } });
+            });
+        }, async (name, fn) => { on[name] = fn; return () => {}; });
+        const error = await transport.postStream({ url: 'https://x.test', headers: {}, body: {}, onText: () => {} }).catch((e) => e);
+        expect(error.status).toBe(400);
+        expect(imageRejection(error)).toBe('unsupported');
     });
 });

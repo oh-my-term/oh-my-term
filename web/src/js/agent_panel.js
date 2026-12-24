@@ -157,7 +157,6 @@
             draftMeta: null,
             plan: [],
             running: false,
-            directKey: '',
             renderLog: [],
             // Files and images staged in the composer for the next message.
             attachments: [],
@@ -1434,6 +1433,133 @@
         void this._agentSettingsSelectProfile('__new__', picker);
     }
 
+    _agentProviderPresets() {
+        // Quick provider presets bar (sourced from verified endpoints; uncertain
+        // model limits default to 262144 / 65536).
+        const DEFAULT_CTX = 262144;
+        const DEFAULT_OUT = 65536;
+        const list = [
+            { label: 'DeepSeek', name: 'DeepSeek', keys: 'https://platform.deepseek.com/api_keys', url: 'https://api.deepseek.com/v1', protocol: 'openai', alias: 'deepseek 深度求索', models: [
+                { id: 'deepseek-v4.1-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-v4-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-reasoner', ctx: 128000, out: 65536 },
+            ] },
+            { label: 'Anthropic Claude', name: 'Anthropic', keys: 'https://console.anthropic.com/settings/keys', url: 'https://api.anthropic.com', protocol: 'anthropic', alias: 'claude 克劳德', models: [
+                { id: 'claude-sonnet-5-6', ctx: 200000, out: 64000, vision: true },
+                { id: 'claude-opus-5-6', ctx: 200000, out: 64000, vision: true },
+                { id: 'claude-haiku-5-5', ctx: 200000, out: 64000, vision: true },
+            ] },
+            { label: 'OpenAI', name: 'OpenAI', keys: 'https://platform.openai.com/api-keys', url: 'https://api.openai.com/v1', protocol: 'openai', alias: 'openai gpt', models: [
+                { id: 'gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'gpt-6-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Google Gemini', name: 'Google Gemini', keys: 'https://aistudio.google.com/apikey', url: 'https://generativelanguage.googleapis.com/v1beta/openai', protocol: 'openai', alias: 'gemini 谷歌', models: [
+                { id: 'gemini-3.8-flash', ctx: 1048576, out: 65536 },
+                { id: 'gemini-flash-latest', ctx: 1048576, out: 65536 },
+            ] },
+            { label: 'xAI Grok', name: 'xAI Grok', keys: 'https://console.x.ai', url: 'https://api.x.ai/v1', protocol: 'openai', alias: 'grok 马斯克', models: [
+                { id: 'grok-4.7', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'grok-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'OpenRouter', name: 'OpenRouter', keys: 'https://openrouter.ai/settings/keys', url: 'https://openrouter.ai/api/v1', protocol: 'openai', alias: 'openrouter 聚合', models: [
+                { id: 'openai/gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'anthropic/claude-sonnet-5-5', ctx: 200000, out: 64000 },
+            ] },
+            { label: '智谱（bigmodel.cn）', name: '智谱', keys: 'https://open.bigmodel.cn/usercenter/apikeys', url: 'https://open.bigmodel.cn/api/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 glm bigmodel', models: [
+                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '智谱 Coding Plan', name: '智谱 Coding Plan', url: 'https://open.bigmodel.cn/api/coding/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 coding glm', models: [
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'z.ai（API）', name: 'z.ai', url: 'https://api.z.ai/api/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 glm', models: [
+                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'z.ai（Coding Plan）', name: 'z.ai Coding Plan', url: 'https://api.z.ai/api/coding/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 coding glm', models: [
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Kimi（Moonshot）', name: 'Kimi', keys: 'https://platform.moonshot.cn/console/api-keys', url: 'https://api.moonshot.cn/v1', protocol: 'openai', alias: 'kimi moonshot 月之暗面', models: [
+                { id: 'kimi-k3', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'kimi-k2.7-code-highspeed', ctx: 262144, out: DEFAULT_OUT },
+            ] },
+            { label: 'Kimi Coding', name: 'Kimi Coding', url: 'https://api.kimi.com/coding/v1', protocol: 'openai', alias: 'kimi coding 月之暗面', models: [
+                { id: 'kimi-for-coding', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'k3-256k', ctx: 262144, out: DEFAULT_OUT },
+            ] },
+            { label: 'MiniMax', name: 'MiniMax', url: 'https://api.minimax.cn/anthropic/v1', protocol: 'anthropic', alias: 'minimax 海螺', models: [
+                { id: 'MiniMax-M3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'MiniMax-M2.7-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阿里云百炼', name: '阿里云百炼', keys: 'https://bailian.console.aliyun.com', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', protocol: 'openai', alias: 'dashscope qwen 通义 阿里', models: [
+                { id: 'qwen3.8-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阿里云百炼（Coding）', name: '阿里云百炼 Coding', url: 'https://coding.dashscope.aliyuncs.com/v1', protocol: 'openai', alias: 'dashscope qwen 通义 coding 阿里', models: [
+                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'qwen3.6-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '腾讯云 TokenHub', name: '腾讯云 TokenHub', url: 'https://tokenhub.tencentmaas.com/v1', protocol: 'openai', alias: 'tencent 腾讯 混元 hunyuan', models: [
+                { id: 'hy4-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'hy3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '腾讯云 Coding Plan', name: '腾讯云 Coding Plan', url: 'https://api.lkeap.cloud.tencent.com/coding/v3', protocol: 'openai', alias: 'tencent 腾讯 coding 混元', models: [
+                { id: 'tc-code-latest', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'hunyuan-turbos', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '字节火山方舟', name: '火山方舟', url: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 doubao 字节', models: [
+                { id: 'doubao-seed-1-6', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'deepseek-v3-1-terminus', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: '字节火山方舟（Coding）', name: '火山方舟 Coding', url: 'https://ark.cn-beijing.volces.com/api/coding/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 coding 字节', models: [
+                { id: 'doubao-seed-code-1-6', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'klm-r-11b', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '小米 MiMo', name: '小米 MiMo', url: 'https://api.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米', models: [
+                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '小米 MiMo（Token Plan）', name: '小米 MiMo Token', url: 'https://token-plan-cn.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米 token', models: [
+                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'SiliconFlow 硅基流动', name: 'SiliconFlow', keys: 'https://cloud.siliconflow.cn/account/ak', url: 'https://api.siliconflow.cn/v1', protocol: 'openai', alias: 'siliconflow 硅基 聚合', models: [
+                { id: 'zai-org/GLM-5.2', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-ai/DeepSeek-V4-Pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阶跃星辰 StepFun', name: 'StepFun', url: 'https://api.stepfun.com/v1', protocol: 'openai', alias: 'stepfun 阶跃', models: [
+                { id: 'step-5-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'step-3.7-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Mistral', name: 'Mistral', keys: 'https://console.mistral.ai/api-keys', url: 'https://api.mistral.ai/v1', protocol: 'openai', alias: 'mistral 法国', models: [
+                { id: 'mistral-large-latest', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: 'Groq', name: 'Groq', keys: 'https://console.groq.com/keys', url: 'https://api.groq.com/openai/v1', protocol: 'openai', alias: 'groq llama', models: [
+                { id: 'llama-3.3-70b-versatile', ctx: 131072, out: 32768 },
+            ] },
+            { label: 'Perplexity', name: 'Perplexity', url: 'https://api.perplexity.ai', protocol: 'openai', alias: 'perplexity 搜索', models: [
+                { id: 'sonar-pro', ctx: 200000, out: DEFAULT_OUT },
+            ] },
+            { label: 'Together', name: 'Together', url: 'https://api.together.xyz/v1', protocol: 'openai', alias: 'together 聚合', models: [
+                { id: 'meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Fireworks', name: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1', protocol: 'openai', alias: 'fireworks 聚合', models: [
+                { id: 'accounts/fireworks/models/kimi-k2-instruct', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: '讯飞星火 SenseNova', name: 'SenseNova', url: 'https://token.sensenova.cn/v1', protocol: 'openai', alias: '讯飞 iflytek sensenova 星火', models: [
+                { id: 'sensenova-6.8-flash-lite', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-v4-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '魔搭 ModelScope', name: 'ModelScope', url: 'https://api-inference.modelscope.cn/v1', protocol: 'openai', alias: 'modelscope 魔搭 阿里 免费', models: [
+                { id: 'ZhipuAI/GLM-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+        ];
+        return { DEFAULT_CTX, DEFAULT_OUT, list };
+    }
+
     _agentRenderAgentSettingsInto(el) {
         if (!el) return;
         // Entering from the Settings page (agent panel never opened) must
@@ -1586,128 +1712,7 @@
         const form = document.createElement('div');
         form.className = 'agent-settings-form';
 
-        // Quick provider presets bar (sourced from verified endpoints; uncertain
-        // model limits default to 262144 / 65536).
-        const DEFAULT_CTX = 262144;
-        const DEFAULT_OUT = 65536;
-        const OSAN_PRESETS = [
-            { label: 'DeepSeek', name: 'DeepSeek', url: 'https://api.deepseek.com/v1', protocol: 'openai', alias: 'deepseek 深度求索', models: [
-                { id: 'deepseek-v4.1-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-v4-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-reasoner', ctx: 128000, out: 65536 },
-            ] },
-            { label: 'Anthropic Claude', name: 'Anthropic', url: 'https://api.anthropic.com', protocol: 'anthropic', alias: 'claude 克劳德', models: [
-                { id: 'claude-sonnet-5-5', ctx: 200000, out: 64000 },
-                { id: 'claude-haiku-5-5', ctx: 200000, out: 64000 },
-            ] },
-            { label: 'OpenAI', name: 'OpenAI', url: 'https://api.openai.com/v1', protocol: 'openai', alias: 'openai gpt', models: [
-                { id: 'gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'gpt-6-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Google Gemini', name: 'Google Gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai', protocol: 'openai', alias: 'gemini 谷歌', models: [
-                { id: 'gemini-3.8-flash', ctx: 1048576, out: 65536 },
-                { id: 'gemini-flash-latest', ctx: 1048576, out: 65536 },
-            ] },
-            { label: 'xAI Grok', name: 'xAI Grok', url: 'https://api.x.ai/v1', protocol: 'openai', alias: 'grok 马斯克', models: [
-                { id: 'grok-4.7', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'grok-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'OpenRouter', name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', protocol: 'openai', alias: 'openrouter 聚合', models: [
-                { id: 'openai/gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'anthropic/claude-sonnet-5-5', ctx: 200000, out: 64000 },
-            ] },
-            { label: '智谱（bigmodel.cn）', name: '智谱', url: 'https://open.bigmodel.cn/api/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 glm bigmodel', models: [
-                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '智谱 Coding Plan', name: '智谱 Coding Plan', url: 'https://open.bigmodel.cn/api/coding/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 coding glm', models: [
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'z.ai（API）', name: 'z.ai', url: 'https://api.z.ai/api/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 glm', models: [
-                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'z.ai（Coding Plan）', name: 'z.ai Coding Plan', url: 'https://api.z.ai/api/coding/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 coding glm', models: [
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Kimi（Moonshot）', name: 'Kimi', url: 'https://api.moonshot.cn/v1', protocol: 'openai', alias: 'kimi moonshot 月之暗面', models: [
-                { id: 'kimi-k3', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'kimi-k2.7-code-highspeed', ctx: 262144, out: DEFAULT_OUT },
-            ] },
-            { label: 'Kimi Coding', name: 'Kimi Coding', url: 'https://api.kimi.com/coding/v1', protocol: 'openai', alias: 'kimi coding 月之暗面', models: [
-                { id: 'kimi-for-coding', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'k3-256k', ctx: 262144, out: DEFAULT_OUT },
-            ] },
-            { label: 'MiniMax', name: 'MiniMax', url: 'https://api.minimax.cn/anthropic/v1', protocol: 'anthropic', alias: 'minimax 海螺', models: [
-                { id: 'MiniMax-M3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'MiniMax-M2.7-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '阿里云百炼', name: '阿里云百炼', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', protocol: 'openai', alias: 'dashscope qwen 通义 阿里', models: [
-                { id: 'qwen3.8-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '阿里云百炼（Coding）', name: '阿里云百炼 Coding', url: 'https://coding.dashscope.aliyuncs.com/v1', protocol: 'openai', alias: 'dashscope qwen 通义 coding 阿里', models: [
-                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'qwen3.6-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '腾讯云 TokenHub', name: '腾讯云 TokenHub', url: 'https://tokenhub.tencentmaas.com/v1', protocol: 'openai', alias: 'tencent 腾讯 混元 hunyuan', models: [
-                { id: 'hy4-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'hy3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '腾讯云 Coding Plan', name: '腾讯云 Coding Plan', url: 'https://api.lkeap.cloud.tencent.com/coding/v3', protocol: 'openai', alias: 'tencent 腾讯 coding 混元', models: [
-                { id: 'tc-code-latest', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'hunyuan-turbos', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '字节火山方舟', name: '火山方舟', url: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 doubao 字节', models: [
-                { id: 'doubao-seed-1-6', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'deepseek-v3-1-terminus', ctx: 131072, out: DEFAULT_OUT },
-            ] },
-            { label: '字节火山方舟（Coding）', name: '火山方舟 Coding', url: 'https://ark.cn-beijing.volces.com/api/coding/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 coding 字节', models: [
-                { id: 'doubao-seed-code-1-6', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'klm-r-11b', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '小米 MiMo', name: '小米 MiMo', url: 'https://api.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米', models: [
-                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '小米 MiMo（Token Plan）', name: '小米 MiMo Token', url: 'https://token-plan-cn.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米 token', models: [
-                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'SiliconFlow 硅基流动', name: 'SiliconFlow', url: 'https://api.siliconflow.cn/v1', protocol: 'openai', alias: 'siliconflow 硅基 聚合', models: [
-                { id: 'zai-org/GLM-5.2', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-ai/DeepSeek-V4-Pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '阶跃星辰 StepFun', name: 'StepFun', url: 'https://api.stepfun.com/v1', protocol: 'openai', alias: 'stepfun 阶跃', models: [
-                { id: 'step-5-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'step-3.7-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Mistral', name: 'Mistral', url: 'https://api.mistral.ai/v1', protocol: 'openai', alias: 'mistral 法国', models: [
-                { id: 'mistral-large-latest', ctx: 131072, out: DEFAULT_OUT },
-            ] },
-            { label: 'Groq', name: 'Groq', url: 'https://api.groq.com/openai/v1', protocol: 'openai', alias: 'groq llama', models: [
-                { id: 'llama-3.3-70b-versatile', ctx: 131072, out: 32768 },
-            ] },
-            { label: 'Perplexity', name: 'Perplexity', url: 'https://api.perplexity.ai', protocol: 'openai', alias: 'perplexity 搜索', models: [
-                { id: 'sonar-pro', ctx: 200000, out: DEFAULT_OUT },
-            ] },
-            { label: 'Together', name: 'Together', url: 'https://api.together.xyz/v1', protocol: 'openai', alias: 'together 聚合', models: [
-                { id: 'meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Fireworks', name: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1', protocol: 'openai', alias: 'fireworks 聚合', models: [
-                { id: 'accounts/fireworks/models/kimi-k2-instruct', ctx: 131072, out: DEFAULT_OUT },
-            ] },
-            { label: '讯飞星火 SenseNova', name: 'SenseNova', url: 'https://token.sensenova.cn/v1', protocol: 'openai', alias: '讯飞 iflytek sensenova 星火', models: [
-                { id: 'sensenova-6.8-flash-lite', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-v4-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '魔搭 ModelScope', name: 'ModelScope', url: 'https://api-inference.modelscope.cn/v1', protocol: 'openai', alias: 'modelscope 魔搭 阿里 免费', models: [
-                { id: 'ZhipuAI/GLM-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-        ];
+        const { DEFAULT_CTX, DEFAULT_OUT, list: OSAN_PRESETS } = this._agentProviderPresets();
         const presetWrap = document.createElement('details');
         const summary = document.createElement('summary');
         summary.textContent = this._agentT('osan_select_template');
@@ -1762,11 +1767,22 @@
                         display_name: m.id,
                         max_context: m.ctx || DEFAULT_CTX,
                         max_output: m.out || DEFAULT_OUT,
+                        ...(typeof m.vision === 'boolean' ? { vision: m.vision } : {}),
                     });
                 }
                 if (modelList[0]) this._agentSettingsRefreshModelChoice(modelList[0].id);
             }
+            this._agentResetModelCatalog();
+            this._agentRenderProviderTarget();
             this._agentSettingsUpdateStatus(this._agentT('agent_settings_unsaved'), 'dirty');
+        };
+        form.applyPreset = (name) => {
+            const preset = OSAN_PRESETS.find((p) => p.name === name);
+            if (!preset) return false;
+            applyPreset(preset);
+            summary.textContent = preset.label;
+            presetWrap.open = false;
+            return true;
         };
         const renderPresetChips = () => {
             const q = presetSearch.value.trim().toLowerCase();
@@ -1793,13 +1809,32 @@
                 chip.textContent = preset.label;
                 chip.title = `${preset.url} · ${(preset.models || []).map((m) => m.id).join(', ')}`;
                 chip.addEventListener('click', () => {
-                    applyPreset(preset);
-                    summary.textContent = preset.label;
-                    presetWrap.open = false;
+                    form.applyPreset(preset.name);
+                    document.getElementById('agentProfileApiKey')?.focus();
                 });
                 presetChips.appendChild(chip);
             }
+            const custom = document.createElement('button');
+            custom.type = 'button';
+            custom.className = 'osan-preset-chip is-custom';
+            custom.setAttribute('data-agent-settings-control', 'true');
+            custom.textContent = this._agentT('osan_preset_custom');
+            custom.addEventListener('click', () => {
+                summary.textContent = this._agentT('osan_preset_custom');
+                presetWrap.open = false;
+                advanced.open = true;
+                document.getElementById('agentProfileBaseUrl')?.focus();
+            });
+            presetChips.appendChild(custom);
         };
+        // What a preset fills in and few people need to touch. Everything
+        // appended here still sits in the same form.
+        const advanced = document.createElement('details');
+        advanced.id = 'agentProfileAdvanced';
+        advanced.className = 'agent-provider-advanced';
+        const advancedSummary = document.createElement('summary');
+        advancedSummary.textContent = this._agentT('agent_provider_advanced');
+        advanced.appendChild(advancedSummary);
         presetSearch.addEventListener('input', renderPresetChips);
         renderPresetChips();
         presetWrap.appendChild(presetChips);
@@ -1829,7 +1864,7 @@
                 hint.textContent = this._agentT(options.hint, options.vars);
                 field.appendChild(hint);
             }
-            form.appendChild(field);
+            advanced.appendChild(field);
             return input;
         };
         addField('agentProfileName', 'agent_profile_name', {
@@ -1843,6 +1878,7 @@
             spellcheck: false,
         });
         baseUrlInput.addEventListener('input', () => {
+            this._agentRenderProviderTarget();
             const keyEl = document.getElementById('agentProfileApiKey');
             if (!keyEl || !keyEl.value || !this._agentKeyBoundOrigin) return;
             try {
@@ -1881,7 +1917,7 @@
         protoHint.className = 'agent-field-hint';
         protoHint.textContent = this._agentT('agent_profile_protocol_hint');
         protoField.appendChild(protoHint);
-        form.appendChild(protoField);
+        advanced.appendChild(protoField);
 
         const modelsField = document.createElement('div');
         modelsField.className = 'agent-field agent-models-field';
@@ -1910,7 +1946,7 @@
         });
         modelsWrap.appendChild(addModelBtn);
         modelsField.appendChild(modelsWrap);
-        form.appendChild(modelsField);
+        advanced.appendChild(modelsField);
 
         const modelField = document.createElement('div');
         modelField.className = 'agent-field';
@@ -1928,7 +1964,22 @@
         modelHint.className = 'agent-field-hint';
         modelHint.textContent = this._agentT('agent_profile_default_model_hint');
         modelField.appendChild(modelHint);
-        form.appendChild(modelField);
+        const fetchRow = document.createElement('div');
+        fetchRow.className = 'agent-model-fetch-row';
+        const fetchBtn = document.createElement('button');
+        fetchBtn.type = 'button';
+        fetchBtn.id = 'agentModelFetch';
+        fetchBtn.className = 'modal-btn';
+        fetchBtn.setAttribute('data-agent-settings-control', 'true');
+        fetchBtn.textContent = this._agentT('agent_model_fetch');
+        fetchBtn.addEventListener('click', () => { void this._agentFetchModels(); });
+        fetchRow.appendChild(fetchBtn);
+        modelField.appendChild(fetchRow);
+        const catalog = document.createElement('div');
+        catalog.id = 'agentModelCatalog';
+        catalog.className = 'agent-model-catalog';
+        catalog.hidden = true;
+        modelField.appendChild(catalog);
 
         const keyField = document.createElement('div');
         keyField.className = 'agent-field agent-secret-field';
@@ -1978,7 +2029,34 @@
         keyState.className = 'agent-caps';
         keyState.setAttribute('role', 'status');
         keyField.appendChild(keyState);
+        const keyLink = document.createElement('a');
+        keyLink.id = 'agentKeyLink';
+        keyLink.className = 'agent-key-link';
+        keyLink.target = '_blank';
+        keyLink.rel = 'noopener noreferrer';
+        keyLink.textContent = this._agentT('agent_key_get') + ' ↗';
+        keyLink.hidden = true;
+        keyField.appendChild(keyLink);
+        if (!this._agentCanUseNativeProvider()) {
+            keyHint.textContent = this._agentT('agent_key_browser_hint');
+            const keep = document.createElement('label');
+            keep.className = 'agent-key-keep';
+            const keepBox = document.createElement('input');
+            keepBox.type = 'checkbox';
+            keepBox.id = 'agentKeyKeepTab';
+            const keepText = document.createElement('span');
+            keepText.textContent = this._agentT('agent_key_keep_tab');
+            keep.appendChild(keepBox);
+            keep.appendChild(keepText);
+            keyField.appendChild(keep);
+        }
+        const target = document.createElement('div');
+        target.id = 'agentProviderTarget';
+        target.className = 'agent-field-hint';
+        keyField.appendChild(target);
         form.appendChild(keyField);
+        form.appendChild(modelField);
+        form.appendChild(advanced);
 
         const schemeField = document.createElement('div');
         schemeField.className = 'agent-field';
@@ -2006,7 +2084,7 @@
         schemeHint.className = 'agent-field-hint';
         schemeHint.textContent = this._agentT('agent_profile_scheme_hint');
         schemeField.appendChild(schemeHint);
-        form.appendChild(schemeField);
+        advanced.appendChild(schemeField);
 
         addField('agentProfileExtraHeaders', 'agent_profile_extra_headers', {
             multiline: true,
@@ -2059,7 +2137,8 @@
             this._agentSettingsNewProfile = fresh;
             picker.dataset.editId = id;
             presetWrap.hidden = !fresh;
-            presetWrap.open = false;
+            presetWrap.open = fresh;
+            advanced.open = false;
             summary.textContent = this._agentT('osan_select_template');
             presetSearch.value = '';
             presetSearch.dispatchEvent(new window.Event('input'));
@@ -2079,6 +2158,14 @@
         this._agentLoadProfileForm();
         this._agentSettingsRenderProfileCards(profiles);
         this._agentRefreshKeyState();
+        // Came here from the setup card with a provider already picked.
+        const pending = this._agentPendingPreset;
+        if (pending && !this._settingsHarvestMode) {
+            this._agentPendingPreset = null;
+            picker.value = '__new__';
+            picker.openEditor('__new__');
+            if (!form.applyPreset(pending)) presetWrap.open = true;
+        }
 
         // yolo mode (§8.0) — double-confirm on enable, instant off. The
         // toggle lives in the settings page now, so it must read/write the
@@ -2468,8 +2555,7 @@
         // pair so reopening it comes back to the same provider and model.
         const harness = this._agentCurrentHarness();
         if (harness) {
-            if (typeof harness.setProfile === 'function') harness.setProfile(entry);
-            else harness.profile = entry;
+            this._agentApplyProfile(harness, entry);
         }
         void this._agentPatchCurrentMeta({ provider: entry.id, model });
         if (providerChanged) {
@@ -2582,8 +2668,8 @@
         const fields = [
             ['agent_model_id', 'text', entry && entry.id, ''],
             ['agent_model_display', 'text', entry && entry.display_name, ''],
-            ['agent_model_ctx', 'number', entry && entry.max_context, '262144'],
-            ['agent_model_out', 'number', entry && entry.max_output, '65536'],
+            ['agent_model_ctx', 'number', (entry && entry.max_context) || '', this._agentT('agent_model_auto')],
+            ['agent_model_out', 'number', (entry && entry.max_output) || '', this._agentT('agent_model_auto')],
         ];
         const cardFields = document.createElement('div');
         cardFields.className = 'agent-model-card-fields';
@@ -2649,11 +2735,17 @@
             if (inputs.length < 4) continue;
             const id = inputs[0].value.trim();
             if (!id) {
-                if (report) this.showMessageGuard(this._agentT('agent_model_need_id'));
+                if (report) {
+                    this._agentOpenAdvanced();
+                    this.showMessageGuard(this._agentT('agent_model_need_id'));
+                }
                 return null;
             }
             if (seen.has(id)) {
-                if (report) this.showMessageGuard(this._agentT('agent_model_dup_id', { id }));
+                if (report) {
+                    this._agentOpenAdvanced();
+                    this.showMessageGuard(this._agentT('agent_model_dup_id', { id }));
+                }
                 return null;
             }
             seen.add(id);
@@ -2720,7 +2812,165 @@
         if (profile && !document.getElementById('agentProfilePicker')?.dataset.editId) this._agentState.activeProfileId = profile.id;
         this._agentSettingsSyncProfilePicker();
         this._agentSettingsUpdateProfileActions();
+        this._agentResetModelCatalog();
+        this._agentRenderProviderTarget();
         this._agentSettingsMarkClean('provider');
+    }
+
+    _agentOpenAdvanced() {
+        const advanced = document.getElementById('agentProfileAdvanced');
+        if (advanced) advanced.open = true;
+    }
+
+    // Where the key will go, and where to get one: the address itself sits
+    // under Advanced.
+    _agentRenderProviderTarget() {
+        const target = document.getElementById('agentProviderTarget');
+        const link = document.getElementById('agentKeyLink');
+        const raw = String((document.getElementById('agentProfileBaseUrl') || {}).value || '').trim();
+        let origin = '';
+        try { origin = new URL(raw).origin; } catch (e) { /* still typing */ }
+        if (target) target.textContent = origin ? this._agentT('agent_provider_target', { origin }) : '';
+        if (link) {
+            const preset = origin && this._agentProviderPresets().list
+                .find((p) => p.keys && new URL(p.url).origin === origin);
+            link.hidden = !preset;
+            if (preset) link.href = preset.keys;
+        }
+    }
+
+    // --- the provider's own model list -------------------------------------
+
+    _agentResetModelCatalog() {
+        this._agentModelCatalog = null;
+        const host = document.getElementById('agentModelCatalog');
+        if (host) { host.textContent = ''; host.hidden = true; }
+    }
+
+    async _agentFetchModels() {
+        await this._agentRunProviderProbe(async ({ draft, transport, directApiKey, signal, isCurrent }) => {
+            this._agentSettingsUpdateStatus(this._agentT('agent_model_fetching'), 'info');
+            const models = await this._agentMods().provider.listModels({
+                profile: draft, transport, directApiKey, sessionId: 'osan', signal,
+            });
+            if (!isCurrent()) return;
+            this._agentModelCatalog = models;
+            this._agentRenderModelCatalog();
+            this._agentSettingsUpdateStatus(this._agentT(models.length
+                ? 'agent_model_fetched' : 'agent_model_fetched_none', { n: models.length }), 'info');
+        });
+    }
+
+    // Tick a model to offer it in the composer; its limits come along where
+    // the provider states them.
+    _agentRenderModelCatalog() {
+        const host = document.getElementById('agentModelCatalog');
+        const models = this._agentModelCatalog;
+        if (!host || !models) return;
+        host.textContent = '';
+        host.hidden = !models.length;
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'osan-preset-search';
+        search.placeholder = this._agentT('agent_model_filter');
+        search.setAttribute('aria-label', this._agentT('agent_model_filter'));
+        const list = document.createElement('div');
+        list.className = 'agent-model-catalog-list';
+        const rowFor = (id) => [...document.querySelectorAll('#agentModelRows .agent-model-row')]
+            .find((row) => row.querySelector('input').value.trim() === id);
+        const draw = () => {
+            const q = search.value.trim().toLowerCase();
+            list.textContent = '';
+            const hits = models.filter((m) => !q || (m.id + ' ' + m.display_name).toLowerCase().includes(q));
+            for (const model of hits.slice(0, 100)) {
+                const label = document.createElement('label');
+                label.className = 'agent-model-catalog-item';
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.value = model.id;
+                box.checked = !!rowFor(model.id);
+                box.addEventListener('change', () => {
+                    if (box.checked) {
+                        const blank = rowFor('');
+                        if (blank) blank.remove();
+                        this._agentAppendModelRow(model);
+                    } else {
+                        const row = rowFor(model.id);
+                        if (row) row.remove();
+                    }
+                    this._agentSettingsRefreshModelChoice();
+                    this._agentSettingsUpdateStatus();
+                });
+                const name = document.createElement('span');
+                name.textContent = model.id
+                    + (model.max_context ? ' · ' + this._agentFmtTokens(model.max_context) : '')
+                    + (model.vision === true ? ' · 🖼' : '');
+                label.appendChild(box);
+                label.appendChild(name);
+                list.appendChild(label);
+            }
+            if (hits.length > 100) {
+                const more = document.createElement('div');
+                more.className = 'agent-field-hint';
+                more.textContent = this._agentT('agent_model_filter_more', { n: hits.length - 100 });
+                list.appendChild(more);
+            }
+        };
+        search.addEventListener('input', draw);
+        draw();
+        host.appendChild(search);
+        host.appendChild(list);
+    }
+
+    // --- keys where nothing can store them ---------------------------------
+
+    // Without the native shell there is no key store. A key typed here lives
+    // in this page's memory; only on the user's say-so also in the tab's
+    // sessionStorage, which a reload keeps and closing the tab drops. It is
+    // bound to the provider's origin and never sent anywhere else.
+    _agentTabKeys() {
+        if (!this._agentTabKeyMap) {
+            this._agentTabKeyMap = {};
+            try {
+                const kept = JSON.parse(sessionStorage.getItem('omt_agent_tab_keys') || '{}');
+                if (kept && typeof kept === 'object') {
+                    for (const [id, item] of Object.entries(kept)) {
+                        if (item && item.key && item.origin) this._agentTabKeyMap[id] = { ...item, kept: true };
+                    }
+                }
+            } catch (e) { /* memory only */ }
+        }
+        return this._agentTabKeyMap;
+    }
+
+    _agentSetTabKey(profileId, key, origin, keep) {
+        const keys = this._agentTabKeys();
+        if (key) keys[profileId] = { key: String(key), origin, kept: keep === true };
+        else delete keys[profileId];
+        try {
+            const kept = Object.fromEntries(Object.entries(keys).filter(([, item]) => item.kept)
+                .map(([id, item]) => [id, { key: item.key, origin: item.origin }]));
+            if (Object.keys(kept).length) sessionStorage.setItem('omt_agent_tab_keys', JSON.stringify(kept));
+            else sessionStorage.removeItem('omt_agent_tab_keys');
+        } catch (e) { /* memory only */ }
+        const harness = this._agentCurrentHarness();
+        if (harness && harness.profile && harness.profile.id === profileId) {
+            harness._directApiKey = this._agentDirectKeyFor(harness.profile);
+        }
+    }
+
+    _agentDirectKeyFor(profile) {
+        const item = profile && this._agentTabKeys()[profile.id];
+        if (!item) return null;
+        try { return new URL(profile.base_url).origin === item.origin ? item.key : null; } catch (e) { return null; }
+    }
+
+    // Profile and key change together: a key must never go out with another
+    // provider's request.
+    _agentApplyProfile(harness, profile) {
+        harness._directApiKey = this._agentDirectKeyFor(profile);
+        if (typeof harness.setProfile === 'function') harness.setProfile(profile);
+        else harness.profile = profile;
     }
 
     _agentHeaderErrorMessage(error) {
@@ -2735,6 +2985,7 @@
         if (!error.headerError) return this.showMessageGuard(message);
         if (error.headerError === 'scheme') document.getElementById('agentProfileScheme')?.focus();
         if (error.headerError === 'api_key_value') document.getElementById('agentProfileApiKey')?.focus();
+        this._agentOpenAdvanced();
         const field = document.getElementById('agentProfileExtraHeaders');
         if (!field || !error.line) return;
         const lines = field.value.split('\n');
@@ -2753,6 +3004,7 @@
             return false;
         }
         if (!models.length) {
+            this._agentOpenAdvanced();
             this.showMessageGuard(this._agentT('agent_model_need_one'));
             this._agentSettingsUpdateStatus(this._agentT('agent_model_need_one'), 'error');
             return false;
@@ -2768,6 +3020,7 @@
             normalizedBaseUrl = mods.store.normalizeProviderBaseUrl(baseUrlValue);
             parsedBaseUrl = new URL(normalizedBaseUrl);
         } catch (e) {
+            this._agentOpenAdvanced();
             this.showMessageGuard(this._agentT('agent_profile_bad_url'));
             this._agentSettingsUpdateStatus(this._agentT('agent_profile_bad_url'), 'error');
             return false;
@@ -2874,12 +3127,10 @@
         const invoke = this._hostInvoke;
         const caps = this._agentCaps();
         if (typeof invoke !== 'function' || !caps.secrets) {
-            if (typeof this.showMessage === 'function') {
-                this.showMessage(this._agentT('agent_error'),
-                    this._agentT('agent_secrets_need_omtn'), 'error');
-            }
             this._agentSettingsSecretPending = false;
-            return false;
+            this._agentSetTabKey(profile.id, value, origin,
+                !!(document.getElementById('agentKeyKeepTab') || {}).checked);
+            return true;
         }
         try {
             this._agentSettingsSecretPending = false;
@@ -2910,6 +3161,14 @@
     async _agentClearProviderSecret() {
         const profile = this._agentProfiles().find(p => p.id === this._agentEditingId());
         const invoke = this._hostInvoke;
+        if (profile && this._agentTabKeys()[profile.id]) {
+            this._agentSetTabKey(profile.id, null);
+            if (typeof invoke !== 'function' || !this._agentCaps().secrets) {
+                this._agentSettingsUpdateStatus(this._agentT('agent_profile_key_removed'), 'success');
+                this._agentRefreshKeyState();
+                return true;
+            }
+        }
         if (!profile || typeof invoke !== 'function' || this._agentSettingsBusy) return false;
         this._agentSettingsCancelProbe();
         this._agentSettingsSetBusy(true);
@@ -3021,7 +3280,14 @@
             : null;
         this._agentKeyStateLookup = lookup;
         stateEl.textContent = '';
-        if (!lookup) return;
+        if (!lookup) {
+            const item = profile && this._agentTabKeys()[profile.id];
+            if (item) {
+                stateEl.textContent = this._agentT(item.origin !== currentOrigin ? 'agent_profile_key_origin_mismatch'
+                    : item.kept ? 'agent_key_in_tab' : 'agent_key_in_memory');
+            }
+            return;
+        }
         try {
             const status = await lookup;
             if (this._agentKeyStateLookup !== lookup || this._agentSettingsNewProfile
@@ -3052,6 +3318,7 @@
         const mods = this._agentMods();
         const profiles = this._agentProfiles().filter((p) => p.id !== current.id);
         mods.store.saveProfiles(localStorage, profiles);
+        this._agentSetTabKey(current.id, null);
         if (this._agentState.activeProfileId === current.id) this._agentState.activeProfileId = profiles[0]?.id;
         delete document.getElementById('agentProfilePicker')?.dataset.editId;
         this._agentSettingsNewProfile = !profiles.length;
@@ -3140,7 +3407,72 @@
         }
     }
 
+    // What to do about a provider error, in the user's words.
+    _agentProviderAdvice(error) {
+        const status = (error && error.status) || Number((/HTTP (\d{3})/.exec(String((error && error.message) || error)) || [])[1]);
+        const key = status === 401 || status === 403 ? 'agent_advice_key'
+            : status === 402 || status === 429 ? 'agent_advice_quota'
+            : status === 404 ? 'agent_advice_not_found'
+            : !status && /Failed to fetch|NetworkError|Load failed/i.test(String((error && error.message) || error))
+                && !this._agentCanUseNativeProvider() ? 'agent_advice_cors' : '';
+        return key ? this._agentT(key) : '';
+    }
+
+    // Two questions, answered apart: is the address right and the key
+    // accepted (the model list), and does the selected model answer.
     async _agentTestProfileConnection() {
+        await this._agentRunProviderProbe(async ({ url, headers, draft, transport, directApiKey, signal, saved, isCurrent, allow }) => {
+            this._agentSettingsUpdateStatus(this._agentT('osan_test_running'), 'info');
+            let startedAt = Date.now();
+            const { status } = await transport.get({
+                url, headers, signal, headersOnly: true,
+                secretName: draft.secret_name, secretScheme: draft.secret_name
+                    ? (draft.secret_scheme || (draft.protocol === 'anthropic' ? 'x-api-key' : 'bearer')) : null,
+            });
+            if (!isCurrent()) return;
+            const ms = Date.now() - startedAt;
+            const reached = status >= 200 && status < 300;
+            const noList = status === 404 || status === 405;
+            if (!reached && !noList) {
+                throw Object.assign(new Error(`HTTP ${status} (${ms} ms)`), { status });
+            }
+            const first = this._agentT(reached ? 'osan_test_ok' : 'osan_test_endpoint_unsupported', { status, ms });
+            if (!draft.model) {
+                this._agentSettingsUpdateStatus(first, reached ? 'saved' : 'info');
+                return;
+            }
+            this._agentSettingsUpdateStatus((reached ? first + ' ' : '')
+                + this._agentT('osan_test_model_running', { model: draft.model }), 'info');
+            await allow(this._agentMods().provider.joinEndpoint(draft.base_url,
+                draft.protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions'), saved);
+            startedAt = Date.now();
+            // The first sign of an answer is enough; the rest is not paid for.
+            const answered = new AbortController();
+            const stop = () => answered.abort();
+            signal.addEventListener('abort', stop, { once: true });
+            let heard = false;
+            const hear = () => { heard = true; answered.abort(); };
+            try {
+                await this._agentMods().provider.streamCompletion({
+                    profile: draft, transport, directApiKey, sessionId: 'osan', signal: answered.signal,
+                    system: '', tools: [], onDelta: hear, onThinking: hear,
+                    messages: [{ role: 'user', blocks: [{ type: 'text', text: 'Reply with: ok' }] }],
+                });
+            } catch (error) {
+                if (!heard) throw error;
+            } finally {
+                signal.removeEventListener('abort', stop);
+            }
+            if (!isCurrent()) return;
+            this._agentSettingsUpdateStatus((reached ? first + ' ' : '')
+                + this._agentT('osan_test_model_ok', { model: draft.model, ms: Date.now() - startedAt }), 'saved');
+        });
+    }
+
+    // Runs `run` against the provider as the form describes it, saved or
+    // not: checks the address, the key and its origin, asks for consent where
+    // the build requires it, and reports what went wrong.
+    async _agentRunProviderProbe(run) {
         if (this._agentSettingsBusy) return;
         this._agentSettingsCancelProbe();
         const urlInput = document.getElementById('agentProfileBaseUrl');
@@ -3173,6 +3505,8 @@
         const profileId = this._agentSettingsNewProfile ? null : this._agentEditingId();
         const saved = !key && nativeAvailable && profileId
             ? this._agentProfiles().find(profile => profile.id === profileId) : null;
+        const tabKey = !saved && profileId
+            ? this._agentDirectKeyFor({ id: profileId, base_url: normalizedBase }) : null;
         const protocol = protoInput?.value === 'anthropic' ? 'anthropic' : 'openai';
         const secretScheme = document.getElementById('agentProfileScheme').value;
         const extra = document.getElementById('agentProfileExtraHeaders').value;
@@ -3183,7 +3517,7 @@
             }
             headers = provider.providerHeaders({
                 protocol, secret_scheme: secretScheme, extra_headers: extra,
-            }, { directApiKey: key, sessionId: 'osan', transportKind: saved ? 'omtn' : 'direct' });
+            }, { directApiKey: key || tabKey, sessionId: 'osan', transportKind: saved ? 'omtn' : 'direct' });
         } catch (error) {
             this._agentReportProfileError(error);
             return;
@@ -3219,41 +3553,38 @@
                 await this._agentConfirmProviderSend({ id: profileId }, { url, signal, probe: true });
             }
             if (this._agentSettingsProbe !== controller) return;
-            const startedAt = Date.now();
-            timer = setTimeout(() => {
-                timedOut = true;
-                controller.abort();
-            }, 8000);
-            let status;
-            if (saved) {
-                const response = await this._agentTransportFor(saved).get({
-                    url,
-                    headers,
-                    signal,
-                    headersOnly: true,
-                    secretName: saved.secret_name,
-                    secretScheme: secretScheme || (protocol === 'anthropic' ? 'x-api-key' : 'bearer'),
-                });
-                status = response.status;
-            } else {
-                const response = await fetch(url, {
-                    method: 'GET', headers, signal, credentials: 'omit', redirect: 'error',
-                });
-                status = response.status;
-                void response.body?.cancel().catch(() => {});
-            }
-            if (this._agentSettingsProbe !== controller) return;
-            const ms = Date.now() - startedAt;
-            if (status >= 200 && status < 300) {
-                this._agentSettingsUpdateStatus(this._agentT('osan_test_ok', { status, ms }), 'saved');
-            } else if (status === 404 || status === 405) {
-                this._agentSettingsUpdateStatus(this._agentT('osan_test_endpoint_unsupported', { status, ms }), 'info');
-            } else {
-                this._agentSettingsUpdateStatus(
-                    this._agentT('osan_test_failed', { error: `HTTP ${status} (${ms} ms)` }),
-                    'error',
-                );
-            }
+            const arm = () => {
+                clearTimeout(timer);
+                timer = setTimeout(() => {
+                    timedOut = true;
+                    controller.abort();
+                }, 20000);
+            };
+            arm();
+            const modelEl = document.getElementById('agentProfileModel');
+            const transport = saved ? this._agentTransportFor(saved) : provider.createDirectTransport();
+            await run({
+                url, headers, signal, saved, transport, directApiKey: key || tabKey,
+                draft: {
+                    id: profileId || 'draft', protocol, base_url: normalizedBase,
+                    secret_scheme: secretScheme || null, extra_headers: extra,
+                    secret_name: saved ? saved.secret_name : null,
+                    model: (modelEl && modelEl.value) || '',
+                    models: this._agentReadModelRows(false) || [],
+                },
+                isCurrent: () => this._agentSettingsProbe === controller,
+                // A chat request is a new address for the consent rule. For
+                // a saved profile its transport asks, in the words used for
+                // chats; a test's consent never stands in for that one.
+                allow: async (chatUrl, viaTransport) => {
+                    if (this._shellInfo?.app_store_managed) {
+                        clearTimeout(timer);
+                        if (viaTransport) return;
+                        await this._agentConfirmProviderSend({ id: 'probe:' + profileId }, { url: chatUrl, signal, probe: true });
+                    }
+                    arm();
+                },
+            });
         } catch (error) {
             if (this._agentSettingsProbe === controller) {
                 if (error?.code === 'consent_cancelled') {
@@ -3263,8 +3594,10 @@
                 } else if (timedOut || error?.code === 'timeout') {
                     this._agentSettingsUpdateStatus(this._agentT('osan_test_timeout'), 'error');
                 } else {
+                    const advice = this._agentProviderAdvice(error);
                     this._agentSettingsUpdateStatus(
-                        this._agentT('osan_test_failed', { error: String(error?.message || error) }),
+                        this._agentT('osan_test_failed', { error: String(error?.message || error) })
+                            + (advice ? ' ' + advice : ''),
                         'error',
                     );
                 }
@@ -3730,8 +4063,10 @@
         await this._agentStopCurrentHarness();
         const profile = this._agentActiveProfile();
         if (!profile) {
-            this.showMessageGuard(this._agentT('agent_need_profile'));
-            this.openSettingsTab('agent');
+            this._agentRenderTranscript([]);
+            const first = document.querySelector('#agentTranscript .agent-setup-card button');
+            if (first) first.focus();
+            else this.showMessageGuard(this._agentT('agent_need_profile'));
             return;
         }
         const mods = this._agentMods();
@@ -4023,7 +4358,7 @@
                     sessionId: id,
                     scope: sessionScope,
                     state: sharedState,
-                    directApiKey: this._agentState.directKey || null,
+                    directApiKey: this._agentDirectKeyFor(profile),
                     // Auto-approve for this chat only, kept with the chat.
                     sessionYolo: !!(meta && meta.yolo === true),
                     omitImages: !!(meta && meta.omit_images === true),
@@ -5387,8 +5722,7 @@
         // it is settled before anything leaves the composer.
         const activeProfile = this._agentActiveProfile();
         if (activeProfile && !harness.state.running) {
-            if (typeof harness.setProfile === 'function') harness.setProfile(activeProfile);
-            else harness.profile = activeProfile;
+            this._agentApplyProfile(harness, activeProfile);
         }
         const blocked = typeof harness.imageBlocker === 'function'
             ? harness.imageBlocker(this._agentState.attachments || []) : null;
@@ -5429,8 +5763,6 @@
         // leaves the original prompt recoverable on storage failure.
         clearInput();
         takeAttachments();
-        // direct key applies to new turns (kept in page memory only)
-        harness._directApiKey = this._agentState.directKey || null;
         if (goalStart && !goalResume) {
             await harness.setGoal(goalStart);
             this._agentRenderGoal(harness.goal);
@@ -5465,6 +5797,8 @@
     }
 
     _retireAgentLocalData() {
+        this._agentTabKeyMap = {};
+        try { sessionStorage.removeItem('omt_agent_tab_keys'); } catch (e) { /* nothing kept */ }
         this._agentProviderApprovals = null;
         const harness = this._agentCurrentHarness();
         if (harness) {
@@ -5484,7 +5818,6 @@
             draftMeta: null,
             plan: [],
             running: false,
-            directKey: '',
             renderLog: [],
             attachments: [],
             activeProfileId: null,
@@ -5547,7 +5880,8 @@
         } else if (outcome && outcome.status === 'loop_break') {
             this._agentAppendNotice('⚠ ' + this._agentT('agent_loop_notice'));
         } else if (outcome && outcome.status === 'error') {
-            this._agentAppendNotice('⚠ ' + outcome.error);
+            const advice = this._agentProviderAdvice({ message: outcome.error });
+            this._agentAppendNotice('⚠ ' + outcome.error + (advice ? '\n' + advice : ''));
         } else if (outcome && outcome.status === 'stopped') {
             this._agentAppendNotice('⏹ ' + this._agentT('agent_stopped_notice'));
         }
@@ -5755,6 +6089,40 @@
         this._agentTranscriptUserScrolledUp = false;
     }
 
+    // First run: nothing can be asked before there is a provider, so the
+    // empty chat starts with choosing one.
+    _agentSetupCard() {
+        const card = document.createElement('div');
+        card.className = 'agent-setup-card';
+        const title = document.createElement('strong');
+        title.textContent = this._agentT('agent_setup_title');
+        const body = document.createElement('p');
+        body.textContent = this._agentT('agent_setup_body');
+        const chips = document.createElement('div');
+        chips.className = 'osan-preset-bar';
+        const add = (label, name) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'osan-preset-chip';
+            btn.textContent = label;
+            btn.addEventListener('click', () => {
+                this._agentPendingPreset = name;
+                this.openSettingsTab('agent');
+            });
+            chips.appendChild(btn);
+        };
+        const zh = String(document.documentElement.lang || '').startsWith('zh');
+        const names = zh ? ['DeepSeek', '智谱', 'Kimi', '阿里云百炼', 'OpenRouter', 'Anthropic']
+            : ['DeepSeek', 'Anthropic', 'OpenAI', 'Google Gemini', 'OpenRouter', 'xAI Grok'];
+        const presets = this._agentProviderPresets().list;
+        for (const name of names) add(presets.find((p) => p.name === name).label, name);
+        add(this._agentT('agent_setup_other'), '__other__');
+        card.appendChild(title);
+        card.appendChild(body);
+        card.appendChild(chips);
+        return card;
+    }
+
     _agentRenderTranscript(messages) {
         this._agentClearTranscript();
         if (!(messages || []).length) {
@@ -5772,6 +6140,11 @@
             hint.className = 'agent-welcome-hint';
             hint.textContent = this._agentT('agent_welcome_body');
             empty.appendChild(hint);
+            if (!this._agentActiveProfile()) {
+                empty.appendChild(this._agentSetupCard());
+                this._agentAppendTranscriptNode(document.getElementById('agentTranscript'), empty);
+                return;
+            }
             const tasks = document.createElement('div');
             tasks.className = 'agent-welcome-tasks';
             for (const [key, promptKey] of [

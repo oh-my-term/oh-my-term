@@ -704,7 +704,12 @@ export function effectiveMaxContext(profile) {
 // then profile, then global default (65536).
 export function effectiveMaxOutput(profile) {
     const perModel = selectedModelEntry(profile);
+    // The Anthropic format must name a cap, and a model refuses one above
+    // its own: unknown stays under what current models allow. A reply cut
+    // there is continued by the loop.
     return (perModel && perModel.max_output)
+        || (profile && profile.protocol === 'anthropic'
+            && (profile.max_output_tokens || DEFAULT_MAX_OUTPUT) === DEFAULT_MAX_OUTPUT ? 32000 : 0)
         || (profile && profile.max_output_tokens)
         || DEFAULT_MAX_OUTPUT;
 }
