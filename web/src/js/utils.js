@@ -15,6 +15,40 @@
         return this.escAttr(JSON.stringify(String(s ?? '')));
     }
 
+    // Shared icon hydrator for ALL right-click / long-press context menus.
+    // Every `.ctx-item` must render with an icon + label; callers register
+    // icons in <template> registries (sessionContextIcons, deviceContextIcons,
+    // terminalSelectionIcons, commonContextIcons) and invoke this helper so
+    // newly added menu entries cannot silently ship without an icon.
+    _lookupContextMenuIcon(iconKey, templateIds) {
+        if (!iconKey || typeof document === 'undefined') return null;
+        const ids = Array.isArray(templateIds) && templateIds.length
+            ? templateIds
+            : ['sessionContextIcons', 'deviceContextIcons', 'terminalSelectionIcons', 'commonContextIcons'];
+        for (const tplId of ids) {
+            const content = document.getElementById(tplId)?.content;
+            const icon = content?.querySelector(`[data-icon="${iconKey}"]`);
+            if (icon) return icon.cloneNode(true);
+        }
+        return null;
+    }
+
+    _hydrateContextMenuIcons(menu, templateIds) {
+        if (!menu || typeof menu.querySelectorAll !== 'function') return;
+        for (const item of menu.querySelectorAll('.ctx-item')) {
+            if (item.querySelector('svg')) continue;
+            const key = item.dataset.iconKey || item.dataset.act || item.id || '';
+            let icon = this._lookupContextMenuIcon(key, templateIds);
+            if (!icon) {
+                if (globalThis.__OMT_STRICT_CTX_ICONS__ === true) {
+                    throw new Error(`Context menu item missing icon: "${key}" (${item.textContent?.trim() || ''})`);
+                }
+                icon = this._lookupContextMenuIcon('ctx-default', ['commonContextIcons']);
+            }
+            if (icon) item.prepend(icon);
+        }
+    }
+
     _resolveActionButtons(target) {
         if (!target) return [];
         const value = typeof target === 'function' ? target.call(this) : target;

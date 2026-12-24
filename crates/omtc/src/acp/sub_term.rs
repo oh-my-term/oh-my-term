@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::AtomicU16;
 
-const SUB_TERM_MAX_REPLAY_BYTES: usize = 128 * 1024;
+const SUB_TERM_MAX_SNAPSHOT_BYTES: usize = 128 * 1024;
 const SUB_TERM_MAX_INPUT_BYTES: usize = 64 * 1024;
 
 fn default_companion_shell() -> (String, Vec<String>) {
@@ -32,6 +32,126 @@ fn default_companion_shell() -> (String, Vec<String>) {
     }
 }
 
+/// Inspect live non-zombie descendant processes of `shell_pid` so closing the
+/// companion terminal can warn the user before killing active jobs.
+#[cfg(target_os = "linux")]
+pub(in crate::acp) fn list_sub_term_child_processes(shell_pid: u32) -> Vec<String> {
+    if shell_pid == 0 {
+        return Vec::new();
+    }
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut children_by_ppid: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(open) = stat.find('(') else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        if close <= open {
+            continue;
+        }
+        let comm = stat[open + 1..close].trim().to_string();
+        let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        // Fields after ')': 0=state, 1=ppid
+        let state = rest.first().copied().unwrap_or("");
+        if state == "Z" || state == "X" {
+            continue;
+        }
+        let Some(ppid) = rest.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        children_by_ppid.entry(ppid).or_default().push((pid, comm));
+    }
+    collect_descendant_names(shell_pid, &children_by_ppid)
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::acp) fn list_sub_term_child_processes(shell_pid: u32) -> Vec<String> {
+    if shell_pid == 0 {
+        return Vec::new();
+    }
+    let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,stat=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut children_by_ppid: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(stat) = parts.next() else {
+            continue;
+        };
+        if stat.starts_with('Z') {
+            continue;
+        }
+        let comm_full = parts.collect::<Vec<_>>().join(" ");
+        let comm = Path::new(comm_full.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(comm_full.trim())
+            .to_string();
+        if !comm.is_empty() {
+            children_by_ppid.entry(ppid).or_default().push((pid, comm));
+        }
+    }
+    collect_descendant_names(shell_pid, &children_by_ppid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(in crate::acp) fn list_sub_term_child_processes(_shell_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn collect_descendant_names(
+    root_pid: u32,
+    children_by_ppid: &HashMap<u32, Vec<(u32, String)>>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen_pids = std::collections::HashSet::new();
+    let mut queue = VecDeque::new();
+    seen_pids.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children_by_ppid.get(&cur) {
+            for (kid_pid, comm) in kids {
+                if !seen_pids.insert(*kid_pid) {
+                    continue;
+                }
+                if !comm.is_empty() && !names.contains(comm) && names.len() < 8 {
+                    names.push(comm.clone());
+                }
+                queue.push_back(*kid_pid);
+            }
+        }
+    }
+    names
+}
+
 pub(in crate::acp) struct AcpSubTerm {
     pty: Arc<omtc_lib::pty::PtySession>,
     cwd: String,
@@ -39,7 +159,6 @@ pub(in crate::acp) struct AcpSubTerm {
     rows: AtomicU16,
     exited: AtomicBool,
     closed: AtomicBool,
-    replay: StdMutex<VecDeque<u8>>,
 }
 
 impl AcpSubTerm {
@@ -49,26 +168,23 @@ impl AcpSubTerm {
         (c, r)
     }
 
-    fn append_replay(&self, chunk: &[u8]) {
-        if chunk.is_empty() {
-            return;
+    fn current_dims(&self) -> (u16, u16) {
+        let (vc, vr) = self.pty.size();
+        if vc > 0 && vr > 0 {
+            (vc, vr)
+        } else {
+            (
+                self.cols.load(Ordering::Relaxed),
+                self.rows.load(Ordering::Relaxed),
+            )
         }
-        let mut buf = self.replay.lock().unwrap_or_else(|e| e.into_inner());
-        if chunk.len() >= SUB_TERM_MAX_REPLAY_BYTES {
-            buf.clear();
-            buf.extend(&chunk[chunk.len() - SUB_TERM_MAX_REPLAY_BYTES..]);
-            return;
-        }
-        let overflow = (buf.len() + chunk.len()).saturating_sub(SUB_TERM_MAX_REPLAY_BYTES);
-        if overflow > 0 {
-            buf.drain(..overflow);
-        }
-        buf.extend(chunk);
     }
 
-    fn snapshot_replay(&self) -> Vec<u8> {
-        let buf = self.replay.lock().unwrap_or_else(|e| e.into_inner());
-        buf.iter().copied().collect()
+    fn snapshot_vt(&self) -> Vec<u8> {
+        self.pty.snapshot(
+            SUB_TERM_MAX_SNAPSHOT_BYTES,
+            omtc_lib::config::SnapshotStyleMode::Full,
+        )
     }
 
     pub(in crate::acp) fn shutdown(&self) {
@@ -104,6 +220,21 @@ impl AcpSession {
         }
     }
 
+    async fn send_sub_term_event(
+        &self,
+        viewer_tx: &mpsc::Sender<TerminalMessage>,
+        event: Value,
+    ) {
+        let wire = AcpWireEvent::new(0, event);
+        let msg = TerminalMessage {
+            msg_type: "output".into(),
+            session_id: self.id.clone(),
+            data: BASE64.encode(wire.encode()),
+            ..Default::default()
+        };
+        let _ = viewer_tx.send(msg).await;
+    }
+
     pub(in crate::acp) async fn handle_sub_term_open(
         self: &Arc<Self>,
         viewer_tx: &mpsc::Sender<TerminalMessage>,
@@ -111,20 +242,9 @@ impl AcpSession {
         rows: u16,
         cwd: Option<String>,
         restart: bool,
+        sender_id: String,
     ) {
         let (c, r) = AcpSubTerm::clamp_dims(cols, rows);
-        let send_to_viewer = |ev: Value| {
-            let wire = AcpWireEvent::new(0, ev);
-            let msg = TerminalMessage {
-                msg_type: "output".into(),
-                session_id: self.id.clone(),
-                data: BASE64.encode(wire.encode()),
-                ..Default::default()
-            };
-            async move {
-                let _ = viewer_tx.send(msg).await;
-            }
-        };
 
         if !restart {
             let existing = self.sub_term.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -133,26 +253,39 @@ impl AcpSession {
                 && !sub.exited.load(Ordering::Acquire)
                 && sub.pty.is_running()
             {
-                let (cur_c, cur_r) = (
-                    sub.cols.load(Ordering::Relaxed),
-                    sub.rows.load(Ordering::Relaxed),
-                );
+                let (cur_c, cur_r) = sub.current_dims();
+                let mut resized_to = None;
                 if (cols > 0 || rows > 0) && (c != cur_c || r != cur_r) {
                     if let Ok((nc, nr)) = sub.pty.resize(c, r) {
                         sub.cols.store(nc, Ordering::Relaxed);
                         sub.rows.store(nr, Ordering::Relaxed);
+                        resized_to = Some((nc, nr));
                     }
                 }
-                let replay = sub.snapshot_replay();
-                send_to_viewer(json!({
-                    "type": "sub_term_ready",
-                    "cwd": sub.cwd,
-                    "cols": sub.cols.load(Ordering::Relaxed),
-                    "rows": sub.rows.load(Ordering::Relaxed),
-                    "replay_b64": BASE64.encode(&replay),
-                    "reused": true,
-                }))
+                let snapshot = sub.snapshot_vt();
+                let (actual_c, actual_r) = sub.current_dims();
+                self.send_sub_term_event(
+                    viewer_tx,
+                    json!({
+                        "type": "sub_term_ready",
+                        "cwd": sub.cwd,
+                        "cols": actual_c,
+                        "rows": actual_r,
+                        "replay_b64": BASE64.encode(&snapshot),
+                        "snapshot": true,
+                        "reused": true,
+                        "sender_id": sender_id,
+                    }),
+                )
                 .await;
+                if let Some((nc, nr)) = resized_to {
+                    self.broadcast_ephemeral_event(json!({
+                        "type": "sub_term_resized",
+                        "cols": nc,
+                        "rows": nr,
+                        "sender_id": sender_id,
+                    }));
+                }
                 return;
             }
         }
@@ -197,10 +330,13 @@ impl AcpSession {
         ) {
             Ok(p) => Arc::new(p),
             Err(err) => {
-                send_to_viewer(json!({
-                    "type": "sub_term_error",
-                    "message": format!("Failed to start companion terminal: {err}"),
-                }))
+                self.send_sub_term_event(
+                    viewer_tx,
+                    json!({
+                        "type": "sub_term_error",
+                        "message": format!("Failed to start companion terminal: {err}"),
+                    }),
+                )
                 .await;
                 return;
             }
@@ -213,7 +349,6 @@ impl AcpSession {
             rows: AtomicU16::new(r),
             exited: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            replay: StdMutex::new(VecDeque::new()),
         });
         {
             let mut slot = self.sub_term.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,14 +357,19 @@ impl AcpSession {
             }
         }
 
-        send_to_viewer(json!({
-            "type": "sub_term_ready",
-            "cwd": target_cwd,
-            "cols": c,
-            "rows": r,
-            "replay_b64": "",
-            "reused": false,
-        }))
+        self.send_sub_term_event(
+            viewer_tx,
+            json!({
+                "type": "sub_term_ready",
+                "cwd": target_cwd,
+                "cols": c,
+                "rows": r,
+                "replay_b64": "",
+                "snapshot": false,
+                "reused": false,
+                "sender_id": sender_id,
+            }),
+        )
         .await;
 
         let session = self.clone();
@@ -246,7 +386,9 @@ impl AcpSession {
                                 break;
                             }
                             let chunk = &buf[..n];
-                            reader_sub.append_replay(chunk);
+                            // Feed PtySession's VT100 parser so snapshots reflect the
+                            // true rendered screen rather than mismatched raw bytes.
+                            reader_sub.pty.append_output(chunk);
                             session.broadcast_ephemeral_event(json!({
                                 "type": "sub_term_output",
                                 "data_b64": BASE64.encode(chunk),
@@ -287,20 +429,56 @@ impl AcpSession {
         }
     }
 
-    pub(in crate::acp) fn handle_sub_term_resize(&self, cols: u16, rows: u16) {
+    pub(in crate::acp) fn handle_sub_term_resize(&self, cols: u16, rows: u16, sender_id: String) {
         let (c, r) = AcpSubTerm::clamp_dims(cols, rows);
         let sub = self.sub_term.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(sub) = sub
             && !sub.closed.load(Ordering::Acquire)
             && !sub.exited.load(Ordering::Acquire)
-            && let Ok((nc, nr)) = sub.pty.resize(c, r)
         {
-            sub.cols.store(nc, Ordering::Relaxed);
-            sub.rows.store(nr, Ordering::Relaxed);
+            let (cur_c, cur_r) = sub.current_dims();
+            if c == cur_c && r == cur_r {
+                return;
+            }
+            if let Ok((nc, nr)) = sub.pty.resize(c, r) {
+                sub.cols.store(nc, Ordering::Relaxed);
+                sub.rows.store(nr, Ordering::Relaxed);
+                self.broadcast_ephemeral_event(json!({
+                    "type": "sub_term_resized",
+                    "cols": nc,
+                    "rows": nr,
+                    "sender_id": sender_id,
+                }));
+            }
         }
     }
 
-    pub(in crate::acp) fn handle_sub_term_close(&self) {
+    pub(in crate::acp) async fn handle_sub_term_close(
+        &self,
+        viewer_tx: &mpsc::Sender<TerminalMessage>,
+        force: bool,
+    ) {
+        if !force {
+            let existing = self.sub_term.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(sub) = existing
+                && !sub.closed.load(Ordering::Acquire)
+                && !sub.exited.load(Ordering::Acquire)
+                && sub.pty.is_running()
+            {
+                let children = list_sub_term_child_processes(sub.pty.pid());
+                if !children.is_empty() {
+                    self.send_sub_term_event(
+                        viewer_tx,
+                        json!({
+                            "type": "sub_term_close_confirm",
+                            "children": children,
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
         self.close_sub_term();
         self.broadcast_ephemeral_event(json!({
             "type": "sub_term_closed",

@@ -5871,6 +5871,7 @@ export class AcpSessionView {
             return;
         }
         if (ev.type === 'sub_term_ready' || ev.type === 'sub_term_output'
+            || ev.type === 'sub_term_resized' || ev.type === 'sub_term_close_confirm'
             || ev.type === 'sub_term_exited' || ev.type === 'sub_term_closed'
             || ev.type === 'sub_term_error') {
             if (!seq && !fromCache) this.onSubTermEvent?.(ev);

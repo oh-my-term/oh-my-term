@@ -729,6 +729,8 @@ enum ViewerCommand {
         cwd: Option<String>,
         #[serde(default)]
         restart: bool,
+        #[serde(default)]
+        sender_id: String,
     },
     SubTermInput {
         #[serde(default)]
@@ -739,8 +741,13 @@ enum ViewerCommand {
     SubTermResize {
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        sender_id: String,
     },
-    SubTermClose,
+    SubTermClose {
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 enum HistoryRead {

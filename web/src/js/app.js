@@ -217,7 +217,9 @@
         const overlaySession = el => paneSession(el) || this.currentSessionId;
         const menuThen = (fn) => (el, ev) => { fn(el, ev); this.closeMenu(); };
         const navThen = (fn) => (el) => {
-            fn(el, this._navSessionId || this.currentSessionId);
+            const sid = this._navSessionId || this.currentSessionId;
+            const isSubTerm = Boolean(this._navSubTerm);
+            fn(el, sid, isSubTerm);
             this.closeNavDropdown();
         };
         return {
@@ -321,10 +323,18 @@
                 'peer-copy-fp': (el) => this.peerCopyFingerprint(el.getAttribute('data-arg-fp')),
                 'peer-copy-msg': (el) => this.peerCopyMessage(el.getAttribute('data-arg-id'), el.getAttribute('data-arg-msg')),
                 'peer-clear-messages': (el) => this.peerClearMessages(el.getAttribute('data-arg-id')),
-                'nav-scroll': navThen((el, sid) => this.scrollTerminal(el.getAttribute('data-arg-where'), sid)),
-                'nav-refit': navThen((_, sid) => this.refitTerminal(sid)),
-                'nav-refresh-snapshot': navThen((_, sid) => this.refreshTerminalSnapshot(sid)),
-                'nav-clear-screen': navThen((_, sid) => this.sendCtrlL(sid)),
+                'nav-scroll': navThen((el, sid, isSubTerm) => isSubTerm
+                    ? this.scrollSubTerm(el.getAttribute('data-arg-where'), sid)
+                    : this.scrollTerminal(el.getAttribute('data-arg-where'), sid)),
+                'nav-refit': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.reassertSubTermSize(sid)
+                    : this.refitTerminal(sid)),
+                'nav-refresh-snapshot': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.refreshSubTermSnapshot(sid)
+                    : this.refreshTerminalSnapshot(sid)),
+                'nav-clear-screen': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.sendSubTermCtrlL(sid)
+                    : this.sendCtrlL(sid)),
                 'nav-freeze': navThen((_, sid) => this._navSessionId ? this._splitToggleFreeze(sid) : this.toggleFreeze()),
                 'nav-export-acp-history': navThen((_, sid) => this.exportAcpHistory(sid)),
                 'toggle-inputbox': () => this.toggleInputbox(this._navSessionId || this.currentSessionId),
@@ -902,7 +912,7 @@
         // surface). Anything but the stored '0' keeps the default: auto-show.
         let autoShow = true;
         try { autoShow = localStorage.getItem('omt_soft_kb_auto') !== '0'; } catch (_) {}
-        const activeIsAcp = !this._splitView && !!(this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp);
+        const activeIsAcp = !this._splitView && !!(this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp) && !this._subTermPanelOpen;
         const show = this.isMobile && autoShow && softKeyboardCapable && terminalVisible && !settingsOpen && !loginShown && !activeIsAcp;
         const wasShown = softKb.style.display === 'block';
         softKb.style.display = show ? 'block' : 'none';

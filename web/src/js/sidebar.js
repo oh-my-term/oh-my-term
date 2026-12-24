@@ -1234,7 +1234,7 @@
 
     // Keep the fixed dropdown outside the translated terminal area so an
     // Android IME pan cannot move or clip it a second time.
-    toggleNavDropdown(anchorBtn, sessionId = null, focus = false) {
+    toggleNavDropdown(anchorBtn, sessionId = null, focus = false, { subTerm = false } = {}) {
         const dropdown = document.getElementById('navDropdown');
         if (!dropdown) return;
         const anchor = anchorBtn || document.getElementById('desktopNavBtn');
@@ -1243,6 +1243,7 @@
         if (wasOpen || !anchor) return;
         this._navAnchor = anchor;
         this._navSessionId = sessionId;
+        this._navSubTerm = Boolean(subTerm);
         anchor.setAttribute('aria-expanded', 'true');
         document.body.appendChild(dropdown);
         dropdown.style.display = 'flex';
@@ -1278,7 +1279,8 @@
         const dropdown = document.getElementById('navDropdown');
         if (dropdown?.style.display !== 'flex') return;
         const sid = this._navSessionId || this.currentSessionId;
-        const isAcp = !!this._isAcpSession?.(sid);
+        const isSubTerm = Boolean(this._navSubTerm);
+        const isAcp = !isSubTerm && !!this._isAcpSession?.(sid);
         const setHidden = (selector, hidden) => {
             const node = dropdown.querySelector(selector);
             if (node) node.hidden = hidden;
@@ -1288,11 +1290,11 @@
         setHidden('hr', isAcp);
         setHidden('[data-act="nav-refit"]', isAcp);
         setHidden('.session-font-actions', isAcp);
-        setHidden('[data-act="nav-session-colors"]', isAcp || !sid);
+        setHidden('[data-act="nav-session-colors"]', isAcp || isSubTerm || !sid);
         setHidden('[data-act="nav-refresh-snapshot"]', isAcp);
         setHidden('[data-act="nav-clear-screen"]', isAcp);
-        setHidden('#pasteFileMenuItem', isAcp);
-        setHidden('#navDropdownFreezeItem', isAcp);
+        setHidden('#pasteFileMenuItem', isAcp || isSubTerm);
+        setHidden('#navDropdownFreezeItem', isAcp || isSubTerm);
         const exportBtn = dropdown.querySelector('#navExportAcpHistoryItem');
         if (exportBtn) {
             exportBtn.hidden = !isAcp;
@@ -1305,7 +1307,7 @@
         const navActions = dropdown.querySelector('#navSessionActions');
         const navActionsSep = dropdown.querySelector('#navSessionActionsSep');
         if (navActions) {
-            const count = sid && typeof this._renderNavSessionActions === 'function'
+            const count = !isSubTerm && sid && typeof this._renderNavSessionActions === 'function'
                 ? this._renderNavSessionActions(navActions, sid, { includeColors: false })
                 : 0;
             navActions.hidden = count === 0;
@@ -1317,6 +1319,11 @@
             return;
         }
         this._syncSessionFontControl(dropdown.querySelector('.session-font-actions'), sid);
+        if (isSubTerm) {
+            const inputbox = document.getElementById('navInputboxItem');
+            if (inputbox) inputbox.style.display = 'none';
+            return;
+        }
         const frozen = this._navSessionId ? this.terminals[sid]?.splitFrozen : this._frozen;
         this._syncFreezeButton(document.getElementById('navDropdownFreezeItem'), !!frozen, true);
         this._syncPasteFileMenuItem();
@@ -1334,6 +1341,7 @@
         this._navAnchor?.setAttribute('aria-expanded', 'false');
         this._navAnchor = null;
         this._navSessionId = null;
+        this._navSubTerm = false;
         this._navEscape?.();
         this._navEscape = null;
     }

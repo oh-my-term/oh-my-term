@@ -1490,6 +1490,7 @@ for line in sys.stdin:
             rows: 26,
             cwd: None,
             restart: false,
+            sender_id: "win-a".into(),
         },
         &tx,
     )
@@ -1529,13 +1530,15 @@ for line in sys.stdin:
         "expected marker in companion terminal output, got: {collected:?}"
     );
 
-    // 3. Reopening without restart reuses the running PTY and replays buffered output.
+    // 3. Reopening without restart reuses the running PTY, replays a VT100 snapshot,
+    //    and broadcasts sub_term_resized when dimensions change.
     sess.handle_viewer_command(
         ViewerCommand::SubTermOpen {
             cols: 100,
             rows: 30,
             cwd: None,
             restart: false,
+            sender_id: "win-b".into(),
         },
         &tx,
     )
@@ -1543,15 +1546,67 @@ for line in sys.stdin:
     let reused_events = recv_through(&mut rx, "sub_term_ready").await;
     let reused = reused_events.last().unwrap();
     assert_eq!(reused["event"]["reused"], true);
+    assert_eq!(reused["event"]["snapshot"], true);
+    assert_eq!(reused["event"]["cols"], 100);
+    assert_eq!(reused["event"]["rows"], 30);
     let replay_b64 = reused["event"]["replay_b64"].as_str().unwrap_or("");
     let replay_text = String::from_utf8_lossy(&BASE64.decode(replay_b64.as_bytes()).unwrap_or_default()).into_owned();
     assert!(
         replay_text.contains("OMT_SUBTERM_MARKER_42"),
-        "reused companion terminal must replay buffered output: {replay_text:?}"
+        "reused companion terminal must replay VT100 snapshot: {replay_text:?}"
+    );
+    let open_resized = recv_through(&mut rx, "sub_term_resized").await;
+    assert_eq!(open_resized.last().unwrap()["event"]["cols"], 100);
+    assert_eq!(open_resized.last().unwrap()["event"]["rows"], 30);
+    assert_eq!(open_resized.last().unwrap()["event"]["sender_id"], "win-b");
+
+    // 3b. Resizing from win-b broadcasts sub_term_resized to all subscribers.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermResize {
+            cols: 72,
+            rows: 20,
+            sender_id: "win-b".into(),
+        },
+        &tx,
+    )
+    .await;
+    let resized_events = recv_through(&mut rx, "sub_term_resized").await;
+    let resized = resized_events.last().unwrap();
+    assert_eq!(resized["event"]["cols"], 72);
+    assert_eq!(resized["event"]["rows"], 20);
+    assert_eq!(resized["event"]["sender_id"], "win-b");
+
+    // 4. Child-process check: launching a background sleep makes non-forced close
+    //    return sub_term_close_confirm instead of killing the shell.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermInput {
+            data: "sleep 30 &\n".into(),
+            data_b64: String::new(),
+        },
+        &tx,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    sess.handle_viewer_command(ViewerCommand::SubTermClose { force: false }, &tx)
+        .await;
+    let confirm_events = recv_through(&mut rx, "sub_term_close_confirm").await;
+    let confirm = confirm_events.last().unwrap();
+    let children: Vec<&str> = confirm["event"]["children"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        children.iter().any(|c| c.contains("sleep")),
+        "expected running child 'sleep' in close confirm, got: {children:?}"
+    );
+    assert!(
+        sess.sub_term.lock().unwrap().is_some(),
+        "non-forced close with running child must keep companion PTY alive"
     );
 
-    // 4. Explicit close terminates the companion PTY and broadcasts sub_term_closed.
-    sess.handle_viewer_command(ViewerCommand::SubTermClose, &tx).await;
+    // 5. Forced close terminates the companion PTY and broadcasts sub_term_closed.
+    sess.handle_viewer_command(ViewerCommand::SubTermClose { force: true }, &tx)
+        .await;
     let closed_events = recv_through(&mut rx, "sub_term_closed").await;
     assert_eq!(closed_events.last().unwrap()["event"]["type"], "sub_term_closed");
     assert!(sess.sub_term.lock().unwrap().is_none());
