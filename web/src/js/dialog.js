@@ -4095,7 +4095,12 @@
             this._closeSetupAccountPicker();
         };
         const onScroll = (event) => {
-            if (menu.contains(event.target)) return;
+            const target = event.target;
+            if (menu.contains(target)) return;
+            if (target && target !== document && target !== window
+                && typeof target.contains === 'function' && !target.contains(btn)) {
+                return;
+            }
             this._closeSetupAccountPicker();
         };
         const onResize = () => {

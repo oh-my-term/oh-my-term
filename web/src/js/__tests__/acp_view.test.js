@@ -165,18 +165,40 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.modelCtxBtn.title).not.toContain('claude-opus');
     });
 
-    it('only enables new conversations on a compatible, idle holder', () => {
+    it('only starts new conversations on a compatible, idle holder and guides the user when blocked', () => {
         view.render();
         const button = view.newSessionBtn;
         expect(button.hidden).toBe(true);
         emit(1, { type: 'session_ready', capabilities: { new_session: true } });
         expect(button.hidden).toBe(false);
-        expect(button.nextElementSibling).toBe(view.historyWrap);
+        expect(view.newSessionWrap.nextElementSibling).toBe(view.historyWrap);
         expect(button.getAttribute('aria-label')).toBe('New agent conversation');
         emit(2, { type: 'agent_status', state: 'thinking' });
-        expect(button.disabled).toBe(true);
+        expect(button.getAttribute('aria-disabled')).toBe('true');
+        expect(button.classList.contains('is-blocked')).toBe(true);
         button.click();
         expect(sent).toEqual([]);
+        expect(view.newSessionPopover.hidden).toBe(false);
+        expect(view.newSessionPopover.textContent).toContain('current turn');
+        // Clicking the guided Stop CTA cancels the running turn.
+        view.newSessionPopover.querySelector('.acp-new-session-pop-cta').click();
+        expect(sent).toEqual([{ op: 'cancel' }]);
+        expect(view.newSessionPopover.hidden).toBe(true);
+
+        // When blocked by active background tasks, clicking + explains why and offers one-click jump to tasks panel.
+        emit(3, { type: 'agent_status', state: 'idle' });
+        view.handleWireEvent({ seq: 0, ts: Date.now(), event: {
+            type: 'background_tasks', session_id: view.acpSessionId,
+            tasks: [{ id: 'bg1', state: 'started', can_stop: true }],
+        } });
+        view.render();
+        const openTasks = vi.spyOn(view, '_openTasks').mockImplementation(() => {});
+        button.click();
+        expect(view.newSessionPopover.hidden).toBe(false);
+        expect(view.newSessionPopover.textContent).toContain('1 background task');
+        view.newSessionPopover.querySelector('.acp-new-session-pop-cta').click();
+        expect(openTasks).toHaveBeenCalledWith(true);
+        openTasks.mockRestore();
     });
 
     it.each([['', 'proxy'], ['proxy', '']])('offers a fresh Codex session for %s -> %s without stopping the original', async (from, to) => {

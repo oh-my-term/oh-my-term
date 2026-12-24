@@ -62,7 +62,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 await new Promise((resolve) => setTimeout(resolve, READY_RETRY_DELAY_MS));
             }
         } finally {
-            bridge?.runOmtaStartupUpdatePolicy(window);
+            Promise.resolve(bridge?.runOmtaStartupUpdatePolicy(window)).then((status) => {
+                if (status && (status.state === 'available' || status.state === 'update_ready')) {
+                    app.setOmtaUpdateAvailable?.(status);
+                }
+            }).catch(() => {});
             // gitea#27：omtn 壳自身的启动检查（开关存壳侧，omtn_update_check
             // 能力位门控）。仅提示新版本 + 指路设置页，绝不自动下载。
             bridge?.runOmtnStartupUpdateCheckPolicy(window).then((status) => {

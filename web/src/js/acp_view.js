@@ -2744,10 +2744,20 @@ export class AcpSessionView {
         this.headerLeft.append(this.agentWrap, this.versionEl, this.cwdWrap, this.providerBadge);
 
         this.headerRight = this._node('div', 'acp-header-right');
+        this.newSessionWrap = this._node('div', 'acp-new-session-wrap');
         this.newSessionBtn = this._node('button', 'acp-new-session-btn', '+');
         this.newSessionBtn.type = 'button';
-        this.newSessionBtn.addEventListener('click', () => {
-            if (!this._canStartNewSession()) return;
+        this.newSessionPopover = this._node('div', 'acp-new-session-popover acp-popup');
+        this.newSessionPopover.hidden = true;
+        this.newSessionPopover.setAttribute('role', 'dialog');
+        this.newSessionBtn.addEventListener('click', (ev) => {
+            if (this._newSessionRequest) return;
+            if (!this._canStartNewSession()) {
+                ev.stopPropagation();
+                this._toggleNewSessionBlockedPopover();
+                return;
+            }
+            this._closePopup();
             const pending = setTimeout(() => this._finishNewSessionRequest(pending), 15000);
             this._newSessionRequest = pending;
             this.newSessionBtn.disabled = true;
@@ -2756,6 +2766,7 @@ export class AcpSessionView {
                 if (ok === false) this._finishNewSessionRequest(pending);
             });
         });
+        this.newSessionWrap.append(this.newSessionBtn, this.newSessionPopover);
         this.historyWrap = this._node('div', 'acp-history-wrap');
         this.historyBtn = this._node('button', 'acp-history-btn');
         this.historyPopover = this._node('div', 'acp-history-popover');
@@ -2877,7 +2888,7 @@ export class AcpSessionView {
             { d: 'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6' },
         ], 18));
         read.onclick = () => this._setReading(true);
-        this.headerRight.append(this.newSessionBtn, this.historyWrap, this.permPicker, this.keepAliveBtn, this.statusPill, read);
+        this.headerRight.append(this.newSessionWrap, this.historyWrap, this.permPicker, this.keepAliveBtn, this.statusPill, read);
         this.header.append(this.headerLeft, this.headerRight);
 
         // Non-blocking Reconnect Banner
@@ -6624,10 +6635,19 @@ export class AcpSessionView {
         this.cwdEl.hidden = !this.cwd;
         if (!this.cwdPopover.hidden) this._renderCwdPopover();
         if (this.historyBtn) {
+            this.newSessionWrap.hidden = !this.omtcCapabilities.newSession;
             this.newSessionBtn.hidden = !this.omtcCapabilities.newSession;
-            this.newSessionBtn.disabled = !this._canStartNewSession();
-            this.newSessionBtn.title = this._tr('acp_new_session', 'New agent conversation');
-            this.newSessionBtn.setAttribute('aria-label', this.newSessionBtn.title);
+            const blocker = this._newSessionBlocker();
+            this.newSessionBtn.disabled = Boolean(this._newSessionRequest);
+            this.newSessionBtn.classList.toggle('is-blocked', Boolean(blocker && !this._newSessionRequest));
+            if (blocker) this.newSessionBtn.setAttribute('aria-disabled', 'true');
+            else this.newSessionBtn.removeAttribute('aria-disabled');
+            const baseLabel = this._tr('acp_new_session', 'New agent conversation');
+            this.newSessionBtn.title = blocker ? blocker.reason : baseLabel;
+            this.newSessionBtn.setAttribute('aria-label', baseLabel);
+            if (!blocker && this.newSessionPopover && !this.newSessionPopover.hidden) {
+                this._closePopup();
+            }
             const histLabel = this._tr('acp_history_btn', 'History');
             const icon = makeHistoryClockIconSvg(this.doc, 14);
             icon.classList.add('acp-history-btn-icon');
@@ -7610,6 +7630,92 @@ export class AcpSessionView {
         clearTimeout(pending);
         this._newSessionRequest = null;
         this._scheduleRender();
+    }
+
+    _newSessionBlocker() {
+        if (this._canStartNewSession()) return null;
+        if (this._newSessionRequest) {
+            return {
+                kind: 'pending',
+                reason: this._tr('acp_state_new_session', 'Starting new conversation…'),
+            };
+        }
+        const activeBg = this.backgroundTasks.filter(task => ['started', 'running'].includes(task.state)).length;
+        if (activeBg > 0) {
+            return {
+                kind: 'background_tasks',
+                reason: this._tr(
+                    'acp_new_session_blocked_bg',
+                    '{count} background task(s) still running — open the background tasks badge to stop them first.',
+                    { count: activeBg },
+                ),
+                actionLabel: this._tr('acp_new_session_action_bg', 'View / stop background tasks'),
+                onAction: () => {
+                    this._closePopup();
+                    this._openTasks(true);
+                },
+            };
+        }
+        if (this.queuedPrompts.length > 0) {
+            return {
+                kind: 'queue',
+                reason: this._tr('acp_new_session_blocked_queue', 'Wait for queued prompts to finish or clear them first.'),
+                actionLabel: this._tr('acp_new_session_action_queue', 'View queued messages'),
+                onAction: () => {
+                    this._closePopup();
+                    this.queueBar?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+                },
+            };
+        }
+        if (!['idle', 'sleeping'].includes(this.agentState)) {
+            return {
+                kind: 'busy',
+                reason: this._tr('acp_new_session_blocked_busy', 'Wait for the current turn to finish or stop it first.'),
+                actionLabel: this._isRunningTurn() ? this._tr('acp_new_session_action_stop', 'Stop current turn') : '',
+                onAction: this._isRunningTurn() ? () => {
+                    this._closePopup();
+                    this.sendCommand({ op: 'cancel' });
+                } : null,
+            };
+        }
+        if (this.inSnapshot || this._historyRecovering || this._syncingFromCachePreview) {
+            return {
+                kind: 'syncing',
+                reason: this._tr('acp_new_session_blocked_syncing', 'Waiting for the session to finish syncing.'),
+            };
+        }
+        return {
+            kind: 'unavailable',
+            reason: this._tr('acp_new_session_blocked_generic', 'Cannot start a new conversation right now.'),
+        };
+    }
+
+    _toggleNewSessionBlockedPopover() {
+        const pop = this.newSessionPopover;
+        if (!pop) return;
+        const wasOpen = !pop.hidden;
+        this._closePopup();
+        if (wasOpen) return;
+        const blocker = this._newSessionBlocker();
+        if (!blocker) return;
+        pop.textContent = '';
+        const title = this._node('div', 'acp-new-session-pop-title', this._tr('acp_new_session_blocked_title', 'Cannot start new conversation'));
+        const body = this._node('div', 'acp-new-session-pop-body', blocker.reason);
+        pop.append(title, body);
+        if (blocker.actionLabel && typeof blocker.onAction === 'function') {
+            const actions = this._node('div', 'acp-new-session-pop-actions');
+            const cta = this._node('button', 'acp-popover-btn acp-new-session-pop-cta', blocker.actionLabel);
+            cta.type = 'button';
+            cta.addEventListener('click', () => blocker.onAction());
+            actions.appendChild(cta);
+            pop.appendChild(actions);
+        }
+        this._popup = { panel: pop, triggers: [this.newSessionBtn], trigger: this.newSessionBtn };
+        pop.hidden = false;
+        this.newSessionBtn.setAttribute('aria-expanded', 'true');
+        for (const type of ['click', 'focusin', 'keydown']) {
+            this.doc.addEventListener(type, this._handlePopupEvent, true);
+        }
     }
 
     _canStartNewSession() {

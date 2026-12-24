@@ -5318,6 +5318,7 @@ svg[stroke="currentColor"] {
         /* Desktop default: hide the mobile-only session-info block inside the gear menu. */
         #menuSessionInfo { display: none; }
         .menu-btn {
+            position: relative;
             background: none;
             border: none;
             color: var(--omt-muted);
@@ -7395,46 +7396,62 @@ svg[stroke="currentColor"] {
                 padding: 16px 12px 32px;
             }
             .help-hero { padding: 16px; }
-            #settingsLayout, .device-settings-layout { --section-height: 56px; }
+            #settingsLayout, .device-settings-layout { --section-height: 54px; }
             .device-settings-mobile-bar,
             #settingsMobileBar {
                 display: flex;
+                align-items: center;
+                gap: 6px;
                 height: var(--section-height);
                 width: 100%;
                 box-sizing: border-box;
+                padding: 6px 10px 6px 4px;
                 flex-shrink: 0;
                 background: var(--omt-surface);
                 border-bottom: 1px solid var(--omt-border-soft);
             }
             .settings-mobile-back {
-                flex: 0 0 48px;
+                flex: 0 0 42px;
+                height: 40px;
                 border: none;
-                border-right: 1px solid var(--omt-border-soft);
+                border-radius: 10px;
                 background: transparent;
-                color: var(--omt-muted);
+                color: var(--omt-text);
                 cursor: pointer;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
             }
             .settings-mobile-back .smb-arrow {
                 display: block;
-                font-size: 21px;
+                font-size: 20px;
                 line-height: 1;
             }
             .settings-mobile-trigger,
             .device-settings-mobile-trigger {
                 flex: 1;
                 min-width: 0;
-                display: grid;
-                grid-template-columns: minmax(0, 1fr) auto;
-                align-content: center;
+                height: 40px;
+                display: flex;
                 align-items: center;
-                gap: 1px 8px;
-                padding: 0 14px;
-                border: none;
-                background: transparent;
+                justify-content: space-between;
+                gap: 10px;
+                padding: 0 10px 0 13px;
+                border: 1px solid var(--omt-border);
+                border-radius: 10px;
+                background: var(--omt-surface-raised);
                 text-align: left;
-                font: 600 15px/1.3 var(--omt-ui-font);
+                font: 600 15px/1.25 var(--omt-ui-font);
                 color: var(--omt-text);
                 cursor: pointer;
+                transition: border-color 0.15s ease, background 0.15s ease;
+            }
+            .settings-mobile-trigger:active,
+            .device-settings-mobile-trigger:active,
+            .settings-mobile-trigger[aria-expanded="true"],
+            .device-settings-mobile-trigger[aria-expanded="true"] {
+                border-color: var(--omt-accent);
+                background: var(--omt-surface-hover);
             }
             .smb-label, .dsmb-label {
                 font-size: 11px;
@@ -7442,19 +7459,44 @@ svg[stroke="currentColor"] {
                 color: var(--omt-muted);
             }
             .smb-current, .dsmb-current {
+                flex: 1;
+                min-width: 0;
                 overflow: hidden;
                 text-overflow: ellipsis;
                 white-space: nowrap;
             }
-            .smb-chevron, .dsmb-chevron {
-                grid-area: 1 / 2 / 3 / 3;
+            .smb-switch-cue {
+                flex: 0 0 auto;
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 3px 8px;
+                border-radius: 999px;
+                background: var(--omt-surface-hover);
+                border: 1px solid var(--omt-border-soft);
                 color: var(--omt-muted);
-                font-size: 13px;
+                font-size: 11.5px;
+                font-weight: 500;
+                line-height: 1.2;
+            }
+            .smb-chevron, .dsmb-chevron {
+                color: inherit;
+                font-size: 12px;
+                line-height: 1;
                 transition: transform .15s ease;
             }
-            [aria-expanded="true"] > :is(.smb-chevron, .dsmb-chevron) {
+            [aria-expanded="true"] .smb-switch-cue {
+                color: var(--omt-accent);
+                border-color: var(--omt-accent);
+            }
+            [aria-expanded="true"] :is(.smb-chevron, .dsmb-chevron) {
                 color: var(--omt-accent);
                 transform: rotate(180deg);
+            }
+            /* The mobile top switcher already displays the active section title;
+               omit the duplicate top h3 inside #settingsContent to save space. */
+            #settingsContent > h3.settings-section-title:first-child {
+                display: none;
             }
             .settings-mobile-menu,
             .device-settings-mobile-menu {
@@ -8375,6 +8417,94 @@ svg[stroke="currentColor"] {
             user-select: none;
         }
         #offlineInput .oi-vibe input { margin: 0; cursor: pointer; }
+
+        .version-status-hint {
+            display: block;
+            margin-top: 4px;
+            font-size: 12px;
+            color: var(--omt-muted);
+            font-weight: 400;
+        }
+        .menu-btn.has-update-badge::after {
+            content: '';
+            position: absolute;
+            top: 3px;
+            right: 3px;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #ef4444;
+            box-shadow: 0 0 0 1.5px var(--omt-surface, #161b22);
+            pointer-events: none;
+        }
+        body.theme-light .menu-btn.has-update-badge::after {
+            box-shadow: 0 0 0 1.5px var(--omt-surface, #ffffff);
+        }
+        #versionMenuItem.has-update-badge::after {
+            content: '';
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #ef4444;
+            margin-left: auto;
+            flex-shrink: 0;
+        }
+        .version-modal-footer {
+            margin-top: 12px;
+            padding-top: 10px;
+            border-top: 1px solid var(--omt-border-soft);
+            display: flex;
+            justify-content: flex-end;
+        }
+        .version-source-bar {
+            margin-top: 12px;
+            padding: 10px 12px;
+            border: 1px solid var(--omt-border-soft);
+            border-radius: 10px;
+            background: var(--omt-surface-raised);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .version-source-bar.is-attention {
+            border-color: var(--omt-warm, #d97706);
+        }
+        .version-source-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .version-source-label {
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--omt-muted);
+        }
+        .version-source-link {
+            border: 0;
+            background: transparent;
+            color: var(--omt-accent);
+            font-size: 12px;
+            font-weight: 500;
+            cursor: pointer;
+            padding: 0;
+        }
+        .version-source-controls {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .version-source-controls .omt-dd-btn {
+            flex: 1;
+            min-width: 0;
+        }
+        .version-source-status {
+            font-size: 12px;
+            color: var(--omt-muted);
+            line-height: 1.4;
+        }
+        .version-source-status:empty { display: none; }
+        .version-source-status.error { color: var(--omt-danger); }
 
         /* omta in-app debug console (web/src/js/debug_console.js).
            Local-only diagnostics overlay; default hidden, toggled with
@@ -13848,6 +13978,51 @@ body.theme-light #addClientModal .setup-target-tabs {
     border-width: 1.5px 1.5px 0 0;
     transform: rotate(45deg);
     margin-right: 4px;
+}
+.acp-new-session-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+.acp-new-session-btn.is-blocked {
+    opacity: 0.55;
+    border-style: dashed;
+}
+.acp-new-session-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 95;
+    width: min(290px, calc(100vw - 24px));
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--omt-surface-raised);
+    border: 1px solid var(--omt-border);
+    box-shadow: var(--omt-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.acp-new-session-popover[hidden] { display: none; }
+.acp-new-session-pop-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--omt-text);
+}
+.acp-new-session-pop-body {
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--omt-muted);
+}
+.acp-new-session-pop-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 2px;
+}
+.acp-new-session-pop-cta {
+    color: var(--omt-accent);
+    border-color: var(--omt-accent);
+    font-weight: 500;
 }
 .acp-history-wrap {
     flex-shrink: 0;

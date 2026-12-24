@@ -45,7 +45,28 @@ function backgroundTaskIdentity(message) {
         if (resumedAgentId) return { task_id: resumedAgentId, state: "started", kind: "child",
             ...((result.description || result.message) && {description: result.description || result.message}) };
     }
+    // Claude's own TaskStop tool stops a background bash/agent without emitting
+    // a subsequent system.task_notification; reconcile its tool_use_result here
+    // so stopped tasks never stay stuck as active zombies.
+    const stoppedId = cleanTaskId(result.task_id);
+    if (stoppedId && typeof result.message === "string" && /^Successfully stopped task\b/i.test(result.message.trim())) {
+        return { task_id: stoppedId, state: "stopped" };
+    }
+    // TaskOutput can also observe a terminal status when task_notification was missed.
+    if (result.task && typeof result.task === "object" && !Array.isArray(result.task)) {
+        const observedId = cleanTaskId(result.task.task_id);
+        const rawStatus = typeof result.task.status === "string" ? result.task.status.trim().toLowerCase() : "";
+        const mapped = rawStatus === "killed" ? "stopped" : rawStatus;
+        if (observedId && (mapped === "completed" || mapped === "failed" || mapped === "stopped")) {
+            return { task_id: observedId, state: mapped };
+        }
+    }
     return null;
+}
+
+function isAlreadyGoneTaskError(error) {
+    const msg = String(error?.message || error || "");
+    return /\b(not found|no (?:active |running )?task|already (?:stopped|completed|finished|exited|killed)|not running|unknown task|invalid task)\b/i.test(msg);
 }
 
 export function install(Agent, ask) {
@@ -56,7 +77,13 @@ export function install(Agent, ask) {
             if (!session?.activeTasks?.has(params.taskId) || typeof session.query.stopTask !== "function") {
                 throw new Error("Task unavailable");
             }
-            await session.query.stopTask(params.taskId);
+            try {
+                await session.query.stopTask(params.taskId);
+            } catch (error) {
+                // If the SDK reports the task is already finished/gone, reconcile
+                // local tracking instead of trapping the user with an unstoppable zombie.
+                if (!isAlreadyGoneTaskError(error)) throw error;
+            }
             // SDK stopTask can complete without a subsequent task_notification.
             // A terminal event received during the RPC already removed this ID.
             if (session.activeTasks.delete(params.taskId)) {

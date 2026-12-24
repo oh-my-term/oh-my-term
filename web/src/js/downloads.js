@@ -96,13 +96,6 @@
         return ['windows', 'macos', 'android'].includes(platform) ? platform : '';
     }
 
-    // omtn-ios: no omtd artifact applies (App Store distribution only), so
-    // the version/update row follows the store instead of the catalog.
-    _isIosShell() {
-        return this._shellInfo?.mobile_shell === true
-            && String(this._shellInfo?.platform || '').toLowerCase() === 'ios';
-    }
-
     // Default download platform: inside omtn the shell reports its OS directly;
     // in a plain browser fall back to the user agent, defaulting to Windows.
     // Returns null inside omtn on an OS the catalog has no artifact for
@@ -624,25 +617,23 @@
                             ${canCheckOmtn && !storeKind ? this._omtnVersionPicker?.() || '' : ''}
                         </dd>
                     </div>` : ''}
-                    ${this._isIosShell() ? `
-                    <div class="version-modal-row">
-                        <dt class="version-modal-label">${this.tHtml('version_app_filing_label')}</dt>
-                        <dd class="version-modal-value">
-                            <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer" data-app-filing-link>京ICP备2026087473号-1A</a>
-                        </dd>
-                    </div>` : ''}
                 </dl>
                 <div class="version-downloads" data-version-downloads>
                     <div class="version-downloads-note">${this.tHtml('loading')}</div>
                 </div>
+                ${(canUpdateOmta || canCheckOmtn) && typeof this._allMirrors === 'function'
+                    ? this._renderVersionSourceBar()
+                    : (typeof this.openOmtSourceSettings === 'function'
+                        ? `<div class="version-modal-footer"><button type="button" class="modal-btn" data-version-source-settings>${this.tHtml('version_source_manage')}</button></div>`
+                        : '')}
             </div>`);
         document.body.appendChild(overlay);
-
-        overlay.querySelector('[data-app-filing-link]')?.addEventListener('click', (event) => {
-            const bridge = window.__omtShellBridge;
-            if (!bridge?.openExternalUrl) return;
-            event.preventDefault();
-            void bridge.openExternalUrl(window, this._shellInfo, { url: event.currentTarget.href });
+        this._bindVersionSourceBar(overlay, { canUpdateOmta, canCheckOmtn });
+        overlay.querySelectorAll('[data-version-source-settings]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this._closeVersionModal();
+                this.openOmtSourceSettings?.();
+            });
         });
 
         const closeHelpPopovers = () => {
@@ -1077,10 +1068,75 @@
         }
     }
 
+    _formatUpdateError(raw) {
+        const text = String(raw || '').trim();
+        if (!text) return this.t('version_update_err_network');
+        const httpMatch = text.match(/\bHTTP\s+([45]\d{2})\b/i);
+        if (httpMatch) {
+            return this.t('version_update_err_http', { status: httpMatch[1] });
+        }
+        if (/signature|pubkey|public key|verify|ed25519|digest|sha256|mismatch/i.test(text)) {
+            return this.t('version_update_err_signature');
+        }
+        if (/error sending request|http request failed|timed?\s*out|dns|connect|network|fetch|offline|refused|reset|eof|tls|ssl|OMT-U101/i.test(text)) {
+            return this.t('version_update_err_network');
+        }
+        // Strip raw URLs and redundant error-code wrappers so the notice stays concise.
+        const cleaned = text
+            .replace(/\(https?:\/\/[^)]+\)/g, '')
+            .replace(/https?:\/\/\S+/g, '')
+            .replace(/\s*\(OMT-[A-Z0-9]+\s*[—-][^)]*\)/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        return cleaned.length > 120 ? cleaned.slice(0, 117) + '…' : (cleaned || this.t('version_update_err_network'));
+    }
+
+    _renderVersionSourceBar() {
+        const mirrors = this._allMirrors?.() || [];
+        if (!mirrors.length) return '';
+        const current = this._readDefaultMirrorId?.() || 'builtin:auto';
+        const options = mirrors.map((m) => {
+            const label = this._mirrorDisplayName ? this._mirrorDisplayName(m) : (m.label || m.id);
+            return `<option value="${this.escAttr(m.id)}"${m.id === current ? ' selected' : ''}>${this.escHtml(label)}</option>`;
+        }).join('');
+        return `<div class="version-source-bar" data-version-source-bar>
+            <div class="version-source-head">
+                <label class="version-source-label" for="versionMirrorSelect">${this.tHtml('version_source_label')}</label>
+                ${typeof this.openOmtSourceSettings === 'function'
+                    ? `<button type="button" class="version-source-link" data-version-source-settings>${this.tHtml('version_source_manage')}</button>`
+                    : ''}
+            </div>
+            <div class="version-source-controls">
+                <select id="versionMirrorSelect" class="omt-dd version-source-select" data-version-source-select aria-label="${this.escAttr(this.t('version_source_label'))}">${options}</select>
+                <button type="button" class="modal-btn" data-version-source-apply>${this.tHtml('version_source_retry')}</button>
+            </div>
+            <div class="version-source-status" data-version-source-status role="status"></div>
+        </div>`;
+    }
+
+    _bindVersionSourceBar(overlay, { canUpdateOmta, canCheckOmtn }) {
+        const bar = overlay.querySelector('[data-version-source-bar]');
+        if (!bar) return;
+        window.__omtDropdowns?.mountOmtDropdownsIn?.(bar);
+        const select = bar.querySelector('[data-version-source-select]');
+        const applyBtn = bar.querySelector('[data-version-source-apply]');
+        const statusEl = bar.querySelector('[data-version-source-status]');
+        if (applyBtn && select) {
+            applyBtn.addEventListener('click', async () => {
+                const picked = select.value;
+                if (!picked || typeof this._applyDefaultMirror !== 'function') return;
+                const ok = await this._applyDefaultMirror(picked, applyBtn, statusEl);
+                if (!ok || !overlay.isConnected) return;
+                bar.classList.remove('is-attention');
+                if (canUpdateOmta) void this._omtaAutoCheck(overlay);
+                if (canCheckOmtn) void this._omtnAutoCheck(overlay);
+            });
+        }
+    }
+
     // Fill a version-row status line: text below the version number, plus an
-    // optional inline action button (更新 / 下载). Empty text collapses the
-    // line (CSS :empty); errors render in the error color.
-    _setVersionStatus(status, { text, error, actionLabel, onAction } = {}) {
+    // optional inline action button (更新 / 下载 / 切换源) and guidance note.
+    _setVersionStatus(status, { text, detail, hint, error, actionLabel, onAction } = {}) {
         if (!status || !status.isConnected) return;
         status.textContent = '';
         status.classList.toggle('error', !!error);
@@ -1088,9 +1144,16 @@
             const label = document.createElement('span');
             label.className = 'version-status-text';
             label.textContent = text;
+            if (detail) label.title = detail;
             status.appendChild(label);
         }
-        if (!error && actionLabel && typeof onAction === 'function') {
+        if (hint) {
+            const note = document.createElement('span');
+            note.className = 'version-status-hint';
+            note.textContent = hint;
+            status.appendChild(note);
+        }
+        if (actionLabel && typeof onAction === 'function') {
             const action = document.createElement('button');
             action.type = 'button';
             action.className = 'modal-btn version-status-action';
@@ -1102,17 +1165,19 @@
     }
 
     // Auto-check on popup open: probe the omta OTA channel (side-effect-free —
-    // no download, no dialogs). 'available'/'update_ready' surface the new
-    // version with an 更新 action that runs the full confirm → download →
-    // hot-swap flow; 'quarantined' surfaces the failure. Any other outcome is
-    // a real failure (bad URL, unreachable host, rejected signature) and is
-    // shown as a diagnostic instead of a blank line — a channel that reports
-    // nothing looks identical to "no update" otherwise.
+    // no download, no dialogs). When the current source fails, present a clean
+    // concise error + guidance to switch mirrors, and automatically probe
+    // official mirrors to offer a one-click fastest-mirror retry.
     async _omtaAutoCheck(overlay) {
         const status = overlay.querySelector('[data-version-omta-status]');
         const invoke = this._omtaUpdateBridge();
         if (!status || !invoke) return;
         this._setVersionStatus(status, { text: this.t('version_update_checking') });
+        if (this._readDefaultMirrorId?.() === 'builtin:auto'
+            && this._shellInfo?.official_mirror_auto === true
+            && typeof this._ensureAutoMirrorReady === 'function') {
+            await this._ensureAutoMirrorReady().catch(() => {});
+        }
         let probe = null;
         let probeError = null;
         try {
@@ -1122,16 +1187,56 @@
         }
         const state = String(probe && probe.state || '');
         if (!['available', 'update_ready', 'up_to_date', 'quarantined'].includes(state)) {
-            const message = probeError
+            const rawMessage = probeError
                 ? (probeError && probeError.message ? probeError.message : String(probeError))
                 : this._omtaResultMessage(probe);
+            const friendly = this._formatUpdateError(rawMessage);
+            const sourceBar = overlay.querySelector('[data-version-source-bar]');
+            if (sourceBar) sourceBar.classList.add('is-attention');
+            const hasMirrorPicker = Boolean(sourceBar);
             this._setVersionStatus(status, {
-                text: this.t('version_omta_check_failed', { message: message || '' }),
+                text: this.t('version_omta_check_failed', { message: friendly }),
+                detail: rawMessage || '',
+                hint: hasMirrorPicker ? this.t('version_update_err_guide') : '',
                 error: true,
             });
+            // Side-effect-free probe to suggest the fastest reachable official
+            // mirror (only on shells that support silent official-mirror probe).
+            if (hasMirrorPicker
+                && this._shellInfo?.official_mirror_auto === true
+                && typeof this._detectFastestMirror === 'function'
+                && this._omtaValidateBridge?.()) {
+                const fastest = await this._detectFastestMirror();
+                if (fastest && overlay.isConnected && status.classList.contains('error')) {
+                    const name = this._mirrorDisplayName?.(fastest.mirror) || fastest.mirror?.label || fastest.id;
+                    const select = sourceBar.querySelector('[data-version-source-select]');
+                    if (select && Array.from(select.options).some((o) => o.value === fastest.id)) {
+                        select.value = fastest.id;
+                    }
+                    this._setVersionStatus(status, {
+                        text: this.t('version_omta_check_failed', { message: friendly }),
+                        detail: rawMessage || '',
+                        hint: this.t('version_update_err_guide'),
+                        error: true,
+                        actionLabel: this.t('version_source_fastest_cta', { name }),
+                        onAction: async () => {
+                            const statusEl = sourceBar.querySelector('[data-version-source-status]');
+                            const ok = await this._applyDefaultMirror?.(fastest.id, null, statusEl);
+                            if (ok && overlay.isConnected) {
+                                sourceBar.classList.remove('is-attention');
+                                void this._omtaAutoCheck(overlay);
+                                if (overlay.querySelector('[data-version-omtn-status]')) {
+                                    void this._omtnAutoCheck(overlay);
+                                }
+                            }
+                        },
+                    });
+                }
+            }
             return;
         }
         if (state === 'available' || state === 'update_ready') {
+            this.setOmtaUpdateAvailable?.(probe, { silentGear: true });
             this._setVersionStatus(status, {
                 text: this.t('version_update_available', { version: probe.latest_version || probe.current_version || '' }),
                 actionLabel: this.t('version_omta_update_apply'),
@@ -1140,6 +1245,9 @@
                 }),
             });
             return;
+        }
+        if (state === 'up_to_date') {
+            this.setOmtaUpdateAvailable?.(null);
         }
         this._setVersionStatus(status, {
             text: state === 'quarantined'

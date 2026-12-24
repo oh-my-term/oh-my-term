@@ -111,6 +111,10 @@ pub struct ShellInfo {
     /// pattern, no OMTN_CONTRACT bump (a bump would block older shells
     /// from OTA-ing an omta that merely falls back without the probe).
     pub omta_channel_validate: bool,
+    /// Built-in official HTTPS mirrors (GitHub / Gitee / gh-proxy) can be
+    /// probed and switched silently without a native confirmation dialog when
+    /// the pinned signing key and HTTPS-only policy are unchanged.
+    pub official_mirror_auto: bool,
     /// Files tab save bridge (oh-my-term#30) — the `save_file_*` commands
     /// are registered and DownloadsSink placement is available. True on
     /// Android builds only: iOS has no placement yet, so its bit reads false
@@ -361,6 +365,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         omtn_store_update_check: cfg!(target_os = "ios")
             || cfg!(all(target_os = "android", not(feature = "apk-installer"))),
         omta_channel_validate: true,
+        official_mirror_auto: true,
         files_save: cfg!(target_os = "android"),
         files_save_as: false,
         // gitea #19 Phase 3: direct peer transfer on mobile. Store builds
@@ -636,6 +641,7 @@ mod tests {
         // The custom-mirror validate probe rides the 4.2.35+ mobile shells
         // unconditionally (no feature gate).
         assert!(info.omta_channel_validate);
+        assert!(info.official_mirror_auto);
         // gitea#27: the shell's own update-check policy commands exist here.
         assert!(info.omtn_update_check);
         assert_eq!(

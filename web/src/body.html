@@ -144,7 +144,7 @@
                             <button type="button" id="planUpgradeMenuItem" class="menu-item" style="display:none" data-act="open-plan-tab"><span class="menu-check"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2 3 8h4l-1 6 7-8H9z"/></svg></span><span class="menu-label" data-i18n="menu_plan">Upgrade</span></button>
                         </div>
                         <div class="menu-section">
-                            <button type="button" class="menu-item" data-act="open-version-modal"><span class="menu-check"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 7a5.5 5.5 0 1 1-2-3.3m-1.7-2v3h3"/><path d="M8 6v2.5l2 1"/></svg></span><span class="menu-label" data-i18n="version_menu">Version / Update</span></button>
+                            <button type="button" id="versionMenuItem" class="menu-item" data-act="open-version-modal"><span class="menu-check"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 7a5.5 5.5 0 1 1-2-3.3m-1.7-2v3h3"/><path d="M8 6v2.5l2 1"/></svg></span><span class="menu-label" data-i18n="version_menu">Version / Update</span></button>
                             <button type="button" class="menu-item" data-act="open-help"><span class="menu-check"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M6.5 6a1.5 1.5 0 1 1 2 1.4c-.5.3-.5.6-.5 1.1m0 2.3v.2"/></svg></span><span class="menu-label" data-i18n="help">Help</span></button>
                             <button type="button" id="logoutMenuItem" class="menu-item danger" data-act="logout"><span class="menu-check"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7 3H3v10h4m2-8 3 3-3 3m3-3H6"/></svg></span><span class="menu-label" data-i18n="logout">Logout</span></button>
                         </div>
@@ -609,9 +609,11 @@
                         <span class="smb-arrow" aria-hidden="true">←</span>
                     </button>
                     <button type="button" class="settings-mobile-trigger" id="settingsMobileTrigger" aria-controls="settingsMobileMenu" aria-haspopup="menu" aria-expanded="false" data-i18n-aria-label="settings_section" aria-label="Settings section" data-act="settings-mobile-menu">
-                        <span class="smb-label" aria-hidden="true" data-i18n="settings_section">Section</span>
                         <span class="smb-current" id="settingsMobileCurrent" data-i18n="profile">Profile</span>
-                        <span class="smb-chevron" aria-hidden="true">▾</span>
+                        <span class="smb-switch-cue" aria-hidden="true">
+                            <span class="smb-switch-text" data-i18n="settings_section_switch">Switch</span>
+                            <span class="smb-chevron">▾</span>
+                        </span>
                     </button>
                 </div>
                 <div id="settingsMobileMenu" class="settings-mobile-menu" role="menu" aria-labelledby="settingsMobileTrigger" hidden>

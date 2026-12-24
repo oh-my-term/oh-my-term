@@ -1287,12 +1287,32 @@ where
     })
 }
 
+/// Built-in official HTTPS mirrors for omta manifests. Every mirror serves
+/// identical Ed25519-signed release artifacts verified against the same
+/// pinned release key, so probing or switching among them without changing
+/// `pinned_pubkey_b64` or enabling `allow_http` never re-roots trust.
+pub const OFFICIAL_OMTA_MANIFEST_URLS: &[&str] = &[
+    "https://github.com/oh-my-term/release-omta/releases/latest/download/omta-update.json",
+    "https://gitee.com/oh-my-term/release-omta/releases/download/latest/omta-update.json",
+    "https://gh-proxy.com/https://github.com/oh-my-term/release-omta/releases/latest/download/omta-update.json",
+];
+
+pub fn is_official_omta_manifest_url(url: Option<&str>) -> bool {
+    match url {
+        Some(u) => OFFICIAL_OMTA_MANIFEST_URLS.contains(&u.trim()),
+        None => false,
+    }
+}
+
 /// Issue #189 (N2): whether saving `validated` over `current` must pass the
 /// native confirmation gate. The update channel is a trust anchor — a changed
 /// pin re-roots the signer, a changed manifest URL re-roots the source, and
 /// enabling allow_http downgrades it to plaintext; none of these may move
 /// silently from renderer JS. Disabling allow_http only strictens the channel
-/// and applies directly.
+/// and applies directly. Switching/probing strictly between the built-in
+/// official HTTPS mirrors while keeping the exact same `pinned_pubkey_b64`
+/// and `allow_http == false` preserves the identical trust root and applies
+/// without a native prompt so Auto mirror detection works smoothly.
 // omtn-android's callers live behind cfg(android/ios); on its host builds
 // (where the workspace clippy gate runs) the function is unreferenced.
 #[allow(dead_code)]
@@ -1300,9 +1320,21 @@ pub fn update_channel_confirm_required(
     current: &OmtaUpdateConfigView,
     validated: &OmtaUpdateConfigView,
 ) -> bool {
-    validated.pinned_pubkey_b64 != current.pinned_pubkey_b64
-        || validated.manifest_url != current.manifest_url
-        || (validated.allow_http && !current.allow_http)
+    if validated.pinned_pubkey_b64 != current.pinned_pubkey_b64 {
+        return true;
+    }
+    if validated.allow_http && !current.allow_http {
+        return true;
+    }
+    if validated.manifest_url != current.manifest_url {
+        let both_official = !validated.allow_http
+            && is_official_omta_manifest_url(current.manifest_url.as_deref())
+            && is_official_omta_manifest_url(validated.manifest_url.as_deref());
+        if !both_official {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn validate_update_config(
@@ -1591,6 +1623,23 @@ mod tests {
         assert!(update_channel_confirm_required(
             &mk(Some("https://a.test/m.json"), false, None),
             &mk(Some("https://a.test/m.json"), false, Some("pin"))
+        ));
+        // Switching between built-in official HTTPS mirrors with the exact
+        // same pin does not re-root trust (supports silent Auto mirror probing).
+        let gh = mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[0]), false, Some("pin"));
+        let gitee = mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[1]), false, Some("pin"));
+        let ghproxy = mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[2]), false, Some("pin"));
+        assert!(!update_channel_confirm_required(&gh, &gitee));
+        assert!(!update_channel_confirm_required(&gh, &ghproxy));
+        // Moving from an official mirror to an arbitrary host still gates.
+        assert!(update_channel_confirm_required(
+            &gh,
+            &mk(Some("https://evil.test/m.json"), false, Some("pin"))
+        ));
+        // Switching official mirrors while rotating the pin still gates.
+        assert!(update_channel_confirm_required(
+            &gh,
+            &mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[1]), false, Some("pin2"))
         ));
     }
 

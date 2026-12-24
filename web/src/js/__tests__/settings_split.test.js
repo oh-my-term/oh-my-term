@@ -105,13 +105,18 @@ describe('omta startup auto-check auto-save', () => {
     });
 });
 
-describe('omta startup auto-check default (gitea#27: opt-in)', () => {
-    it('absent preference renders the toggle as OFF; explicit 1 renders ON', () => {
+describe('omta startup auto-check default (daily startup check ON by default)', () => {
+    it('absent preference renders the toggle as ON; explicit 0 renders OFF', () => {
         const { app } = makeDom();
         delete app._applyOmtaUpdateConfig; // restore the real implementation
         const el = document.getElementById('settingsContent');
         app._renderInstallSettings(el);
         expect(el.querySelector('#settOmtaAutoCheck')).toBeTruthy();
+        app._applyOmtaUpdateConfig({
+            update_enabled: true, manifest_url: 'https://u/x.json', allow_http: false,
+        });
+        expect(el.querySelector('#settOmtaAutoCheck').checked).toBe(true);
+        localStorage.setItem('omt_omta_auto_check_enabled', '0');
         app._applyOmtaUpdateConfig({
             update_enabled: true, manifest_url: 'https://u/x.json', allow_http: false,
         });
