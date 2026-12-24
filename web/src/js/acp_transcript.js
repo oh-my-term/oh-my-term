@@ -98,7 +98,7 @@ export class AcpTranscript {
         switch (ev.type) {
             case 'session_ready':
                 for (const item of this.items) {
-                    if (item.inlineLogin || item.authIssue) item.loginResolved = true;
+                    if (item.inlineLogin) item.loginResolved = true;
                 }
                 return false;
             case 'system_banner':
@@ -281,6 +281,9 @@ export class AcpTranscript {
             }
 
             case 'turn_done': {
+                for (const item of this.items) {
+                    if (item.authIssue) item.loginResolved = true;
+                }
                 const last = this.items[this.items.length - 1];
                 if (last && last.kind === 'thought') last.sealed = true;
                 const turnId = ev.turn_id || '';

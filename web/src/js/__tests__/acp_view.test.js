@@ -443,6 +443,8 @@ describe('AcpSessionView interactive lifecycle', () => {
             type: 'turn_error',
             message: "ACP 'session/prompt' error: Internal error: Failed to authenticate: OAuth session expired and could not be refreshed",
         });
+        // A routine session_ready on reconnect/attach must NOT clear legacy auth buttons.
+        emit(2, { type: 'session_ready', acp_session_id: 'expired-session' });
         view.render();
         const card = host.querySelector('.acp-auth-guidance');
         expect(card).not.toBeNull();
@@ -457,7 +459,7 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.loginPanel.hidden).toBe(false);
         expect(view.loginPanel.querySelector('a')?.href).toBe('https://claude.ai/oauth/authorize?code=1');
         emit(0, { type: 'agent_login', state: 'restarting' });
-        emit(2, { type: 'session_ready', acp_session_id: 'resumed' });
+        emit(3, { type: 'session_ready', acp_session_id: 'resumed' });
         expect(view.loginPanel.hidden).toBe(true);
         expect(host.querySelector('.acp-auth-guidance button')).toBeNull();
     });

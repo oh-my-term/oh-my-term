@@ -5613,11 +5613,22 @@ export class AcpSessionView {
             case 'session_ready':
                 this._responseModel = '';
                 if (!fromCache && !this.inSnapshot) {
+                    const completedLogin = this._loginActive;
                     this._loginResumable ||= ev.capabilities?.login_resume === true;
+                    if (completedLogin) {
+                        for (const item of this.transcript.items) {
+                            if (item.authIssue) item.loginResolved = true;
+                        }
+                    }
                     this._loginEvent({ state: 'ready' });
                     this.loginPanel.hidden = true;
+                    if (completedLogin) {
+                        this.streamStage.querySelectorAll('.acp-auth-guidance').forEach(el => {
+                            el.querySelectorAll('button').forEach(btn => btn.remove());
+                        });
+                    }
                 }
-                this.streamStage.querySelectorAll('.acp-auth-guidance').forEach(el => { el.hidden = true; });
+                this.streamStage.querySelectorAll('.acp-auth-guidance[data-inline-login="1"]').forEach(el => { el.hidden = true; });
                 this.startupPhase = 'ready';
                 this.startupDetail = '';
                 this._stopStartupTimer();
@@ -10039,6 +10050,7 @@ export class AcpSessionView {
 
     _renderAuthIssue(el, item) {
         el.classList.add('acp-auth-guidance');
+        if (item.inlineLogin) el.dataset.inlineLogin = '1';
         const name = this.session?.agent_name || this.agentName || this.agentId;
         const hint = item.authIssue === 'qoder_login_with_provider'
             ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
