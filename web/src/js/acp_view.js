@@ -3324,8 +3324,39 @@ export class AcpSessionView {
     _autoResizeTextarea() {
         const input = this.textarea;
         if (!input) return;
+        const prevScrollTop = input.scrollTop;
+        const atBottom = input.scrollHeight - input.clientHeight - prevScrollTop <= 4;
+        const caretAtEnd = typeof input.selectionEnd === 'number' && input.selectionEnd >= input.value.length;
         input.style.height = 'auto';
         if (!this.composerFullscreen) input.style.height = input.scrollHeight + 'px';
+        if (atBottom && caretAtEnd) {
+            input.scrollTop = input.scrollHeight;
+        } else if (prevScrollTop > 0 && input.scrollTop !== prevScrollTop) {
+            input.scrollTop = prevScrollTop;
+        }
+    }
+
+    _scrollTextareaCaretIntoView(ta) {
+        if (!ta) return;
+        const caret = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : ta.value.length;
+        if (caret >= ta.value.length) {
+            ta.scrollTop = ta.scrollHeight;
+            return;
+        }
+        const cs = typeof window !== 'undefined' && window.getComputedStyle ? window.getComputedStyle(ta) : null;
+        const lineHeight = parseFloat(cs?.lineHeight) || (parseFloat(cs?.fontSize) * 1.45) || 20;
+        const padTop = parseFloat(cs?.paddingTop) || 0;
+        const padBottom = parseFloat(cs?.paddingBottom) || 0;
+        const beforeLines = ta.value.slice(0, caret).split('\n').length;
+        const totalLines = Math.max(1, ta.value.split('\n').length);
+        const contentH = Math.max(ta.scrollHeight - padTop - padBottom, totalLines * lineHeight);
+        const approxBottom = padTop + (beforeLines / totalLines) * contentH;
+        const approxTop = Math.max(0, approxBottom - lineHeight);
+        if (approxBottom > ta.scrollTop + ta.clientHeight) {
+            ta.scrollTop = Math.max(0, approxBottom - ta.clientHeight + padBottom);
+        } else if (approxTop < ta.scrollTop) {
+            ta.scrollTop = approxTop;
+        }
     }
 
     _isRunningTurn() {
@@ -4114,11 +4145,23 @@ export class AcpSessionView {
         if (!ta) return;
         const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
         const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : start;
-        ta.value = ta.value.slice(0, start) + '\n' + ta.value.slice(end);
-        try {
-            ta.selectionStart = ta.selectionEnd = start + 1;
-        } catch (_) {}
+        const before = ta.value;
+        let inserted = false;
+        if (typeof document !== 'undefined' && document.activeElement === ta && typeof document.execCommand === 'function') {
+            try {
+                inserted = document.execCommand('insertText', false, '\n') && ta.value !== before;
+            } catch (_) {
+                inserted = false;
+            }
+        }
+        if (!inserted) {
+            ta.value = before.slice(0, start) + '\n' + before.slice(end);
+            try {
+                ta.selectionStart = ta.selectionEnd = start + 1;
+            } catch (_) {}
+        }
         this._autoResizeTextarea();
+        this._scrollTextareaCaretIntoView(ta);
         this._syncActionButton();
     }
 

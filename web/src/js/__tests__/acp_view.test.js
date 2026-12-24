@@ -2138,4 +2138,22 @@ describe('ACP local drafts and state', () => {
         expect(v.items.at(-1).text).toBe('History missing');
         v.destroy();
     });
+
+    it('keeps caret scrolled to bottom line when pressing Alt+Enter at end of scrollable composer', () => {
+        const v = new AcpSessionView(document.createElement('div'), {
+            sessionId: 'd~alt-enter', historyCache: null, sendCommand: () => true,
+        });
+        const ta = v.textarea;
+        ta.value = 'line1\nline2\nline3\nline4\nline5';
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
+        Object.defineProperty(ta, 'clientHeight', { value: 80, configurable: true });
+        Object.defineProperty(ta, 'scrollHeight', { value: 240, configurable: true });
+        ta.scrollTop = 40;
+
+        v._insertNewlineAtCaret(ta);
+        expect(ta.value).toBe('line1\nline2\nline3\nline4\nline5\n');
+        expect(ta.selectionStart).toBe(ta.value.length);
+        expect(ta.scrollTop).toBe(240);
+        v.destroy();
+    });
 });
