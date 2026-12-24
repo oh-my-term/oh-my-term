@@ -1,5 +1,5 @@
-import { AcpHistoryCache, ACP_HISTORY_PAGE_SIZE, acpHistoryMissing } from './acp_history_cache.js';
-export { AcpHistoryCache, ACP_HISTORY_PAGE_SIZE, acpHistorySummary } from './acp_history_cache.js';
+import { AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDraftAttachments, ACP_HISTORY_PAGE_SIZE, acpHistoryMissing } from './acp_history_cache.js';
+export { AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDraftAttachments, ACP_HISTORY_PAGE_SIZE, acpHistorySummary } from './acp_history_cache.js';
 import { AcpHistoryReader, isContiguousPage } from './acp_history.js';
 import { AcpTranscript } from './acp_transcript.js';
 import { makeAgentLogoSvg, resolveBuiltinAcpAgent } from './acp_agents.js';
@@ -1932,6 +1932,9 @@ export class AcpSessionView {
         this._loginStorageKey = 'omt:login:' + this.sessionId;
         this.session = options.session || {};
         this._draftKey = options.draftKey;
+        this._draftStore = options.draftStore === undefined ? getAcpDraftStore() : options.draftStore;
+        this._draftAttachRev = 0;
+        this._savedDraftAttachSig = '';
         this._onLiveState = options.onLiveState;
         this._savedDraft = '';
         this.keepAlive = Boolean(options.session?.keep_alive);
@@ -3054,7 +3057,8 @@ export class AcpSessionView {
             { d: 'M3 9h6V3M15 3v6h6M21 15h-6v6M9 21v-6H3' },
         ], 18));
         this.restoreControls.onclick = () => this._setReading(false);
-        this.streamStage.append(this.streamWrap, this.jumpBtn, this.restoreControls);
+        this.workingSlot = this._node('div', 'acp-working-slot');
+        this.streamStage.append(this.streamWrap, this.jumpBtn, this.restoreControls, this.workingSlot);
 
         // Sticky pending permission alert bar
         this.permTray = this._node('div', 'acp-perm-tray');
@@ -3139,6 +3143,7 @@ export class AcpSessionView {
                 this._savedDraft = localStorage.getItem(this._draftKey) || '';
                 this.textarea.value = this._savedDraft;
             } catch (_) { /* Storage may be disabled. */ }
+            void this._restoreDraftAttachments();
         }
         this._setComposerAgent(this.agentId);
         this.textarea.addEventListener('compositionstart', () => {
@@ -3495,6 +3500,7 @@ export class AcpSessionView {
         });
         this._renderAttachmentPreview();
         this._syncActionButton();
+        this._persistDraftAttachments();
 
         for (const { file, isImg, item } of entries) {
             if (!item.reading) continue;
@@ -3523,7 +3529,57 @@ export class AcpSessionView {
                 if (!this._destroyed) {
                     this._renderAttachmentPreview();
                     this._syncActionButton();
+                    this._persistDraftAttachments();
                 }
+            }
+        }
+    }
+
+    _draftAttachmentsSignature() {
+        return this.pendingAttachments
+            .map((a) => `${a.id}|${a.kind}|${a.name}|${a.size}|${a.path || ''}|${a.previewUrl ? 1 : 0}|${a.data_b64 ? 1 : 0}|${a.file ? 1 : 0}`)
+            .join(';');
+    }
+
+    _persistDraftAttachments() {
+        this._draftAttachRev += 1;
+        if (!this._draftKey || !this._draftStore || this._destroyed || this._cacheDisabled) return;
+        const sig = this._draftAttachmentsSignature();
+        if (sig === this._savedDraftAttachSig) return;
+        this._savedDraftAttachSig = sig;
+        const snapshot = this.pendingAttachments.map((a) => ({ ...a }));
+        if (!snapshot.length) {
+            void this._draftStore.remove(this._draftKey);
+        } else {
+            void this._draftStore.save(this._draftKey, snapshot);
+        }
+    }
+
+    async _restoreDraftAttachments() {
+        if (!this._draftKey || !this._draftStore || this._destroyed || this._cacheDisabled) return;
+        const rev = this._draftAttachRev;
+        let restored = [];
+        try {
+            restored = await this._draftStore.load(this._draftKey);
+        } catch (_) {
+            return;
+        }
+        if (this._destroyed || this._cacheDisabled || rev !== this._draftAttachRev || this.pendingAttachments.length > 0) return;
+        if (!restored.length) return;
+        this.pendingAttachments.push(...restored);
+        this._savedDraftAttachSig = this._draftAttachmentsSignature();
+        this._renderAttachmentPreview();
+        this._syncActionButton();
+        for (const item of restored) {
+            if (item.kind === 'image' && !item.previewUrl && item.file && item.size <= 16 * 1024 * 1024) {
+                try {
+                    const thumb = await this._createImageThumbnailDataUrl(item.file);
+                    if (thumb && !this._destroyed && this.pendingAttachments.some(a => a.id === item.id)) {
+                        item.previewUrl = thumb;
+                        this._renderAttachmentPreview();
+                        this._persistDraftAttachments();
+                    }
+                } catch (_) {}
             }
         }
     }
@@ -3728,6 +3784,7 @@ export class AcpSessionView {
                 this.pendingAttachments = this.pendingAttachments.filter(a => a.id !== att.id);
                 this._renderAttachmentPreview();
                 this._syncActionButton();
+                this._persistDraftAttachments();
             });
             chip.append(openBtn, rm);
             this.attachPreview.appendChild(chip);
@@ -4735,6 +4792,7 @@ export class AcpSessionView {
                     this.pendingAttachments = this.pendingAttachments.filter(a => !sentAttachmentIds.has(a.id));
                 }
                 this._renderAttachmentPreview();
+                this._persistDraftAttachments();
                 this._slashMatchRange = null;
                 this.slashPopup.hidden = true;
                 this._hideAtPopup();
@@ -6507,7 +6565,7 @@ export class AcpSessionView {
     }
 
     _updateTaskClock() {
-        const clock = this.stream.querySelector('.acp-task-clock');
+        const clock = (this.workingSlot || this.stream).querySelector('.acp-task-clock');
         if (!clock) {
             clearInterval(this._taskClock);
             this._taskClock = null;
@@ -8515,6 +8573,7 @@ export class AcpSessionView {
         if (recalledAttachments.length) {
             this.pendingAttachments.push(...recalledAttachments);
             this._renderAttachmentPreview();
+            this._persistDraftAttachments();
         }
         this._autoResizeTextarea();
         this._syncActionButton();
@@ -8544,6 +8603,7 @@ export class AcpSessionView {
         if (restoredAttachments.length) {
             this.pendingAttachments.push(...restoredAttachments);
             this._renderAttachmentPreview();
+            this._persistDraftAttachments();
         }
         if (draft.editingLast && !this.editingLastMessage && !this._isRunningTurn()) {
             this.editingLastMessage = { ...draft.editingLast };
@@ -10188,11 +10248,39 @@ export class AcpSessionView {
         return nodes;
     }
 
+    _renderWorkingSlot() {
+        if (!this.workingSlot) return;
+        if (this._isRunningTurn() && this.pendingPerms.size === 0) {
+            const typing = this._node('button', 'acp-working-indicator');
+            typing.type = 'button';
+            typing.onclick = () => this._openTasks(true);
+            const [first] = this._activeTools || [];
+            const label = this.agentState === 'resuming'
+                ? this._stateLabel('resuming')
+                : this.agentState === 'running_tool'
+                    ? this._tr('acp_working_tool', 'Executing tool…')
+                    : this._tr('acp_working_thinking', 'Agent is thinking…');
+            const description = first ? this._toolLabel(first) : label;
+            const extra = this._activeTools?.length > 1 ? ' +' + (this._activeTools.length - 1) : '';
+            typing.append(this._node('span', 'acp-pulse-dot'), this._node('span', 'acp-working-label', description + extra));
+            typing.title = this.statusPill.title || (description + extra);
+            if (first?.ts) {
+                const clock = this._node('time', 'acp-task-clock');
+                clock.dataset.start = first.ts;
+                typing.appendChild(clock);
+            }
+            this.workingSlot.replaceChildren(typing);
+        } else {
+            this.workingSlot.replaceChildren();
+        }
+    }
+
     _renderStream() {
         const focused = this.doc.activeElement;
         const focusKey = this.stream.contains(focused) && focused.dataset?.detailKey;
         if (!this.items.length) {
             this._renderEmptyState();
+            this._renderWorkingSlot();
             return;
         }
         let cursor = this.stream.firstChild;
@@ -10217,27 +10305,7 @@ export class AcpSessionView {
             if (el && anchorKey && el.dataset) el.dataset.anchorKey = anchorKey;
             place(el);
         }
-        if (this._isRunningTurn() && this.pendingPerms.size === 0) {
-            const typing = this._node('button', 'acp-working-indicator');
-            typing.type = 'button';
-            typing.onclick = () => this._openTasks(true);
-            const [first] = this._activeTools || [];
-            const label = this.agentState === 'resuming'
-                ? this._stateLabel('resuming')
-                : this.agentState === 'running_tool'
-                    ? this._tr('acp_working_tool', 'Executing tool…')
-                    : this._tr('acp_working_thinking', 'Agent is thinking…');
-            const description = first ? this._toolLabel(first) : label;
-            const extra = this._activeTools?.length > 1 ? ' +' + (this._activeTools.length - 1) : '';
-            typing.append(this._node('span', 'acp-pulse-dot'), this._node('span', 'acp-working-label', description + extra));
-            typing.title = this.statusPill.title;
-            if (first?.ts) {
-                const clock = this._node('time', 'acp-task-clock');
-                clock.dataset.start = first.ts;
-                typing.appendChild(clock);
-            }
-            place(typing);
-        }
+        this._renderWorkingSlot();
         while (cursor) {
             const next = cursor.nextSibling;
             cursor.remove();

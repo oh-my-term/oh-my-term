@@ -321,7 +321,7 @@ assemble: proto-js
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/acp_agents.js $(JS_DIR)/acp_history_cache.js $(JS_DIR)/acp_history.js $(JS_DIR)/acp_transcript.js; \
 	sed '/^import /d; /^export {/d; s/^export //' $(JS_DIR)/acp_view.js; \
-	printf '\nwindow.__omtAcpView = { AcpSessionView, AcpHistoryCache, ACP_HISTORY_PAGE_SIZE, renderSafeMarkdown, computeUnifiedDiff, isSafeExternalUrl, parseSafeFileUrl, extractAcpSelectionContext, extractAcpPathsFromText, extractAcpPointContext, BUILTIN_ACP_AGENTS, resolveBuiltinAcpAgent, makeAgentLogoSvg, renderAgentLogoHtml };\n})();\n</script>\n'; \
+	printf '\nwindow.__omtAcpView = { AcpSessionView, AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDraftAttachments, ACP_HISTORY_PAGE_SIZE, renderSafeMarkdown, computeUnifiedDiff, isSafeExternalUrl, parseSafeFileUrl, extractAcpSelectionContext, extractAcpPathsFromText, extractAcpPointContext, BUILTIN_ACP_AGENTS, resolveBuiltinAcpAgent, makeAgentLogoSvg, renderAgentLogoHtml };\n})();\n</script>\n'; \
 	printf '\n<script>\nclass TerminalApp {\n'; \
 		cat $(JS_DIR)/app.js; \
 		cat $(JS_DIR)/proto.js; \

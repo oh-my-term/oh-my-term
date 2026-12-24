@@ -2049,6 +2049,82 @@ describe('ACP local drafts and state', () => {
         restored.destroy();
     });
 
+    it('restores unsent image and file attachments per session and clears them only after send', async () => {
+        const { AcpDraftAttachmentStore } = await import('../acp_history_cache.js');
+        const store = new AcpDraftAttachmentStore(null);
+        let sent = false;
+        const open = (key) => new AcpSessionView(document.createElement('div'), {
+            sessionId: 'd~s',
+            session: { agent_state: 'idle' },
+            draftKey: key,
+            draftStore: store,
+            historyCache: null,
+            uploadAttachment: async (file) => ({ path: `/tmp/${file.name}` }),
+            sendCommand: () => sent,
+        });
+        const key = 'test.acp.draft.attachments';
+        const imgFile = new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' });
+        const docFile = new File(['hello draft'], 'notes.txt', { type: 'text/plain' });
+
+        const first = open(key);
+        await first._handlePickedFiles([imgFile, docFile]);
+        expect(first.pendingAttachments).toHaveLength(2);
+        first.destroy();
+
+        const other = open(key + '.other');
+        await new Promise((r) => setTimeout(r, 0));
+        expect(other.pendingAttachments).toHaveLength(0);
+        other.destroy();
+
+        const restored = open(key);
+        await vi.waitFor(() => expect(restored.pendingAttachments).toHaveLength(2));
+        expect(restored.pendingAttachments.map((a) => [a.kind, a.name])).toEqual([
+            ['image', 'shot.png'],
+            ['file', 'notes.txt'],
+        ]);
+        expect(restored.pendingAttachments[0].file).toBeTruthy();
+        expect(restored.pendingAttachments[1].file).toBeTruthy();
+        expect(restored.attachPreview.hidden).toBe(false);
+
+        // Failed send keeps cached draft attachments intact.
+        await restored._submitPrompt();
+        expect(restored.pendingAttachments).toHaveLength(2);
+        expect(await store.load(key)).toHaveLength(2);
+
+        // Successful send clears both UI and cached attachments.
+        sent = true;
+        await restored._submitPrompt();
+        expect(restored.pendingAttachments).toHaveLength(0);
+        await vi.waitFor(async () => expect(await store.load(key)).toHaveLength(0));
+        restored.destroy();
+    });
+
+    it('keeps a dedicated fixed-height working slot outside the message stream across idle and running turns', () => {
+        const host = document.createElement('div');
+        const v = new AcpSessionView(host, {
+            sessionId: 'd~s',
+            session: { agent_state: 'idle' },
+            historyCache: null,
+            sendCommand: () => true,
+        });
+        expect(v.workingSlot).toBeTruthy();
+        expect(v.streamStage.contains(v.workingSlot)).toBe(true);
+        expect(v.stream.contains(v.workingSlot)).toBe(false);
+        expect(v.workingSlot.querySelector('.acp-working-indicator')).toBeNull();
+
+        v.handleWireEvent({ seq: 1, ts: Date.now(), event: { type: 'user_message', turn_id: 't1', text: 'hi' } });
+        v.handleWireEvent({ seq: 2, ts: Date.now(), event: { type: 'agent_status', state: 'thinking' } });
+        v.render();
+        expect(v.workingSlot.querySelector('.acp-working-indicator')).toBeTruthy();
+        expect(v.stream.querySelector('.acp-working-indicator')).toBeNull();
+
+        v.handleWireEvent({ seq: 3, ts: Date.now(), event: { type: 'agent_status', state: 'idle' } });
+        v.render();
+        expect(v.workingSlot.querySelector('.acp-working-indicator')).toBeNull();
+        expect(v.streamStage.contains(v.workingSlot)).toBe(true);
+        v.destroy();
+    });
+
     it('reports live state, not cached replay, and explains missing history', () => {
         const onLiveState = vi.fn();
         const v = new AcpSessionView(document.createElement('div'), {

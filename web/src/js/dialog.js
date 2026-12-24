@@ -6318,6 +6318,7 @@
             }
             const draftKey = this._acpDraftKey?.(sessionId);
             try { if (draftKey) localStorage.removeItem(draftKey); } catch (_) {}
+            try { if (draftKey) void window.__omtAcpView?.removeAcpDraftAttachments?.(draftKey); } catch (_) {}
             // A deleted session must not keep a spawnable local intent around.
             this._forgetLocalCreate?.(sessionId);
             this._clearSessionBootstrapInput?.(sessionId);
