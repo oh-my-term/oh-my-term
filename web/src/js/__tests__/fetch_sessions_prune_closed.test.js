@@ -263,6 +263,17 @@ describe('local account session catalog', () => {
         app._showSnapshotMenuState(menu, 'd');
         expect(menu.querySelectorAll('[aria-disabled=true]')).toHaveLength(2);
         expect(menu.querySelector('[data-act=ctx-session-info]')).toBeTruthy();
+
+        // Deleting or opening settings for an offline local direct device must stay enabled.
+        app._directDeviceProfileId = (dev) => (dev?.local_direct_device ? dev.profile_id : null);
+        app.allDevices = [{ id: 'dir~1', profile_id: 'p_dir1', local_direct_device: true, connected: false }];
+        app._deviceCatalogFailed = new Set(['dir~1']);
+        const dirMenu = document.createElement('div');
+        dirMenu.innerHTML = '<div data-act="ctx-device-new-session"></div><div data-act="ctx-device-settings"></div><div data-act="ctx-device-delete"></div>';
+        app._showSnapshotMenuState(dirMenu, 'dir~1');
+        expect(dirMenu.querySelector('[data-act=ctx-device-delete]')).toBeTruthy();
+        expect(dirMenu.querySelector('[data-act=ctx-device-settings]')).toBeTruthy();
+        expect(dirMenu.querySelector('[aria-disabled=true]')).toBeTruthy();
         app.showToast = vi.fn();
         await app.openNewSessionDialog('d');
         expect(app.showToast).toHaveBeenCalledWith(expect.stringContaining('账号未连接'), 3500);
@@ -346,10 +357,10 @@ describe('local account session catalog', () => {
         const { app, window, document } = appDom('https://server.example', { lang: 'zh' });
         const directProfile = {
             id: 'local-direct-1',
-            name: 'OnePlus15',
+            name: 'MobileHost',
             local_mobile: true,
             direct_device: {
-                address: '10.196.0.99:9900',
+                address: '192.0.2.99:9900',
                 fingerprint: 'SHA256:abc123directfp',
             },
         };
@@ -361,7 +372,7 @@ describe('local account session catalog', () => {
             devices: [{
                 id: devId,
                 wire_id: 'abc123directfp',
-                name: 'OnePlus15',
+                name: 'MobileHost',
                 profile_id: 'local-direct-1',
                 status: 'active',
                 connected: true,
@@ -371,7 +382,7 @@ describe('local account session catalog', () => {
             sessions: [{
                 id: `${devId}~sess-1`,
                 device_id: devId,
-                device_name: 'OnePlus15',
+                device_name: 'MobileHost',
                 profile_id: 'local-direct-1',
                 name: 'Local ACP',
                 status: 'running',
@@ -387,7 +398,7 @@ describe('local account session catalog', () => {
         const stored = window.localStorage.getItem(key);
         expect(stored).toBeTruthy();
         // Never leak raw IP/port routes or private cwd into localStorage snapshot.
-        expect(key + stored).not.toMatch(/10\.196\.0\.99|9900|\/secret\/private/);
+        expect(key + stored).not.toMatch(/192\.0\.2\.99|9900|\/secret\/private/);
 
         // Draft key works for direct-device sessions too.
         expect(app._acpDraftKey(`${devId}~sess-1`)).toBeTruthy();
@@ -412,7 +423,7 @@ describe('local account session catalog', () => {
         expect(document.getElementById('sessionList').textContent).toContain('Local ACP');
 
         // Fingerprint change isolates cache from a different host.
-        directProfile.direct_device = { address: '10.196.0.99:9900', fingerprint: 'SHA256:otherhostfp' };
+        directProfile.direct_device = { address: '192.0.2.99:9900', fingerprint: 'SHA256:otherhostfp' };
         app.devices = [];
         app.sessions = [];
         expect(app._restoreSessionSnapshot()).toBe(false);

@@ -949,6 +949,7 @@ svg[stroke="currentColor"] {
             display: flex;
             flex: 1 1 auto;
             gap: 16px;
+            min-width: 0;
             min-height: 0;
             overflow: hidden;
         }
@@ -963,9 +964,12 @@ svg[stroke="currentColor"] {
         }
         .new-session-parameters {
             overflow-y: auto;
+            overflow-x: hidden;
             overscroll-behavior: contain;
             flex: 1 1 auto;
             min-width: 0;
+            max-width: 100%;
+            box-sizing: border-box;
         }
         .ns-conn-list {
             display: flex;
@@ -2761,6 +2765,8 @@ svg[stroke="currentColor"] {
         .modal-overlay {
             position: fixed;
             inset: 0;
+            padding: calc(12px + var(--omt-safe-top, 0px)) calc(12px + var(--omt-safe-right, 0px)) calc(12px + var(--omt-safe-bottom, 0px)) calc(12px + var(--omt-safe-left, 0px));
+            box-sizing: border-box;
             background: var(--omt-overlay);
             backdrop-filter: blur(5px);
             z-index: 50;
@@ -3718,6 +3724,8 @@ svg[stroke="currentColor"] {
         .omt-modal-overlay[data-dialog="tofu-ceremony"] {
             position: fixed;
             inset: 0;
+            padding: calc(12px + var(--omt-safe-top, 0px)) calc(12px + var(--omt-safe-right, 0px)) calc(12px + var(--omt-safe-bottom, 0px)) calc(12px + var(--omt-safe-left, 0px));
+            box-sizing: border-box;
             background: var(--omt-overlay);
             display: flex;
             align-items: center;
@@ -3730,7 +3738,7 @@ svg[stroke="currentColor"] {
             box-sizing: border-box;
             padding: 20px;
             border-color: var(--omt-warm);
-            max-height: calc(var(--omt-form-height, 100vh) - 32px);
+            max-height: min(100%, calc(var(--omt-form-height, 100dvh) - 32px));
             overflow-y: auto;
             color: var(--omt-text);
         }
@@ -5128,6 +5136,35 @@ svg[stroke="currentColor"] {
             #newSessionModal :is(input:not([type=hidden]), textarea) {
                 font-size: 16px;
             }
+            #newSessionModal .modal-field-inline {
+                flex-direction: column;
+                align-items: stretch;
+                gap: 4px;
+            }
+            #newSessionModal .modal-field-inline > label {
+                flex: none;
+                min-width: 0;
+                width: auto;
+                white-space: normal;
+            }
+            #newSessionModal .modal-field-inline > :is(.ns-cwd-picker-wrap, input, select:not(.omt-dd-native), .omt-dd-btn) {
+                flex: none;
+                width: 100% !important;
+                max-width: 100%;
+                min-width: 0;
+            }
+            #newSessionModal .modal-field-inline > .ns-acp-agent-notice {
+                padding-left: 0;
+            }
+            .omt-debug-filter,
+            .omt-debug-input,
+            .setup-text-input,
+            #offlineInput textarea,
+            .agent-session-search,
+            .authorize-pubkey-text,
+            .acp-composer-input {
+                font-size: 16px;
+            }
             #newSessionModal .new-session-device-controls {
                 position: sticky;
                 top: 0;
@@ -6042,6 +6079,12 @@ svg[stroke="currentColor"] {
         body:is(.omt-toolbar-bottom, .omt-split-active) #settingsView {
             padding-top: var(--omt-safe-top, 0px);
         }
+        body.omt-split-active #settingsView {
+            padding-bottom: var(--omt-safe-bottom, 0px);
+            padding-left: var(--omt-safe-left, 0px);
+            padding-right: var(--omt-safe-right, 0px);
+            box-sizing: border-box;
+        }
         #settingsLayout {
             position: relative;
             display: flex;
@@ -6493,7 +6536,7 @@ svg[stroke="currentColor"] {
             /* Honor the iOS status bar / notch: the help view is a fixed
                full-viewport overlay, so the inset would otherwise overlap
                the topbar (2026-09-18 iPad report). */
-            padding: calc(12px + var(--omt-safe-top, 0px)) 20px 12px;
+            padding: calc(12px + var(--omt-safe-top, 0px)) calc(20px + var(--omt-safe-right, 0px)) 12px calc(20px + var(--omt-safe-left, 0px));
             background: var(--omt-surface);
             border-bottom: 1px solid var(--omt-border-soft);
         }
@@ -6632,7 +6675,7 @@ svg[stroke="currentColor"] {
             flex: 1;
             min-height: 0;
             overflow-y: auto;
-            padding: 24px 20px 44px;
+            padding: 24px calc(20px + var(--omt-safe-right, 0px)) calc(44px + var(--omt-safe-bottom, 0px)) calc(20px + var(--omt-safe-left, 0px));
         }
         .help-wrap {
             max-width: 880px;
@@ -8348,7 +8391,7 @@ svg[stroke="currentColor"] {
             position: fixed;
             top: 0;
             right: 0;
-            bottom: 0;
+            bottom: var(--omt-ime-bottom, 0px);
             width: 480px;
             max-width: 92vw;
             display: flex;
@@ -8367,7 +8410,7 @@ svg[stroke="currentColor"] {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            padding: 6px 10px;
+            padding: calc(6px + var(--omt-safe-top, 0px)) calc(10px + var(--omt-safe-right, 0px)) 6px 10px;
             background: var(--dbg-bar);
             border-bottom: 1px solid var(--dbg-border);
         }
@@ -8388,9 +8431,10 @@ svg[stroke="currentColor"] {
             font: inherit;
         }
         .omt-debug-timeline,
-        .omt-debug-preview pre { margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
+        .omt-debug-preview pre { margin: 0; padding: 8px calc(10px + var(--omt-safe-right, 0px)) 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
         .omt-debug-timeline { flex: 1; min-height: 0; }
-        .omt-debug-export { padding: 6px 10px; background: var(--dbg-bar); border-top: 1px solid var(--dbg-border); }
+        .omt-debug-export { padding: 6px calc(10px + var(--omt-safe-right, 0px)) calc(6px + var(--omt-safe-bottom, 0px)) 10px; background: var(--dbg-bar); border-top: 1px solid var(--dbg-border); }
+        :root[data-omt-ime-visible="1"] .omt-debug-export { padding-bottom: 6px; }
         .omt-debug-preview p { margin: 4px 0; }
         .omt-debug-preview { padding-top: 5px; }
         .omt-debug-preview pre { max-height: 32vh; border: 1px solid var(--dbg-border); margin-bottom: 6px; }
@@ -8410,7 +8454,7 @@ svg[stroke="currentColor"] {
             display: flex;
             align-items: center;
             gap: 8px;
-            padding: 4px 10px;
+            padding: 4px calc(10px + var(--omt-safe-right, 0px)) 4px 10px;
             background: var(--dbg-bar);
             border-bottom: 1px solid var(--dbg-border);
         }
@@ -8431,10 +8475,11 @@ svg[stroke="currentColor"] {
             display: flex;
             align-items: center;
             gap: 6px;
-            padding: 5px 10px;
+            padding: 5px calc(10px + var(--omt-safe-right, 0px)) calc(5px + var(--omt-safe-bottom, 0px)) 10px;
             background: var(--dbg-bar);
             border-top: 1px solid var(--dbg-border);
         }
+        :root[data-omt-ime-visible="1"] .omt-debug-inputbar { padding-bottom: 5px; }
         .omt-debug-prompt { color: var(--dbg-ts); flex: 0 0 auto; font-weight: 600; }
         .omt-debug-input {
             flex: 1;
@@ -8450,7 +8495,7 @@ svg[stroke="currentColor"] {
         .omt-debug-line {
             display: flex;
             gap: 8px;
-            padding: 1px 10px;
+            padding: 1px calc(10px + var(--omt-safe-right, 0px)) 1px 10px;
             border-bottom: 1px solid var(--omt-border-soft);
         }
         .omt-debug-ts { color: var(--dbg-ts); flex: 0 0 auto; }
@@ -12680,7 +12725,7 @@ body.theme-light .modal-content.device-add-choices {
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    max-height: min(88vh, 760px);
+    max-height: min(88dvh, 760px, var(--omt-form-height, 100dvh));
 }
 .add-device-modal::before,
 .device-add-choices::before {
@@ -14339,7 +14384,13 @@ body.theme-light #addClientModal .setup-target-tabs {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+}
+.ns-acp-resume-head > label {
+    flex: 1 1 180px;
+    min-width: 0;
+    white-space: normal;
 }
 .ns-acp-resume-head-actions {
     display: flex;
@@ -14685,10 +14736,11 @@ body.theme-light #addClientModal .setup-target-tabs {
     gap: 4px 10px;
 }
 .modal-field-inline > label {
-    flex: 0 0 64px;
-    min-width: 64px;
+    flex: 0 0 84px;
+    min-width: 84px;
     margin-bottom: 0 !important;
-    white-space: nowrap;
+    white-space: normal;
+    line-height: 1.25;
 }
 .modal-field-inline > .ns-cwd-picker-wrap,
 .modal-field-inline > input,
@@ -15618,13 +15670,16 @@ code.acp-dependency-hint { display: block; user-select: text; }
 
 .acp-composer {
     position: relative;
-    padding: 8px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+    padding: 8px 14px calc(10px + var(--omt-safe-bottom, 0px));
     border-top: 1px solid var(--omt-border-soft);
     background: var(--omt-surface);
     min-height: 0;
     display: flex;
     flex-direction: column;
     touch-action: none;
+}
+:root[data-omt-ime-visible="1"] .acp-composer {
+    padding-bottom: 8px !important;
 }
 /* The bottom toolbar already reserves the system inset outside the session. */
 body:is(.omt-toolbar-bottom, .omt-split-active) .acp-view:not(.is-composer-fullscreen) .acp-composer {
@@ -15794,7 +15849,7 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     position: absolute;
     inset: 0;
     z-index: 20;
-    padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+    padding: 12px 14px calc(12px + var(--omt-safe-bottom, 0px));
     border-top: 0;
 }
 .acp-view.is-composer-fullscreen .acp-composer-box,
@@ -15984,6 +16039,8 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-width: 0;
+    max-width: 100%;
     margin-bottom: 10px;
     padding-bottom: 8px;
     border-bottom: 1px solid var(--omt-border-soft);
@@ -16000,6 +16057,9 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     cursor: pointer;
 }
 .ns-selected-device-chip {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: right;
     font-size: 12px;
     font-weight: 600;
     color: var(--omt-accent);
@@ -18761,7 +18821,7 @@ select:not([hidden]) {
     .acp-agent-badge, .acp-agent-version, .acp-provider-badge, .acp-mode-picker {
         display: none;
     }
-    .acp-composer { padding: 7px 10px calc(8px + env(safe-area-inset-bottom, 0px)); }
+    .acp-composer { padding: 7px 10px calc(8px + var(--omt-safe-bottom, 0px)); }
 }
 @container (max-width: 520px) {
     .acp-history-btn-label, .acp-keep-alive-label, .acp-perm-mode-detail { display: none; }
@@ -19487,8 +19547,10 @@ select:not([hidden]) {
     background: rgba(8, 10, 14, 0.94);
     display: flex;
     flex-direction: column;
-    padding-top: env(safe-area-inset-top, 0px);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-top: var(--omt-safe-top, 0px);
+    padding-right: var(--omt-safe-right, 0px);
+    padding-bottom: var(--omt-safe-bottom, 0px);
+    padding-left: var(--omt-safe-left, 0px);
 }
 .file-image-fs-bar {
     display: flex;

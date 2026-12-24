@@ -2,20 +2,27 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>Oh My Term</title>
     <style>
+        :root {
+            --omt-safe-top: env(safe-area-inset-top, 0px);
+            --omt-safe-right: env(safe-area-inset-right, 0px);
+            --omt-safe-bottom: env(safe-area-inset-bottom, 0px);
+            --omt-safe-left: env(safe-area-inset-left, 0px);
+        }
         * { box-sizing: border-box; }
-        body { margin: 0; font: 14px/1.5 system-ui, -apple-system, sans-serif; background: var(--omt-bg); color: var(--omt-text); display: flex; flex-direction: column; min-height: 100vh; }
-        header { padding: 14px 22px 10px; border-bottom: 1px solid var(--omt-border); }
+        body { margin: 0; font: 14px/1.5 system-ui, -apple-system, sans-serif; background: var(--omt-bg); color: var(--omt-text); display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+        header { padding: calc(14px + var(--omt-safe-top, 0px)) calc(22px + var(--omt-safe-right, 0px)) 10px calc(22px + var(--omt-safe-left, 0px)); border-bottom: 1px solid var(--omt-border); }
         .brand-name { font-weight: 700; letter-spacing: .12em; font-size: 12px; color: var(--omt-accent); }
         .brand-sub { color: var(--omt-muted); font-size: 11px; }
-        main { padding: 18px 22px; display: flex; flex-direction: column; gap: 12px; }
+        main { padding: 18px calc(22px + var(--omt-safe-right, 0px)) calc(18px + var(--omt-safe-bottom, 0px)) calc(22px + var(--omt-safe-left, 0px)); display: flex; flex-direction: column; gap: 12px; }
         h1 { font-size: 16px; margin: 0; }
         .meta { color: var(--omt-muted); font-size: 13px; }
         .meta b { color: var(--omt-text); font-weight: 600; }
         label { display: block; font-size: 12px; color: var(--omt-muted); margin: 8px 0 4px; }
         input[type="password"], textarea { width: 100%; background: var(--omt-surface); color: var(--omt-text); border: 1px solid var(--omt-border); border-radius: 8px; padding: 8px 10px; font: 13px/1.4 ui-monospace, monospace; }
+        @media (max-width: 640px) { input[type="password"], textarea { font-size: 16px; } }
         textarea { min-height: 96px; resize: vertical; white-space: pre; }
         input:focus, textarea:focus { outline: none; border-color: var(--omt-accent); }
         .row { display: flex; gap: 8px; }

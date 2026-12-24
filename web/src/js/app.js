@@ -1244,10 +1244,19 @@
                 if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
                 if (!Number.isFinite(vv.height) || !(vv.height > 0)) return;
                 const termMeasure = document.getElementById('terminalArea');
-                if (!termMeasure) return;
-                const rect = termMeasure.getBoundingClientRect();
+                const acpComposer = document.querySelector('.acp-view:not([hidden]) .acp-composer');
+                let targetBottom = 0;
+                if (termMeasure) {
+                    const r = termMeasure.getBoundingClientRect();
+                    if (r.height > 0) targetBottom = Math.max(targetBottom, r.bottom);
+                }
+                if (acpComposer) {
+                    const cr = acpComposer.getBoundingClientRect();
+                    if (cr.height > 0) targetBottom = Math.max(targetBottom, cr.bottom);
+                }
+                if (targetBottom <= 0) return;
                 const visibleBottom = (vv.offsetTop || 0) + vv.height;
-                const shortfall = Math.round(rect.bottom - visibleBottom);
+                const shortfall = Math.round(targetBottom - visibleBottom);
                 // The measured rect includes any padding applied by the first frame.
                 if (shortfall <= 1) return;
                 const current = Number.parseFloat(appEl.style.paddingBottom);
@@ -1261,7 +1270,7 @@
                     this._kbTracePush?.('comp', {
                         shortfall, cur: current, target,
                         vh: Math.round(vv.height), ot: Math.round(vv.offsetTop || 0),
-                        rb: Math.round(rect.bottom), ep: epoch,
+                        rb: Math.round(targetBottom), ep: epoch,
                     });
                 }
             };
@@ -1548,6 +1557,28 @@
         vv.addEventListener('scroll', schedule);
         window.addEventListener('orientationchange', schedule);
         window.addEventListener('resize', schedule);
+        // iOS Chinese/CJK IMEs (e.g. 9-key Pinyin with candidate bar + accessory
+        // bar) can settle their final visualViewport height after focusin without
+        // firing a trailing resize event (until switching keyboards). Re-sample
+        // across the keyboard animation window on focusin/focusout so the composer
+        // is never left buried behind the IME.
+        let focusTimers = [];
+        const clearFocusTimers = () => {
+            for (const id of focusTimers) clearTimeout(id);
+            focusTimers = [];
+        };
+        document.addEventListener('focusin', (ev) => {
+            const t = ev?.target;
+            if (!t || !(/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable === true)) return;
+            schedule();
+            clearFocusTimers();
+            focusTimers.push(setTimeout(schedule, 140));
+            focusTimers.push(setTimeout(schedule, 360));
+        });
+        document.addEventListener('focusout', () => {
+            clearFocusTimers();
+            focusTimers.push(setTimeout(schedule, 140));
+        });
         this._synthesizeIosImeInsets();
         // WKWebView viewport-stall watchdog (2026-09-30, live squash
         // reports): on older iPads the visualViewport can MISS its restore
@@ -1883,9 +1914,19 @@
         }
         // Keyboard provably absent: no editable focus (the focus cross-check
         // invariant — the system keyboard cannot exist without focus).
+        // Conversely, if editable focus IS held and visualViewport shrunk for an
+        // IME (e.g. Chinese 9-key IME opened without a trailing vv resize) while
+        // the applied state missed it or drifted from the live deficit, re-run
+        // synthesis immediately instead of silently leaving the input buried.
         const el = document.activeElement;
         const focusInText = !!el && (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable === true);
-        if (focusInText) return;
+        if (focusInText) {
+            const appliedBottom = Number(this._lastAndroidInsets?.imeBottom) || 0;
+            if (this._iosImeAppliedImeVisible !== true || Math.abs(deficit - appliedBottom) > 8) {
+                this._synthesizeIosImeInsets();
+            }
+            return;
+        }
         this._iosViewportHealRounds = (this._iosViewportHealRounds || 0) + 1;
         try { window.scrollTo(0, 0); } catch (_) {}
         try {
@@ -6558,13 +6599,13 @@
             }
         }
         msg.setAttribute('role', 'status');
-        el.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);'
+        el.style.cssText = 'position:fixed;left:50%;bottom:calc(24px + max(var(--omt-safe-bottom, 0px), var(--omt-ime-bottom, 0px)));transform:translateX(-50%);'
             + 'z-index:99999;font-size:13px;max-width:min(640px,calc(100vw - 24px));'
             + (nonDismissible ? '' : 'cursor:pointer;')
             + 'pointer-events:' + (nonDismissible && !options.actionLabel ? 'none' : 'auto');
         if (options.aboveAction) {
             const action = document.querySelector('.omt-toast-has-action');
-            if (action) el.style.bottom = `${action.offsetHeight + 32}px`;
+            if (action) el.style.bottom = `calc(${action.offsetHeight + 32}px + max(var(--omt-safe-bottom, 0px), var(--omt-ime-bottom, 0px)))`;
         }
         document.body.appendChild(el);
         const stop = () => {

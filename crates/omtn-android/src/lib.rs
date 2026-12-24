@@ -1154,9 +1154,8 @@ async fn omtn_set_theme(
     // than Tauri's unsupported mobile WebviewWindow color APIs. Keep the
     // window in the command signature so Tauri scopes this invocation to the
     // calling webview, then deliberately consume it on every target.
-    let _ = window;
     let theme = omtn_theme::ThemeRequest::parse(dark, &background, &foreground, &accent)?;
-    crate::theme::apply_native_theme(theme).await
+    crate::theme::apply_native_theme(&window, theme).await
 }
 
 /// Local origin of the embedded omta pages on THIS platform: wry registers

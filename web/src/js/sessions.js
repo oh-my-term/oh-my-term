@@ -2617,9 +2617,15 @@
     _showSnapshotMenuState(menu, deviceId) {
         const reason = this._cachedSessionReason(deviceId);
         if (!reason) return;
+        const device = (this.allDevices || this.devices || []).find(row => row.id === deviceId);
+        const isLocalDirect = !!this._directDeviceProfileId?.(device);
+        const isAccountDirect = !isLocalDirect && !!device?.direct_endpoint;
+        const accountOffline = reason === this._sessionT('catalog_account_offline');
+        const canManageDirectOffline = isLocalDirect || (isAccountDirect && !accountOffline);
         for (const item of menu.querySelectorAll('[data-act]')) {
             if (['ctx-session-info', 'ctx-locate-device', 'ctx-device-info', 'ctx-session-colors', 'ctx-detach',
                 'ctx-open-in-normal-view', 'ctx-open-in-split-view', 'ctx-device-trust'].includes(item.dataset.act)) continue;
+            if (canManageDirectOffline && (item.dataset.act === 'ctx-device-delete' || item.dataset.act === 'ctx-device-settings')) continue;
             item.removeAttribute('data-act');
             item.setAttribute('aria-disabled', 'true');
             item.removeAttribute('aria-haspopup');

@@ -2,14 +2,20 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="referrer" content="no-referrer">
     <title>Completing sign-in — Oh My Term</title>
     <style>
-        :root { color-scheme: dark; }
+        :root {
+            color-scheme: dark;
+            --omt-safe-top: env(safe-area-inset-top, 0px);
+            --omt-safe-right: env(safe-area-inset-right, 0px);
+            --omt-safe-bottom: env(safe-area-inset-bottom, 0px);
+            --omt-safe-left: env(safe-area-inset-left, 0px);
+        }
         * { box-sizing: border-box; }
         html { min-height: 100%; }
-        body { min-height: 100vh; margin: 0; padding: clamp(24px, 6vw, 72px) 20px; display: grid; place-items: center; background: var(--omt-bg); color: var(--omt-text); font: 14px/1.6 var(--omt-ui-font); overflow-x: hidden; position: relative; isolation: isolate; }
+        body { min-height: 100vh; min-height: 100dvh; margin: 0; padding: calc(clamp(24px, 6vw, 72px) + var(--omt-safe-top, 0px)) calc(20px + var(--omt-safe-right, 0px)) calc(clamp(24px, 6vw, 72px) + var(--omt-safe-bottom, 0px)) calc(20px + var(--omt-safe-left, 0px)); display: grid; place-items: center; background: var(--omt-bg); color: var(--omt-text); font: 14px/1.6 var(--omt-ui-font); overflow-x: hidden; position: relative; isolation: isolate; }
         body::before { content: ''; position: fixed; inset: 0; z-index: -2; pointer-events: none; background: radial-gradient(circle at 10% 12%, var(--omt-accent-glow), transparent 30%), radial-gradient(circle at 88% 82%, var(--omt-bg-cool-glow), transparent 34%), linear-gradient(140deg, transparent 0 44%, var(--omt-bg-bottom-glow) 44.1% 44.2%, transparent 44.3%); }
         body::after { content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: .42; background-image: linear-gradient(#ffffff04 1px, transparent 1px), linear-gradient(90deg, #ffffff04 1px, transparent 1px); background-size: 32px 32px; mask-image: linear-gradient(135deg, #000, transparent 72%); }
         .page-shell { width: min(100%, 520px); }

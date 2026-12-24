@@ -2,17 +2,24 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <title>Accounts — Oh My Term</title>
 <style>
-  :root { color-scheme: dark; }
+  :root {
+    color-scheme: dark;
+    --omt-safe-top: env(safe-area-inset-top, 0px);
+    --omt-safe-right: env(safe-area-inset-right, 0px);
+    --omt-safe-bottom: env(safe-area-inset-bottom, 0px);
+    --omt-safe-left: env(safe-area-inset-left, 0px);
+  }
   * { box-sizing: border-box; }
   html { min-height: 100%; }
   body {
     margin: 0;
     min-height: 100vh;
-    padding: 14px;
+    min-height: 100dvh;
+    padding: calc(14px + var(--omt-safe-top, 0px)) calc(14px + var(--omt-safe-right, 0px)) calc(14px + var(--omt-safe-bottom, 0px)) calc(14px + var(--omt-safe-left, 0px));
     background: var(--omt-bg);
     color: var(--omt-text);
     font: 13px/1.5 var(--omt-ui-font);

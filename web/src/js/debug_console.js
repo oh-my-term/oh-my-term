@@ -633,10 +633,10 @@ export function installDebugConsole(win) {
         if (v) {
             if (tab === 'network') render(true);
             else setTab('logs');
-            // Focus the input line: opening the console is usually followed by
-            // typing a command. The terminal keeps its selection through the
-            // focus change (xterm does not clear on blur).
-            try { if (tab === 'logs' && input?.focus) input.focus(); } catch (_) {}
+            // Focus the input line on desktop: opening the console is usually followed
+            // by typing a command. On mobile, skip auto-focus so the soft keyboard does
+            // not immediately obscure the log list.
+            try { if (tab === 'logs' && !win.app?.isMobile && input?.focus) input.focus(); } catch (_) {}
         }
     }
 

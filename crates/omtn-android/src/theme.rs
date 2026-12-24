@@ -54,9 +54,13 @@ fn apply_android_theme(theme: ThemeRequest) -> Result<(), String> {
 }
 
 /// Apply a validated theme through the platform-specific native mechanism.
-pub async fn apply_native_theme(theme: ThemeRequest) -> Result<(), String> {
+pub async fn apply_native_theme(
+    window: &tauri::WebviewWindow,
+    theme: ThemeRequest,
+) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
+        let _ = window;
         // JNI attachment and method dispatch can block, so keep them off the
         // async executor. MainActivity posts the actual view work to its UI
         // thread before returning from the Java method.
@@ -68,18 +72,67 @@ pub async fn apply_native_theme(theme: ThemeRequest) -> Result<(), String> {
 
     #[cfg(target_os = "ios")]
     {
-        let _ = theme;
-        return Err(
-            "native theme colors are unavailable on iOS: Tauri WebviewWindow background and theme APIs are unsupported"
-                .to_string(),
-        );
+        return apply_ios_theme(window, theme).await;
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         // The mobile crate's host target exists for source and command tests;
         // desktop rendering is implemented by omtn-desktop.
-        let _ = theme;
+        let _ = (window, theme);
         Ok(())
     }
+}
+
+#[cfg(target_os = "ios")]
+async fn apply_ios_theme(
+    window: &tauri::WebviewWindow,
+    theme: ThemeRequest,
+) -> Result<(), String> {
+    use tokio::sync::oneshot;
+
+    let (tx, rx) = oneshot::channel::<Result<(), String>>();
+    let dispatched = window.with_webview(move |wv| {
+        let outcome = (|| unsafe {
+            use objc2::rc::Retained;
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send};
+
+            // UIUserInterfaceStyleLight = 1, UIUserInterfaceStyleDark = 2.
+            let style: isize = if theme.dark { 2 } else { 1 };
+            let r = f64::from(theme.background.red) / 255.0;
+            let g = f64::from(theme.background.green) / 255.0;
+            let b = f64::from(theme.background.blue) / 255.0;
+            let color: Retained<AnyObject> = msg_send![
+                class!(UIColor),
+                colorWithRed: r,
+                green: g,
+                blue: b,
+                alpha: 1.0f64
+            ];
+
+            let wk = &*(wv.inner() as *const AnyObject);
+            let _: () = msg_send![wk, setOverrideUserInterfaceStyle: style];
+            let _: () = msg_send![wk, setBackgroundColor: &*color];
+
+            let scroll_view: Retained<AnyObject> = msg_send![wk, scrollView];
+            let _: () = msg_send![&*scroll_view, setBackgroundColor: &*color];
+
+            let superview: Option<Retained<AnyObject>> = msg_send![wk, superview];
+            if let Some(ref sv) = superview {
+                let _: () = msg_send![&**sv, setBackgroundColor: &*color];
+            }
+
+            let ui_window: Option<Retained<AnyObject>> = msg_send![wk, window];
+            if let Some(ref win) = ui_window {
+                let _: () = msg_send![&**win, setOverrideUserInterfaceStyle: style];
+                let _: () = msg_send![&**win, setBackgroundColor: &*color];
+            }
+            Ok(())
+        })();
+        let _ = tx.send(outcome);
+    });
+    dispatched.map_err(|error| format!("iOS theme dispatch failed: {error}"))?;
+    rx.await
+        .map_err(|_| "iOS theme main-thread callback dropped".to_string())?
 }

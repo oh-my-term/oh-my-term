@@ -898,4 +898,25 @@ describe('iOS lock/unlock lifecycle (gitea #10)', () => {
         expect(timers).toContain('_iosImeEpoch');
         expect(timers).toContain('document.hidden');
     });
+
+    it('recovers buried Chinese IME padding via focusin and stall watchdog without needing keyboard switch', () => {
+        const { app, vv, appEl } = mountTerminal();
+        installBridge(app);
+        // Simulate iOS Chinese 9-key IME shrinking visualViewport after focus
+        // without firing a trailing visualViewport resize event.
+        const ta = document.createElement('textarea');
+        document.body.appendChild(ta);
+        ta.focus();
+        vv.height = LAYOUT_H - 390;
+        ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        vi.advanceTimersByTime(400);
+        expect(document.documentElement.dataset.omtImeVisible).toBe('1');
+        expect(appEl.style.paddingBottom).toBe('390px');
+
+        // Also verify watchdog catches a missed IME height change while focus stays held.
+        vv.height = LAYOUT_H - 430;
+        appMethods._healIosViewportStall.call(app);
+        expect(appEl.style.paddingBottom).toBe('430px');
+        ta.remove();
+    });
 });
