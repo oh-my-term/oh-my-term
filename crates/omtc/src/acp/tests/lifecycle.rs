@@ -238,6 +238,153 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn claude_macos_keychain_conflict_guides_and_clears_in_one_click() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude-cfg");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"valid-tok","refreshToken":"valid-ref","expiresAt":4102444800000}}"#,
+        )
+        .unwrap();
+        let stale_marker = dir.path().join("keychain-present");
+        let lock_marker = dir.path().join("keychain-locked");
+        std::fs::write(&stale_marker, "1").unwrap();
+        std::fs::write(&lock_marker, "1").unwrap();
+
+        let security_cli = dir.path().join("mock-security");
+        std::fs::write(
+            &security_cli,
+            format!(
+                r#"#!/bin/sh
+cmd="$1"
+if [ "$cmd" = "find-generic-password" ]; then
+    if [ -f "{stale}" ]; then
+        printf '"mdat"<timedate>=0x00 "20250101000000Z\\000"\n'
+        exit 0
+    fi
+    exit 44
+fi
+if [ "$cmd" = "delete-generic-password" ]; then
+    if [ -f "{locked}" ]; then
+        exit 36
+    fi
+    if [ -f "{stale}" ]; then
+        rm -f "{stale}"
+        exit 0
+    fi
+    exit 44
+fi
+exit 1
+"#,
+                stale = stale_marker.display(),
+                locked = lock_marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = dir.path().join("claude_adapter.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import sys,json,os
+for line in sys.stdin:
+    req=json.loads(line)
+    if "id" not in req: continue
+    msg={{"jsonrpc":"2.0","id":req["id"]}}
+    if req["method"]=="initialize":
+        msg["result"]={{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}
+    elif req["method"]=="session/prompt" and os.path.exists("{stale}"):
+        msg["error"]={{"code":-32603,"message":"Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"}}
+    elif req["method"]=="session/prompt":
+        msg["result"]={{"stopReason":"end_turn"}}
+    else:
+        msg["result"]={{"sessionId":"kc-session"}}
+    print(json.dumps(msg),flush=True)
+"#,
+                stale = stale_marker.display(),
+            ),
+        )
+        .unwrap();
+
+        let mut desc = python_agent("claude", "Claude Code", &script);
+        desc.env.insert(
+            "TEST_KEYCHAIN_CLI".into(),
+            security_cli.to_string_lossy().into_owned(),
+        );
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            claude_dir.to_string_lossy().into_owned(),
+        );
+        let mgr = Arc::new(AcpManager::new(None));
+        let (tx, mut rx) = mpsc::channel(128);
+        let sess = mgr
+            .create_session_with_descriptor(
+                "kc-test".into(),
+                "test".into(),
+                dir.path().to_string_lossy().into_owned(),
+                desc,
+                String::new(),
+                extra_env,
+                Some(tx.clone()),
+            )
+            .await
+            .unwrap();
+        recv_lifecycle_through(&sess, &mut rx, "initial ready", |ev| {
+            ev["type"] == "session_ready"
+        })
+        .await;
+
+        mgr.handle_input("kc-test", r#"{"op":"prompt","text":"hello"}"#, &tx)
+            .await;
+        let events = recv_lifecycle_through(&sess, &mut rx, "keychain conflict", |ev| {
+            ev["auth_issue"] == "claude_macos_keychain_conflict"
+        })
+        .await;
+        assert!(events.iter().any(|ev| {
+            ev["event"]["auth_issue"] == "claude_macos_keychain_conflict"
+                && ev["event"]["inline_login"] == true
+        }));
+
+        // First attempt while Keychain is locked must report keychain_locked and keep login flow alive.
+        let (viewer, mut viewer_rx) = mpsc::channel(16);
+        mgr.handle_input(
+            "kc-test",
+            r#"{"op":"agent_login","action":"clear_keychain"}"#,
+            &viewer,
+        )
+        .await;
+        recv_lifecycle_through(&sess, &mut viewer_rx, "keychain locked", |ev| {
+            ev["state"] == "keychain_locked"
+        })
+        .await;
+        assert!(stale_marker.exists());
+
+        // Unlock Keychain and retry one-click clear: deletes stale item, restarts adapter, replays prompt.
+        std::fs::remove_file(&lock_marker).unwrap();
+        mgr.handle_input(
+            "kc-test",
+            r#"{"op":"agent_login","action":"clear_keychain"}"#,
+            &viewer,
+        )
+        .await;
+        recv_lifecycle_through(&sess, &mut rx, "reopened ready", |ev| {
+            ev["type"] == "session_ready"
+        })
+        .await;
+        recv_lifecycle_through(&sess, &mut rx, "replayed turn done", |ev| {
+            ev["type"] == "turn_done"
+        })
+        .await;
+        assert!(!stale_marker.exists());
+        sess.kill().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn acp_full_lifecycle_streaming_tools_diff_permission_and_replay() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("workspace_agent.py");

@@ -10052,9 +10052,12 @@ export class AcpSessionView {
         el.classList.add('acp-auth-guidance');
         if (item.inlineLogin) el.dataset.inlineLogin = '1';
         const name = this.session?.agent_name || this.agentName || this.agentId;
-        const hint = item.authIssue === 'qoder_login_with_provider'
-            ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
-            : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
+        const keychainConflict = item.authIssue === 'claude_macos_keychain_conflict';
+        const hint = keychainConflict
+            ? this._tr('acp_auth_claude_keychain_conflict', 'A stale Claude login entry in macOS Keychain is overriding ~/.claude/.credentials.json (common after signing in over SSH). Clear the stale Keychain entry to resume without signing in again.')
+            : item.authIssue === 'qoder_login_with_provider'
+                ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
+                : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
         el.appendChild(this._node('div', 'acp-dependency-hint', hint));
         const supportsInlineLogin = item.inlineLogin
             || ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'qoder'].includes(this.agentId);
@@ -10063,22 +10066,42 @@ export class AcpSessionView {
                 this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.')));
             return;
         }
-        const btn = this._node('button', 'acp-restart-btn primary', this._tr('acp_auth_login_action', 'Sign in'));
-        btn.type = 'button';
-        btn.disabled = !!this.reconnectState;
-        btn.addEventListener('click', () => this._beginLogin());
-        if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
-        if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && (this._loginResumable || !item.inlineLogin)) {
-            const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
-            retry.type = 'button';
-            retry.disabled = !!this.reconnectState;
-            retry.onclick = () => {
+        if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
+            const clearBtn = this._node('button', 'acp-restart-btn primary',
+                this._tr('acp_login_clear_keychain', 'Clear stale Keychain & retry'));
+            clearBtn.type = 'button';
+            clearBtn.disabled = !!this.reconnectState;
+            clearBtn.onclick = () => {
                 if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
                 this._loginActive = true;
-                this._loginEvent({state:'restarting'});
-                this._loginCommand('retry');
+                this._loginEvent({ state: 'restarting' });
+                this._loginCommand('clear_keychain');
             };
-            el.appendChild(retry);
+            el.appendChild(clearBtn);
+            const reloginBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_relogin', 'Sign in again'));
+            reloginBtn.type = 'button';
+            reloginBtn.disabled = !!this.reconnectState;
+            reloginBtn.addEventListener('click', () => this._beginLogin());
+            el.appendChild(reloginBtn);
+        } else {
+            const btn = this._node('button', 'acp-restart-btn primary', this._tr('acp_auth_login_action', 'Sign in'));
+            btn.type = 'button';
+            btn.disabled = !!this.reconnectState;
+            btn.addEventListener('click', () => this._beginLogin());
+            if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
+            if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && (this._loginResumable || !item.inlineLogin)) {
+                const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
+                retry.type = 'button';
+                retry.disabled = !!this.reconnectState;
+                retry.onclick = () => {
+                    if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                    this._loginActive = true;
+                    this._loginEvent({state:'restarting'});
+                    this._loginCommand('retry');
+                };
+                el.appendChild(retry);
+            }
         }
         if (item.loginResolved && item.inlineLogin) el.hidden = true;
     }
@@ -10376,10 +10399,13 @@ export class AcpSessionView {
                 reopen_failed: this._tr('acp_login_reopen_failed', 'Sign-in completed, but the agent could not reopen the session. Start a new session.'),
                 timeout: this._tr('acp_login_timeout', 'Sign-in timed out. Try again.'),
                 busy: this._tr('acp_login_busy', 'Sign-in already started.'),
+                keychain_locked: this._tr('acp_login_keychain_locked', 'macOS Keychain is locked, so the stale entry could not be cleared automatically. Unlock the Mac screen and retry, or sign in again.'),
+                keychain_failed: this._tr('acp_login_keychain_failed', 'Could not clear the stale macOS Keychain entry automatically. Run `security delete-generic-password -s "Claude Code-credentials"` on the device, or sign in again.'),
                 unavailable: expired ? this._tr('acp_login_timeout', 'Sign-in timed out. Try again.') : this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
             panel.appendChild(this._node('span', '', reason || message));
             if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
+            if (['keychain_locked', 'keychain_failed'].includes(state)) button(this._tr('acp_login_relogin', 'Sign in again'), () => this._beginLogin());
             if (!this._loginActive) button(this._tr('close', 'Close'), () => { panel.hidden = true; });
             return;
         }

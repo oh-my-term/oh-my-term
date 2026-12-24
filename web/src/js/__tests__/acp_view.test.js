@@ -436,6 +436,39 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.sendCommand).toHaveBeenCalledWith({op:'agent_login',action:'retry'});
     });
 
+    it('guides one-click stale macOS Keychain cleanup for Claude and handles locked Keychain fallback', () => {
+        view.session.agent_id = view.agentId = 'claude';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, {
+            type: 'turn_error',
+            auth_issue: 'claude_macos_keychain_conflict',
+            inline_login: true,
+            login_resume: true,
+        });
+        view.render();
+        const card = host.querySelector('.acp-auth-guidance');
+        expect(card).not.toBeNull();
+        expect(card.textContent).toContain('Keychain');
+        const clearBtn = card.querySelector('button.primary');
+        const reloginBtn = card.querySelector('button:not(.primary)');
+        expect(clearBtn).not.toBeNull();
+        expect(reloginBtn).not.toBeNull();
+
+        clearBtn.click();
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'clear_keychain' });
+        emit(0, { type: 'agent_login', state: 'keychain_locked' });
+        expect(view.loginPanel.hidden).toBe(false);
+        expect(view.loginPanel.textContent).toContain('Keychain is locked');
+        expect(view.loginPanel.querySelector('button')?.textContent).toContain('Sign in again');
+
+        clearBtn.click();
+        emit(0, { type: 'agent_login', state: 'restarting' });
+        emit(2, { type: 'session_ready', acp_session_id: 'resumed-after-keychain' });
+        expect(view.loginPanel.hidden).toBe(true);
+        expect(host.querySelector('.acp-auth-guidance')?.hidden).toBe(true);
+        expect(host.querySelector('.acp-auth-guidance button')).toBeNull();
+    });
+
     it('offers guided inline sign-in and retry buttons on legacy session/prompt OAuth expiry for supported agents', () => {
         view.session.agent_id = view.agentId = 'claude';
         view.sendCommand = vi.fn(() => true);
