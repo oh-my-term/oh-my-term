@@ -2388,6 +2388,7 @@ export const OMT_I18N_DICTIONARIES = {
         sub_term_send: { en: 'Send to Terminal', zh: '发送到终端' },
         sub_term_exited_code: { en: 'Shell exited (code {code})', zh: '终端已退出（退出码 {code}）' },
         sub_term_upgrade_omtc: { en: 'Upgrade omtc on this device to use the companion terminal', zh: '请更新设备上的 omtc 以使用伴随终端' },
+        sub_term_starting: { en: 'Starting shell…', zh: '正在启动终端…' },
         sub_term_error: { en: 'Failed to start companion terminal', zh: '启动伴随终端失败' },
         acp_copied_rich_text: { en: 'Copied rich text', zh: '已复制富文本' },
         acp_copied_plain_text: { en: 'Copied plain text', zh: '已复制纯文本' },

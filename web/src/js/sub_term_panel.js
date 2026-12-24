@@ -115,6 +115,11 @@
             resizeObserver: null,
             fitRaf: 0,
             openedOnce: false,
+            opening: false,
+            needsResync: false,
+            openWatchdog: null,
+            openHintTimer: null,
+            openRetryCount: 0,
             ready: false,
             exited: false,
             hasReceivedOutput: false,
@@ -283,6 +288,99 @@
         }
     }
 
+    _isSubTermVisible(sessionId) {
+        if (this._splitView) return Boolean(this._splitView.subTermPanels?.has(sessionId));
+        return Boolean(this._subTermPanelOpen && this._activeSubTermSessionId === sessionId);
+    }
+
+    _clearSubTermOpenTimers(inst) {
+        if (!inst) return;
+        if (inst.openWatchdog) {
+            clearTimeout(inst.openWatchdog);
+            inst.openWatchdog = null;
+        }
+        if (inst.openHintTimer) {
+            clearTimeout(inst.openHintTimer);
+            inst.openHintTimer = null;
+        }
+    }
+
+    _requestSubTermOpen(sessionId, { restart = false, attempt = 0 } = {}) {
+        const entry = this.terminals?.[sessionId];
+        const inst = entry?._subTerm;
+        if (!entry || !inst) return false;
+        this._clearSubTermOpenTimers(inst);
+        const dims = this._fitSubTermNow(sessionId);
+        inst.opening = true;
+        inst.needsResync = false;
+        inst.openRetryCount = attempt;
+        if (restart) {
+            inst.ready = false;
+            inst.exited = false;
+            inst.hasReceivedOutput = false;
+            inst.exitBar.hidden = true;
+            try { inst.term?.reset(); } catch (_) {}
+        } else if (inst.exited) {
+            inst.ready = false;
+            inst.exited = false;
+            inst.exitBar.hidden = true;
+        }
+        if (!inst.ready) {
+            inst.openHintTimer = setTimeout(() => {
+                inst.openHintTimer = null;
+                if (inst.opening && !inst.ready && !inst.exited) {
+                    inst.exitMsg.textContent = this._subTermT('sub_term_starting', 'Starting shell…');
+                    inst.exitBar.hidden = false;
+                }
+            }, 400);
+        }
+        const scheduleRetry = (delayMs, maxAttempts) => {
+            this._clearSubTermOpenTimers(inst);
+            if (!inst.opening || inst.ready || inst.exited) return;
+            if (attempt + 1 < maxAttempts && this._isSubTermVisible(sessionId)) {
+                inst.openWatchdog = setTimeout(() => {
+                    inst.openWatchdog = null;
+                    if (!inst.ready && !inst.exited && this._isSubTermVisible(sessionId)) {
+                        this._requestSubTermOpen(sessionId, { restart: false, attempt: attempt + 1 });
+                    }
+                }, delayMs);
+            } else {
+                inst.opening = false;
+                inst.exitMsg.textContent = this._subTermT('sub_term_error', 'Failed to start companion terminal');
+                inst.exitBar.hidden = false;
+            }
+        };
+        const sent = this._sendSubTermCommand(sessionId, {
+            op: 'sub_term_open',
+            cols: dims.cols,
+            rows: dims.rows,
+            cwd: entry.acpView?.cwd || undefined,
+            restart: Boolean(restart),
+        });
+        if (sent === false) {
+            scheduleRetry(500, 6);
+            return false;
+        }
+        inst.openWatchdog = setTimeout(() => {
+            inst.openWatchdog = null;
+            if (inst.opening && !inst.ready && !inst.exited) {
+                scheduleRetry(1500, 4);
+            }
+        }, 2500);
+        if (sent && typeof sent.then === 'function') {
+            sent.then((ok) => {
+                if (ok === false && inst.opening && !inst.ready && !inst.exited) {
+                    scheduleRetry(500, 6);
+                }
+            }).catch(() => {
+                if (inst.opening && !inst.ready && !inst.exited) {
+                    scheduleRetry(500, 6);
+                }
+            });
+        }
+        return true;
+    }
+
     toggleSubTermPanel(sessionId = this.currentSessionId, anchor = null) {
         const sid = sessionId || this.currentSessionId;
         if (this._splitView) {
@@ -351,23 +449,10 @@
         if (!this._subTermPanelSessions) this._subTermPanelSessions = new Set();
         this._subTermPanelSessions.add(sid);
 
-        const dims = this._fitSubTermNow(sid);
-        if (!inst.openedOnce || inst.exited || opts.restart) {
-            inst.openedOnce = true;
-            inst.ready = false;
-            inst.exited = false;
-            inst.exitBar.hidden = true;
-            if (opts.restart) {
-                inst.hasReceivedOutput = false;
-                try { inst.term?.reset(); } catch (_) {}
-            }
-            this._sendSubTermCommand(sid, {
-                op: 'sub_term_open',
-                cols: dims.cols,
-                rows: dims.rows,
-                cwd: entry.acpView?.cwd || undefined,
-                restart: Boolean(opts.restart),
-            });
+        if (!inst.ready || inst.exited || inst.needsResync || opts.restart) {
+            this._requestSubTermOpen(sid, { restart: Boolean(opts.restart) });
+        } else {
+            this._fitSubTermNow(sid);
         }
         if (opts.focus !== false) {
             requestAnimationFrame(() => {
@@ -391,23 +476,10 @@
 
         if (existing) {
             this._focusSplitSubTermPanel(existing);
-            const dims = this._fitSubTermNow(sid);
-            if (!inst.openedOnce || inst.exited || opts.restart) {
-                inst.openedOnce = true;
-                inst.ready = false;
-                inst.exited = false;
-                inst.exitBar.hidden = true;
-                if (opts.restart) {
-                    inst.hasReceivedOutput = false;
-                    try { inst.term?.reset(); } catch (_) {}
-                }
-                this._sendSubTermCommand(sid, {
-                    op: 'sub_term_open',
-                    cols: dims.cols,
-                    rows: dims.rows,
-                    cwd: this.terminals?.[sid]?.acpView?.cwd || undefined,
-                    restart: Boolean(opts.restart),
-                });
+            if (!inst.ready || inst.exited || inst.needsResync || opts.restart) {
+                this._requestSubTermOpen(sid, { restart: Boolean(opts.restart) });
+            } else {
+                this._fitSubTermNow(sid);
             }
             if (opts.focus !== false) {
                 requestAnimationFrame(() => {
@@ -460,23 +532,10 @@
         }
 
         this._mountSubTermTerminal(inst);
-        const dims = this._fitSubTermNow(sid);
-        if (!inst.openedOnce || inst.exited || opts.restart) {
-            inst.openedOnce = true;
-            inst.ready = false;
-            inst.exited = false;
-            inst.exitBar.hidden = true;
-            if (opts.restart) {
-                inst.hasReceivedOutput = false;
-                try { inst.term?.reset(); } catch (_) {}
-            }
-            this._sendSubTermCommand(sid, {
-                op: 'sub_term_open',
-                cols: dims.cols,
-                rows: dims.rows,
-                cwd: this.terminals?.[sid]?.acpView?.cwd || undefined,
-                restart: Boolean(opts.restart),
-            });
+        if (!inst.ready || inst.exited || inst.needsResync || opts.restart) {
+            this._requestSubTermOpen(sid, { restart: Boolean(opts.restart) });
+        } else {
+            this._fitSubTermNow(sid);
         }
         if (opts.focus !== false) {
             requestAnimationFrame(() => {
@@ -571,7 +630,10 @@
         this._sendSubTermCommand(sid, { op: 'sub_term_close' });
         const inst = this.terminals?.[sid]?._subTerm;
         if (inst) {
+            this._clearSubTermOpenTimers(inst);
             inst.openedOnce = false;
+            inst.opening = false;
+            inst.needsResync = false;
             inst.ready = false;
             inst.exited = false;
             inst.hasReceivedOutput = false;
@@ -597,7 +659,21 @@
         const inst = this.terminals?.[sessionId]?._subTerm;
         if (!inst || !ev) return;
         switch (ev.type) {
+            case 'sub_term_transport_ready': {
+                if (this._isSubTermVisible(sessionId)) {
+                    if (!inst.ready || inst.needsResync) {
+                        this._requestSubTermOpen(sessionId, { restart: false });
+                    }
+                } else if (inst.ready) {
+                    inst.needsResync = true;
+                }
+                break;
+            }
             case 'sub_term_ready': {
+                this._clearSubTermOpenTimers(inst);
+                inst.openedOnce = true;
+                inst.opening = false;
+                inst.needsResync = false;
                 inst.ready = true;
                 inst.exited = false;
                 inst.exitBar.hidden = true;
@@ -636,6 +712,8 @@
                 break;
             }
             case 'sub_term_exited': {
+                this._clearSubTermOpenTimers(inst);
+                inst.opening = false;
                 inst.exited = true;
                 inst.ready = false;
                 const code = typeof ev.code === 'number' ? ev.code : 0;
@@ -644,7 +722,10 @@
                 break;
             }
             case 'sub_term_closed': {
+                this._clearSubTermOpenTimers(inst);
                 inst.openedOnce = false;
+                inst.opening = false;
+                inst.needsResync = false;
                 inst.ready = false;
                 inst.exited = false;
                 inst.hasReceivedOutput = false;
@@ -654,9 +735,12 @@
                 break;
             }
             case 'sub_term_error': {
+                this._clearSubTermOpenTimers(inst);
                 inst.openedOnce = false;
+                inst.opening = false;
                 inst.ready = false;
-                this.showToast?.(String(ev.message || this._subTermT('sub_term_error', 'Failed to start companion terminal')), 3000);
+                inst.exitMsg.textContent = String(ev.message || this._subTermT('sub_term_error', 'Failed to start companion terminal'));
+                inst.exitBar.hidden = false;
                 break;
             }
         }
@@ -688,6 +772,7 @@
         const entry = this.terminals?.[sessionId];
         const inst = entry?._subTerm;
         if (!inst) return;
+        this._clearSubTermOpenTimers(inst);
         if (inst.fitRaf) cancelAnimationFrame(inst.fitRaf);
         if (inst.pendingTimer) clearTimeout(inst.pendingTimer);
         try { inst.resizeObserver?.disconnect(); } catch (_) {}

@@ -174,4 +174,43 @@ describe('ACP companion terminal panel and command linkages', () => {
         app._hideSubTermAnchorNotice();
         expect(document.querySelector('.sub-term-anchor-tip')).toBeNull();
     });
+
+    it('retries sub_term_open when initial send drops during reconnect and resyncs on transport ready', async () => {
+        const sent = [];
+        let allowSend = false;
+        const app = new SubTermPanelClass();
+        Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+        app.currentSessionId = 'acp-1';
+        app._isAcpSession = () => true;
+        app.terminals = {
+            'acp-1': {
+                ws: { readyState: 1 },
+                acpView: {
+                    cwd: '/tmp',
+                    _omtcCapabilitiesKnown: true,
+                    omtcCapabilities: { subTerm: true },
+                    sendCommand: (cmd) => {
+                        sent.push(cmd);
+                        return Promise.resolve(allowSend);
+                    },
+                },
+            },
+        };
+
+        // First open while E2EE/transport is still reconnecting -> send resolves false, NOT stuck!
+        expect(app.openSubTermPanel({ sessionId: 'acp-1' })).toBe(true);
+        await Promise.resolve();
+        expect(sent.length).toBe(1);
+        expect(app.terminals['acp-1']._subTerm.ready).toBe(false);
+
+        // Transport reconnect completes -> automatically re-sends sub_term_open!
+        allowSend = true;
+        app._onSubTermEvent('acp-1', { type: 'sub_term_transport_ready' });
+        expect(sent.length).toBe(2);
+        expect(sent[1]).toMatchObject({ op: 'sub_term_open', restart: false });
+        app._onSubTermEvent('acp-1', { type: 'sub_term_ready', cwd: '/tmp', reused: false, replay_b64: '' });
+        expect(app.terminals['acp-1']._subTerm.ready).toBe(true);
+        app._removeSubTermInstance('acp-1');
+    });
 });

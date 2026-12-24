@@ -121,7 +121,9 @@ impl AcpSession {
                 data: BASE64.encode(wire.encode()),
                 ..Default::default()
             };
-            let _ = viewer_tx.try_send(msg);
+            async move {
+                let _ = viewer_tx.send(msg).await;
+            }
         };
 
         if !restart {
@@ -149,7 +151,8 @@ impl AcpSession {
                     "rows": sub.rows.load(Ordering::Relaxed),
                     "replay_b64": BASE64.encode(&replay),
                     "reused": true,
-                }));
+                }))
+                .await;
                 return;
             }
         }
@@ -197,7 +200,8 @@ impl AcpSession {
                 send_to_viewer(json!({
                     "type": "sub_term_error",
                     "message": format!("Failed to start companion terminal: {err}"),
-                }));
+                }))
+                .await;
                 return;
             }
         };
@@ -225,7 +229,8 @@ impl AcpSession {
             "rows": r,
             "replay_b64": "",
             "reused": false,
-        }));
+        }))
+        .await;
 
         let session = self.clone();
         let reader_sub = sub.clone();
