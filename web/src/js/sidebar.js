@@ -365,6 +365,7 @@
         // The paths are fixed local artwork; no external data enters this markup.
         if (icon) icon.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">' + (iconMap[pref] || iconMap.system) + '</svg>');
         this._syncThemeSettings?.();
+        this._ephemeralShell?.syncTheme?.();
         if (this._helpActive) this._updateHelpTopbarControls?.();
     }
 

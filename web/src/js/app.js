@@ -279,6 +279,7 @@
                 'start-remote-debug': menuThen(() => this.startRemoteDebug()),
                 'open-version-modal': menuThen(() => this.openVersionModal()),
                 'open-help': menuThen(() => this.openHelp()),
+                'open-ephemeral-shell': menuThen(() => this.openEphemeralShell()),
                 'open-debug-console': menuThen(() => window.__omtDebug?.toggle()),
                 'logout': menuThen(() => this.doLogout()),
                 'switch-tab': (el) => this.switchTab(el.getAttribute('data-arg-tab')),
@@ -5804,6 +5805,8 @@
         }
         const profilesEntry = document.getElementById('addProfileMenuItem');
         if (profilesEntry) profilesEntry.hidden = !this._shellInfo?.workspace_first && !this.canSwitchServerProfile?.();
+        const ephemeralShellEntry = document.getElementById('ephemeralShellMenuItem');
+        if (ephemeralShellEntry) ephemeralShellEntry.hidden = this._shellInfo?.ephemeral_shell !== true;
 
         // Load omts version details and surface the first-run trust-boundary
         // dialog. Both are best-effort UX — failures here MUST NOT
@@ -6646,6 +6649,18 @@
             + 'pointer-events:none';
         area.appendChild(el);
         setTimeout(() => { el.remove(); }, ms);
+    }
+
+    openEphemeralShell() {
+        if (!this._ephemeralShell) {
+            const Ctor = window.__omtEphemeralShell?.EphemeralShellController;
+            if (typeof Ctor !== 'function') {
+                this.showToast(this.t('ephemeral_shell_unavailable'));
+                return;
+            }
+            this._ephemeralShell = new Ctor(window, this);
+        }
+        void this._ephemeralShell.open();
     }
 
     async showMixedScriptModal(tokens) {

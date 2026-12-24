@@ -103,6 +103,7 @@ export function readShellInfo(win = globalThis.window) {
         mobile_workspace_accounts: raw.mobile_workspace_accounts === true,
         remote_debug_direct: raw.remote_debug_direct === true,
         local_omtc_setup: raw.local_omtc_setup === true,
+        ephemeral_shell: raw.ephemeral_shell === true,
         admin_profile_picker: raw.admin_profile_picker === true,
         proxy_restart_reporting: raw.proxy_restart_reporting === true,
         profile: raw.profile && typeof raw.profile === 'object' ? {

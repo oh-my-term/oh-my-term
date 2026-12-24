@@ -89,6 +89,10 @@ assemble: proto-js
 		printf '\ninstallDebugConsole(typeof window !== "undefined" ? window : null);\n'; \
 		printf '})();\n</script>\n'; \
 		printf '\n<script>\n(function(){\n'; \
+		sed 's/^export //' $(JS_DIR)/ephemeral_shell.js; \
+		printf '\nwindow.__omtEphemeralShell = { EphemeralShellController, buildQuickSshCommand };\n'; \
+		printf '})();\n</script>\n'; \
+		printf '\n<script>\n(function(){\n'; \
 		sed 's/^export //' $(JS_DIR)/ime_debug.js; \
 		printf '\ninstallImeDebug(typeof window !== "undefined" ? window : null);\n'; \
 		printf '})();\n</script>\n'; \

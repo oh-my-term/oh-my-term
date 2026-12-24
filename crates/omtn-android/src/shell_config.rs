@@ -125,6 +125,10 @@ pub struct ShellInfo {
     /// the bit stays false until the Android/iOS service ships.
     pub peer_transfer: bool,
     pub peer_local: bool,
+    /// Built-in ephemeral local shell + SSH client (`ephemeral_shell_*`):
+    /// pure-Rust sandboxed shell running inside the mobile app process (exits
+    /// immediately when the app closes). True on mobile; false on desktop.
+    pub ephemeral_shell: bool,
     pub agent: AgentCaps,
 }
 
@@ -369,6 +373,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         // unlocked, same as desktop.
         peer_transfer: true,
         peer_local: true,
+        ephemeral_shell: true,
         // The agent harness is desktop-only for now (feature `agent`, off in
         // every mobile build): with the feature off no agent command exists
         // and every bit reads false, which is what keeps omta's agent
@@ -638,6 +643,7 @@ mod tests {
         assert!(info.omta_channel_validate);
         // gitea#27: the shell's own update-check policy commands exist here.
         assert!(info.omtn_update_check);
+        assert!(info.ephemeral_shell);
         assert_eq!(
             info.omtn_store_update_check,
             cfg!(target_os = "ios")
