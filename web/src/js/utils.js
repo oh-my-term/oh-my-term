@@ -213,6 +213,8 @@
     }
 
     showMessage(title, message, type = 'info', sessionId, dialogHost) {
+        const ownsFocus = !sessionId || !this._splitView || this.currentSessionId === sessionId;
+        const previousFocus = ownsFocus && document.activeElement;
         if (typeof this.tHtml !== 'function') {
             this.tHtml = (key) => ({
                 ok: 'OK',
@@ -229,7 +231,7 @@
             modal.className = 'modal-overlay';
             modal.style.display = 'flex';
             const color = type === 'error' ? 'var(--omt-danger)' : type === 'success' ? 'var(--omt-accent)' : 'var(--omt-text)';
-            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="modal-content" style="padding:24px;max-width:440px">
+            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="modal-content" role="dialog" aria-modal="true" aria-label="${this.escAttr(title)}" style="padding:24px;max-width:440px">
                 <h3 style="color:${color};font-size:16px;margin:0 0 12px 0">${this.escHtml(title)}</h3>
                 <p style="font-size:13px;color:var(--omt-muted);margin:0 0 16px 0">${this.escHtml(message)}</p>
                 <div style="display:flex;justify-content:flex-end"><button class="modal-btn primary" id="_msgOk">${this.tHtml('ok')}</button></div>
@@ -245,9 +247,13 @@
                 ? this._registerPopupEscape(modal, () => dismiss(undefined))
                 : () => {};  // bare-app rig (CDP harness): no ESC router, pre-router behavior
 
+            let dismissed = false;
             const dismiss = (response) => {
+                if (dismissed) return;
+                dismissed = true;
                 unreg();
                 modal.remove();
+                if (previousFocus?.isConnected) previousFocus.focus?.({ preventScroll: true });
                 resolve(response);
                 const cdp = window.__omt_cdp;
                 if (cdp) {
@@ -272,8 +278,24 @@
             };
 
             modal._closeSessionPopup = () => dismiss(undefined);
-            modal.querySelector('#_msgOk').onclick = () => dismiss(undefined);
+            const okBtn = modal.querySelector('#_msgOk');
+            okBtn.onclick = () => dismiss(undefined);
             modal.onclick = (e) => { if (e.target === modal) dismiss(undefined); };
+            modal.addEventListener?.('keydown', (event) => {
+                if (event.key !== 'Tab') return;
+                const buttons = [...modal.querySelectorAll('button:not([disabled])')];
+                const first = buttons[0];
+                const last = buttons[buttons.length - 1];
+                const active = document.activeElement;
+                if (event.shiftKey && (active === first || !modal.contains(active))) {
+                    event.preventDefault();
+                    last?.focus();
+                } else if (!event.shiftKey && (active === last || !modal.contains(active))) {
+                    event.preventDefault();
+                    first?.focus();
+                }
+            });
+            if (ownsFocus) okBtn.focus?.({ preventScroll: true });
 
             const cdpHost = window.__omt_cdp;
             let cdpRegistered = false;
@@ -305,6 +327,7 @@
     // user confirm the current name is genuine, which re-commits it through
     // the signed-rename path so omtc signs it into signed_meta.
     showUnverifiedNameDialog(scope, reason, name) {
+        const previousFocus = document.activeElement;
         return new Promise(resolve => {
             const t = (k) => (typeof this.t === 'function' ? this.t(k) : k);
             const tHtml = (k) => (typeof this.tHtml === 'function' ? this.tHtml(k) : k);
@@ -322,7 +345,7 @@
             const modal = document.createElement('div');
             modal.className = 'modal-overlay';
             modal.style.display = 'flex';
-            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="modal-content" style="padding:24px;max-width:460px">
+            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="modal-content" role="dialog" aria-modal="true" aria-label="${this.escAttr(title)}" style="padding:24px;max-width:460px">
                 <h3 class="unverified-dialog-title">${this.escHtml(title)}</h3>
                 ${nameRow}
                 <p class="unverified-dialog-body">${this.escHtml(t('unverified_name_body'))}</p>
@@ -341,9 +364,13 @@
                 ? this._registerPopupEscape(modal, () => dismiss(null))
                 : () => {};  // bare-app rig (CDP harness): no ESC router
 
+            let dismissed = false;
             const dismiss = (response) => {
+                if (dismissed) return;
+                dismissed = true;
                 unreg();
                 modal.remove();
+                if (previousFocus?.isConnected) previousFocus.focus?.({ preventScroll: true });
                 resolve(response);
                 const cdp = window.__omt_cdp;
                 if (cdp) {
@@ -368,8 +395,24 @@
             };
 
             modal.querySelector('#_uvConfirm').onclick = () => dismiss('confirm');
-            modal.querySelector('#_uvCancel').onclick = () => dismiss(null);
+            const cancelBtn = modal.querySelector('#_uvCancel');
+            cancelBtn.onclick = () => dismiss(null);
             modal.onclick = (e) => { if (e.target === modal) dismiss(null); };
+            modal.addEventListener?.('keydown', (event) => {
+                if (event.key !== 'Tab') return;
+                const buttons = [...modal.querySelectorAll('button:not([disabled])')];
+                const first = buttons[0];
+                const last = buttons[buttons.length - 1];
+                const active = document.activeElement;
+                if (event.shiftKey && (active === first || !modal.contains(active))) {
+                    event.preventDefault();
+                    last?.focus();
+                } else if (!event.shiftKey && (active === last || !modal.contains(active))) {
+                    event.preventDefault();
+                    first?.focus();
+                }
+            });
+            cancelBtn.focus?.({ preventScroll: true });
 
             const cdpHost = window.__omt_cdp;
             let cdpRegistered = false;

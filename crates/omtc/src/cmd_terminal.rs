@@ -1524,11 +1524,12 @@ async fn run_device_relay(
         // `omtc takeover`), pause longer before reconnecting so the outgoing
         // process does not race back and evict the incoming takeover transport
         // right before SIGTERM terminates it.
-        let sleep_dur = if evicted {
+        let base_sleep = if evicted {
             retry.max(Duration::from_secs(5))
         } else {
             retry
         };
+        let sleep_dur = omt_common::reconnect::jitter_backoff(base_sleep);
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = relay_handle.wake.notified() => {

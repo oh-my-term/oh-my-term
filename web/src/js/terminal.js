@@ -13810,6 +13810,12 @@
         if (entry.reconnectTimer) { clearTimeout(entry.reconnectTimer); entry.reconnectTimer = null; }
         if (this._splitView) this._splitClearReconnect(sessionId);
         else this._hideOverlay();
+        // Issue #10 #4: if the relay socket is still OPEN/CONNECTING (e.g.
+        // _waitForOfflineRelay keeps it open while waiting for a device),
+        // _attachSession would no-op without detaching it first.
+        if (entry.ws && (entry.ws.readyState === WebSocket.OPEN || entry.ws.readyState === WebSocket.CONNECTING)) {
+            this._detachSession(sessionId);
+        }
         this._startReconnectAttempt(sessionId, entry);
         this._attachSession(sessionId);
         this._updateHeaderReconnectBtn();
