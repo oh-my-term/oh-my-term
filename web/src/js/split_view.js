@@ -3689,20 +3689,25 @@
 
     _splitSyncFiles() {
         const view = this._splitView;
-        for (const [sid, panel] of view.filePanels) {
-            panel.panel.inert = !!view.expandedPane && view.expandedPane.sid !== sid;
-            const pane = view.panes.get(sid);
-            const locate = panel.header.querySelector('.split-files-locate');
-            if (!pane || !locate) continue;
-            this._updateFilesPanelTitle(panel);
+        const locateIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3"/><circle cx="12" cy="12" r="2.5"/></svg>';
+        const restoreIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 15l6-6M10 9h5v5"/></svg>';
+        const applyLocate = (locate, pane, sid) => {
             locate.hidden = false;
-            locate.textContent = pane.minimized ? '▣' : '⌖';
+            locate.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(pane.minimized ? restoreIcon : locateIcon);
             locate.title = this.t(pane.minimized ? 'split_restore' : 'split_locate');
             locate.setAttribute('aria-label', locate.title);
             locate.onclick = () => {
                 if (pane.minimized) this._splitRestore(pane);
                 else this._splitActivate(sid, true);
             };
+        };
+        for (const [sid, panel] of view.filePanels) {
+            panel.panel.inert = !!view.expandedPane && view.expandedPane.sid !== sid;
+            const pane = view.panes.get(sid);
+            const locate = panel.header.querySelector('.split-files-locate');
+            if (!pane || !locate) continue;
+            this._updateFilesPanelTitle(panel);
+            applyLocate(locate, pane, sid);
         }
         for (const [sid, panel] of (view.subTermPanels || [])) {
             panel.panel.inert = !!view.expandedPane && view.expandedPane.sid !== sid;
@@ -3710,14 +3715,7 @@
             const locate = panel.header.querySelector('.split-subterm-locate');
             if (!pane || !locate) continue;
             this._updateSubTermPanelTitle(panel, sid);
-            locate.hidden = false;
-            locate.textContent = pane.minimized ? '▣' : '⌖';
-            locate.title = this.t(pane.minimized ? 'split_restore' : 'split_locate');
-            locate.setAttribute('aria-label', locate.title);
-            locate.onclick = () => {
-                if (pane.minimized) this._splitRestore(pane);
-                else this._splitActivate(sid, true);
-            };
+            applyLocate(locate, pane, sid);
         }
     }
 
@@ -3754,7 +3752,15 @@
         view.keyboardToggle.setAttribute('aria-pressed', String(visible));
         if (mounted) this._setFloatingKeyboardVisible(visible);
         for (const [sid, entry] of Object.entries(this.terminals)) {
-            if (entry?.isAcp) continue;
+            if (entry?.isAcp) {
+                const subInput = entry._subTerm?.termInner?.querySelector?.('textarea');
+                if (subInput) {
+                    if (sid !== this._activeSubTermInputSessionId?.()) subInput.setAttribute('inputmode', 'none');
+                    else if (this.isMobile) this._syncInputMode(subInput);
+                    else subInput.removeAttribute('inputmode');
+                }
+                continue;
+            }
             const input = entry.el?.querySelector('textarea');
             if (!input) continue;
             if (sid !== this.currentSessionId) input.setAttribute('inputmode', 'none');

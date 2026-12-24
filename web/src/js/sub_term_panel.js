@@ -7,6 +7,13 @@
     // draggable/resizable floating panel (mirroring files_panel.js); narrow
     // viewports switch cleanly into a full-pane overlay with a back button.
 
+    _ensureSubTermClientId() {
+        if (!this._subTermClientId) {
+            this._subTermClientId = 'st-' + Math.random().toString(36).slice(2, 10);
+        }
+        return this._subTermClientId;
+    }
+
     _subTermPanelAvailable() {
         if (this._splitView) return true;
         if (this._shellInfo?.desktop_shell === false && this.isNarrowViewport?.()) return false;
@@ -65,6 +72,22 @@
         }
     }
 
+    _activeSubTermInputSessionId() {
+        if (this._splitView) {
+            const sid = this._activeSubTermSessionId;
+            if (!sid || !this._splitView.subTermPanels?.has(sid)) return null;
+            const front = this._splitView.subTermPanels.get(sid);
+            if (front?.panel?.classList.contains('files-panel-front')) return sid;
+            return null;
+        }
+        if (this._subTermPanelOpen && this._activeSubTermSessionId
+            && this._activeSubTermSessionId === this.currentSessionId
+            && this._isAcpSession?.(this.currentSessionId)) {
+            return this._activeSubTermSessionId;
+        }
+        return null;
+    }
+
     _sendSubTermCommand(sessionId, cmd) {
         const entry = this.terminals?.[sessionId];
         if (!entry?.acpView || typeof entry.acpView.sendCommand !== 'function') return false;
@@ -79,6 +102,18 @@
         });
     }
 
+    _pasteToSubTerm(sessionId, text) {
+        const entry = this.terminals?.[sessionId];
+        const inst = entry?._subTerm;
+        if (!inst || !inst.ready || inst.exited || entry?.ws?.readyState !== WebSocket.OPEN) return false;
+        const str = String(text || '');
+        if (!str) return false;
+        const isMultiline = /[\r\n]/.test(str);
+        const bracketed = Boolean(inst.term?.modes?.bracketedPasteMode);
+        const payload = isMultiline && bracketed ? `\x1b[200~${str}\x1b[201~` : str;
+        return this._sendSubTermInput(sessionId, payload) !== false;
+    }
+
     _getOrCreateSubTermInstance(sessionId) {
         const entry = this.terminals?.[sessionId];
         if (!entry) return null;
@@ -89,6 +124,22 @@
 
         const termWrap = document.createElement('div');
         termWrap.className = 'sub-term-xterm';
+
+        const termInner = document.createElement('div');
+        termInner.className = 'sub-term-xterm-inner';
+        termWrap.appendChild(termInner);
+
+        const mismatchBtn = document.createElement('button');
+        mismatchBtn.type = 'button';
+        mismatchBtn.className = 'term-size-sync-btn';
+        mismatchBtn.style.cssText = 'position:absolute;top:8px;right:8px;z-index:60;display:none;align-items:center;gap:4px;pointer-events:auto;';
+        mismatchBtn.setAttribute('data-i18n-title', 'term_size_sync_btn_title');
+        mismatchBtn.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:12px;height:12px;vertical-align:middle"><path d="M21 12a9 9 0 01-15.5 6.2"/><path d="M3 12a9 9 0 0115.5-6.2"/><path d="M18 2v4h-4"/><path d="M6 22v-4h4"/></svg><span data-i18n="term_size_sync_btn_label"></span>'
+        );
+        termWrap.appendChild(mismatchBtn);
+        this._applyI18n?.(mismatchBtn);
+        mismatchBtn.addEventListener('click', () => this.reassertSubTermSize(sessionId));
 
         const exitBar = document.createElement('div');
         exitBar.className = 'sub-term-exit-bar';
@@ -108,12 +159,17 @@
             sid: sessionId,
             root,
             termWrap,
+            termInner,
+            mismatchBtn,
             exitBar,
             exitMsg,
             term: null,
             fitAddon: null,
+            canvasAddon: null,
+            rendererKind: 'dom',
             resizeObserver: null,
             fitRaf: 0,
+            layoutWaitRaf: 0,
             openedOnce: false,
             opening: false,
             needsResync: false,
@@ -127,6 +183,8 @@
             pendingTimer: null,
             lastCols: 0,
             lastRows: 0,
+            remoteCols: 0,
+            remoteRows: 0,
             cwd: entry.acpView?.cwd || '',
         };
 
@@ -145,6 +203,9 @@
             const fontSize = typeof this._readSessionFontSize === 'function'
                 ? this._readSessionFontSize(sessionId, opts.fontSize)
                 : opts.fontSize;
+            if (opts.theme?.background) {
+                termWrap.style.setProperty('--term-instance-background', opts.theme.background);
+            }
             const term = new TermCtor({
                 ...opts,
                 fontSize: fontSize || opts.fontSize || 13,
@@ -179,7 +240,7 @@
             inst.resizeObserver = new ResizeObserver(() => {
                 this._scheduleSubTermFit(sessionId);
             });
-            inst.resizeObserver.observe(termWrap);
+            inst.resizeObserver.observe(termInner);
         }
 
         entry._subTerm = inst;
@@ -187,26 +248,106 @@
     }
 
     _mountSubTermTerminal(inst) {
-        if (!inst?.term || inst._xtermOpened) return;
-        inst.term.open(inst.termWrap);
-        inst._xtermOpened = true;
+        if (!inst?.term) return;
+        if (!inst._xtermOpened) {
+            void inst.termInner.offsetHeight;
+            inst.term.open(inst.termInner);
+            inst._xtermOpened = true;
+            const browserCaps = window.__omtTerminalBrowser;
+            const CanvasCtor = window.CanvasAddon?.CanvasAddon || null;
+            const selected = browserCaps?.chooseTerminalRenderer
+                ? browserCaps.chooseTerminalRenderer({
+                    userAgent: (typeof navigator !== 'undefined' && navigator.userAgent) || '',
+                    hasCanvasAddon: Boolean(CanvasCtor),
+                    isSoftwareGpu: Boolean(browserCaps.detectSoftwareGpu?.()),
+                    shellInfo: this._shellInfo || null,
+                })
+                : { rendererKind: 'dom', useCanvasAddon: false };
+            inst.rendererKind = selected.rendererKind;
+            if (selected.useCanvasAddon && CanvasCtor) {
+                try {
+                    inst.canvasAddon = new CanvasCtor();
+                    inst.term.loadAddon(inst.canvasAddon);
+                } catch (_) {
+                    try { inst.canvasAddon?.dispose(); } catch (__) {}
+                    inst.canvasAddon = null;
+                    inst.rendererKind = 'dom';
+                }
+            }
+        } else {
+            this._restoreSubTermRenderer(inst);
+        }
     }
 
-    _scheduleSubTermFit(sessionId) {
+    _restoreSubTermRenderer(inst) {
+        if (!inst?.term || !inst._xtermOpened) return;
+        const CanvasCtor = window.CanvasAddon?.CanvasAddon || null;
+        if (inst.rendererKind === 'canvas' && inst.canvasAddon && CanvasCtor) {
+            try { inst.canvasAddon.dispose(); } catch (_) {}
+            try {
+                inst.canvasAddon = new CanvasCtor();
+                inst.term.loadAddon(inst.canvasAddon);
+            } catch (_) {
+                try { inst.canvasAddon?.dispose(); } catch (__) {}
+                inst.canvasAddon = null;
+                inst.rendererKind = 'dom';
+            }
+        }
+        const rows = inst.term.rows;
+        if (Number.isFinite(rows) && rows > 0) {
+            try { inst.term.refresh(0, rows - 1); } catch (_) {}
+        }
+        try { inst.term.scrollToBottom?.(); } catch (_) {}
+    }
+
+    _syncSubTermMismatchUi(inst) {
+        if (!inst?.mismatchBtn || !inst.term) return;
+        if (!inst.remoteCols || !inst.remoteRows || !inst.fitAddon?.proposeDimensions) {
+            inst.mismatchBtn.style.display = 'none';
+            return;
+        }
+        let proposed = null;
+        try { proposed = inst.fitAddon.proposeDimensions(); } catch (_) {}
+        if (!proposed || !proposed.cols || !proposed.rows) {
+            inst.mismatchBtn.style.display = 'none';
+            return;
+        }
+        const localCols = Math.max(20, Math.min(400, Number(proposed.cols) || 80));
+        const localRows = Math.max(6, Math.min(200, Number(proposed.rows) || 24));
+        const differs = Math.abs(localCols - inst.remoteCols) >= 1 || Math.abs(localRows - inst.remoteRows) >= 1;
+        inst.mismatchBtn.style.display = differs ? 'inline-flex' : 'none';
+    }
+
+    _scheduleSubTermFit(sessionId, { forceLocal = false } = {}) {
         const inst = this.terminals?.[sessionId]?._subTerm;
         if (!inst || !inst.term || !inst._xtermOpened) return;
+        if (forceLocal) inst._pendingForceLocalFit = true;
         if (inst.fitRaf) cancelAnimationFrame(inst.fitRaf);
         inst.fitRaf = requestAnimationFrame(() => {
             inst.fitRaf = 0;
-            this._fitSubTermNow(sessionId);
+            const force = Boolean(inst._pendingForceLocalFit);
+            inst._pendingForceLocalFit = false;
+            this._fitSubTermNow(sessionId, { forceLocal: force });
         });
     }
 
-    _fitSubTermNow(sessionId) {
+    _fitSubTermNow(sessionId, { forceLocal = false } = {}) {
         const inst = this.terminals?.[sessionId]?._subTerm;
-        if (!inst || !inst.term || !inst._xtermOpened) return { cols: 80, rows: 24 };
-        if (inst.termWrap.offsetWidth <= 0 || inst.termWrap.offsetHeight <= 0) {
-            return { cols: inst.lastCols || 80, rows: inst.lastRows || 24 };
+        if (!inst || !inst.term || !inst._xtermOpened) return { cols: 80, rows: 24, measured: false };
+        if (inst.termInner.offsetWidth <= 0 || inst.termInner.offsetHeight <= 0) {
+            return { cols: inst.lastCols || 80, rows: inst.lastRows || 24, measured: false };
+        }
+        // When another window/device currently owns a foreign size, keep the
+        // remote geometry so its output wraps cleanly until the user clicks
+        // "Sync window size" or explicitly resizes this panel.
+        if (inst.remoteCols && inst.remoteRows && !forceLocal) {
+            this._syncSubTermMismatchUi(inst);
+            return { cols: inst.remoteCols, rows: inst.remoteRows, measured: true };
+        }
+        if (forceLocal) {
+            inst.remoteCols = 0;
+            inst.remoteRows = 0;
+            if (inst.mismatchBtn) inst.mismatchBtn.style.display = 'none';
         }
         try {
             inst.fitAddon?.fit();
@@ -216,9 +357,101 @@
         if (inst.ready && !inst.exited && (cols !== inst.lastCols || rows !== inst.lastRows)) {
             inst.lastCols = cols;
             inst.lastRows = rows;
-            this._sendSubTermCommand(sessionId, { op: 'sub_term_resize', cols, rows });
+            this._sendSubTermCommand(sessionId, {
+                op: 'sub_term_resize',
+                cols,
+                rows,
+                sender_id: this._ensureSubTermClientId(),
+            });
         }
-        return { cols, rows };
+        return { cols, rows, measured: true };
+    }
+
+    reassertSubTermSize(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
+        const sid = sessionId || this.currentSessionId;
+        const inst = this.terminals?.[sid]?._subTerm;
+        if (!inst) return false;
+        inst.remoteCols = 0;
+        inst.remoteRows = 0;
+        if (inst.mismatchBtn) inst.mismatchBtn.style.display = 'none';
+        const dims = this._fitSubTermNow(sid, { forceLocal: true });
+        if (inst.ready && !inst.exited) {
+            inst.lastCols = dims.cols;
+            inst.lastRows = dims.rows;
+            this._sendSubTermCommand(sid, {
+                op: 'sub_term_resize',
+                cols: dims.cols,
+                rows: dims.rows,
+                sender_id: this._ensureSubTermClientId(),
+            });
+            this.refreshSubTermSnapshot(sid);
+        }
+        try { inst.term?.focus(); } catch (_) {}
+        return true;
+    }
+
+    refreshSubTermSnapshot(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
+        const sid = sessionId || this.currentSessionId;
+        const entry = this.terminals?.[sid];
+        const inst = entry?._subTerm;
+        if (!entry || !inst || entry.ws?.readyState !== WebSocket.OPEN) return false;
+        const dims = this._fitSubTermNow(sid);
+        inst.lastCols = dims.cols;
+        inst.lastRows = dims.rows;
+        this._sendSubTermCommand(sid, {
+            op: 'sub_term_open',
+            cols: dims.cols,
+            rows: dims.rows,
+            cwd: entry.acpView?.cwd || undefined,
+            restart: false,
+            sender_id: this._ensureSubTermClientId(),
+        });
+        return true;
+    }
+
+    scrollSubTerm(action, sessionId = this._activeSubTermSessionId || this.currentSessionId) {
+        const sid = sessionId || this.currentSessionId;
+        const inst = this.terminals?.[sid]?._subTerm;
+        if (!inst?.term) return;
+        const active = inst.term.buffer?.active;
+        const hasScrollback = Boolean(active && active.baseY > 0);
+        switch (action) {
+            case 'top':
+                inst.term.scrollToTop?.();
+                break;
+            case 'bottom':
+                inst.term.scrollToBottom?.();
+                break;
+            case 'pgup':
+                if (!hasScrollback) this._sendSubTermInput(sid, '\x1b[5~');
+                else inst.term.scrollPages?.(-1);
+                break;
+            case 'pgdn':
+                if (!hasScrollback) this._sendSubTermInput(sid, '\x1b[6~');
+                else inst.term.scrollPages?.(1);
+                break;
+        }
+    }
+
+    sendSubTermCtrlL(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
+        const sid = sessionId || this.currentSessionId;
+        if (!sid) return;
+        this._sendSubTermInput(sid, '\x0c');
+    }
+
+    openSubTermNavDropdown(anchorEl, sessionId = null) {
+        let sid = sessionId;
+        if (!sid && this._splitView && anchorEl) {
+            for (const [k, els] of (this._splitView.subTermPanels || [])) {
+                if (els.panel?.contains(anchorEl)) {
+                    sid = k;
+                    break;
+                }
+            }
+        }
+        sid = sid || this._activeSubTermSessionId || this.currentSessionId;
+        if (!sid) return;
+        this.toggleNavDropdown?.(anchorEl, sid, false, { subTerm: true });
     }
 
     _flushPendingSubTermText(inst) {
@@ -229,10 +462,7 @@
             clearTimeout(inst.pendingTimer);
             inst.pendingTimer = null;
         }
-        const isMultiline = /[\r\n]/.test(text);
-        const bracketed = Boolean(inst.term?.modes?.bracketedPasteMode);
-        const payload = isMultiline && bracketed ? `\x1b[200~${text}\x1b[201~` : text;
-        this._sendSubTermInput(inst.sid, payload);
+        this._pasteToSubTerm(inst.sid, text);
         try { inst.term?.focus(); } catch (_) {}
     }
 
@@ -303,14 +533,39 @@
             clearTimeout(inst.openHintTimer);
             inst.openHintTimer = null;
         }
+        if (inst.layoutWaitRaf) {
+            cancelAnimationFrame(inst.layoutWaitRaf);
+            inst.layoutWaitRaf = 0;
+        }
     }
 
-    _requestSubTermOpen(sessionId, { restart = false, attempt = 0 } = {}) {
+    _requestSubTermOpen(sessionId, { restart = false, attempt = 0, layoutWait = 0 } = {}) {
         const entry = this.terminals?.[sessionId];
         const inst = entry?._subTerm;
         if (!entry || !inst) return false;
         this._clearSubTermOpenTimers(inst);
+
+        // Wait up to 3 animation frames if the panel has not laid out yet so the
+        // PTY spawns at the true viewport size instead of 80x24 -> resize flash.
         const dims = this._fitSubTermNow(sessionId);
+        if (!dims.measured && layoutWait < 3 && typeof requestAnimationFrame === 'function'
+            && inst.termInner.isConnected && this._isSubTermVisible(sessionId)) {
+            inst.layoutWaitRaf = requestAnimationFrame(() => {
+                inst.layoutWaitRaf = 0;
+                this._requestSubTermOpen(sessionId, { restart, attempt, layoutWait: layoutWait + 1 });
+            });
+            return true;
+        }
+
+        // Record the initial open geometry immediately so ResizeObserver / rAF
+        // does not fire a redundant sub_term_resize while zsh is still printing
+        // its initial prompt.
+        inst.lastCols = dims.cols;
+        inst.lastRows = dims.rows;
+        inst.remoteCols = 0;
+        inst.remoteRows = 0;
+        if (inst.mismatchBtn) inst.mismatchBtn.style.display = 'none';
+
         inst.opening = true;
         inst.needsResync = false;
         inst.openRetryCount = attempt;
@@ -356,6 +611,7 @@
             rows: dims.rows,
             cwd: entry.acpView?.cwd || undefined,
             restart: Boolean(restart),
+            sender_id: this._ensureSubTermClientId(),
         });
         if (sent === false) {
             scheduleRetry(500, 6);
@@ -425,8 +681,6 @@
         const narrow = !this._subTermPanelAvailable();
         els.panel.classList.toggle('narrow-fullscreen', narrow);
         els.panel.style.display = 'flex';
-        els.panel.classList.remove('collapsed');
-        this._subTermPanelCollapsed = false;
         if (narrow) {
             els.panel.classList.remove('maximized');
             els.panel.style.left = '';
@@ -441,7 +695,6 @@
             this._applySubTermPanelSize(els);
             this._clampSubTermPanelPosition(els);
         }
-        this._syncSubTermCollapseLabel(els);
         this._syncSubTermMaximizeLabel(els);
         this._updateSubTermPanelTitle(els, sid);
         this._mountSubTermTerminal(inst);
@@ -453,6 +706,7 @@
             this._requestSubTermOpen(sid, { restart: Boolean(opts.restart) });
         } else {
             this._fitSubTermNow(sid);
+            this._restoreSubTermRenderer(inst);
         }
         if (opts.focus !== false) {
             requestAnimationFrame(() => {
@@ -461,6 +715,7 @@
             });
         }
         this._syncViewTabs?.();
+        this._updateSoftKeyboardVisibility?.();
         return true;
     }
 
@@ -480,6 +735,7 @@
                 this._requestSubTermOpen(sid, { restart: Boolean(opts.restart) });
             } else {
                 this._fitSubTermNow(sid);
+                this._restoreSubTermRenderer(inst);
             }
             if (opts.focus !== false) {
                 requestAnimationFrame(() => {
@@ -487,6 +743,7 @@
                     try { inst.term?.focus(); } catch (_) {}
                 });
             }
+            this._splitSyncKeyboardMode?.();
             return true;
         }
 
@@ -536,6 +793,7 @@
             this._requestSubTermOpen(sid, { restart: Boolean(opts.restart) });
         } else {
             this._fitSubTermNow(sid);
+            this._restoreSubTermRenderer(inst);
         }
         if (opts.focus !== false) {
             requestAnimationFrame(() => {
@@ -544,6 +802,7 @@
             });
         }
         this._renderSplitChrome?.();
+        this._splitSyncKeyboardMode?.();
         return true;
     }
 
@@ -578,9 +837,11 @@
             const next = Array.from(view.subTermPanels.values()).at(-1);
             if (next) this._focusSplitSubTermPanel(next);
         }
+        this._splitSyncKeyboardMode?.();
     }
 
     closeSubTermPanel(sessionId = this._activeSubTermSessionId) {
+        if (this._navSubTerm) this.closeNavDropdown?.();
         if (this._splitView?.filesLayer) {
             this._closeSplitSubTermPanel(sessionId);
             this._renderSplitChrome?.();
@@ -591,31 +852,30 @@
         if (sid && this._subTermPanelSessions) {
             this._subTermPanelSessions.delete(sid);
         }
-        this._subTermPanelCollapsed = false;
         this._subTermPanelPreMaxGeom = null;
-        this._restoreSubTermCollapseHeight();
         const panel = document.getElementById('subTermPanel');
         const body = document.getElementById('subTermPanelBody');
         if (body) body.replaceChildren();
         if (panel) {
             panel.style.display = 'none';
-            panel.classList.remove('collapsed', 'maximized', 'narrow-fullscreen');
+            panel.classList.remove('maximized', 'narrow-fullscreen');
         }
         this._syncViewTabs?.();
+        this._updateSoftKeyboardVisibility?.();
     }
 
     _hideSubTermPanelForSessionSwitch() {
+        if (this._navSubTerm) this.closeNavDropdown?.();
         this._subTermPanelOpen = false;
-        this._subTermPanelCollapsed = false;
         this._subTermPanelPreMaxGeom = null;
-        this._restoreSubTermCollapseHeight();
         const panel = document.getElementById('subTermPanel');
         const body = document.getElementById('subTermPanelBody');
         if (body) body.replaceChildren();
         if (panel) {
             panel.style.display = 'none';
-            panel.classList.remove('collapsed', 'maximized', 'narrow-fullscreen');
+            panel.classList.remove('maximized', 'narrow-fullscreen');
         }
+        this._updateSoftKeyboardVisibility?.();
     }
 
     restartSubTerm(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
@@ -624,10 +884,7 @@
         this.openSubTermPanel({ sessionId: sid, restart: true, focus: true });
     }
 
-    stopSubTerm(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
-        const sid = sessionId || this.currentSessionId;
-        if (!sid) return;
-        this._sendSubTermCommand(sid, { op: 'sub_term_close' });
+    _finalizeSubTermClosed(sid) {
         const inst = this.terminals?.[sid]?._subTerm;
         if (inst) {
             this._clearSubTermOpenTimers(inst);
@@ -638,10 +895,31 @@
             inst.exited = false;
             inst.hasReceivedOutput = false;
             inst.pendingText = null;
+            inst.lastCols = 0;
+            inst.lastRows = 0;
+            inst.remoteCols = 0;
+            inst.remoteRows = 0;
+            if (inst.mismatchBtn) inst.mismatchBtn.style.display = 'none';
             inst.exitBar.hidden = true;
             try { inst.term?.reset(); } catch (_) {}
         }
         this.closeSubTermPanel(sid);
+    }
+
+    stopSubTerm(sessionId = this._activeSubTermSessionId || this.currentSessionId, { force = false } = {}) {
+        const sid = sessionId || this.currentSessionId;
+        if (!sid) return;
+        const entry = this.terminals?.[sid];
+        const inst = entry?._subTerm;
+        const wsOpen = entry?.ws?.readyState === WebSocket.OPEN;
+        if (!force && wsOpen && inst?.ready && !inst?.exited) {
+            // Ask omtc to close; if child processes are running, omtc replies
+            // `sub_term_close_confirm` instead of killing immediately.
+            this._sendSubTermCommand(sid, { op: 'sub_term_close', force: false });
+            return;
+        }
+        this._sendSubTermCommand(sid, { op: 'sub_term_close', force: true });
+        this._finalizeSubTermClosed(sid);
     }
 
     _splitOpenSubTerm(sid, anchor = null) {
@@ -678,13 +956,29 @@
                 inst.exited = false;
                 inst.exitBar.hidden = true;
                 if (typeof ev.cwd === 'string' && ev.cwd) inst.cwd = ev.cwd;
+                const evCols = Number(ev.cols) || 0;
+                const evRows = Number(ev.rows) || 0;
+                if (evCols > 0 && evRows > 0) {
+                    inst.lastCols = evCols;
+                    inst.lastRows = evRows;
+                    if (inst.term && (inst.term.cols !== evCols || inst.term.rows !== evRows)) {
+                        try { inst.term.resize(evCols, evRows); } catch (_) {}
+                    }
+                }
                 const els = this._subTermPanelEls(sessionId);
                 if (els) this._updateSubTermPanelTitle(els, sessionId);
-                if (ev.replay_b64 && !inst.hasReceivedOutput) {
+                if (ev.replay_b64 && (ev.snapshot === true || ev.reused || !inst.hasReceivedOutput)) {
                     const bytes = this._subTermDecodeBase64(ev.replay_b64);
                     if (bytes.length) {
                         inst.hasReceivedOutput = true;
-                        inst.term?.write(bytes);
+                        try { inst.term?.reset(); } catch (_) {}
+                        inst.term?.write(bytes, () => {
+                            const rows = inst.term?.rows;
+                            if (Number.isFinite(rows) && rows > 0) {
+                                try { inst.term.refresh(0, rows - 1); } catch (_) {}
+                            }
+                            try { inst.term?.scrollToBottom?.(); } catch (_) {}
+                        });
                     }
                 }
                 if (inst.pendingText) {
@@ -695,6 +989,28 @@
                         inst.pendingTimer = setTimeout(() => this._flushPendingSubTermText(inst), 180);
                     }
                 }
+                break;
+            }
+            case 'sub_term_resized': {
+                const cols = Number(ev.cols) || 0;
+                const rows = Number(ev.rows) || 0;
+                if (cols <= 0 || rows <= 0) break;
+                const isSelf = Boolean(ev.sender_id && ev.sender_id === this._ensureSubTermClientId());
+                inst.lastCols = cols;
+                inst.lastRows = rows;
+                if (isSelf) {
+                    inst.remoteCols = 0;
+                    inst.remoteRows = 0;
+                    if (inst.mismatchBtn) inst.mismatchBtn.style.display = 'none';
+                    break;
+                }
+                inst.remoteCols = cols;
+                inst.remoteRows = rows;
+                if (inst.term && (inst.term.cols !== cols || inst.term.rows !== rows)) {
+                    try { inst.term.resize(cols, rows); } catch (_) {}
+                    try { inst.term.refresh(0, Math.max(0, rows - 1)); } catch (_) {}
+                }
+                this._syncSubTermMismatchUi(inst);
                 break;
             }
             case 'sub_term_output': {
@@ -711,6 +1027,25 @@
                 }
                 break;
             }
+            case 'sub_term_close_confirm': {
+                const procs = Array.isArray(ev.children) && ev.children.length
+                    ? ev.children.join(', ')
+                    : 'process';
+                const title = this._subTermT('sub_term_close_confirm_title', 'Close Companion Terminal?');
+                const body = this._subTermT(
+                    'sub_term_close_confirm_body',
+                    'Running process(es) detected in this terminal ({procs}). Closing will terminate them. Continue?',
+                    { procs },
+                );
+                const confirmBtn = this._subTermT('sub_term_stop', 'Close Terminal');
+                const ask = typeof this.showConfirm === 'function'
+                    ? this.showConfirm(title, body, confirmBtn)
+                    : Promise.resolve(true);
+                Promise.resolve(ask).then((confirmed) => {
+                    if (confirmed) this.stopSubTerm(sessionId, { force: true });
+                });
+                break;
+            }
             case 'sub_term_exited': {
                 this._clearSubTermOpenTimers(inst);
                 inst.opening = false;
@@ -722,16 +1057,7 @@
                 break;
             }
             case 'sub_term_closed': {
-                this._clearSubTermOpenTimers(inst);
-                inst.openedOnce = false;
-                inst.opening = false;
-                inst.needsResync = false;
-                inst.ready = false;
-                inst.exited = false;
-                inst.hasReceivedOutput = false;
-                inst.pendingText = null;
-                inst.exitBar.hidden = true;
-                try { inst.term?.reset(); } catch (_) {}
+                this._finalizeSubTermClosed(sessionId);
                 break;
             }
             case 'sub_term_error': {
@@ -776,38 +1102,10 @@
         if (inst.fitRaf) cancelAnimationFrame(inst.fitRaf);
         if (inst.pendingTimer) clearTimeout(inst.pendingTimer);
         try { inst.resizeObserver?.disconnect(); } catch (_) {}
+        try { inst.canvasAddon?.dispose(); } catch (_) {}
         try { inst.term?.dispose(); } catch (_) {}
         inst.root.remove();
         delete entry._subTerm;
-    }
-
-    _restoreSubTermCollapseHeight(els = this._subTermPanelEls()) {
-        const panel = els?.panel;
-        const state = els?.sid ? els : this;
-        if (!state._subTermPanelPreCollapseHeight) return;
-        if (panel) panel.style.height = state._subTermPanelPreCollapseHeight;
-        state._subTermPanelPreCollapseHeight = null;
-    }
-
-    toggleSubTermPanelCollapse() {
-        const els = this._subTermPanelEls();
-        const panel = els?.panel;
-        if (!panel || panel.classList.contains('narrow-fullscreen')) return;
-        const state = els.sid ? els : this;
-        state._subTermPanelCollapsed = !state._subTermPanelCollapsed;
-        panel.classList.toggle('collapsed', state._subTermPanelCollapsed);
-        if (state._subTermPanelCollapsed) {
-            if (panel.style.height) {
-                state._subTermPanelPreCollapseHeight = panel.style.height;
-                panel.style.height = '';
-            }
-        } else {
-            panel.style.height = state._subTermPanelPreCollapseHeight || '';
-            state._subTermPanelPreCollapseHeight = null;
-            this._clampSubTermPanelPosition(els);
-            this._scheduleSubTermFit(els.sid || this._activeSubTermSessionId);
-        }
-        this._syncSubTermCollapseLabel(els);
     }
 
     toggleSubTermPanelMaximize() {
@@ -815,7 +1113,6 @@
         const panel = els?.panel;
         if (!panel || panel.classList.contains('narrow-fullscreen')) return;
         const state = els.sid ? els : this;
-        if (panel.classList.contains('collapsed')) this.toggleSubTermPanelCollapse();
         const maximizing = !panel.classList.contains('maximized');
         if (maximizing) {
             state._subTermPanelPreMaxGeom = {
@@ -845,7 +1142,7 @@
         panel.classList.toggle('maximized', maximizing);
         if (!maximizing) this._clampSubTermPanelPosition(els);
         this._syncSubTermMaximizeLabel(els);
-        this._scheduleSubTermFit(els.sid || this._activeSubTermSessionId);
+        this._scheduleSubTermFit(els.sid || this._activeSubTermSessionId, { forceLocal: true });
     }
 
     _syncSubTermMaximizeLabel(els = this._subTermPanelEls()) {
@@ -857,16 +1154,6 @@
         btn.setAttribute('aria-label', label);
         btn.setAttribute('title', label);
         btn.setAttribute('aria-expanded', maximized ? 'true' : 'false');
-    }
-
-    _syncSubTermCollapseLabel(els = this._subTermPanelEls()) {
-        const btn = els?.panel?.querySelector('[data-act="sub-term-collapse"]');
-        if (!btn) return;
-        const state = els.sid ? els : this;
-        const key = state._subTermPanelCollapsed ? 'files_panel_expand' : 'files_panel_collapse';
-        const label = this._subTermT(key, state._subTermPanelCollapsed ? 'Expand' : 'Collapse');
-        btn.setAttribute('aria-label', label);
-        btn.setAttribute('title', label);
     }
 
     _initSubTermPanelDragOnce(els) {
@@ -946,7 +1233,7 @@
                         h: parseFloat(els.panel.style.height) || 0,
                     }));
                 } catch (_) {}
-                this._scheduleSubTermFit(els.sid || this._activeSubTermSessionId);
+                this._scheduleSubTermFit(els.sid || this._activeSubTermSessionId, { forceLocal: true });
             };
             grip.addEventListener('pointermove', move);
             grip.addEventListener('pointerup', up);

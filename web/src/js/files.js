@@ -1638,8 +1638,9 @@
             .sort((a, b) => a.localeCompare(b));
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(normalized.map(drive => {
             const label = this._fileWindowsParts(drive)?.drive || drive;
-            return `<div class="ctx-item" data-drive-root="${this.escAttr(drive)}">${this.escHtml(label)}</div>`;
+            return `<div class="ctx-item" data-icon-key="file-drive" data-drive-root="${this.escAttr(drive)}">${this.escHtml(label)}</div>`;
         }).join(''));
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         menu.querySelectorAll('[data-drive-root]').forEach(item => {
             item.addEventListener('click', () => {
                 this._hideFileDriveMenu();
@@ -5611,9 +5612,9 @@
                 'files-panel-maximize': () => this.toggleFilesPanelMaximize(),
                 'files-panel-close': () => this.closeFilesPanel(),
                 'toggle-sub-term': (el) => this.toggleSubTermPanel(this.currentSessionId, el),
+                'sub-term-nav': (el) => this.openSubTermNavDropdown(el),
                 'sub-term-restart': () => this.restartSubTerm(),
                 'sub-term-kill': () => this.stopSubTerm(),
-                'sub-term-collapse': () => this.toggleSubTermPanelCollapse(),
                 'sub-term-maximize': () => this.toggleSubTermPanelMaximize(),
                 'sub-term-close': () => this.closeSubTermPanel(),
                 'files-filter-toggle': (el) => this.toggleFilesFilterBar(el),

@@ -493,13 +493,22 @@
         const entries = sessionId ? [[sessionId, this.terminals?.[sessionId]]]
             : Object.entries(this.terminals || {});
         for (const [sid, entry] of entries) {
-            if (!entry || !entry.term) continue;
-            try {
-                const theme = this._activeTerminalTheme(sid);
-                entry.term.options.theme = theme;
-                entry.el?.style.setProperty('--term-instance-background', theme.background);
-            } catch (e) {}
-            try { entry.term.options.minimumContrastRatio = ratio; } catch (e) {}
+            if (!entry) continue;
+            const theme = (entry.term || entry._subTerm?.term) ? this._activeTerminalTheme(sid) : null;
+            if (entry.term && theme) {
+                try {
+                    entry.term.options.theme = theme;
+                    entry.el?.style.setProperty('--term-instance-background', theme.background);
+                } catch (e) {}
+                try { entry.term.options.minimumContrastRatio = ratio; } catch (e) {}
+            }
+            if (entry._subTerm?.term && theme) {
+                try {
+                    entry._subTerm.term.options.theme = theme;
+                    entry._subTerm.termWrap?.style.setProperty('--term-instance-background', theme.background);
+                } catch (e) {}
+                try { entry._subTerm.term.options.minimumContrastRatio = ratio; } catch (e) {}
+            }
         }
     }
 
@@ -677,12 +686,22 @@
         } catch (e) {}
         for (const sid of onlySessionId ? [onlySessionId] : Object.keys(this.terminals || {})) {
             const entry = this.terminals[sid];
-            if (!entry || !entry.term) continue;
-            try {
-                entry.term.options.fontFamily = fontFamily;
-                entry.term.options.fontSize = this._readSessionFontSize?.(sid, fontSize) ?? fontSize;
-                if (fitReason) this._requestTerminalFit(sid, fitReason);
-            } catch (e) {}
+            if (!entry) continue;
+            const resolvedSize = this._readSessionFontSize?.(sid, fontSize) ?? fontSize;
+            if (entry.term) {
+                try {
+                    entry.term.options.fontFamily = fontFamily;
+                    entry.term.options.fontSize = resolvedSize;
+                    if (fitReason) this._requestTerminalFit(sid, fitReason);
+                } catch (e) {}
+            }
+            if (entry._subTerm?.term) {
+                try {
+                    entry._subTerm.term.options.fontFamily = fontFamily;
+                    entry._subTerm.term.options.fontSize = resolvedSize;
+                    if (fitReason) this._scheduleSubTermFit?.(sid);
+                } catch (e) {}
+            }
         }
     }
 
@@ -2571,10 +2590,14 @@
             };
             menu.querySelector('#terminalSelectionCopy').after(manualUnwrap);
         }
-        const icons = document.getElementById('terminalSelectionIcons')?.content;
-        for (const item of menu.querySelectorAll('.ctx-item')) {
-            const icon = icons?.querySelector(`[data-icon="${item.id}"]`);
-            if (icon) item.prepend(icon.cloneNode(true));
+        if (typeof this._hydrateContextMenuIcons === 'function') {
+            this._hydrateContextMenuIcons(menu, ['terminalSelectionIcons', 'commonContextIcons']);
+        } else {
+            const icons = document.getElementById('terminalSelectionIcons')?.content;
+            for (const item of menu.querySelectorAll('.ctx-item')) {
+                const icon = icons?.querySelector(`[data-icon="${item.id}"]`);
+                if (icon) item.prepend(icon.cloneNode(true));
+            }
         }
         document.body.appendChild(menu);
         const menuW = menu.offsetWidth;
@@ -6678,7 +6701,6 @@
             menu.style.top = Math.max(visTop, top) + 'px';
         };
 
-        const icons = document.getElementById('terminalSelectionIcons')?.content;
         const makeMenuItem = (id, label, title, onActivate) => {
             const el = document.createElement('div');
             el.className = 'ctx-item';
@@ -6691,8 +6713,10 @@
             el.onkeydown = (e) => {
                 if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onActivate(); }
             };
-            const icon = icons?.querySelector(`[data-icon="${id}"]`);
-            if (icon) el.prepend(icon.cloneNode(true));
+            const icon = typeof this._lookupContextMenuIcon === 'function'
+                ? this._lookupContextMenuIcon(id, ['terminalSelectionIcons', 'commonContextIcons'])
+                : document.getElementById('terminalSelectionIcons')?.content?.querySelector(`[data-icon="${id}"]`)?.cloneNode(true);
+            if (icon) el.prepend(icon);
             return el;
         };
         const renderFileItems = () => {
@@ -6767,9 +6791,14 @@
             positionAcpSelectionMenu();
         };
 
-        for (const item of menu.querySelectorAll('.ctx-item')) {
-            const icon = icons?.querySelector(`[data-icon="${item.id}"]`);
-            if (icon) item.prepend(icon.cloneNode(true));
+        if (typeof this._hydrateContextMenuIcons === 'function') {
+            this._hydrateContextMenuIcons(menu, ['terminalSelectionIcons', 'commonContextIcons']);
+        } else {
+            const selIcons = document.getElementById('terminalSelectionIcons')?.content;
+            for (const item of menu.querySelectorAll('.ctx-item')) {
+                const icon = selIcons?.querySelector(`[data-icon="${item.id}"]`);
+                if (icon) item.prepend(icon.cloneNode(true));
+            }
         }
 
         document.body.appendChild(menu);
