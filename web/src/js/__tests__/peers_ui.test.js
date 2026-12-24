@@ -728,7 +728,7 @@ describe('background online startup, red dot badge, and top-right message bubble
         expect(invoke2).not.toHaveBeenCalled();
     });
 
-    it('allows disabling bubble and red dot badge independently', () => {
+    it('allows disabling bubble and red dot badge independently', async () => {
         document.body.innerHTML = '<button id="tabPeers"></button><div id="peersPanel"></div>';
         app._activeTab = 'sessions';
         app._peerConnections['c1'] = { id: 'c1', name: 'Phone', status: 'ready' };
@@ -748,9 +748,19 @@ describe('background online startup, red dot badge, and top-right message bubble
         expect(bubble.textContent).toContain('photo.png');
         expect(document.getElementById('tabPeers').classList.contains('has-peer-unread-badge')).toBe(false);
 
-        // Mute button on the bubble disables future popups immediately.
+        // Mute button on the bubble disables future popups and shows a popup
+        // informing the user where to re-enable it in Settings.
+        app.showConfirm = vi.fn(async () => true);
+        app.openSettingsTab = vi.fn();
         bubble.querySelector('.omt-peer-bubble-mute').click();
         expect(localStorage.getItem('omt_peers_notify_bubble')).toBe('0');
         expect(document.getElementById('omtPeerNotifBubble')).toBeNull();
+        expect(app.showConfirm).toHaveBeenCalledWith(
+            'peers_notify_muted_title',
+            'peers_notify_muted_body',
+            'peers_notify_open_settings',
+            'peers_dismiss',
+        );
+        await vi.waitFor(() => expect(app.openSettingsTab).toHaveBeenCalledWith('network'));
     });
 });
