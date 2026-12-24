@@ -181,6 +181,43 @@ export class AgentStore {
         return await reqToPromise(tx.objectStore('meta').getAll());
     }
 
+    // Chats whose messages contain `query` (case-insensitive), with a short
+    // excerpt around the first match — the chat list's search looks inside
+    // conversations with this, not only at titles. Only what was said is
+    // searched (user and assistant text): tool output is bulk the user never
+    // wrote, and a match in it would point at nothing they remember.
+    // Bounded: at most `maxRows` stored events are read, `maxSessions` kept.
+    async searchMessages(query, { maxSessions = 30, maxRows = 20000 } = {}) {
+        const needle = String(query || '').trim().toLocaleLowerCase();
+        if (needle.length < 2) return [];
+        const tx = this.db.transaction('transcripts', 'readonly');
+        const hits = new Map();
+        let scanned = 0;
+        await new Promise((resolve, reject) => {
+            const req = tx.objectStore('transcripts').openCursor();
+            req.onsuccess = () => {
+                const cursor = req.result;
+                if (!cursor || scanned >= maxRows || hits.size >= maxSessions) { resolve(); return; }
+                scanned += 1;
+                const row = cursor.value;
+                if (row && row.kind === 'message' && !hits.has(row.session_id)) {
+                    for (const block of (row.payload && row.payload.blocks) || []) {
+                        if (!block || block.type !== 'text' || typeof block.text !== 'string') continue;
+                        const at = block.text.toLocaleLowerCase().indexOf(needle);
+                        if (at < 0) continue;
+                        const start = Math.max(0, at - 30);
+                        const excerpt = block.text.slice(start, at + needle.length + 60).replace(/\s+/g, ' ').trim();
+                        hits.set(row.session_id, (start > 0 ? '…' : '') + excerpt);
+                        break;
+                    }
+                }
+                cursor.continue();
+            };
+            req.onerror = () => reject(req.error || new Error('idb error'));
+        });
+        return Array.from(hits, ([session_id, snippet]) => ({ session_id, snippet }));
+    }
+
     async deleteSession(sessionId) {
         // Both stores participate in one transaction so a failure cannot
         // leave a transcript without its list metadata (or vice versa).

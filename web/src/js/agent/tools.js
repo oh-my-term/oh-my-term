@@ -2526,11 +2526,94 @@ export function createBuiltinTools({ app, state }) {
         },
     });
 
+    registerSelfTools(registry, { app, state });
     registerWorkspaceTools(registry, { app, state });
     registerMcpTools(registry, { app });
     registerSandboxTool(registry, { app, state });
 
     return registry;
+}
+
+// --- Osan about itself: osan_status + osan_runbook ---------------------------
+//
+// "Diagnose itself" needs facts only the harness has — which provider and
+// model answer, how full the context is, what mode permissions are in, which
+// tools this host really offers, how the last turn ended. The model used to
+// guess at all of these. osan_status reads them; nothing in it is a secret
+// (no key, no header value, no transcript text).
+function registerSelfTools(registry, { app, state }) {
+    const skills = (typeof window !== 'undefined' && window.__omtAgentSkills) || null;
+
+    registry.register({
+        name: 'osan_status',
+        description: 'Report Osan\'s own state: provider/model and transport, context usage and compaction threshold, token totals of this chat, permission mode, scope, limits, available tool names, host capabilities, workspace, plugins, registered MCP servers, and how the last turn ended (with the error class if it failed). Call it before guessing why something about your own behaviour is off.',
+        risk: 'readonly',
+        input_schema: { type: 'object', properties: {} },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const agent = ctx && ctx.agent;
+            const out = agent && typeof agent.selfStatus === 'function' ? agent.selfStatus() : {};
+            const shell = (app && app._shellInfo) || null;
+            const caps = (shell && shell.agent) || {};
+            const profile = agent && agent.profile;
+            out.transport = (caps.http && caps.secrets && profile && profile.secret_name)
+                ? 'omtn (provider key stays in the native shell)'
+                : 'direct (requests are sent from the page)';
+            out.host = {
+                native_shell: !!shell,
+                platform: (shell && shell.platform) || null,
+                web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
+                capabilities: {
+                    secrets: !!caps.secrets, http: !!caps.http, fs: !!caps.fs, mcp: !!caps.mcp,
+                },
+            };
+            const ws = state && state.workspaceCtx;
+            out.workspace = ws && ws.workspace ? {
+                path: ws.workspace.path,
+                access: ws.workspace.mode === 'read' ? 'read-only' : 'read-write',
+                agents_md: !!ws.agents_md,
+                skills: (ws.skills || []).map((s) => s.name),
+            } : null;
+            if (ws && ws.error) out.workspace_error = String(ws.error).slice(0, 300);
+            out.plugins_enabled = Array.isArray(state && state.pluginPrompts) ? state.pluginPrompts.length : 0;
+            out.runbooks = skills ? skills.listBuiltinSkills().map((s) => s.name) : [];
+            if (app && app._agentMcp && typeof app._agentMcp.listRegistry === 'function') {
+                try {
+                    const entries = await callWithSignal(() => app._agentMcp.listRegistry(), signal);
+                    out.mcp_servers = (entries || []).map((e) => e.name);
+                } catch (e) {
+                    if (isAbortError(e)) throw e;
+                    out.mcp_servers_error = String((e && e.message) || e).slice(0, 300);
+                }
+            } else {
+                out.mcp_servers = null; // no MCP support in this host
+            }
+            throwIfAborted(signal);
+            return out;
+        },
+    });
+
+    if (!skills) return;
+    if (state) state.builtinSkills = skills.listBuiltinSkills();
+    registry.register({
+        name: 'osan_runbook',
+        description: 'Open a built-in runbook by name (the names and one-line descriptions are in the system prompt). Runbooks ship with oh-my-term and describe how to combine its tools for a kind of task: fleet-exec, connectivity-triage, acp-delegation, self-check.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: { name: { type: 'string', description: 'runbook name' } },
+            required: ['name'],
+        },
+        async run(args) {
+            const doc = skills.readBuiltinSkill(args.name);
+            if (!doc) {
+                throw new Error('unknown runbook: ' + String(args.name).slice(0, 80)
+                    + ' — available: ' + skills.listBuiltinSkills().map((s) => s.name).join(', '));
+            }
+            return { name: doc.name, content: doc.body };
+        },
+    });
 }
 
 // --- P3 js_run (sandboxed orchestration JS) -----------------------------------
