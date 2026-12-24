@@ -109,6 +109,13 @@ impl State {
         if self.highest_seen_version.is_empty() {
             self.highest_seen_version = self.current_version.clone();
         }
+        // Self-heal legacy state files where an opt-in pre-release (e.g.
+        // 5.11.6-beta) polluted the monotonic anti-downgrade floor while the
+        // effective active version is stable.
+        if self.highest_seen_version.contains('-') && !self.current_version.contains('-') {
+            self.highest_seen_version = self.current_version.clone();
+            self.last_seen_built_at = self.current_built_at;
+        }
         // Legacy state used last_seen_built_at as both current and highest.
         if self.current_built_at == 0 && self.last_seen_built_at != 0 {
             self.current_built_at = self.last_seen_built_at;
@@ -190,5 +197,19 @@ mod tests {
         let state = State::load(&path).unwrap();
         assert_eq!(state.highest_seen_version, "3.20.12");
         assert_eq!(state.current_built_at, 100);
+    }
+
+    #[test]
+    fn prerelease_highest_seen_self_heals_on_stable_current() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("state.json");
+        fs::write(
+            &path,
+            br#"{"current_version":"5.11.2","current_built_at":100,"highest_seen_version":"5.11.6-beta","state":"ROLLEDBACK","last_seen_built_at":999}"#,
+        )
+        .unwrap();
+        let state = State::load(&path).unwrap();
+        assert_eq!(state.highest_seen_version, "5.11.2");
+        assert_eq!(state.last_seen_built_at, 100);
     }
 }

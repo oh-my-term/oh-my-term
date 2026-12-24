@@ -711,3 +711,159 @@ fn wrong_pinned_key_is_rejected_and_nothing_is_staged() {
         "old"
     );
 }
+
+#[test]
+fn prerelease_does_not_pollute_anti_downgrade_floor() {
+    let signing_key = {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b).expect("entropy");
+        SigningKey::from_bytes(&b)
+    };
+    let pinned = signing_key.verifying_key().to_bytes();
+    let (_temp, store, mut state) = fixture("5.11.2");
+
+    // 1. Install a higher-numbered beta (e.g. 5.11.6-beta), activate, fail health check -> roll back to 5.11.2.
+    let beta6_bundle = build_bundle(b"<html>beta6</html>");
+    let beta6_manifest_url = "https://cdn.example/omta-v5.11.6-beta.manifest.json";
+    let beta6_bundle_url = "https://cdn.example/omta-v5.11.6-beta.tar.gz";
+    let beta6_manifest = signed_manifest(
+        &signing_key,
+        &beta6_bundle,
+        "5.11.6-beta",
+        500,
+        "omta-v5.11.6-beta.tar.gz",
+        pinned,
+    );
+    let http6 = FakeHttp {
+        bodies: HashMap::from([
+            (beta6_manifest_url.into(), beta6_manifest),
+            (beta6_bundle_url.into(), beta6_bundle),
+        ]),
+    };
+    let input6 = InstallInput {
+        manifest_url: beta6_manifest_url,
+        omtn_contract: Some(2),
+        pinned_pubkey: &pinned,
+        allow_http: false,
+    };
+    let outcome = omta_updater::install_update_target(
+        &input6,
+        &store,
+        &mut state,
+        &http6,
+        Some("5.11.6-beta"),
+    )
+    .unwrap();
+    assert!(matches!(outcome, InstallOutcome::UpdateReady { .. }));
+    assert_eq!(state.highest_seen_version, "5.11.2");
+    assert!(activate_pending(&store, &mut state, Some(&pinned)).unwrap());
+    mark_failed(&store, &mut state, "5.11.2").unwrap();
+    assert_eq!(state.current_version, "5.11.2");
+    assert_eq!(state.highest_seen_version, "5.11.2");
+
+    // 2. Installing 5.11.3-beta.1 succeeds (not blocked by 5.11.6-beta).
+    let beta1_bundle = build_bundle(b"<html>beta1</html>");
+    let beta1_manifest_url = "https://cdn.example/omta-v5.11.3-beta.1.manifest.json";
+    let beta1_bundle_url = "https://cdn.example/omta-v5.11.3-beta.1.tar.gz";
+    let beta1_manifest = signed_manifest(
+        &signing_key,
+        &beta1_bundle,
+        "5.11.3-beta.1",
+        600,
+        "omta-v5.11.3-beta.1.tar.gz",
+        pinned,
+    );
+    let http1 = FakeHttp {
+        bodies: HashMap::from([
+            (beta1_manifest_url.into(), beta1_manifest),
+            (beta1_bundle_url.into(), beta1_bundle),
+        ]),
+    };
+    let input1 = InstallInput {
+        manifest_url: beta1_manifest_url,
+        omtn_contract: Some(2),
+        pinned_pubkey: &pinned,
+        allow_http: false,
+    };
+    let outcome1 = omta_updater::install_update_target(
+        &input1,
+        &store,
+        &mut state,
+        &http1,
+        Some("5.11.3-beta.1"),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome1,
+        InstallOutcome::UpdateReady { ref new_version, .. } if new_version == "5.11.3-beta.1"
+    ));
+    assert!(activate_pending(&store, &mut state, Some(&pinned)).unwrap());
+    mark_healthy(&store, &mut state).unwrap();
+    assert_eq!(state.current_version, "5.11.3-beta.1");
+    assert_eq!(state.highest_seen_version, "5.11.2");
+
+    // 3. Stepping to 5.11.3-beta.2 succeeds, while downgrading to older stable 5.11.1 is still blocked.
+    let old_bundle = build_bundle(b"<html>old</html>");
+    let old_manifest_url = "https://cdn.example/omta-v5.11.1.manifest.json";
+    let old_manifest = signed_manifest(
+        &signing_key,
+        &old_bundle,
+        "5.11.1",
+        700,
+        "omta-v5.11.1.tar.gz",
+        pinned,
+    );
+    let http_old = FakeHttp {
+        bodies: HashMap::from([(old_manifest_url.into(), old_manifest)]),
+    };
+    let input_old = InstallInput {
+        manifest_url: old_manifest_url,
+        omtn_contract: Some(2),
+        pinned_pubkey: &pinned,
+        allow_http: false,
+    };
+    assert!(omta_updater::install_update_target(
+        &input_old,
+        &store,
+        &mut state,
+        &http_old,
+        Some("5.11.1"),
+    )
+    .is_err());
+
+    let beta2_bundle = build_bundle(b"<html>beta2</html>");
+    let beta2_manifest_url = "https://cdn.example/omta-v5.11.3-beta.2.manifest.json";
+    let beta2_bundle_url = "https://cdn.example/omta-v5.11.3-beta.2.tar.gz";
+    let beta2_manifest = signed_manifest(
+        &signing_key,
+        &beta2_bundle,
+        "5.11.3-beta.2",
+        800,
+        "omta-v5.11.3-beta.2.tar.gz",
+        pinned,
+    );
+    let http2 = FakeHttp {
+        bodies: HashMap::from([
+            (beta2_manifest_url.into(), beta2_manifest),
+            (beta2_bundle_url.into(), beta2_bundle),
+        ]),
+    };
+    let input2 = InstallInput {
+        manifest_url: beta2_manifest_url,
+        omtn_contract: Some(2),
+        pinned_pubkey: &pinned,
+        allow_http: false,
+    };
+    let outcome2 = omta_updater::install_update_target(
+        &input2,
+        &store,
+        &mut state,
+        &http2,
+        Some("5.11.3-beta.2"),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome2,
+        InstallOutcome::UpdateReady { ref new_version, .. } if new_version == "5.11.3-beta.2"
+    ));
+}

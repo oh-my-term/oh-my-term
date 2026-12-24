@@ -3108,6 +3108,8 @@ svg[stroke="currentColor"] {
         .download-modal-badge { display:inline-block; margin-left:8px; padding:1px 8px; border-radius:10px; font-size:11px; font-weight:600; line-height:1.6; }
         .download-modal-badge.available { color:var(--omt-warm); border:1px solid color-mix(in srgb, var(--omt-warm) 45%, transparent); }
         .download-modal-badge.current { color:var(--omt-success); border:1px solid var(--omt-success-border); }
+        .download-modal-badge.older { color:var(--omt-muted); border:1px solid var(--omt-border); }
+        .download-modal-badge.target { color:var(--omt-accent); border:1px solid color-mix(in srgb, var(--omt-accent) 45%, transparent); }
         .download-modal-link { text-decoration:none; text-align:center; }
         .download-modal-progress { display:flex; flex-direction:column; gap:8px; }
         .download-modal-progress-bar { height:6px; border-radius:3px; background:var(--omt-border); overflow:hidden; }
@@ -5679,6 +5681,8 @@ svg[stroke="currentColor"] {
         body.theme-light .download-modal-card { background:var(--omt-surface); border-color:var(--omt-border-soft); }
         body.theme-light .download-modal-badge.available { color:var(--omt-warm); border-color:color-mix(in srgb, var(--omt-warm) 45%, transparent); }
         body.theme-light .download-modal-badge.current { color:var(--omt-success); border-color:var(--omt-success-border); }
+        body.theme-light .download-modal-badge.older { color:var(--omt-muted); border-color:var(--omt-border); }
+        body.theme-light .download-modal-badge.target { color:var(--omt-accent); border-color:color-mix(in srgb, var(--omt-accent) 45%, transparent); }
         body.theme-light .download-modal-meta { color:var(--omt-muted); }
         body.theme-light .download-complete-title { color:var(--omt-text); }
         body.theme-light .download-complete-verified { color:var(--omt-success); }

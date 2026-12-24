@@ -225,6 +225,11 @@ fn pending_as_update_ready(state: &State) -> InstallOutcome {
     }
 }
 
+fn is_prerelease_version(version: &str) -> bool {
+    omt_common::metainfo::release_version(version)
+        .is_some_and(|parsed| !parsed.pre.is_empty())
+}
+
 /// Whether a verified manifest may be downloaded for the effective current
 /// release without violating the monotonic anti-downgrade floor. A manifest
 /// strictly above the floor is a normal update; the exact floor is also
@@ -369,8 +374,14 @@ pub fn install_update_target<H: HttpSource>(
     state.pending_version = Some(manifest.version.clone());
     state.pending_built_at = Some(manifest.built_at);
     state.pending_next_pubkey = pending_rotation.then_some(manifest.next_pubkey);
-    state.highest_seen_version = manifest.version.clone();
-    state.last_seen_built_at = state.last_seen_built_at.max(manifest.built_at);
+    // Opt-in pre-releases must not raise the monotonic anti-downgrade floor:
+    // rolling back or switching between test builds (e.g. 5.11.6-beta ->
+    // 5.11.3-beta.1) must remain possible while older stable versions stay
+    // blocked by the highest stable release seen.
+    if !is_prerelease_version(&manifest.version) {
+        state.highest_seen_version = manifest.version.clone();
+        state.last_seen_built_at = state.last_seen_built_at.max(manifest.built_at);
+    }
     state.state = StateMachine::UpdateReady;
     state.save_atomic(&store.state_path())?;
 
