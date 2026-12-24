@@ -2518,6 +2518,33 @@
                 openInFiles();
             };
             menu.querySelector('#terminalSelectionCancel').before(viewInFiles);
+
+            const parentDir = this._parentDirOfAcpPath?.(viewFilesPath);
+            if (parentDir) {
+                const openDir = document.createElement('div');
+                openDir.className = 'ctx-item';
+                openDir.id = 'terminalSelectionOpenDir';
+                openDir.setAttribute('role', 'button');
+                openDir.tabIndex = 0;
+                openDir.textContent = this._terminalT('open_dir_preview', { preview: this._previewAcpPath(parentDir) });
+                openDir.title = parentDir;
+                const activateOpenDir = () => {
+                    const buffer = term.buffer?.active;
+                    const row = entry._selectionRange?.start?.row ?? term.getSelectionPosition?.()?.start?.y;
+                    const live = buffer?.type === 'normal' && buffer.viewportY === buffer.baseY
+                        && row >= buffer.baseY && row <= buffer.baseY + buffer.cursorY;
+                    this._hideTerminalSelectionOverlay();
+                    pathLinksModule.navigateTerminalPath?.(this, parentDir,
+                        entry.sessionId || this.currentSessionId, { live });
+                };
+                openDir.onclick = activateOpenDir;
+                openDir.onkeydown = (event) => {
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    activateOpenDir();
+                };
+                menu.querySelector('#terminalSelectionCancel').before(openDir);
+            }
         }
         if (Array.isArray(snapshot?.lines) && snapshot.lines.length > 1) {
             const manualLines = snapshot.lines;
@@ -6137,8 +6164,14 @@
     }
 
     _parseAcpSelectedFilePath(rawText) {
-        const trimmed = String(rawText || '').trim().replace(/^["'`(<[]+|["'`>),.;\]]+$/g, '');
+        let trimmed = String(rawText || '').trim().replace(/^["'`(<[]+|["'`>),.;\]]+$/g, '');
         if (!trimmed) return null;
+        if (trimmed.startsWith('@') && trimmed.length >= 3) {
+            const rest = trimmed.slice(1);
+            if (/^(?:~\/|\/|\.\.?\/|[A-Za-z]:[\\/])/.test(rest) || (/[\\/]/.test(rest) && /\p{L}/u.test(rest))) {
+                trimmed = rest;
+            }
+        }
         if (/^(?:file:\/\/|sandbox:)/i.test(trimmed)) {
             const parsed = window.__omtAcpView?.parseSafeFileUrl?.(trimmed);
             if (parsed) return { path: parsed.path, line: parsed.line, endLine: parsed.endLine };
@@ -6271,16 +6304,104 @@
         });
     }
 
+    _parentDirOfAcpPath(path) {
+        const s = String(path || '').trim();
+        if (!s || s === '/' || s === '~' || s === '~/' || /^[A-Za-z]:[\\/]?$/.test(s)) return null;
+        if (s.endsWith('/') || s.endsWith('\\')) return null;
+        const winSep = /^[A-Za-z]:\\/.test(s) || (s.includes('\\') && !s.includes('/'));
+        const sep = winSep ? '\\' : '/';
+        const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (idx < 0) return null;
+        if (idx === 0) return '/';
+        const dir = s.slice(0, idx);
+        if (dir === '~') return '~/';
+        if (/^[A-Za-z]:$/.test(dir)) return dir + sep;
+        return dir + sep;
+    }
+
+    _previewAcpPath(path) {
+        const s = String(path || '').trim();
+        if (!s) return '';
+        const clean = s.length > 1 && (s.endsWith('/') || s.endsWith('\\')) ? s.slice(0, -1) : s;
+        const suffix = s.length > 1 && (s.endsWith('/') || s.endsWith('\\')) ? s.slice(-1) : '';
+        const parts = clean.split(/[\\/]/).filter(Boolean);
+        const tail = parts.length >= 2
+            ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}${suffix}`
+            : `${clean}${suffix}`;
+        const chars = Array.from(tail);
+        if (chars.length > 24) return '…' + chars.slice(-22).join('');
+        return parts.length > 2 ? '…/' + tail : tail;
+    }
+
+    _showAcpFilePathChooser(sessionId, targets) {
+        this._hideTerminalSelectionLinkChooser?.();
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-overlay terminal-link-chooser-overlay';
+        overlay.setAttribute('data-terminal-link-chooser', '1');
+        overlay.dataset.session = sessionId || '';
+
+        const dialog = document.createElement('div');
+        dialog.className = 'modal-content terminal-link-chooser';
+        dialog.setAttribute('role', 'dialog');
+        dialog.setAttribute('aria-modal', 'true');
+        dialog.setAttribute('aria-labelledby', 'terminalPathChooserTitle');
+
+        const title = document.createElement('h3');
+        title.id = 'terminalPathChooserTitle';
+        title.textContent = this._terminalT('choose_path_title');
+        const hint = document.createElement('p');
+        hint.className = 'terminal-link-chooser-hint';
+        hint.textContent = this._terminalT('choose_path_hint');
+        const list = document.createElement('div');
+        list.className = 'terminal-link-chooser-list';
+        const actions = document.createElement('div');
+        actions.className = 'modal-actions';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'modal-btn';
+        cancel.textContent = this._terminalT('cancel');
+        actions.appendChild(cancel);
+        dialog.append(title, hint, list, actions);
+        overlay.appendChild(dialog);
+
+        const close = () => this._hideTerminalSelectionLinkChooser?.();
+        targets.forEach((target) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'terminal-link-choice';
+            button.textContent = target.path;
+            button.title = target.path;
+            button.onclick = () => {
+                close();
+                this._openAcpFileLink(sessionId, target.path, target.line, target.endLine);
+            };
+            list.appendChild(button);
+        });
+        cancel.onclick = close;
+        overlay.onclick = (event) => { if (event.target === overlay) close(); };
+        const keydown = (event) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                close();
+            }
+        };
+        document.addEventListener('keydown', keydown, true);
+        overlay._cleanup = () => document.removeEventListener('keydown', keydown, true);
+        document.body.appendChild(overlay);
+    }
+
     _showAcpSelectionMenu(sessionId, rawText, x, y, opts = {}) {
         const {
             desktop = true,
             selectionRect = null,
             expandedText = '',
             overlappingUrls = [],
+            fileCandidates: optsFileCandidates = [],
             linkHref = '',
             linkFilePath = '',
             linkFileLine = null,
             linkFileEndLine = null,
+            fromPoint = false,
         } = opts || {};
         const text = String(rawText || '').trim();
         if (!text) return;
@@ -6297,23 +6418,49 @@
             ? this._uniqueTerminalSelectionLinks(rawUrls)
             : Array.from(new Set(rawUrls));
 
-        let fileCandidate = null;
-        let explicitLinkFile = false;
-        if (!urls.length) {
-            if (linkFilePath) {
-                fileCandidate = { path: linkFilePath, line: linkFileLine, endLine: linkFileEndLine };
-                explicitLinkFile = true;
-            } else {
-                fileCandidate = (expandedText ? this._parseAcpSelectedFilePath(expandedText) : null)
-                    || this._parseAcpSelectedFilePath(text);
+        const rawFileCandidates = [];
+        if (linkFilePath) {
+            rawFileCandidates.push({ path: linkFilePath, line: linkFileLine, endLine: linkFileEndLine, explicit: true });
+        }
+        if (Array.isArray(optsFileCandidates)) {
+            for (const c of optsFileCandidates) {
+                if (c?.path) rawFileCandidates.push(c);
             }
         }
-        // Unambiguous paths are actions, not assertions of existence. Files
-        // handles moved or missing targets when the user actually opens one.
-        const directFile = fileCandidate && (explicitLinkFile
-            || /^(?:\.{1,2}\/|~\/)/.test(fileCandidate.path)
-            || /\.[a-z][a-z0-9_-]{0,15}$/i.test(fileCandidate.path));
-        if (fileCandidate) fileCandidate.path = this._resolveAcpFilePath(sessionId, fileCandidate.path);
+        if (!rawFileCandidates.length) {
+            const single = (expandedText ? this._parseAcpSelectedFilePath(expandedText) : null)
+                || this._parseAcpSelectedFilePath(text);
+            if (single) {
+                rawFileCandidates.push(single);
+            } else if (typeof window.__omtAcpView?.extractAcpPathsFromText === 'function') {
+                for (const c of window.__omtAcpView.extractAcpPathsFromText(text)) {
+                    rawFileCandidates.push(c);
+                }
+            }
+        }
+        const resolvedCandidates = [];
+        const seenResolvedPaths = new Set();
+        for (const c of rawFileCandidates) {
+            const rawPath = String(c.path || '').trim();
+            if (!rawPath) continue;
+            const resolvedPath = this._resolveAcpFilePath(sessionId, rawPath);
+            if (!resolvedPath || seenResolvedPaths.has(resolvedPath)) continue;
+            seenResolvedPaths.add(resolvedPath);
+            // Unambiguous paths are actions, not assertions of existence. Files
+            // handles moved or missing targets when the user actually opens one.
+            const isDirect = Boolean(c.explicit
+                || /^(?:\.{1,2}\/|~\/|[A-Za-z]:[\\/])/.test(rawPath)
+                || /\.[a-z][a-z0-9_-]{0,15}$/i.test(rawPath));
+            resolvedCandidates.push({
+                path: resolvedPath,
+                rawPath,
+                line: c.line ?? null,
+                endLine: c.endLine ?? null,
+                isDirect,
+            });
+        }
+        const confirmedFiles = resolvedCandidates.filter(c => c.isDirect);
+        const probeFiles = resolvedCandidates.filter(c => !c.isDirect);
 
         this._hideTerminalSelectionOverlay({ clear: false });
         const prevMenu = document.getElementById('terminalSelectionMenu');
@@ -6371,7 +6518,7 @@
                 linkPreview = host + (suffix.length > 12
                     ? '…' + suffix.slice(-12).join('') : suffix.join(''));
                 const target = this._terminalSelectionLinkKey?.(url) ?? url;
-                const isOnlyLink = !/\s/.test(text) && (this._terminalSelectionLinkKey?.(text) ?? text) === target;
+                const isOnlyLink = fromPoint || (!/\s/.test(text) && (this._terminalSelectionLinkKey?.(text) ?? text) === target);
                 menu.querySelector('#terminalSelectionCopy').hidden = isOnlyLink;
             }
             const openLink = document.createElement('div');
@@ -6498,26 +6645,91 @@
         };
 
         const icons = document.getElementById('terminalSelectionIcons')?.content;
-        const attachViewInFilesItem = (target) => {
-            if (!menu.isConnected || !target || menu.querySelector('#terminalSelectionViewFiles')) return;
-            const viewInFiles = document.createElement('div');
-            viewInFiles.className = 'ctx-item';
-            viewInFiles.id = 'terminalSelectionViewFiles';
-            viewInFiles.setAttribute('role', 'button');
-            viewInFiles.tabIndex = 0;
-            viewInFiles.textContent = this._terminalT('view_in_files');
-            viewInFiles.title = target.path;
-            const openInFiles = () => {
-                closeMenu();
-                this._openAcpFileLink(sessionId, target.path, target.line, target.endLine);
+        const makeMenuItem = (id, label, title, onActivate) => {
+            const el = document.createElement('div');
+            el.className = 'ctx-item';
+            el.id = id;
+            el.setAttribute('role', 'button');
+            el.tabIndex = 0;
+            el.textContent = label;
+            if (title) el.title = title;
+            el.onclick = onActivate;
+            el.onkeydown = (e) => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onActivate(); }
             };
-            viewInFiles.onclick = openInFiles;
-            viewInFiles.onkeydown = (e) => {
-                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openInFiles(); }
-            };
-            const icon = icons?.querySelector('[data-icon="terminalSelectionViewFiles"]');
-            if (icon) viewInFiles.prepend(icon.cloneNode(true));
-            menu.querySelector('#terminalSelectionCancel')?.before(viewInFiles);
+            const icon = icons?.querySelector(`[data-icon="${id}"]`);
+            if (icon) el.prepend(icon.cloneNode(true));
+            return el;
+        };
+        const renderFileItems = () => {
+            if (!menu.isConnected) return;
+            for (const id of ['#terminalSelectionViewFiles', '#terminalSelectionOpenDir', '#terminalSelectionCopyPath']) {
+                menu.querySelector(id)?.remove();
+            }
+            if (!confirmedFiles.length) return;
+            const cancelBtn = menu.querySelector('#terminalSelectionCancel');
+            if (confirmedFiles.length === 1) {
+                const target = confirmedFiles[0];
+                const pathPreview = this._previewAcpPath(target.path);
+                const viewInFiles = makeMenuItem(
+                    'terminalSelectionViewFiles',
+                    this._terminalT('view_in_files_preview', { preview: pathPreview }),
+                    target.path,
+                    () => {
+                        closeMenu();
+                        this._openAcpFileLink(sessionId, target.path, target.line, target.endLine);
+                    },
+                );
+                cancelBtn?.before(viewInFiles);
+
+                const parentDir = this._parentDirOfAcpPath(target.path);
+                if (parentDir) {
+                    const dirPreview = this._previewAcpPath(parentDir);
+                    const openDir = makeMenuItem(
+                        'terminalSelectionOpenDir',
+                        this._terminalT('open_dir_preview', { preview: dirPreview }),
+                        parentDir,
+                        () => {
+                            closeMenu();
+                            this._openAcpFileLink(sessionId, parentDir, null, null);
+                        },
+                    );
+                    cancelBtn?.before(openDir);
+                }
+
+                const copyPath = makeMenuItem(
+                    'terminalSelectionCopyPath',
+                    this._terminalT('copy_path_preview', { preview: pathPreview }),
+                    target.path,
+                    () => copyValue(target.path),
+                );
+                cancelBtn?.before(copyPath);
+
+                if (!urls.length) {
+                    const copyEl = menu.querySelector('#terminalSelectionCopy');
+                    if (copyEl && (fromPoint || text === target.path || text === target.rawPath)) {
+                        copyEl.hidden = true;
+                    }
+                }
+            } else {
+                const viewInFiles = makeMenuItem(
+                    'terminalSelectionViewFiles',
+                    this._terminalT('view_in_files_count', { count: confirmedFiles.length }),
+                    confirmedFiles.map(f => f.path).join('\n'),
+                    () => {
+                        closeMenu();
+                        this._showAcpFilePathChooser(sessionId, confirmedFiles);
+                    },
+                );
+                const copyPaths = makeMenuItem(
+                    'terminalSelectionCopyPath',
+                    this._terminalT('copy_paths_count', { count: confirmedFiles.length }),
+                    confirmedFiles.map(f => f.path).join('\n'),
+                    () => copyValue(confirmedFiles.map(f => f.path).join('\n')),
+                );
+                cancelBtn?.before(viewInFiles);
+                cancelBtn?.before(copyPaths);
+            }
             positionAcpSelectionMenu();
         };
 
@@ -6527,13 +6739,15 @@
         }
 
         document.body.appendChild(menu);
+        renderFileItems();
         positionAcpSelectionMenu();
 
-        if (directFile) {
-            attachViewInFilesItem(fileCandidate);
-        } else if (fileCandidate) {
-            void this._probeAcpFilePathExists(sessionId, fileCandidate.path).then((exists) => {
-                if (exists === true) attachViewInFilesItem(fileCandidate);
+        for (const cand of probeFiles) {
+            void this._probeAcpFilePathExists(sessionId, cand.path).then((exists) => {
+                if (exists === true && !confirmedFiles.some(f => f.path === cand.path)) {
+                    confirmedFiles.push(cand);
+                    renderFileItems();
+                }
             });
         }
 

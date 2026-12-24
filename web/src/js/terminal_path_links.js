@@ -25,15 +25,27 @@ export function pathAnchoredOrShaped(candidate) {
     return /[\\/]/.test(candidate) || /\.[\p{L}_][\p{L}\p{N}_-]*$/u.test(candidate);
 }
 
+function pathTokenMatch(text) {
+    let candidate = text.replace(/(?::\d+)*[,:;.]*$/, '');
+    let offset = 0;
+    if (candidate.startsWith('@') && candidate.length > 2) {
+        const rest = candidate.slice(1);
+        if (EXPLICIT_PATH_PREFIX.test(rest) || WINDOWS_DRIVE_ABSOLUTE.test(rest)) {
+            candidate = rest;
+            offset = 1;
+        }
+    }
+    return pathAnchoredOrShaped(candidate) ? { path: candidate, offset } : null;
+}
+
 function pathToken(text) {
-    const candidate = text.replace(/(?::\d+)*[,:;.]*$/, '');
-    return pathAnchoredOrShaped(candidate) ? candidate : null;
+    return pathTokenMatch(text)?.path || null;
 }
 
 export function* terminalPathTokens(text) {
     for (const { 0: token, index } of text.matchAll(PATH_TOKEN)) {
-        const path = pathToken(token);
-        if (path) yield { path, token, index };
+        const match = pathTokenMatch(token);
+        if (match) yield { path: match.path, token, index: index + match.offset };
     }
 }
 
@@ -43,8 +55,10 @@ export function pathAtLineColumn(lineText, col) {
     while (start > 0 && !PATH_BOUNDARY.test(lineText[start - 1])) start--;
     let end = col + 1;
     while (end < lineText.length && !PATH_BOUNDARY.test(lineText[end])) end++;
-    const path = pathToken(lineText.slice(start, end));
-    return path ? { path, start, end: start + path.length } : null;
+    const match = pathTokenMatch(lineText.slice(start, end));
+    if (!match) return null;
+    const matchStart = start + match.offset;
+    return { path: match.path, start: matchStart, end: matchStart + match.path.length };
 }
 
 export function resolveFilesPath(path, cwd) {

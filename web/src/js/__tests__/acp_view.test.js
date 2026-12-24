@@ -5,6 +5,8 @@ import { fragmentClass, readSource } from './helpers/source.js';
 import {
     AcpSessionView,
     computeUnifiedDiff,
+    extractAcpPathsFromText,
+    extractAcpPointContext,
     extractAcpSelectionContext,
     formatAcpClockTime,
     formatAcpDuration,
@@ -1485,6 +1487,180 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(document.querySelector('#terminalSelectionCopy')?.hidden).toBe(false);
         document.querySelector('#terminalSelectionMenu')?.remove();
         delete window.__omtAcpView;
+    });
+
+    it('detects @paths, links, and files inside multi-word selections, at right-click/long-press points, and offers open/dir/copy actions', async () => {
+        // 1. Multi-word prose containing @~/.config/feg/rds/crm.ini (exact field scenario) + CJK glued prefix + false positives
+        const paths = extractAcpPathsFromText(
+            'fpilot_finance 这个账号的权限你可以通过 @~/.config/feg/rds/crm.ini 授予吗啊？ 看看~/notes/a.md 别误判 alice@example.com github.com 23/30 v5.11.5',
+        );
+        expect(paths.map(p => p.path)).toEqual(['~/.config/feg/rds/crm.ini', '~/notes/a.md']);
+
+        // 2. Right-click without selection on <a> link, file link, or inline code path; prose without link/path stays untouched
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const selCalls = [];
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-ctx-point',
+            sendCommand: () => true,
+            onSelectionContextMenu: (text, x, y, opts) => selCalls.push({ text, x, y, opts }),
+        });
+        view.handleWireEvent({
+            v: 1,
+            seq: 1,
+            ts: Date.now(),
+            event: {
+                type: 'user_message',
+                turn_id: 't-1',
+                text: 'fpilot_finance 这个账号的权限你可以通过 @~/.config/feg/rds/crm.ini 授予吗啊？',
+            },
+        });
+        view.handleWireEvent({
+            v: 1,
+            seq: 2,
+            ts: Date.now(),
+            event: {
+                type: 'agent_message_chunk',
+                turn_id: 't-1',
+                text: '查看 [文档](https://example.com/docs) 与 [配置](./config/app.toml) 或 `~/.config/feg/rds/crm.ini` 普通文本。',
+            },
+        });
+        view.render();
+
+        // 2a. Selecting the entire user bubble sentence extracts @~/.config/feg/rds/crm.ini
+        const userBody = host.querySelector('.acp-user-body');
+        const sel = window.getSelection();
+        const fullRange = document.createRange();
+        fullRange.selectNodeContents(userBody);
+        sel.removeAllRanges();
+        sel.addRange(fullRange);
+        const ctxMenuEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 90, clientY: 110 });
+        userBody.dispatchEvent(ctxMenuEv);
+        expect(ctxMenuEv.defaultPrevented).toBe(true);
+        expect(selCalls).toHaveLength(1);
+        expect(selCalls[0].opts.fileCandidates.map(c => c.path)).toContain('~/.config/feg/rds/crm.ini');
+        sel.removeAllRanges();
+
+        // 2b. Right-click directly on external <a> link without selection
+        const links = host.querySelectorAll('.acp-assistant-body a');
+        const extEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 60 });
+        links[0].dispatchEvent(extEv);
+        expect(extEv.defaultPrevented).toBe(true);
+        expect(selCalls).toHaveLength(2);
+        expect(selCalls[1].opts.fromPoint).toBe(true);
+        expect(selCalls[1].opts.overlappingUrls).toEqual(['https://example.com/docs']);
+
+        // 2c. Right-click directly on file <a> link without selection
+        const fileLinkEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 45, clientY: 65 });
+        links[1].dispatchEvent(fileLinkEv);
+        expect(fileLinkEv.defaultPrevented).toBe(true);
+        expect(selCalls).toHaveLength(3);
+        expect(selCalls[2].opts.fromPoint).toBe(true);
+        expect(selCalls[2].opts.linkFilePath).toBe('./config/app.toml');
+
+        // 2d. Right-click directly on inline <code> path without selection
+        const codeEl = host.querySelector('.acp-assistant-body code');
+        const codeEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 70 });
+        codeEl.dispatchEvent(codeEv);
+        expect(codeEv.defaultPrevented).toBe(true);
+        expect(selCalls).toHaveLength(4);
+        expect(selCalls[3].opts.fromPoint).toBe(true);
+        expect(selCalls[3].opts.fileCandidates[0].path).toBe('~/.config/feg/rds/crm.ini');
+
+        // 2e. Right-click on plain empty container without link/file does NOT prevent default
+        const plainEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 });
+        view.streamWrap.dispatchEvent(plainEv);
+        expect(plainEv.defaultPrevented).toBe(false);
+        expect(selCalls).toHaveLength(4);
+
+        // 2f. Touch long-press on a link fires menu after 500ms and suppresses trailing click
+        vi.useFakeTimers();
+        try {
+            const touchStart = new Event('touchstart', { bubbles: true });
+            Object.defineProperty(touchStart, 'touches', { value: [{ clientX: 40, clientY: 60 }] });
+            links[0].dispatchEvent(touchStart);
+            vi.advanceTimersByTime(510);
+            expect(selCalls).toHaveLength(5);
+            expect(selCalls[4].opts.desktop).toBe(false);
+            expect(selCalls[4].opts.fromPoint).toBe(true);
+            expect(selCalls[4].opts.overlappingUrls).toEqual(['https://example.com/docs']);
+            const clickEv = new MouseEvent('click', { bubbles: true, cancelable: true });
+            links[0].dispatchEvent(clickEv);
+            expect(clickEv.defaultPrevented).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+        view.destroy();
+        host.remove();
+
+        // 3. _showAcpSelectionMenu renders Open in Files + Open folder + Copy path (and keeps URL actions alongside file actions)
+        const TerminalHarness = fragmentClass(readSource('js/terminal.js'));
+        const openedFiles = [];
+        const copied = [];
+        const app = new TerminalHarness();
+        app.sessions = [{ id: 's1', cwd: '/home/u/work' }];
+        app.escHtml = (v) => String(v);
+        app._terminalT = (k, vars) => (vars?.preview ? `${k}:${vars.preview}` : (vars?.count ? `${k}:${vars.count}` : k));
+        app._terminalTHtml = (k) => k;
+        app._hideTerminalSelectionOverlay = () => {};
+        app._openAcpFileLink = (sid, p, l, e) => openedFiles.push({ sid, p, l, e });
+        app.showToast = () => {};
+        app.t = (k) => k;
+        window.__omtAcpView = { parseSafeFileUrl, extractAcpPathsFromText, extractAcpPointContext };
+        const prevBridge = window.__omtShellBridge;
+        window.__omtShellBridge = {
+            writeClipboardText: (_w, _i, { text }) => { copied.push(text); return Promise.resolve(); },
+        };
+        try {
+            // 3a. Multi-word selection with @path AND URL shows both link and file+dir+copy-path actions
+            app._showAcpSelectionMenu(
+                's1',
+                '检查 @~/.config/feg/rds/crm.ini 和 https://example.com/docs',
+                50,
+                60,
+                {
+                    desktop: true,
+                    overlappingUrls: ['https://example.com/docs'],
+                    fileCandidates: [{ path: '~/.config/feg/rds/crm.ini', line: null, endLine: null }],
+                },
+            );
+            expect(document.querySelector('#terminalSelectionCopy')?.hidden).toBe(false);
+            expect(document.querySelector('#terminalSelectionOpenLink')?.title).toBe('https://example.com/docs');
+            expect(document.querySelector('#terminalSelectionCopyLink')?.title).toBe('https://example.com/docs');
+            expect(document.querySelector('#terminalSelectionViewFiles')?.title).toBe('~/.config/feg/rds/crm.ini');
+            const dirBtn = document.querySelector('#terminalSelectionOpenDir');
+            expect(dirBtn?.title).toBe('~/.config/feg/rds/');
+            dirBtn.click();
+            expect(openedFiles).toEqual([{ sid: 's1', p: '~/.config/feg/rds/', l: null, e: null }]);
+
+            // 3b. Point-hit on a single file hides redundant Copy and exposes Copy path
+            app._showAcpSelectionMenu('s1', '~/.config/feg/rds/crm.ini', 50, 60, {
+                desktop: true,
+                fromPoint: true,
+                fileCandidates: [{ path: '~/.config/feg/rds/crm.ini', line: null, endLine: null }],
+            });
+            expect(document.querySelector('#terminalSelectionCopy')?.hidden).toBe(true);
+            const copyPathBtn = document.querySelector('#terminalSelectionCopyPath');
+            expect(copyPathBtn?.title).toBe('~/.config/feg/rds/crm.ini');
+            copyPathBtn.click();
+            expect(copied).toEqual(['~/.config/feg/rds/crm.ini']);
+
+            // 3c. Multiple paths in one selection show count actions and copy all paths
+            app._showAcpSelectionMenu('s1', '对比 ~/.config/a.ini 和 ~/.config/b.ini', 50, 60, {
+                desktop: true,
+                fileCandidates: [
+                    { path: '~/.config/a.ini', line: null, endLine: null },
+                    { path: '~/.config/b.ini', line: null, endLine: null },
+                ],
+            });
+            expect(document.querySelector('#terminalSelectionViewFiles')?.textContent).toBe('view_in_files_count:2');
+            document.querySelector('#terminalSelectionCopyPath').click();
+            expect(copied.at(-1)).toBe('~/.config/a.ini\n~/.config/b.ini');
+        } finally {
+            document.querySelector('#terminalSelectionMenu')?.remove();
+            window.__omtShellBridge = prevBridge;
+            delete window.__omtAcpView;
+        }
     });
 
     it('renders GFM markdown tables directly following a paragraph line, handles inline code pipes and alignments', () => {

@@ -176,8 +176,13 @@ export function parseSafeFileUrl(raw, allowPath = false) {
     }
 }
 
-const ACP_SEL_BOUNDARY = /[\s"'`<>(){}[\]\u2013-\u2026\u3000-\u303F\uFF01-\uFF5E]/;
-const ACP_SEL_BLOCK_SELECTOR = 'code, pre, p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6, .acp-assistant-body, .acp-user-bubble, .acp-tool-body';
+const ACP_SEL_BOUNDARY_CHARS = '\\s"\'`<>(){}\\[\\]\\u2013-\\u2026\\u3000-\\u303F\\uFF01-\\uFF5E';
+const ACP_SEL_BOUNDARY = new RegExp('[' + ACP_SEL_BOUNDARY_CHARS + ']');
+const ACP_SEL_TOKEN_RE = new RegExp('[^' + ACP_SEL_BOUNDARY_CHARS + ']+', 'g');
+const ACP_SEL_BLOCK_SELECTOR = 'code, pre, p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6, .acp-assistant-body, .acp-user-body, .acp-user-bubble, .acp-tool-body';
+const ACP_HTTP_URL_RE = /https?:\/\/[^\s<>"'[\]{}`\u2000-\u206F\u3000-\u303F\uFF00-\uFFEF]+/gi;
+const ACP_WEB_TLD_RE = /\.(?:com|org|net|cn|io|dev|app|ai|edu|gov|co|me|cc|tv|gg|xyz|info|biz|uk|jp|de|fr|ru|hk|tw|sg)$/i;
+const ACP_EMAIL_RE = /^[^/\\]+@[^/\\]+\.[^/\\]+$/;
 
 function trimUrlTrailingPunct(url) {
     let out = String(url || '');
@@ -208,12 +213,102 @@ function trimUrlTrailingPunct(url) {
     return out;
 }
 
+function parseAcpPathCandidate(rawToken) {
+    let token = String(rawToken || '').trim().replace(/^["'`(<[]+|["'`>),.;\]]+$/g, '');
+    if (!token) return null;
+    // Strip leading CJK prose glued directly before an explicit path/mention prefix (e.g. "看看@~/.config/a.ini" or "查看~/a.ini").
+    token = token.replace(/^[\u4E00-\u9FFF\u3400-\u4DBF]+(?=(?:@?(?:~\/|\.\.?\/)|@\/))/, '');
+    if (/^(?:https?|mailto|javascript|data):/i.test(token)) return null;
+    if (/^(?:file:\/\/|sandbox:)/i.test(token)) {
+        const parsed = parseSafeFileUrl(token);
+        return parsed ? { path: parsed.path, line: parsed.line, endLine: parsed.endLine, explicit: true, raw: token } : null;
+    }
+    if (ACP_EMAIL_RE.test(token)) return null;
+    let hadAtMention = false;
+    if (token.startsWith('@') && token.length >= 3) {
+        const rest = token.slice(1);
+        if (/^(?:~\/|\/|\.\.?\/|[A-Za-z]:[\\/])/.test(rest)
+            || (/[\\/]/.test(rest) && /\p{L}/u.test(rest))
+            || (!ACP_WEB_TLD_RE.test(rest) && /^[^/\\@]+\.[a-z][a-z0-9_-]{0,15}(?::\d+(?::\d+)?(?:-\d+)?|#L\d+(?:-L?\d+)?)?$/i.test(rest))) {
+            token = rest;
+            hadAtMention = true;
+        }
+    }
+    let pathPart = token;
+    let line = null;
+    let endLine = null;
+    const hashM = pathPart.match(/#L(\d+)(?:-L?(\d+))?$/i);
+    if (hashM) {
+        line = parseInt(hashM[1], 10);
+        endLine = hashM[2] ? parseInt(hashM[2], 10) : null;
+        pathPart = pathPart.slice(0, hashM.index);
+    } else {
+        const colonM = pathPart.match(/:(\d+)(?::\d+)?(?:-(\d+))?$/);
+        if (colonM) {
+            line = parseInt(colonM[1], 10);
+            endLine = colonM[2] ? parseInt(colonM[2], 10) : null;
+            pathPart = pathPart.slice(0, colonM.index);
+        }
+    }
+    pathPart = pathPart.replace(/[,:;]+$/, '');
+    if (!pathPart || /[\u0000-\u001f\u007f]/.test(pathPart)) return null;
+    if (/^\/\//.test(pathPart)) return null;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(pathPart) && !/^[A-Za-z]:[\\/]/.test(pathPart)) return null;
+    if (pathPart === '/' || pathPart === '~' || pathPart === '.' || pathPart === '..') return null;
+    if (/^(?:and\/or|tcp\/ip|n\/a|w\/o|i\/o)$/i.test(pathPart)) return null;
+    const anchored = /^(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/])/.test(pathPart);
+    const hasSlash = /[\\/]/.test(pathPart);
+    const hasExt = /\.[a-z][a-z0-9_-]{0,15}$/i.test(pathPart) && !ACP_WEB_TLD_RE.test(pathPart);
+    if (!anchored && !(/\p{L}/u.test(pathPart) && (hasSlash || hasExt))) return null;
+    return { path: pathPart, line, endLine, explicit: false, anchored, hasExt, hadAtMention, raw: rawToken };
+}
+
+export function extractAcpPathsFromText(text, excludedSpans = []) {
+    const src = String(text || '');
+    if (!src) return [];
+    const out = [];
+    const seen = new Set();
+    const re = new RegExp(ACP_SEL_TOKEN_RE.source, 'g');
+    let m;
+    while ((m = re.exec(src)) !== null) {
+        const tStart = m.index;
+        const tEnd = tStart + m[0].length;
+        if (excludedSpans.some(([s, e]) => tEnd > s && tStart < e)) continue;
+        const cand = parseAcpPathCandidate(m[0]);
+        if (!cand) continue;
+        const key = `${cand.path}|${cand.line ?? ''}|${cand.endLine ?? ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(cand);
+    }
+    return out;
+}
+
+function collectOverlappingHttpUrls(lineText, rangeStart, rangeEnd) {
+    const urls = [];
+    const spans = [];
+    const urlRe = new RegExp(ACP_HTTP_URL_RE.source, 'gi');
+    let m;
+    while ((m = urlRe.exec(lineText)) !== null) {
+        const cleaned = trimUrlTrailingPunct(m[0]);
+        if (!cleaned || !isSafeExternalUrl(cleaned)) continue;
+        const uStart = m.index;
+        const uEnd = uStart + cleaned.length;
+        spans.push([uStart, uEnd]);
+        if (uEnd > rangeStart && uStart < rangeEnd) {
+            urls.push(cleaned);
+        }
+    }
+    return { urls, spans };
+}
+
 export function extractAcpSelectionContext(sel, rootEl) {
     const empty = {
         text: '',
         expandedText: '',
         lineText: '',
         overlappingUrls: [],
+        fileCandidates: [],
         linkHref: '',
         linkFilePath: '',
         linkFileLine: null,
@@ -228,31 +323,64 @@ export function extractAcpSelectionContext(sel, rootEl) {
     let linkFileLine = null;
     let linkFileEndLine = null;
     const nodeToElement = (node) => (node && node.nodeType === 1 ? node : node?.parentElement || null);
-    const anchorEl = nodeToElement(sel.anchorNode)?.closest?.('a');
-    const focusEl = nodeToElement(sel.focusNode)?.closest?.('a');
-    const linkEl = (anchorEl && rootEl.contains(anchorEl) && (!focusEl || focusEl === anchorEl))
-        ? anchorEl
-        : (focusEl && rootEl.contains(focusEl) && !anchorEl ? focusEl : null);
-    if (linkEl) {
-        if (linkEl.dataset?.filePath) {
-            linkFilePath = linkEl.dataset.filePath;
-            linkFileLine = linkEl.dataset.fileLine ? Number(linkEl.dataset.fileLine) : null;
-            linkFileEndLine = linkEl.dataset.fileEndLine ? Number(linkEl.dataset.fileEndLine) : null;
-        } else {
-            const href = linkEl.getAttribute('href') || '';
-            if (isSafeExternalUrl(href)) linkHref = href;
+    const overlappingUrls = [];
+    const fileCandidates = [];
+    const seenFileKeys = new Set();
+    const addFileCandidate = (cand) => {
+        if (!cand?.path) return;
+        const key = `${cand.path}|${cand.line ?? ''}|${cand.endLine ?? ''}`;
+        if (seenFileKeys.has(key)) return;
+        seenFileKeys.add(key);
+        fileCandidates.push(cand);
+    };
+    const recordLinkEl = (el) => {
+        if (!el || !rootEl.contains(el)) return;
+        if (el.dataset?.filePath) {
+            const line = el.dataset.fileLine ? Number(el.dataset.fileLine) : null;
+            const endLine = el.dataset.fileEndLine ? Number(el.dataset.fileEndLine) : null;
+            if (!linkFilePath) {
+                linkFilePath = el.dataset.filePath;
+                linkFileLine = line;
+                linkFileEndLine = endLine;
+            }
+            addFileCandidate({ path: el.dataset.filePath, line, endLine, explicit: true });
+        } else if (el.tagName === 'A') {
+            const href = el.getAttribute('href') || '';
+            if (isSafeExternalUrl(href)) {
+                if (!linkHref) linkHref = href;
+                overlappingUrls.push(href);
+            }
         }
+    };
+
+    const anchorEl = nodeToElement(sel.anchorNode)?.closest?.('a, [data-file-path]');
+    const focusEl = nodeToElement(sel.focusNode)?.closest?.('a, [data-file-path]');
+    if (anchorEl && rootEl.contains(anchorEl) && (!focusEl || focusEl === anchorEl)) {
+        recordLinkEl(anchorEl);
+    } else if (focusEl && rootEl.contains(focusEl) && !anchorEl) {
+        recordLinkEl(focusEl);
+    } else {
+        if (anchorEl) recordLinkEl(anchorEl);
+        if (focusEl && focusEl !== anchorEl) recordLinkEl(focusEl);
     }
 
     let expandedText = '';
     let lineText = '';
-    const overlappingUrls = [];
-    if (linkHref) overlappingUrls.push(linkHref);
 
     try {
         if (sel.rangeCount > 0) {
             const range = sel.getRangeAt(0);
             const commonEl = nodeToElement(range.commonAncestorContainer);
+            if (commonEl && rootEl.contains(commonEl) && typeof range.intersectsNode === 'function') {
+                const nested = commonEl.querySelectorAll?.('a, [data-file-path]') || [];
+                const limit = Math.min(nested.length, 64);
+                for (let idx = 0; idx < limit; idx++) {
+                    const el = nested[idx];
+                    try {
+                        if (range.intersectsNode(el)) recordLinkEl(el);
+                    } catch (_) {}
+                }
+            }
             const block = commonEl?.closest?.(ACP_SEL_BLOCK_SELECTOR);
             const container = (block && rootEl.contains(block)) ? block : commonEl;
             if (container && rootEl.contains(container)) {
@@ -273,24 +401,24 @@ export function extractAcpSelectionContext(sel, rootEl) {
                 const localStart = Math.max(0, selStart - lineStart);
                 const localEnd = Math.min(lineText.length, selEnd - lineStart);
 
+                let spanStart = localStart;
+                while (spanStart > 0 && !ACP_SEL_BOUNDARY.test(lineText[spanStart - 1])) spanStart--;
+                let spanEnd = localEnd;
+                while (spanEnd < lineText.length && !ACP_SEL_BOUNDARY.test(lineText[spanEnd])) spanEnd++;
+
                 if (!rawRangeStr.includes('\n') && !/\s/.test(text)) {
-                    let tStart = localStart;
-                    while (tStart > 0 && !ACP_SEL_BOUNDARY.test(lineText[tStart - 1])) tStart--;
-                    let tEnd = localEnd;
-                    while (tEnd < lineText.length && !ACP_SEL_BOUNDARY.test(lineText[tEnd])) tEnd++;
-                    expandedText = lineText.slice(tStart, tEnd).trim();
+                    expandedText = lineText.slice(spanStart, spanEnd).trim();
                 }
 
-                const urlRe = /https?:\/\/[^\s<>"'[\]{}`\u2000-\u206F\u3000-\u303F\uFF00-\uFFEF]+/gi;
-                let m;
-                while ((m = urlRe.exec(lineText)) !== null) {
-                    const cleaned = trimUrlTrailingPunct(m[0]);
-                    if (!cleaned || !isSafeExternalUrl(cleaned)) continue;
-                    const uStart = m.index;
-                    const uEnd = uStart + cleaned.length;
-                    if (uEnd > localStart && uStart < localEnd) {
-                        overlappingUrls.push(cleaned);
-                    }
+                const { urls, spans } = collectOverlappingHttpUrls(lineText, localStart, localEnd);
+                for (const u of urls) overlappingUrls.push(u);
+
+                const sliceText = lineText.slice(spanStart, spanEnd);
+                const relSpans = spans
+                    .filter(([s, e]) => e > spanStart && s < spanEnd)
+                    .map(([s, e]) => [Math.max(0, s - spanStart), Math.min(sliceText.length, e - spanStart)]);
+                for (const cand of extractAcpPathsFromText(sliceText, relSpans)) {
+                    addFileCandidate(cand);
                 }
             }
         }
@@ -298,16 +426,207 @@ export function extractAcpSelectionContext(sel, rootEl) {
         // Fallback to raw selected text when DOM range cannot be measured
     }
 
+    if (!fileCandidates.length || text.includes('\n')) {
+        const { urls, spans } = collectOverlappingHttpUrls(text, 0, text.length);
+        for (const u of urls) overlappingUrls.push(u);
+        for (const cand of extractAcpPathsFromText(text, spans)) {
+            addFileCandidate(cand);
+        }
+    }
+
     return {
         text,
         expandedText,
         lineText,
         overlappingUrls: Array.from(new Set(overlappingUrls)),
+        fileCandidates,
         linkHref,
         linkFilePath,
         linkFileLine,
         linkFileEndLine,
     };
+}
+
+export function extractAcpPointContext(target, clientX, clientY, rootEl) {
+    if (!rootEl) return null;
+    const targetEl = target && target.nodeType === 1 ? target : target?.parentElement || null;
+    if (!targetEl || !rootEl.contains(targetEl)) return null;
+    const doc = rootEl.ownerDocument || document;
+    const pointRect = { top: clientY, bottom: clientY, left: clientX, right: clientX };
+    const rectOf = (el) => {
+        try {
+            const r = el?.getBoundingClientRect?.();
+            if (r && (r.width > 0 || r.height > 0)) {
+                return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+            }
+        } catch (_) {}
+        return pointRect;
+    };
+
+    const linkEl = targetEl.closest?.('a, [data-file-path]');
+    if (linkEl && rootEl.contains(linkEl)) {
+        if (linkEl.dataset?.filePath) {
+            const path = linkEl.dataset.filePath;
+            const line = linkEl.dataset.fileLine ? Number(linkEl.dataset.fileLine) : null;
+            const endLine = linkEl.dataset.fileEndLine ? Number(linkEl.dataset.fileEndLine) : null;
+            return {
+                text: path,
+                expandedText: path,
+                lineText: '',
+                overlappingUrls: [],
+                fileCandidates: [{ path, line, endLine, explicit: true }],
+                linkHref: '',
+                linkFilePath: path,
+                linkFileLine: line,
+                linkFileEndLine: endLine,
+                hitRect: rectOf(linkEl),
+            };
+        }
+        if (linkEl.tagName === 'A') {
+            const href = linkEl.getAttribute('href') || '';
+            if (isSafeExternalUrl(href)) {
+                return {
+                    text: href,
+                    expandedText: href,
+                    lineText: '',
+                    overlappingUrls: [href],
+                    fileCandidates: [],
+                    linkHref: href,
+                    linkFilePath: '',
+                    linkFileLine: null,
+                    linkFileEndLine: null,
+                    hitRect: rectOf(linkEl),
+                };
+            }
+        }
+    }
+
+    let caretNode = null;
+    let caretOffset = -1;
+    let caretRect = null;
+    try {
+        if (typeof doc.caretPositionFromPoint === 'function') {
+            const pos = doc.caretPositionFromPoint(clientX, clientY);
+            if (pos?.offsetNode) {
+                caretNode = pos.offsetNode;
+                caretOffset = pos.offset;
+            }
+        } else if (typeof doc.caretRangeFromPoint === 'function') {
+            const r = doc.caretRangeFromPoint(clientX, clientY);
+            if (r?.startContainer) {
+                caretNode = r.startContainer;
+                caretOffset = r.startOffset;
+                const rr = r.getBoundingClientRect?.();
+                if (rr && (rr.width > 0 || rr.height > 0)) {
+                    caretRect = { top: rr.top, bottom: rr.bottom, left: rr.left, right: rr.right };
+                }
+            }
+        }
+    } catch (_) {}
+
+    if (caretNode && rootEl.contains(caretNode)) {
+        try {
+            const caretEl = caretNode.nodeType === 1 ? caretNode : caretNode.parentElement;
+            const block = caretEl?.closest?.(ACP_SEL_BLOCK_SELECTOR);
+            const container = (block && rootEl.contains(block)) ? block : caretEl;
+            if (container && rootEl.contains(container)) {
+                const blockText = container.textContent || '';
+                const preRange = doc.createRange();
+                preRange.selectNodeContents(container);
+                preRange.setEnd(caretNode, Math.max(0, caretOffset));
+                const pos = preRange.toString().length;
+
+                let lineStart = pos;
+                while (lineStart > 0 && blockText[lineStart - 1] !== '\n') lineStart--;
+                let lineEnd = pos;
+                while (lineEnd < blockText.length && blockText[lineEnd] !== '\n') lineEnd++;
+                const lineText = blockText.slice(lineStart, lineEnd);
+                const localPos = Math.max(0, Math.min(lineText.length, pos - lineStart));
+                const probeStart = localPos > 0 && (localPos >= lineText.length || ACP_SEL_BOUNDARY.test(lineText[localPos]))
+                    ? localPos - 1 : localPos;
+                if (probeStart >= 0 && probeStart < lineText.length && !ACP_SEL_BOUNDARY.test(lineText[probeStart])) {
+                    const { urls } = collectOverlappingHttpUrls(lineText, probeStart, probeStart + 1);
+                    if (urls.length) {
+                        return {
+                            text: urls[0],
+                            expandedText: urls[0],
+                            lineText,
+                            overlappingUrls: [urls[0]],
+                            fileCandidates: [],
+                            linkHref: urls[0],
+                            linkFilePath: '',
+                            linkFileLine: null,
+                            linkFileEndLine: null,
+                            hitRect: caretRect || rectOf(caretEl),
+                        };
+                    }
+                    let tStart = probeStart;
+                    while (tStart > 0 && !ACP_SEL_BOUNDARY.test(lineText[tStart - 1])) tStart--;
+                    let tEnd = probeStart + 1;
+                    while (tEnd < lineText.length && !ACP_SEL_BOUNDARY.test(lineText[tEnd])) tEnd++;
+                    const token = lineText.slice(tStart, tEnd).trim();
+                    const cand = parseAcpPathCandidate(token);
+                    if (cand && (cand.explicit || cand.anchored || cand.hasExt || cand.hadAtMention)) {
+                        return {
+                            text: cand.path,
+                            expandedText: token,
+                            lineText,
+                            overlappingUrls: [],
+                            fileCandidates: [cand],
+                            linkHref: '',
+                            linkFilePath: '',
+                            linkFileLine: null,
+                            linkFileEndLine: null,
+                            hitRect: caretRect || rectOf(caretEl),
+                        };
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+
+    // Fallback for compact inline elements (e.g. <code>, .acp-diff-path) when caret APIs are unavailable.
+    const compactEl = targetEl.closest?.('code, .acp-diff-path');
+    if (compactEl && rootEl.contains(compactEl)) {
+        const raw = String(compactEl.textContent || '').trim();
+        if (raw && !raw.includes('\n')) {
+            const { urls, spans } = collectOverlappingHttpUrls(raw, 0, raw.length);
+            if (urls.length === 1 && !/\s/.test(raw)) {
+                return {
+                    text: urls[0],
+                    expandedText: urls[0],
+                    lineText: raw,
+                    overlappingUrls: [urls[0]],
+                    fileCandidates: [],
+                    linkHref: urls[0],
+                    linkFilePath: '',
+                    linkFileLine: null,
+                    linkFileEndLine: null,
+                    hitRect: rectOf(compactEl),
+                };
+            }
+            const paths = extractAcpPathsFromText(raw, spans);
+            if (paths.length === 1 && !/\s/.test(raw)) {
+                const cand = paths[0];
+                if (cand.explicit || cand.anchored || cand.hasExt || cand.hadAtMention) {
+                    return {
+                        text: cand.path,
+                        expandedText: raw,
+                        lineText: raw,
+                        overlappingUrls: [],
+                        fileCandidates: [cand],
+                        linkHref: '',
+                        linkFilePath: '',
+                        linkFileLine: null,
+                        linkFileEndLine: null,
+                        hitRect: rectOf(compactEl),
+                    };
+                }
+            }
+        }
+    }
+
+    return null;
 }
 
 /**
@@ -2603,46 +2922,126 @@ export class AcpSessionView {
                 this._maybeLoadOlderFromTop(true);
             }
         }, { passive: true });
+        this._pointLongPressTimer = null;
+        this._pointLongPressOpenedAt = 0;
+        this._suppressPointClickUntil = 0;
+        const cancelPointLongPress = () => {
+            if (this._pointLongPressTimer) {
+                clearTimeout(this._pointLongPressTimer);
+                this._pointLongPressTimer = null;
+            }
+        };
+        const openStreamContextMenu = (target, clientX, clientY, { desktop, fromLongPress = false } = {}) => {
+            if (typeof this.onSelectionContextMenu !== 'function') return false;
+            const win = this.doc.defaultView || (typeof window !== 'undefined' ? window : null);
+            const sel = win?.getSelection?.();
+            const selText = sel ? String(sel.toString() || '').trim() : '';
+            const anchorIn = Boolean(sel?.anchorNode && this.streamWrap.contains(sel.anchorNode));
+            const focusIn = Boolean(sel?.focusNode && this.streamWrap.contains(sel.focusNode));
+            let useSelection = Boolean(selText && (anchorIn || focusIn));
+            let selectionRect = null;
+            if (useSelection && sel.rangeCount > 0) {
+                const range = sel.getRangeAt(0);
+                const r = range.getBoundingClientRect?.();
+                if (r && (r.width > 0 || r.height > 0)) {
+                    selectionRect = { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+                    const clickedLink = (target?.nodeType === 1 ? target : target?.parentElement)?.closest?.('a, [data-file-path]');
+                    if (clickedLink && this.streamWrap.contains(clickedLink)
+                        && typeof range.intersectsNode === 'function'
+                        && !range.intersectsNode(clickedLink)) {
+                        useSelection = false;
+                    }
+                }
+            }
+            if (useSelection) {
+                const ctx = extractAcpSelectionContext(sel, this.streamWrap);
+                this.onSelectionContextMenu(selText, clientX, clientY, {
+                    desktop,
+                    selectionRect,
+                    expandedText: ctx.expandedText,
+                    lineText: ctx.lineText,
+                    overlappingUrls: ctx.overlappingUrls,
+                    fileCandidates: ctx.fileCandidates,
+                    linkHref: ctx.linkHref,
+                    linkFilePath: ctx.linkFilePath,
+                    linkFileLine: ctx.linkFileLine,
+                    linkFileEndLine: ctx.linkFileEndLine,
+                });
+                return true;
+            }
+            const pointCtx = extractAcpPointContext(target, clientX, clientY, this.streamWrap);
+            if (!pointCtx) return false;
+            if (fromLongPress) this._pointLongPressOpenedAt = Date.now();
+            this.onSelectionContextMenu(pointCtx.text, clientX, clientY, {
+                desktop,
+                selectionRect: pointCtx.hitRect,
+                expandedText: pointCtx.expandedText,
+                lineText: pointCtx.lineText,
+                overlappingUrls: pointCtx.overlappingUrls,
+                fileCandidates: pointCtx.fileCandidates,
+                linkHref: pointCtx.linkHref,
+                linkFilePath: pointCtx.linkFilePath,
+                linkFileLine: pointCtx.linkFileLine,
+                linkFileEndLine: pointCtx.linkFileEndLine,
+                fromPoint: true,
+            });
+            return true;
+        };
         this.streamWrap.addEventListener('touchstart', (ev) => {
-            this._touchStartY = ev.touches?.[0]?.clientY ?? null;
+            const touch = ev.touches?.[0];
+            this._touchStartY = touch?.clientY ?? null;
+            this._touchStartX = touch?.clientX ?? null;
+            cancelPointLongPress();
+            if (!touch || ev.touches.length !== 1 || typeof this.onSelectionContextMenu !== 'function') return;
+            const targetEl = ev.target?.nodeType === 1 ? ev.target : ev.target?.parentElement;
+            if (targetEl?.closest?.('input, textarea, select, .acp-copy-btn, .acp-bubble-copy-btn')) return;
+            // Only arm long-press when the touched point is a link or file path so
+            // native OS text selection handles on normal prose remain untouched.
+            if (!extractAcpPointContext(ev.target, touch.clientX, touch.clientY, this.streamWrap)) return;
+            const startTarget = ev.target;
+            const startX = touch.clientX;
+            const startY = touch.clientY;
+            this._pointLongPressTimer = setTimeout(() => {
+                this._pointLongPressTimer = null;
+                if (this._destroyed) return;
+                if (openStreamContextMenu(startTarget, startX, startY, { desktop: false, fromLongPress: true })) {
+                    this._suppressPointClickUntil = Date.now() + 800;
+                }
+            }, 500);
         }, { passive: true });
         this.streamWrap.addEventListener('touchmove', (ev) => {
-            const y = ev.touches?.[0]?.clientY;
+            const touch = ev.touches?.[0];
+            const y = touch?.clientY;
+            const x = touch?.clientX;
+            if (this._pointLongPressTimer && typeof x === 'number' && typeof y === 'number'
+                && typeof this._touchStartX === 'number' && typeof this._touchStartY === 'number'
+                && Math.hypot(x - this._touchStartX, y - this._touchStartY) > 10) {
+                cancelPointLongPress();
+            }
             if (typeof y === 'number' && typeof this._touchStartY === 'number'
                 && y - this._touchStartY > 24 && this.streamWrap.scrollTop <= 8) {
                 this._maybeLoadOlderFromTop(true);
             }
         }, { passive: true });
-        this.streamWrap.addEventListener('contextmenu', (ev) => {
-            if (typeof this.onSelectionContextMenu !== 'function') return;
-            const win = this.doc.defaultView || (typeof window !== 'undefined' ? window : null);
-            const sel = win?.getSelection?.();
-            const selText = sel ? String(sel.toString() || '').trim() : '';
-            if (!selText) return;
-            const anchorIn = sel.anchorNode && this.streamWrap.contains(sel.anchorNode);
-            const focusIn = sel.focusNode && this.streamWrap.contains(sel.focusNode);
-            if (!anchorIn && !focusIn) return;
-            ev.preventDefault();
-            ev.stopPropagation();
-            const ctx = extractAcpSelectionContext(sel, this.streamWrap);
-            let selectionRect = null;
-            if (sel.rangeCount > 0) {
-                const r = sel.getRangeAt(0).getBoundingClientRect?.();
-                if (r && (r.width > 0 || r.height > 0)) {
-                    selectionRect = { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
-                }
+        this.streamWrap.addEventListener('touchend', cancelPointLongPress, { passive: true });
+        this.streamWrap.addEventListener('touchcancel', cancelPointLongPress, { passive: true });
+        this.streamWrap.addEventListener('click', (ev) => {
+            if (Date.now() < this._suppressPointClickUntil) {
+                ev.preventDefault();
+                ev.stopPropagation();
             }
-            this.onSelectionContextMenu(selText, ev.clientX, ev.clientY, {
-                desktop: !this.isMobile,
-                selectionRect,
-                expandedText: ctx.expandedText,
-                lineText: ctx.lineText,
-                overlappingUrls: ctx.overlappingUrls,
-                linkHref: ctx.linkHref,
-                linkFilePath: ctx.linkFilePath,
-                linkFileLine: ctx.linkFileLine,
-                linkFileEndLine: ctx.linkFileEndLine,
-            });
+        }, true);
+        this.streamWrap.addEventListener('contextmenu', (ev) => {
+            cancelPointLongPress();
+            if (Date.now() - this._pointLongPressOpenedAt < 450) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                return;
+            }
+            if (openStreamContextMenu(ev.target, ev.clientX, ev.clientY, { desktop: !this.isMobile })) {
+                ev.preventDefault();
+                ev.stopPropagation();
+            }
         });
 
         this.jumpBtn = this._node('button', 'acp-jump-bottom-btn', this._tr('acp_jump_bottom', '↓ Latest'));
@@ -11041,6 +11440,7 @@ export class AcpSessionView {
         const box = this._node('div', 'acp-diff-card');
         const head = this._node('div', 'acp-diff-header');
         const pathEl = this._node('span', 'acp-diff-path', diffItem.path || 'file');
+        if (diffItem.path) pathEl.dataset.filePath = diffItem.path;
         const stats = this._node('span', 'acp-diff-stats');
         if (diff.isNewFile) {
             const badge = this._node('span', 'acp-diff-new-badge', this._tr('acp_diff_new_badge', 'NEW'));
@@ -11148,6 +11548,8 @@ export class AcpSessionView {
                 for (const loc of item.locations) {
                     const chip = this._node('button', 'acp-tool-loc-btn');
                     chip.textContent = loc.line ? `${loc.path}:${loc.line}` : loc.path;
+                    if (loc.path) chip.dataset.filePath = loc.path;
+                    if (loc.line) chip.dataset.fileLine = String(loc.line);
                     chip.addEventListener('click', () => {
                         if (this.openFilePath && loc.path) this.openFilePath(loc.path, loc.line || null);
                     });
@@ -11373,6 +11775,8 @@ export class AcpSessionView {
         this._taskPanel?.dismiss();
         clearTimeout(this._newSessionRequest);
         clearTimeout(this._quotaRefreshTimer);
+        clearTimeout(this._pointLongPressTimer);
+        this._pointLongPressTimer = null;
         this._destroyed = true;
         this._clearInsertChoice();
         this._archiveExport?.abort();

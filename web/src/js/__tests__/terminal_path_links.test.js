@@ -103,6 +103,17 @@ describe('terminal path links', () => {
         });
     });
 
+    it('strips leading @ from anchored @path mentions in terminal paths and selections', () => {
+        const line = '通过 @~/.config/feg/rds/crm.ini 授予';
+        const match = pathAtLineColumn(line, line.indexOf('crm.ini'));
+        expect(match).toEqual({
+            path: '~/.config/feg/rds/crm.ini',
+            start: line.indexOf('~/'),
+            end: line.indexOf('~/') + '~/.config/feg/rds/crm.ini'.length,
+        });
+        expect(pathLikeSelectionText('@~/.config/feg/rds/crm.ini')).toBe('~/.config/feg/rds/crm.ini');
+    });
+
     it('maps string indexes to cell columns across wide glyphs', () => {
         const line = cjkPrefixedLine('配置文件', ': /home/user/app.json');
         // String: 配置文件: /home/user/app.json — path starts at string 6,
