@@ -667,7 +667,7 @@ struct EphemeralShell {
     rows: u16,
     env: HashMap<String, String>,
     history: Vec<String>,
-    known_hosts: HashMap<String, String>, // "host:port" -> "SHA256:..." (ephemeral, in-memory)
+    known_hosts: HashMap<String, String>, // "host:port" -> "SHA256:..." (persisted at /.ssh/known_hosts)
     on_event: Channel<EphemeralShellEvent>,
     rx: mpsc::UnboundedReceiver<ShellInput>,
     closed: bool,
@@ -689,6 +689,7 @@ impl EphemeralShell {
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("SHELL".into(), "omt-ephemeral".into());
         env.insert("?".into(), "0".into());
+        let known_hosts = load_known_hosts(&root);
         Self {
             _id: id,
             root,
@@ -697,7 +698,7 @@ impl EphemeralShell {
             rows,
             env,
             history: Vec::new(),
-            known_hosts: HashMap::new(),
+            known_hosts,
             on_event,
             rx,
             closed: false,
@@ -1802,8 +1803,9 @@ impl EphemeralShell {
         }
     }
 
-    fn builtin_ssh_keygen(&self, rest: &[String]) -> (i32, String, String) {
+    fn builtin_ssh_keygen(&mut self, rest: &[String]) -> (i32, String, String) {
         let mut out_path = "/.ssh/id_ed25519".to_string();
+        let mut remove_host: Option<String> = None;
         let mut i = 0;
         while i < rest.len() {
             if rest[i] == "-f" {
@@ -1811,8 +1813,27 @@ impl EphemeralShell {
                 if let Some(p) = rest.get(i) {
                     out_path = p.clone();
                 }
+            } else if rest[i] == "-R" {
+                i += 1;
+                if let Some(h) = rest.get(i) {
+                    remove_host = Some(h.clone());
+                } else {
+                    return (2, String::new(), "usage: ssh-keygen -R <host[:port]>\n".into());
+                }
             }
             i += 1;
+        }
+        if let Some(host_spec) = remove_host {
+            let mut map = load_known_hosts(&self.root);
+            let removed = remove_known_host(&mut map, &host_spec);
+            self.known_hosts = map;
+            if removed {
+                if let Err(e) = save_known_hosts(&self.root, &self.known_hosts) {
+                    return (1, String::new(), format!("ssh-keygen: failed to update known_hosts: {e}\n"));
+                }
+                return (0, format!("Removed '{host_spec}' from /.ssh/known_hosts.\n"), String::new());
+            }
+            return (0, format!("Host '{host_spec}' not found in /.ssh/known_hosts.\n"), String::new());
         }
         let (vpath, host) = virtual_to_host(&self.root, &self.cwd, &out_path);
         if host.exists() {
@@ -1933,9 +1954,11 @@ impl EphemeralShell {
         };
 
         // Host-key TOFU gate: handshake pauses on an interactive yes/no channel
-        // while we prompt the user in the terminal.
+        // while we prompt the user in the terminal. Reload from disk first so
+        // manual edits or `ssh-keygen -R` take effect immediately.
         let (hk_req_tx, mut hk_req_rx) =
             mpsc::unbounded_channel::<(String, String, tokio::sync::oneshot::Sender<bool>)>();
+        self.known_hosts = load_known_hosts(&self.root);
         let known_fp = self.known_hosts.get(&endpoint_key).cloned();
 
         let handler = SshClientHandler {
@@ -1970,7 +1993,7 @@ impl EphemeralShell {
                                 let _ = reply.send(true);
                             } else {
                                 self.emit_line(&format!(
-                                    "\x1b[1;31mWARNING: HOST KEY MISMATCH FOR {endpoint_key}!\x1b[0m\r\nExpected: {expected}\r\nReceived: {fp} ({alg})\r\nConnection aborted."
+                                    "\x1b[1;31mWARNING: HOST KEY MISMATCH FOR {endpoint_key}!\x1b[0m\r\nExpected: {expected}\r\nReceived: {fp} ({alg})\r\nIf the server key intentionally changed, run: ssh-keygen -R {endpoint_key}\r\nConnection aborted."
                                 ));
                                 let _ = reply.send(false);
                             }
@@ -1995,7 +2018,22 @@ impl EphemeralShell {
         };
 
         if let Some(fp) = seen_fp_ref.lock().ok().and_then(|g| g.clone()) {
-            self.known_hosts.insert(endpoint_key.clone(), fp);
+            let is_new = self.known_hosts.get(&endpoint_key).map(String::as_str) != Some(fp.as_str());
+            if is_new {
+                self.known_hosts.insert(endpoint_key.clone(), fp);
+                match save_known_hosts(&self.root, &self.known_hosts) {
+                    Ok(()) => {
+                        self.emit_line(&format!(
+                            "Warning: Permanently added '{endpoint_key}' to the list of known hosts."
+                        ));
+                    }
+                    Err(e) => {
+                        self.emit_line(&format!(
+                            "\x1b[33mssh: could not persist known_hosts: {e}\x1b[0m"
+                        ));
+                    }
+                }
+            }
         }
 
         // Authenticate: private key (explicit -i or sandbox /.ssh/id_ed25519) -> password / keyboard-interactive.
@@ -2294,7 +2332,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 const HELP_TEXT: &str = "\
 Built-in temporary local shell commands (sandboxed, exits when app closes):
   ssh [-p port] [-l user] [-i key] [user@]host [cmd]   Temporary interactive SSH client
-  ssh-keygen [-f path]                                 Generate Ed25519 key in sandbox
+  ssh-keygen [-f path] | -R <host[:port]>              Generate key or remove known host
   curl [-i] [-I] [-X M] [-H K:V] [-d DATA] [-o FILE] <url>   HTTP(S) request
   nc / tcp <host> <port>                               TCP port reachability probe
   dns <hostname>                                       Resolve DNS addresses
@@ -2305,9 +2343,98 @@ Built-in temporary local shell commands (sandboxed, exits when app closes):
   whoami · uname [-a] · date · history · clear · exit
 ";
 
+fn known_hosts_path(root: &Path) -> PathBuf {
+    root.join(".ssh").join("known_hosts")
+}
+
+fn load_known_hosts(root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(content) = std::fs::read_to_string(known_hosts_path(root)) else {
+        return map;
+    };
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(endpoint), Some(fp)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if fp.starts_with("SHA256:") && !endpoint.is_empty() {
+            map.insert(endpoint.to_string(), fp.to_string());
+        }
+    }
+    map
+}
+
+fn save_known_hosts(root: &Path, map: &HashMap<String, String>) -> std::io::Result<()> {
+    let path = known_hosts_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut entries: Vec<(&String, &String)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = String::from("# Oh My Term temporary shell known_hosts (host:port SHA256-fingerprint)\n");
+    for (endpoint, fp) in entries {
+        out.push_str(endpoint);
+        out.push(' ');
+        out.push_str(fp);
+        out.push('\n');
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, out.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn remove_known_host(map: &mut HashMap<String, String>, spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if map.remove(trimmed).is_some() {
+        return true;
+    }
+    if !trimmed.contains(':') {
+        let with_default_port = format!("{trimmed}:22");
+        if map.remove(&with_default_port).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_hosts_persists_and_removes_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut hosts = HashMap::new();
+        hosts.insert("example.com:22".to_string(), "SHA256:abc123".to_string());
+        hosts.insert("10.0.0.2:2222".to_string(), "SHA256:def456".to_string());
+        save_known_hosts(dir.path(), &hosts).expect("save");
+
+        let mut loaded = load_known_hosts(dir.path());
+        assert_eq!(loaded.get("example.com:22").map(String::as_str), Some("SHA256:abc123"));
+        assert_eq!(loaded.get("10.0.0.2:2222").map(String::as_str), Some("SHA256:def456"));
+
+        // Bare hostname removes default port 22 entry.
+        assert!(remove_known_host(&mut loaded, "example.com"));
+        assert!(!loaded.contains_key("example.com:22"));
+        assert!(remove_known_host(&mut loaded, "10.0.0.2:2222"));
+        assert!(loaded.is_empty());
+
+        save_known_hosts(dir.path(), &loaded).expect("save empty");
+        assert!(load_known_hosts(dir.path()).is_empty());
+    }
 
     #[test]
     fn virtual_path_clamps_parent_traversal_at_sandbox_root() {

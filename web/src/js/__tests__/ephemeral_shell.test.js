@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EphemeralShellController, buildQuickSshCommand } from '../ephemeral_shell.js';
+import {
+  EphemeralShellController,
+  buildQuickSshCommand,
+  parseSshTargetLabel,
+  recordSshHistoryEntry,
+} from '../ephemeral_shell.js';
 
 function b64(text) {
   return Buffer.from(text, 'utf8').toString('base64');
@@ -93,8 +98,14 @@ describe('EphemeralShellController', () => {
       },
       showToast: (msg) => toasts.push(msg),
     };
+    const storage = new Map();
     const win = {
       document,
+      localStorage: {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => storage.set(k, String(v)),
+        removeItem: (k) => storage.delete(k),
+      },
       Terminal: FakeTerminal,
       FitAddon: { FitAddon: FakeFitAddon },
       __TAURI__: { core: { invoke, Channel: FakeChannel } },
@@ -116,15 +127,26 @@ describe('EphemeralShellController', () => {
     expect(toasts.length).toBe(1);
   });
 
-  it('opens an unmistakably temporary shell, handles SSH mode, minimize pill, and discard', async () => {
+  it('opens an unmistakably temporary shell, handles SSH mode, gear indicators, history, and discard', async () => {
+    document.body.innerHTML = `
+      <div>
+        <button class="menu-btn" data-act="toggle-menu"></button>
+        <div id="headerMenu">
+          <button id="ephemeralShellMenuItem" class="menu-item"></button>
+        </div>
+      </div>
+    `;
     const { ctrl, invoke, getChannel } = setup();
     await expect(ctrl.open()).resolves.toBe(true);
 
     const overlay = document.getElementById('omtEphemeralShell');
-    const pill = document.getElementById('omtEphemeralPill');
+    const gearBtn = document.querySelector('.menu-btn');
+    const menuItem = document.getElementById('ephemeralShellMenuItem');
     expect(overlay).not.toBeNull();
+    expect(document.getElementById('omtEphemeralPill')).toBeNull();
     expect(overlay.hidden).toBe(false);
-    expect(pill.hidden).toBe(true);
+    expect(gearBtn.classList.contains('has-ephemeral-active')).toBe(true);
+    expect(menuItem.classList.contains('has-ephemeral-active')).toBe(true);
 
     // Non-persistence warning strip & local temporary badge are rendered.
     expect(overlay.querySelector('[data-es-warning]').textContent).toBeTruthy();
@@ -152,10 +174,10 @@ describe('EphemeralShellController', () => {
     expect(inputCall[1].sessionId).toBe('eph-1');
     expect(unb64(inputCall[1].dataB64)).toBe('ssh -p 2222 root@192.0.2.10\r');
 
-    // Mode event switches header badge and minimized pill to TEMP SSH.
-    ch.onmessage({ type: 'mode', mode: 'ssh', target: 'root@192.0.2.10' });
+    // Mode event switches header badge to TEMP SSH and deduplicates with Quick SSH history.
+    ch.onmessage({ type: 'mode', mode: 'ssh', target: 'root@192.0.2.10:2222' });
     expect(overlay.classList.contains('is-ssh')).toBe(true);
-    expect(overlay.querySelector('[data-es-badge]').textContent).toBe('TEMP SSH · root@192.0.2.10');
+    expect(overlay.querySelector('[data-es-badge]').textContent).toBe('TEMP SSH · root@192.0.2.10:2222');
 
     // Main theme integration + Soft Keyboard reuse (no duplicate quick-keys bar).
     expect(overlay.querySelector('.es-quick-keys')).toBeNull();
@@ -168,25 +190,53 @@ describe('EphemeralShellController', () => {
     const pasteInput = invoke.mock.calls.filter(([c]) => c === 'ephemeral_shell_input').at(-1);
     expect(unb64(pasteInput[1].dataB64)).toBe('uptime\r');
 
-    // Minimize hides overlay, removes body class, and shows floating pill; clicking pill reopens.
+    // Minimize hides overlay, removes body class, and keeps gear/menu indicators active without a floating pill.
     ctrl.minimize();
     expect(overlay.hidden).toBe(true);
     expect(ctrl.isOpen()).toBe(false);
     expect(document.body.classList.contains('ephemeral-shell-open')).toBe(false);
-    expect(pill.hidden).toBe(false);
-    expect(pill.textContent).toContain('root@192.0.2.10');
+    expect(gearBtn.classList.contains('has-ephemeral-active')).toBe(true);
+    expect(menuItem.classList.contains('has-ephemeral-active')).toBe(true);
 
-    pill.click();
-    await Promise.resolve();
+    // Reopening restores the running temporary session without spawning a second backend session.
+    await expect(ctrl.open()).resolves.toBe(true);
     expect(overlay.hidden).toBe(false);
-    expect(pill.hidden).toBe(true);
+    expect(invoke.mock.calls.filter(([c]) => c === 'ephemeral_shell_open').length).toBe(1);
 
-    // Discard terminates backend session and cleans up UI + terminal.
+    // Quick SSH history remembers connected hosts, lets users pick in 1 tap (2nd tap connects), and remove entries.
+    expect(parseSshTargetLabel('admin@10.0.0.5:2200')).toEqual({ target: 'admin@10.0.0.5', port: 2200 });
+    expect(recordSshHistoryEntry([], 'root@192.0.2.10', '2222')).toEqual([{ target: 'root@192.0.2.10', port: 2222 }]);
+    overlay.querySelector('[data-es-act="toggle-quick-ssh"]').click();
+    const picks = overlay.querySelectorAll('.es-ssh-chip-pick');
+    expect(picks.length).toBe(1);
+    expect(picks[0].textContent).toBe('root@192.0.2.10:2222');
+    overlay.querySelector('[data-es-ssh-target]').value = '';
+    overlay.querySelector('[data-es-ssh-port]').value = '22';
+    // 1st click fills target + port without immediately firing SSH.
+    picks[0].click();
+    expect(overlay.querySelector('[data-es-ssh-target]').value).toBe('root@192.0.2.10');
+    expect(overlay.querySelector('[data-es-ssh-port]').value).toBe('2222');
+    // 2nd click on already-selected chip submits SSH command.
+    picks[0].click();
+    expect(overlay.querySelector('[data-es-quick-bar]').hidden).toBe(true);
+    // Manual SSH mode event also gets recorded into history.
+    ch.onmessage({ type: 'mode', mode: 'ssh', target: 'ops@example.org:2202' });
+    overlay.querySelector('[data-es-act="toggle-quick-ssh"]').click();
+    const updatedPicks = Array.from(overlay.querySelectorAll('.es-ssh-chip-pick')).map((b) => b.textContent);
+    expect(updatedPicks).toEqual(['ops@example.org:2202', 'root@192.0.2.10:2222']);
+    // Delete button removes entry from history.
+    overlay.querySelector('.es-ssh-chip-del').click();
+    const afterDel = Array.from(overlay.querySelectorAll('.es-ssh-chip-pick')).map((b) => b.textContent);
+    expect(afterDel).toEqual(['root@192.0.2.10:2222']);
+    overlay.querySelector('[data-es-act="toggle-quick-ssh"]').click();
+
+    // Discard terminates backend session and cleans up UI + terminal + gear indicators.
     const termRef = ctrl.term;
     await ctrl.discard();
     expect(termRef.disposed).toBe(true);
     expect(overlay.hidden).toBe(true);
-    expect(pill.hidden).toBe(true);
+    expect(gearBtn.classList.contains('has-ephemeral-active')).toBe(false);
+    expect(menuItem.classList.contains('has-ephemeral-active')).toBe(false);
     expect(ctrl.isActive()).toBe(false);
     expect(invoke).toHaveBeenCalledWith('ephemeral_shell_close', { sessionId: 'eph-1' });
   });

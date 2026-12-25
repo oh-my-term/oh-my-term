@@ -21524,8 +21524,7 @@ body.mobile-sidebar-open.ephemeral-shell-open #app > #softKeyboard {
     border: 1px dashed var(--omt-warm, #f59e0b);
     background: var(--omt-surface-raised);
 }
-.omt-ephemeral-shell .es-live-dot,
-.omt-ephemeral-pill .es-live-dot {
+.omt-ephemeral-shell .es-live-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
@@ -21595,7 +21594,7 @@ body.mobile-sidebar-open.ephemeral-shell-open #app > #softKeyboard {
 }
 .omt-ephemeral-shell .es-quick-ssh {
     display: flex;
-    align-items: center;
+    flex-direction: column;
     gap: 6px;
     padding: 7px 10px;
     background: var(--omt-surface);
@@ -21604,6 +21603,62 @@ body.mobile-sidebar-open.ephemeral-shell-open #app > #softKeyboard {
 }
 .omt-ephemeral-shell .es-quick-ssh[hidden] {
     display: none;
+}
+.omt-ephemeral-shell .es-quick-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.omt-ephemeral-shell .es-ssh-history {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 1px;
+}
+.omt-ephemeral-shell .es-ssh-history[hidden] {
+    display: none;
+}
+.omt-ephemeral-shell .es-ssh-history-label {
+    font-size: 11px;
+    color: var(--omt-muted);
+    flex-shrink: 0;
+}
+.omt-ephemeral-shell .es-ssh-chip {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    border-radius: 999px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-surface-raised);
+    overflow: hidden;
+}
+.omt-ephemeral-shell .es-ssh-chip.is-selected {
+    border-color: var(--omt-accent);
+    background: color-mix(in srgb, var(--omt-accent) 12%, var(--omt-surface-raised));
+}
+.omt-ephemeral-shell .es-ssh-chip-pick {
+    border: 0;
+    background: transparent;
+    color: var(--omt-text);
+    padding: 3px 6px 3px 9px;
+    font-size: 11px;
+    font-family: var(--term-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    cursor: pointer;
+    white-space: nowrap;
+}
+.omt-ephemeral-shell .es-ssh-chip-del {
+    border: 0;
+    background: transparent;
+    color: var(--omt-muted);
+    padding: 3px 7px 3px 2px;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+}
+.omt-ephemeral-shell .es-ssh-chip-del:hover {
+    color: var(--omt-danger);
 }
 .omt-ephemeral-shell .es-quick-input,
 .omt-ephemeral-shell .es-quick-port {
@@ -21643,30 +21698,33 @@ body.mobile-sidebar-open.ephemeral-shell-open #app > #softKeyboard {
     height: 100%;
 }
 
-.omt-ephemeral-pill {
-    position: fixed;
-    right: calc(12px + var(--omt-safe-right, 0px));
-    bottom: calc(68px + max(var(--omt-safe-bottom, 0px), var(--omt-ime-bottom, 0px)));
-    z-index: 9550;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    max-width: min(260px, calc(100vw - 24px));
-    padding: 7px 12px;
-    border-radius: 999px;
+.menu-btn.has-ephemeral-active {
+    position: relative;
     border: 1.5px dashed var(--omt-warm, #f59e0b);
-    background: var(--omt-surface-raised);
+    border-radius: 8px;
     color: var(--omt-text);
-    font-size: 12px;
-    font-weight: 600;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
-    cursor: pointer;
 }
-.omt-ephemeral-pill[hidden] {
-    display: none;
+.menu-btn.has-ephemeral-active::before {
+    content: '';
+    position: absolute;
+    bottom: 3px;
+    right: 3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ef4444;
+    box-shadow: 0 0 0 1.5px var(--omt-surface, #161b22);
+    pointer-events: none;
 }
-.omt-ephemeral-pill [data-es-pill-text] {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+body.theme-light .menu-btn.has-ephemeral-active::before {
+    box-shadow: 0 0 0 1.5px var(--omt-surface, #ffffff);
+}
+#ephemeralShellMenuItem.has-ephemeral-active::after {
+    content: '';
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ef4444;
+    margin-left: auto;
+    flex-shrink: 0;
 }
