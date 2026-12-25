@@ -961,8 +961,9 @@
                 <button class="modal-btn" data-progress-cancel>${this.tHtml('cancel')}</button>
             </div>
         </div>`);
-        if (opts.sessionId && this._mountSessionPopup) this._mountSessionPopup(modal, opts.sessionId, this._fileDialogHost?.(opts.sessionId));
-        else {
+        if (opts.sessionId && this._mountSessionPopup) {
+            this._mountSessionPopup(modal, opts.sessionId, opts.dialogHost || this._fileDialogHost?.(opts.sessionId));
+        } else {
             this._dismissTransientMenusForDialog?.();
             document.body.appendChild(modal);
         }

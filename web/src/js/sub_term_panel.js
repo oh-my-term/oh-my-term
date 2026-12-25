@@ -39,6 +39,11 @@
         return this._activeSubTermSessionId || this.currentSessionId;
     }
 
+    _subTermDialogHost(sid = this._activeSubTermSessionId) {
+        const inst = this.terminals?.[sid]?._subTerm;
+        return inst?.root?.isConnected && inst.root.closest('.sub-term-panel-body') ? inst.root : null;
+    }
+
     _subTermPanelEls(sid = this._activeSubTermSessionId) {
         if (this._splitView) return this._splitSubTermPanel(sid) || null;
         const panel = document.getElementById('subTermPanel');
@@ -1056,6 +1061,7 @@
         if (!els) return;
         view.subTermPanels.delete(sid);
         if (els.inst?.root?.parentNode === els.body) {
+            this._closeFileDialogs?.(els.inst.root);
             els.inst.root.remove();
         }
         els.panel.remove();
@@ -1082,6 +1088,8 @@
         this._subTermPanelPreMaxGeom = null;
         const panel = document.getElementById('subTermPanel');
         const body = document.getElementById('subTermPanelBody');
+        const inst = sid ? this.terminals?.[sid]?._subTerm : null;
+        if (inst?.root) this._closeFileDialogs?.(inst.root);
         if (body) body.replaceChildren();
         if (panel) {
             panel.style.display = 'none';
@@ -1293,8 +1301,9 @@
                     { procs },
                 );
                 const confirmBtn = this._subTermT('sub_term_stop', 'Close Terminal');
+                const dialogHost = this._subTermDialogHost(sessionId);
                 const ask = typeof this.showConfirm === 'function'
-                    ? this.showConfirm(title, body, confirmBtn)
+                    ? this.showConfirm(title, body, confirmBtn, undefined, sessionId, undefined, dialogHost)
                     : Promise.resolve(true);
                 Promise.resolve(ask).then((confirmed) => {
                     if (confirmed) this.stopSubTerm(sessionId, { force: true });

@@ -3803,7 +3803,8 @@
                     this._terminalT('retry'), undefined, entry.sessionId)) return;
             }
         }
-        const plan = await this._showPasteFileDialog(entry, files, defaultDir, osKind);
+        const dialogHost = opts.subTerm ? this._subTermDialogHost?.(entry.sessionId) : null;
+        const plan = await this._showPasteFileDialog(entry, files, defaultDir, osKind, dialogHost);
         if (!plan) {
             const cancelled = new Error('file paste cancelled');
             cancelled.omtCancelled = true;
@@ -3818,7 +3819,10 @@
             let uploaded;
             do {
                 if (!await this._waitForPasteConnection(entry)) return;
-                uploaded = await this._uploadPasteFile(entry, plan.dir, item.name, item.file);
+                uploaded = await this._uploadPasteFile(
+                    entry, plan.dir, item.name, item.file,
+                    dialogHost ? { dialogHost } : undefined,
+                );
             } while (uploaded === 'connection_lost');
             if (uploaded === false) return;
             paths.push(pi.joinPastePath(plan.dir, item.name, osKind));
@@ -3945,7 +3949,7 @@
     // omtc-side sweep only cleans the default drop directory.
     // All device messages are pinned to
     // sessionId — the Files panel may be looking at a different session.
-    _showPasteFileDialog(entry, pickedFiles, defaultDir, osKind) {
+    _showPasteFileDialog(entry, pickedFiles, defaultDir, osKind, dialogHost = null) {
         const pi = window.__omtPasteFile;
         const sessionId = entry.sessionId;
         return new Promise((resolve) => {
@@ -3978,7 +3982,7 @@
                 + '</div>'
                 + '</div>');
             if (this._mountSessionPopup) {
-                if (!this._mountSessionPopup(overlay, sessionId)) return resolve(null);
+                if (!this._mountSessionPopup(overlay, sessionId, dialogHost)) return resolve(null);
             } else document.body.appendChild(overlay);
             const dirInput = overlay.querySelector('#pasteFileDirInput');
             const hint = overlay.querySelector('[data-pf-hint]');
@@ -4007,7 +4011,7 @@
                     setDirError(this._terminalT('paste_file_retry_connection'));
                     return;
                 }
-                const dir = await this.pickDirectory(start, sessionId, ws);
+                const dir = await this.pickDirectory(start, sessionId, ws, dialogHost);
                 if (dir) {
                     dirInput.value = dir;
                     syncHint();
@@ -4075,7 +4079,7 @@
                     const ok = await this.showConfirm(
                         this._terminalT('paste_file_mkdir_title'),
                         this._terminalT('paste_file_mkdir_desc', { dir, message: msg.error }),
-                        undefined, undefined, sessionId,
+                        undefined, undefined, sessionId, undefined, dialogHost,
                     );
                     if (!ok || !active()) return;
                     const mkdir = await this._pasteFileDialogRequest(entry,
@@ -4267,6 +4271,7 @@
                 ws: entry.ws,
                 retryOnDisconnect: true,
                 createProgress: opts.createProgress,
+                dialogHost: opts.dialogHost,
             });
         } finally {
             this._pendingTransfer = null;
