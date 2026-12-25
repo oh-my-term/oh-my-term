@@ -8,13 +8,14 @@
 # omt agent (P1a): provider IR/adapters, permission engine, transcript store, tool registry
 web/src/js/__tests__/account_deletion_settings.test.js
 web/src/js/__tests__/acp_agent_contract.test.js
-web/src/js/__tests__/agent_resources.test.js
 web/src/js/__tests__/acp_history_cache.test.js
 web/src/js/__tests__/acp_idle_memory_and_ux.test.js
 web/src/js/__tests__/acp_markdown_render.test.js
 web/src/js/__tests__/acp_mount_reconciliation.test.js
 web/src/js/__tests__/acp_polish_and_rename.test.js
 web/src/js/__tests__/acp_resume_and_cwd.test.js
+web/src/js/__tests__/acp_sync_self_heal.test.js
+web/src/js/__tests__/acp_task_visibility.test.js
 web/src/js/__tests__/add_device_setup_wizard.test.js
 web/src/js/__tests__/agent/agent_core.test.js
 web/src/js/__tests__/agent/agent_created_session_binding.test.js
@@ -30,8 +31,17 @@ web/src/js/__tests__/agent/agent_store.test.js
 web/src/js/__tests__/agent/agent_tools.test.js
 web/src/js/__tests__/agent/agent_transcript_render.test.js
 web/src/js/__tests__/agent/agent_workspace.test.js
+web/src/js/__tests__/agent/osan_memory.test.js
+web/src/js/__tests__/agent/osan_parallel_chats.test.js
+web/src/js/__tests__/agent/osan_placement.test.js
+web/src/js/__tests__/agent/osan_schedules.test.js
+web/src/js/__tests__/agent/osan_super_agent.test.js
+web/src/js/__tests__/agent/osan_super_agent_panel.test.js
+web/src/js/__tests__/agent/osan_ux_polish.test.js
 web/src/js/__tests__/agent/osan_v560.test.js
 web/src/js/__tests__/agent_create_nonce.test.js
+web/src/js/__tests__/agent_new_session_matrix.test.js
+web/src/js/__tests__/agent_resources.test.js
 web/src/js/__tests__/assembled_this_call_integrity.test.js
 web/src/js/__tests__/attach_followup_and_chunked_write.test.js
 web/src/js/__tests__/attach_refresh_replay_rebuild.test.js
@@ -46,6 +56,7 @@ web/src/js/__tests__/bootstrap_trust_code_e2e.test.js
 web/src/js/__tests__/bundled_asset_contract.test.js
 web/src/js/__tests__/cdn_integrity.test.js
 web/src/js/__tests__/chunked_transfer_dispatch.test.js
+web/src/js/__tests__/context_menu_icons_guard.test.js
 web/src/js/__tests__/crypto_argon2id_kdf.test.js
 web/src/js/__tests__/crypto_identity_protect_prompt.test.js
 web/src/js/__tests__/csp_data_act.test.js
@@ -57,6 +68,8 @@ web/src/js/__tests__/device_list_ui.test.js
 web/src/js/__tests__/device_reconnected_no_churn.test.js
 web/src/js/__tests__/device_rename_rev_refresh.test.js
 web/src/js/__tests__/devices_signed_name.test.js
+web/src/js/__tests__/direct_editor.test.js
+web/src/js/__tests__/download_plain_text_sinks.test.js
 web/src/js/__tests__/e2e_auth_race.test.js
 web/src/js/__tests__/e2e_auth_replay_guard.test.js
 web/src/js/__tests__/e2e_auth_reply_signature.test.js
@@ -70,6 +83,7 @@ web/src/js/__tests__/e2e_password_auth.test.js
 web/src/js/__tests__/e2e_rekey_rejection.test.js
 web/src/js/__tests__/e2e_sender_id.test.js
 web/src/js/__tests__/e2e_tofu_rotation_double_count.test.js
+web/src/js/__tests__/ephemeral_shell.test.js
 web/src/js/__tests__/fetch_sessions_prune_closed.test.js
 web/src/js/__tests__/file_chunked_download.test.js
 web/src/js/__tests__/file_chunked_upload.test.js
@@ -88,7 +102,9 @@ web/src/js/__tests__/index_redirect.test.js
 web/src/js/__tests__/index_redirect_query_preservation.test.js
 web/src/js/__tests__/inputbox_behavior.test.js
 web/src/js/__tests__/install_cmd.test.js
+web/src/js/__tests__/issue10_fixes.test.js
 web/src/js/__tests__/issue23_workspace_regression.test.js
+web/src/js/__tests__/literal_text_inputs.test.js
 web/src/js/__tests__/liveness_api_surface.test.js
 web/src/js/__tests__/local_create_intent.test.js
 web/src/js/__tests__/login_401_form_keep.test.js
@@ -145,6 +161,7 @@ web/src/js/__tests__/paste_file_globals.test.js
 web/src/js/__tests__/paste_file_transport.test.js
 web/src/js/__tests__/paste_safety.test.js
 web/src/js/__tests__/preview_reuse_progress.test.js
+web/src/js/__tests__/primary_jwt_renew_retry.test.js
 web/src/js/__tests__/proto.test.js
 web/src/js/__tests__/proxy_policy.test.js
 web/src/js/__tests__/proxy_settings_ui.test.js
@@ -159,6 +176,7 @@ web/src/js/__tests__/remote_api_mode.test.js
 web/src/js/__tests__/rename_intent.test.js
 web/src/js/__tests__/rename_intent_wire.test.js
 web/src/js/__tests__/rename_session_post.test.js
+web/src/js/__tests__/replay_seq_commit.test.js
 web/src/js/__tests__/replay_shield.test.js
 web/src/js/__tests__/session_auto_switch.test.js
 web/src/js/__tests__/session_defaults.test.js
@@ -171,7 +189,6 @@ web/src/js/__tests__/settings_mirror_list.test.js
 web/src/js/__tests__/settings_native_identity.test.js
 web/src/js/__tests__/settings_sources_updates_blocks.test.js
 web/src/js/__tests__/settings_split.test.js
-web/src/js/__tests__/split_history.test.js
 web/src/js/__tests__/shell_bridge.test.js
 web/src/js/__tests__/signed_meta.test.js
 web/src/js/__tests__/signed_meta_cache.test.js
@@ -182,6 +199,8 @@ web/src/js/__tests__/snapshot_v2_client.test.js
 web/src/js/__tests__/snapshot_v2_full_applied.test.js
 web/src/js/__tests__/snapshot_v2_m5_combo.test.js
 web/src/js/__tests__/snapshot_v2_zero_render.test.js
+web/src/js/__tests__/split_history.test.js
+web/src/js/__tests__/sub_term_panel.test.js
 web/src/js/__tests__/tauri_oauth_provider_xss.test.js
 web/src/js/__tests__/tauri_session_key_filter.test.js
 web/src/js/__tests__/terminal_files_state.test.js
