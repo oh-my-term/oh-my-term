@@ -136,19 +136,21 @@ describe('ACP companion terminal panel and command linkages', () => {
         expect(decoded).toBe('git status');
         expect(app.terminals['acp-1']._subTerm.term.focused).toBe(true);
 
-        // Clicking X (stopSubTerm) while ready first checks child processes (force: false) and keeps panel open until omtc confirms/closes.
+        // Clicking X (stopSubTerm) closes the panel optimistically right away
+        // (zero network-latency lag) while asynchronously asking omtc to close.
         app.stopSubTerm('acp-1');
         expect(sent.at(-1)).toEqual({ op: 'sub_term_close', force: false });
-        expect(panel.style.display).toBe('flex');
+        expect(panel.style.display).toBe('none');
 
-        // omtc replies with running children -> user cancels first -> NOT forced.
+        // If omtc replies with running children and user cancels -> NOT forced, panel reopens.
         app._onSubTermEvent('acp-1', { type: 'sub_term_close_confirm', children: ['vim', 'python3'] });
         await Promise.resolve();
         expect(app.showConfirm).toHaveBeenCalledTimes(1);
         expect(app.showConfirm.mock.calls[0][1]).toContain('vim, python3');
-        expect(sent.at(-1)).toEqual({ op: 'sub_term_close', force: false });
+        expect(panel.style.display).toBe('flex');
+        expect(sent.some(c => c.op === 'sub_term_close' && c.force === true)).toBe(false);
 
-        // User tries again and confirms -> sends force: true and closes panel.
+        // User confirms -> sends force: true and closes panel.
         app._onSubTermEvent('acp-1', { type: 'sub_term_close_confirm', children: ['vim'] });
         await Promise.resolve();
         expect(sent.at(-1)).toEqual({ op: 'sub_term_close', force: true });
