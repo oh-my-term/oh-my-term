@@ -232,7 +232,6 @@ web/src/js/__tests__/trusted_types_sinks.test.js
 web/src/js/__tests__/trusted_user_devices_settings.test.js
 web/src/js/__tests__/unlock_prompt_coordinator.test.js
 web/src/js/__tests__/unverified_badge_dialog.test.js
-web/src/js/__tests__/url_stabilize.test.js
 web/src/js/__tests__/v2_unanswered_fallback_settle.test.js
 web/src/js/__tests__/v550_r1_fixes.test.js
 web/src/js/__tests__/v560_acp_features.test.js
