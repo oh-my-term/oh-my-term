@@ -357,12 +357,15 @@ describe('ACP companion terminal panel and command linkages', () => {
         expect(initDesktopSel).toHaveBeenCalledTimes(1);
         expect(initCopyKeys).toHaveBeenCalledTimes(1);
 
-        // Freeze buffers incoming output; unfreeze flushes it.
+        // Freeze buffers incoming output & shows frozen badge; unfreeze hides badge & flushes.
+        expect(inst.frozenBadge.hidden).toBe(true);
         expect(app.toggleSubTermFreeze('acp-1')).toBe(true);
+        expect(inst.frozenBadge.hidden).toBe(false);
         const beforeWrites = inst.term.writes.length;
         app._onSubTermEvent('acp-1', { type: 'sub_term_output', data_b64: app._subTermEncodeBase64('buffered-line') });
         expect(inst.term.writes.length).toBe(beforeWrites);
         expect(app.toggleSubTermFreeze('acp-1')).toBe(false);
+        expect(inst.frozenBadge.hidden).toBe(true);
         expect(inst.term.writes.length).toBe(beforeWrites + 1);
 
         // Docked inputbox sends to sub_term_input and clears textarea.

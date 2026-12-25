@@ -3740,8 +3740,10 @@
         // Register the session as paste-active: file-op responses for it must
         // dispatch even when the user switches to another session mid-flow.
         if (!this._pasteActiveBySession) this._pasteActiveBySession = new Set();
+        const toastHost = opts.subTerm ? this._subTermDialogHost?.(entry.sessionId) : null;
+        const toast = (msg, ms) => (toastHost ? this.showTermToast(msg, ms, toastHost) : this.showTermToast(msg, ms));
         if (this._pasteActiveBySession.has(entry.sessionId)) {
-            this.showTermToast(this._fileT('files_transfer_busy'), 4000);
+            toast(this._fileT('files_transfer_busy'), 4000);
             return;
         }
         this._pasteActiveBySession.add(entry.sessionId);
@@ -3749,7 +3751,7 @@
             .catch((e) => {
                 if (e && e.omtCancelled) return; // user closed the dialog / declined mkdir
                 console.warn('clipboard file paste failed:', e);
-                this.showTermToast(
+                toast(
                     this._terminalT('paste_file_failed', { message: e && e.message ? e.message : String(e) }),
                     6000,
                 );
@@ -3849,8 +3851,9 @@
             }
             if (this._sendInput(entry.sessionId, data, ws, resolve) === false) resolve(false);
         });
+        const doneToast = (msg, ms) => (dialogHost ? this.showTermToast(msg, ms, dialogHost) : this.showTermToast(msg, ms));
         if (!injected) {
-            this.showTermToast(this._terminalT('paste_file_paths_ready', { paths: paths.join(' ') }), 6000);
+            doneToast(this._terminalT('paste_file_paths_ready', { paths: paths.join(' ') }), 6000);
             return;
         }
         // The upload dialog held the focus for a while — hand it back so
@@ -3859,7 +3862,7 @@
         if (opts.subTerm || this.currentSessionId === entry.sessionId) {
             try { targetTerm && targetTerm.focus(); } catch {}
         }
-        this.showTermToast(this._terminalT('paste_file_uploaded', { paths: paths.join(' ') }), 6000);
+        doneToast(this._terminalT('paste_file_uploaded', { paths: paths.join(' ') }), 6000);
     }
 
     async _waitForPasteConnection(entry, active = () => true, ask = true) {
@@ -4109,8 +4112,10 @@
     async pasteFileFromMenu(targetSessionId = null, opts = {}) {
         const sessionId = targetSessionId || this.currentSessionId;
         const entry = sessionId && this.terminals && this.terminals[sessionId];
+        const toastHost = opts.subTerm ? this._subTermDialogHost?.(sessionId) : null;
+        const toast = (msg, ms) => (toastHost ? this.showTermToast(msg, ms, toastHost) : this.showTermToast(msg, ms));
         if (!entry || entry.ended || entry.userDetached || entry.paywallDetached) {
-            this.showTermToast(this._terminalT('paste_file_not_connected'), 4000);
+            toast(this._terminalT('paste_file_not_connected'), 4000);
             return;
         }
         // The file picker MUST open inside the user gesture: WebKit (omtn
@@ -4125,7 +4130,7 @@
             const session = (this.sessions || []).find((s) => s && s.id === sessionId);
             const device = session && this.allDevices && this.allDevices.find((d) => d && d.id === session.device_id);
             if (device && typeof this._deviceSupportsPasteImage === 'function' && !this._deviceSupportsPasteImage(device)) {
-                this.showTermToast(
+                toast(
                     this._terminalT('paste_file_unsupported', {
                         version: String(device.client_version || '').trim() || this._terminalT('device_settings_paste_version_unknown'),
                     }),

@@ -143,6 +143,14 @@
         termInner.className = 'sub-term-xterm-inner';
         termWrap.appendChild(termInner);
 
+        const frozenBadge = document.createElement('span');
+        frozenBadge.className = 'split-frozen-badge';
+        frozenBadge.textContent = this._subTermT('frozen', 'Frozen');
+        frozenBadge.title = this._subTermT('split_frozen_hint', 'Output frozen — click Freeze again to resume');
+        frozenBadge.setAttribute('role', 'status');
+        frozenBadge.hidden = true;
+        termWrap.appendChild(frozenBadge);
+
         const mismatchBtn = document.createElement('button');
         mismatchBtn.type = 'button';
         mismatchBtn.className = 'term-size-sync-btn';
@@ -174,6 +182,7 @@
             root,
             termWrap,
             termInner,
+            frozenBadge,
             mismatchBtn,
             exitBar,
             exitMsg,
@@ -370,10 +379,15 @@
 
     _syncSubTermFreezeUi(sessionId = this._activeSubTermSessionId) {
         const inst = this.terminals?.[sessionId]?._subTerm;
+        const frozen = Boolean(inst?.frozen);
+        if (inst?.frozenBadge) {
+            inst.frozenBadge.textContent = this._subTermT('frozen', 'Frozen');
+            inst.frozenBadge.hidden = !frozen;
+        }
         const els = this._subTermPanelEls(sessionId);
         const btn = els?.header?.querySelector('.sub-term-freeze-btn');
         if (btn) {
-            this._syncFreezeButton?.(btn, Boolean(inst?.frozen));
+            this._syncFreezeButton?.(btn, frozen);
         }
         if (this._navSubTerm && (this._navSessionId || this.currentSessionId) === sessionId) {
             this._syncNavDropdown?.();
@@ -1145,6 +1159,7 @@
             }
             inst.frozen = false;
             inst.frozenBuffer = [];
+            if (inst.frozenBadge) inst.frozenBadge.hidden = true;
             inst.exitBar.hidden = true;
             try { inst.term?.reset(); } catch (_) {}
         }
