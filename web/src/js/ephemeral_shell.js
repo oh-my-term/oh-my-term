@@ -209,8 +209,7 @@ export class EphemeralShellController {
         el.setAttribute('aria-label', this._t('ephemeral_shell_title', 'Temporary Local Shell / SSH'));
         el.hidden = true;
 
-        const trusted = globalThis.__omtTrustedHtml || ((v) => v);
-        el.innerHTML = trusted(`
+        el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <div class="es-header">
                 <div class="es-title-wrap">
                     <span class="es-live-dot" aria-hidden="true"></span>

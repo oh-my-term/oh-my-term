@@ -58,7 +58,6 @@ describe('Settings and Files i18n coverage', () => {
             'files_new_file',
             'files_upload',
             'files_refresh',
-            'files_back',
             'files_edit',
             'files_save',
             'files_not_connected',

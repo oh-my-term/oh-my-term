@@ -1007,7 +1007,7 @@ describe('long-press selection gesture contract (source invariants)', () => {
         // The sweep also runs on every clearing teardown: a native selection
         // must never outlive the xterm selection it was mistaken for.
         const hideIdx = terminalSrc.indexOf('_hideTerminalSelectionOverlay({ clear = true, forget = false, keepFrozen = false, keepHandles = false } = {}) {');
-        const hideBody = terminalSrc.slice(hideIdx, hideIdx + 5000);
+        const hideBody = terminalSrc.slice(hideIdx, terminalSrc.indexOf('async _copyTerminalSelection', hideIdx));
         expect(hideBody).toContain('if (clear) this._sweepNativeTerminalSelection();');
     });
     it('does not start a selection on a whitespace-only word range', () => {

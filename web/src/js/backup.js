@@ -261,6 +261,7 @@
             // Usage history and screen-specific transient layout.
             omt_floating_keyboard: 'local-layout',
             omt_docked_keyboard_expanded: 'local-layout',
+            sub_term_panel_size: 'local-layout',
             terminal_kb_recent: 'usage-history',
         };
     }
@@ -374,6 +375,12 @@
                     'terminalDevicePasteFileOff'],
                 dynamicPrefixes: ['omt_oauth_trust:', 'omt.catalog.v1.'],
             },
+            ...['prevSnapshotKey', 'snapshotKey'].map(expression => ({
+                expression,
+                files: ['devices.js'],
+                keys: [],
+                dynamicPrefixes: ['omt.catalog.v1.'],
+            })),
             { expression: 'this._draftKey', files: ['acp_view.js'], keys: [], dynamicPrefixes: ['omt.draft.v1.'] },
             { expression: 'draftKey', files: ['dialog.js'], keys: [], dynamicPrefixes: ['omt.draft.v1.'] },
             ...['storageKey', 'view.storageKey'].map(expression => ({

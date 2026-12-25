@@ -4156,7 +4156,7 @@ svg[stroke="currentColor"] {
         #deviceGroupMoveMenu {
             display: none;
             position: fixed;
-            z-index: 40;
+            z-index: 73;
             background: linear-gradient(145deg, var(--omt-table-head), transparent 55%), var(--omt-surface);
             border: 1px solid var(--omt-border-soft);
             border-radius: 4px;
@@ -4168,9 +4168,12 @@ svg[stroke="currentColor"] {
             box-shadow: 0 4px 14px color-mix(in srgb, var(--omt-overlay) 55%, transparent), 0 1px 4px color-mix(in srgb, var(--omt-overlay) 45%, transparent);
             animation: omt-menu-in 0.12s ease-out;
         }
-        /* Keep the action menu above the session info tooltip, including on touch. */
-        #moveGroupMenu { z-index: 74; }
-        #groupMoveMenu, #deviceGroupMoveMenu { z-index: 41; }
+        /* Keep context menus and their submenus above bottom toolbar (#header z-index: 62/70)
+           and session info tooltips, including on touch/iOS. */
+        #moveGroupMenu,
+        #groupMoveMenu,
+        #deviceMoveGroupMenu,
+        #deviceGroupMoveMenu { z-index: 74; }
         /* Session context menu fade-out: hideContextMenu() adds
            .ctx-menu-closing and pulls the menu from the layout once the
            transition ends. Scoped to #contextMenu; the group menus stay
@@ -9807,7 +9810,7 @@ body.theme-light .omt-peer-bubble {
     font-size: 12px;
     font-weight: 600;
     background: var(--omt-accent);
-    color: #fff;
+    color: var(--omt-accent-ink);
     cursor: pointer;
 }
 .omt-peer-bubble-mute {
@@ -17190,16 +17193,9 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
 .omt-dd-item.is-unavailable {
     color: var(--omt-muted);
 }
-.ctx-agent-submenu {
-    display: block;
-    position: fixed;
-    z-index: 120;
-    min-width: 176px;
-    max-height: 320px;
-    overflow-y: auto;
-}
 .ctx-submenu {
     position: fixed;
+    z-index: 74;
     background: linear-gradient(145deg, var(--omt-table-head), transparent 55%), var(--omt-surface);
     border: 1px solid var(--omt-border-soft);
     border-radius: 10px;
@@ -17207,6 +17203,14 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     min-width: 150px;
     box-shadow: 0 14px 36px color-mix(in srgb, var(--omt-overlay) 65%, transparent), 0 2px 8px color-mix(in srgb, var(--omt-overlay) 40%, transparent);
     animation: omt-menu-in 0.12s ease-out;
+}
+.ctx-agent-submenu {
+    display: block;
+    position: fixed;
+    z-index: 120;
+    min-width: 176px;
+    max-height: 320px;
+    overflow-y: auto;
 }
 .ctx-agent-submenu-item {
     display: flex;
@@ -21571,7 +21575,7 @@ body.mobile-sidebar-open.ephemeral-shell-open #app > #softKeyboard {
 .omt-ephemeral-shell .es-btn-connect {
     background: var(--omt-accent);
     border-color: var(--omt-accent);
-    color: #fff;
+    color: var(--omt-accent-ink);
 }
 .omt-ephemeral-shell .es-btn-discard {
     border-color: color-mix(in srgb, var(--omt-danger) 45%, transparent);

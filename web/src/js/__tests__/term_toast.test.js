@@ -70,7 +70,7 @@ describe('showTermToast placement', () => {
         const el = document.body.querySelector('.omt-toast');
         expect(el).not.toBeNull();
         expect(el.style.position).toBe('fixed');
-        expect(el.style.bottom).toBe('24px');
+        expect(el.style.bottom).toBe('calc(24px + max(var(--omt-safe-bottom, 0px), var(--omt-ime-bottom, 0px)))');
     });
 
     it('auto-removes after ms', () => {

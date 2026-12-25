@@ -24,11 +24,13 @@ it.each(['claude', 'codex', 'antigravity', 'pi', 'opencode', 'qoder'])(
         view.items.push({ kind: 'user', text: 'old private question' });
         view.newSessionBtn.click();
         expect(sent).toEqual([{ op: 'new_session' }]);
+        expect(view.newSessionBtn.disabled).toBe(true);
         expect(view.items[0].text).toBe('old private question');
         emit(1, { type: 'agent_status', state: 'resuming', reason: 'new_session' });
         view.render();
         expect(view.statusPill.textContent).toBe('Starting new conversation…');
-        expect(view.newSessionBtn.disabled).toBe(true);
+        expect(view.newSessionBtn.classList.contains('is-blocked')).toBe(true);
+        expect(view.newSessionBtn.getAttribute('aria-disabled')).toBe('true');
         const previous = { session_id: 'old', cwd: '/repo' };
         snapshot('new', previous);
         expect(view.sessionId).toBe(sessionId);

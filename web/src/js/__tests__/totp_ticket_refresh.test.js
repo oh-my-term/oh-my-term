@@ -62,7 +62,7 @@ function setupDom() {
 
 function makeApp() {
     const app = loadApp();
-    app.t = (key) => key;
+    app.t = (key, vars) => (vars ? `${key}: ${Object.values(vars).join(' ')}` : key);
     app._storeToken = vi.fn();
     app._initCrypto = vi.fn(async () => undefined);
     // Mirror the real contract: completing a login clears the flow's

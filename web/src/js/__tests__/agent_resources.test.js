@@ -132,11 +132,17 @@ describe('agent resources', () => {
             expect(v._taskRecords().map(r => [r.type,r.state])).toEqual([
                 ['command','ended'],['background','submitted'],['child','submitted']]);
             v._openTasks();
-            expect(document.querySelectorAll('.ar-task')).toHaveLength(3);
-            const select = document.querySelector('.ar-panel select');
-            select.value = 'child'; select.dispatchEvent(new Event('change'));
+            expect(document.querySelector('.ar-task-count').textContent).toBe('3');
+            // Subagents tab defaults active when a child task exists.
             expect(document.querySelectorAll('.ar-task')).toHaveLength(1);
             expect(document.querySelector('.ar-task').textContent).toContain('abc');
+            // Background tab holds the detached background + command tasks with kind pills.
+            document.querySelector('.ar-tab[data-tab="background"]').click();
+            expect(document.querySelectorAll('.ar-task')).toHaveLength(2);
+            const pills = [...document.querySelectorAll('.ar-filter-pill')];
+            expect(pills.length).toBeGreaterThanOrEqual(3);
+            pills[1].click();
+            expect(document.querySelectorAll('.ar-task')).toHaveLength(1);
         } finally { v.destroy(); }
         expect(document.querySelector('.ar-panel')).toBeNull();
     });

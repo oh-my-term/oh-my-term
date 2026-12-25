@@ -22,6 +22,13 @@ describe('Group/move context menus share styling with session context menu', () 
             /#contextMenu,\s*#groupContextMenu,\s*#moveGroupMenu,\s*#groupMoveMenu,\s*#deviceContextMenu,\s*#deviceGroupContextMenu,\s*#deviceMoveGroupMenu,\s*#deviceGroupMoveMenu\s*\{[^}]*background\s*:[^;]+;[^}]*\}/
         );
         expect(rule, 'expected shared container rule for all eight menus').not.toBeNull();
+        // All eight menus must sit above the bottom toolbar (#header z-index: 62/70 on iOS/mobile).
+        const zMatch = rule[0].match(/z-index\s*:\s*(\d+)/);
+        expect(zMatch, 'expected z-index on shared menu container rule').not.toBeNull();
+        expect(Number(zMatch[1])).toBeGreaterThan(70);
+        const subMatch = css.match(/#moveGroupMenu,\s*#groupMoveMenu,\s*#deviceMoveGroupMenu,\s*#deviceGroupMoveMenu\s*\{\s*z-index\s*:\s*(\d+)/);
+        expect(subMatch, 'expected elevated z-index for all four move submenus').not.toBeNull();
+        expect(Number(subMatch[1])).toBeGreaterThan(Number(zMatch[1]));
     });
 
     it('.ctx-item base styling is unscoped (not nested under #contextMenu)', () => {

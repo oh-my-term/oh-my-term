@@ -365,6 +365,7 @@
         return new Promise(resolve => {
             const t = (k) => (typeof this.t === 'function' ? this.t(k) : k);
             const tHtml = (k) => (typeof this.tHtml === 'function' ? this.tHtml(k) : k);
+            const escAttr = (v) => (typeof this.escAttr === 'function' ? this.escAttr(v) : this.escHtml(v));
             const title = t(scope === 'session' ? 'unverified_name_title_session' : 'unverified_name_title_device');
             const detail = reason === 'no_tofu'
                 ? t('device_name_unverified_no_tofu')
@@ -379,7 +380,7 @@
             const modal = document.createElement('div');
             modal.className = 'modal-overlay';
             modal.style.display = 'flex';
-            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="modal-content" role="dialog" aria-modal="true" aria-label="${this.escAttr(title)}" style="padding:24px;max-width:460px">
+            modal.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="modal-content" role="dialog" aria-modal="true" aria-label="${escAttr(title)}" style="padding:24px;max-width:460px">
                 <h3 class="unverified-dialog-title">${this.escHtml(title)}</h3>
                 ${nameRow}
                 <p class="unverified-dialog-body">${this.escHtml(t('unverified_name_body'))}</p>

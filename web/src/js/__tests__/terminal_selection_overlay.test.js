@@ -235,9 +235,9 @@ describe('terminal selection overlay wiring (omtn-android)', () => {
         expect(hideIdx).toBeGreaterThan(0);
         const body = terminalSrc.slice(hideIdx, terminalSrc.indexOf('async _copyTerminalSelection', hideIdx));
         expect(body).toContain('Object.values(this.terminals)');
-        expect(body).toContain('entry.term.hasSelection()');
-        expect(body).toContain('entry._selectionRange = null');
-        expect(body).toContain('entry.term.clearSelection()');
+        expect(body).toContain('target.term.hasSelection()');
+        expect(body).toContain('target._selectionRange = null');
+        expect(body).toContain('target.term.clearSelection()');
     });
 
     it('dismisses the selection on any touch outside the selection UI', () => {

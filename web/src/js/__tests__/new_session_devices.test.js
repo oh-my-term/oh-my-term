@@ -420,7 +420,8 @@ describe('New Session device picker', () => {
         for (const side of ['top', 'right', 'bottom', 'left']) {
             expect(overlay).toContain(`padding-${side}: var(--omt-safe-${side}`);
         }
-        expect(styles).toMatch(/#newSessionModal \.new-session-modal-content\s*\{[^}]*max-height:\s*calc\(100dvh - var\(--omt-safe-top[^}]*--omt-safe-bottom/);
+        expect(styles).toMatch(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?#newSessionModal\s*\{[^}]*padding:\s*var\(--omt-safe-top,\s*0px\)\s+var\(--omt-safe-right,\s*0px\)\s+var\(--omt-safe-bottom,\s*0px\)\s+var\(--omt-safe-left,\s*0px\)/);
+        expect(styles).toMatch(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?#newSessionModal \.new-session-modal-content\s*\{[^}]*max-height:\s*100%/);
     });
 
     it('renders one compact OS icon and name, with details only after a click', async () => {
