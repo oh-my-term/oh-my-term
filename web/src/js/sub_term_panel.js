@@ -203,6 +203,7 @@
             exited: false,
             hasReceivedOutput: false,
             pendingText: null,
+            pendingSubmit: false,
             pendingTimer: null,
             lastCols: 0,
             lastRows: 0,
@@ -701,12 +702,17 @@
     _flushPendingSubTermText(inst) {
         if (!inst || !inst.pendingText || !inst.ready || inst.exited) return;
         const text = inst.pendingText;
+        const submit = Boolean(inst.pendingSubmit);
         inst.pendingText = null;
+        inst.pendingSubmit = false;
         if (inst.pendingTimer) {
             clearTimeout(inst.pendingTimer);
             inst.pendingTimer = null;
         }
         this._pasteToSubTerm(inst.sid, text);
+        if (submit) {
+            this._sendSubTermInput(inst.sid, '\r');
+        }
         try { inst.term?.focus(); } catch (_) {}
     }
 
@@ -1149,6 +1155,7 @@
             inst.exited = false;
             inst.hasReceivedOutput = false;
             inst.pendingText = null;
+            inst.pendingSubmit = false;
             inst.lastCols = 0;
             inst.lastRows = 0;
             inst.remoteCols = 0;
@@ -1348,7 +1355,7 @@
         }
     }
 
-    sendTextToSubTerm(sessionId, rawText, anchor = null) {
+    sendTextToSubTerm(sessionId, rawText, anchor = null, opts = null) {
         const sid = sessionId || this.currentSessionId;
         const cleaned = String(rawText || '').replace(/[\r\n]+$/, '');
         if (!sid || !cleaned) return false;
@@ -1356,11 +1363,14 @@
         if (!ok) return false;
         const inst = this.terminals?.[sid]?._subTerm;
         if (!inst) return false;
+        const submit = Boolean(opts?.submit);
         if (inst.ready && !inst.exited) {
             inst.pendingText = cleaned;
+            inst.pendingSubmit = submit;
             this._flushPendingSubTermText(inst);
         } else {
             inst.pendingText = cleaned;
+            inst.pendingSubmit = submit;
         }
         return true;
     }
