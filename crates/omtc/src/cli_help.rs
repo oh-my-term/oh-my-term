@@ -142,7 +142,7 @@ Sessions
   status        Show processes, versions and autostart settings
   ls            List local sessions
   attach [id]   Open a local session (detach with Ctrl+A then D)
-  device        Manage remote omtc devices and sessions (add/new/attach/run/close)
+  device        Manage remote omtc devices & run commands (add/ls/exec/new/attach/run/close/help)
   takeover      Restart the transport and keep sessions
   restart [-y]  Restart everything and end sessions
   stop [-y]     Stop everything and end sessions

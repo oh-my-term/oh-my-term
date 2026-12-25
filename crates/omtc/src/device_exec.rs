@@ -1,9 +1,11 @@
-//! Independent remote command execution (`omtc device run`) on the `omtc` daemon.
+//! Independent remote command execution (`omtc device exec` / `omtc device run`) on the `omtc` daemon.
 //!
-//! Runs a command asynchronously without writing to or disturbing the target
-//! session's foreground PTY, while inheriting that session's live working
-//! directory and environment (best-effort from the live PTY process on Linux/
-//! macOS, falling back to the catalog-recorded `cwd` and daemon env).
+//! Runs a command asynchronously without creating a session or disturbing any
+//! foreground PTY. When `session_id` is provided, inherits that session's live
+//! working directory and environment (best-effort on Linux/macOS, falling back
+//! to catalog `cwd` and daemon env). When `session_id` is omitted/empty, runs
+//! directly in `cwd` (or the remote user's home directory) with zero session
+//! creation and zero leftover state.
 //!
 //! On Unix, the `omtc` transport process sets `SIGCHLD = SIG_IGN` (see
 //! `detached_spawn.rs`) so detached `omtc-holder` children are auto-reaped.
@@ -73,7 +75,10 @@ impl ExecRegistry {
 
 #[derive(Debug, Deserialize)]
 struct ExecStartRequest {
+    #[serde(default)]
     session_id: String,
+    #[serde(default)]
+    cwd: Option<String>,
     cmd: String,
     #[serde(default)]
     args: Vec<String>,
@@ -249,14 +254,6 @@ pub(crate) fn handle_exec_start(
         ));
         return;
     }
-    if parsed.session_id.trim().is_empty() {
-        let _ = ws_tx.try_send(reply_frame(
-            &control_sid,
-            &req_id,
-            serde_json::json!({ "exec_event": "error", "error": "session_id is required" }),
-        ));
-        return;
-    }
 
     let exec_cancel = viewer_cancel.child_token();
     if let Err(e) = registry.insert(&req_id, exec_cancel.clone()) {
@@ -334,7 +331,7 @@ async fn run_exec_task(
     use std::os::unix::io::AsRawFd;
     use tokio::io::AsyncWriteExt;
 
-    let ctx = resolve_session_exec_context(holder_sock, &req.session_id).await?;
+    let ctx = resolve_session_exec_context(holder_sock, &req.session_id, req.cwd.as_deref()).await?;
     let cwd_display = crate::device_paths::display_directory(&ctx.cwd);
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let (status_read_fd, status_write_fd) = create_cloexec_pipe()?;
@@ -468,7 +465,7 @@ async fn run_exec_task(
     req: ExecStartRequest,
     cancel: CancellationToken,
 ) -> Result<(), String> {
-    let ctx = resolve_session_exec_context(holder_sock, &req.session_id).await?;
+    let ctx = resolve_session_exec_context(holder_sock, &req.session_id, req.cwd.as_deref()).await?;
     let cwd_display = crate::device_paths::display_directory(&ctx.cwd);
 
     let mut command = tokio::process::Command::from(build_std_command(
@@ -650,21 +647,55 @@ fn build_std_command(
     command
 }
 
+fn resolve_explicit_cwd(raw: &str, base: Option<&std::path::Path>) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed == "~" {
+        default_home_dir()
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        default_home_dir().join(rest)
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            base.map(PathBuf::from)
+                .unwrap_or_else(default_home_dir)
+                .join(p)
+        }
+    };
+    if !candidate.is_dir() {
+        return Err(format!("working directory '{}' does not exist", candidate.display()));
+    }
+    Ok(candidate)
+}
+
 async fn resolve_session_exec_context(
     holder_sock: &str,
     session_id: &str,
+    explicit_cwd: Option<&str>,
 ) -> Result<SessionExecContext, String> {
+    let sid = session_id.trim();
+    let explicit = explicit_cwd.map(str::trim).filter(|s| !s.is_empty());
+
+    if sid.is_empty() {
+        let cwd = match explicit {
+            Some(dir) => resolve_explicit_cwd(dir, None)?,
+            None => default_home_dir(),
+        };
+        return Ok(SessionExecContext { cwd, env: None });
+    }
+
     let live_pid = match crate::runtime::list_holder_sessions(holder_sock, false).await {
         Ok((sessions, _)) => sessions
             .into_iter()
-            .find(|s| s.id == session_id && s.running)
+            .find(|s| s.id == sid && s.running)
             .map(|s| s.pid),
         Err(_) => None,
     };
 
-    let catalog_row = read_catalog_session_row(session_id);
+    let catalog_row = read_catalog_session_row(sid);
     if live_pid.is_none() && catalog_row.is_none() {
-        return Err(format!("session '{session_id}' not found"));
+        return Err(format!("session '{sid}' not found"));
     }
 
     let live_cwd = live_pid.and_then(read_process_cwd);
@@ -676,9 +707,13 @@ async fn resolve_session_exec_context(
         .map(PathBuf::from)
         .filter(|p| p.is_dir());
 
-    let cwd = live_cwd
+    let session_cwd = live_cwd
         .or(catalog_cwd)
         .unwrap_or_else(default_home_dir);
+    let cwd = match explicit {
+        Some(dir) => resolve_explicit_cwd(dir, Some(&session_cwd))?,
+        None => session_cwd,
+    };
 
     let env = live_pid.and_then(read_process_env);
 
@@ -812,5 +847,37 @@ mod tests {
         assert!(tok.is_cancelled());
         reg.remove("r1");
         assert!(!reg.cancel("r1"));
+    }
+
+    #[tokio::test]
+    async fn sessionless_exec_context_uses_home_or_explicit_cwd() {
+        let home_ctx = resolve_session_exec_context("/nonexistent.sock", "", None)
+            .await
+            .expect("sessionless default home");
+        assert_eq!(home_ctx.cwd, default_home_dir());
+        assert!(home_ctx.env.is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit = resolve_session_exec_context(
+            "/nonexistent.sock",
+            "",
+            Some(tmp.path().to_str().unwrap()),
+        )
+        .await
+        .expect("explicit cwd");
+        assert_eq!(explicit.cwd, tmp.path());
+
+        let tilde = resolve_session_exec_context("/nonexistent.sock", "", Some("~"))
+            .await
+            .expect("tilde expands to home");
+        assert_eq!(tilde.cwd, default_home_dir());
+
+        let missing = resolve_session_exec_context(
+            "/nonexistent.sock",
+            "",
+            Some("/definitely-does-not-exist-omt-dir-999"),
+        )
+        .await;
+        assert!(missing.is_err());
     }
 }

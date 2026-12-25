@@ -1,12 +1,14 @@
-//! `omtc device` — manage remote `omtc` peers and operate on their sessions:
-//!   omtc device add <alias> [tofu-yaml|file|-|host:port] [options]
-//!   omtc device ls [<alias>]
-//!   omtc device rm <alias>
-//!   omtc device pubkey [--identity <path>]
-//!   omtc device new <alias> [-n|--name <name>] [--cwd <dir>] [-a|--attach] [--] [<shell> [args...]]
+//! `omtc device` — manage remote `omtc` peers, run one-shot commands, and operate on sessions:
+//!   omtc device help [<subcommand>]
+//!   omtc device add <alias> [tofu-yaml|file|-|host:port] [options] [--json]
+//!   omtc device ls [<alias>] [--json]
+//!   omtc device rm <alias> [--json]
+//!   omtc device pubkey [--identity <path>] [--json]
+//!   omtc device exec <alias> [--cwd <dir>] [-s|--session <name|id>] [--sh|-c] [--timeout <secs>] [--json] [--] <cmd> [args...]
+//!   omtc device new <alias> [-n|--name <name>] [--cwd <dir>] [-a|--attach] [--json] [--] [<shell> [args...]]
 //!   omtc device attach <alias> [<session_name|session_id>]
-//!   omtc device run <alias> <session_name|session_id> [--sh|-c] [--timeout <secs>] [--] <cmd> [args...]
-//!   omtc device close <alias> <session_name|session_id>
+//!   omtc device run <alias> <session_name|session_id> [--sh|-c] [--timeout <secs>] [--json] [--] <cmd> [args...]
+//!   omtc device close <alias> <session_name|session_id> [--json]
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,22 +41,212 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(crate) const DEVICE_USAGE: &str = "\
-omtc device add <alias> [<tofu-yaml|file|-|host:port>]
-                [--file <path>] [--stdin] [--addr <host:port>]...
-                [--derp <url> --node-key <key> [--ip-derp] [--cert-sha256 <pin>] [--sni <host>]]
-                [--fingerprint <SHA256:...>] [--tofu <16-hex>] [--name <label>]
-                [--identity <path>] [--password] [--no-verify] [-f|--force]
-omtc device ls [<alias>]
-omtc device rm <alias>
-omtc device pubkey [--identity <path>]
-omtc device new <alias> [-n|--name <name>] [--cwd <dir>] [-a|--attach] [--] [<shell> [args...]]
-omtc device attach <alias> [<session_name|session_id>]
-omtc device run <alias> <session_name|session_id> [--sh|-c] [--timeout <secs>] [--] <cmd> [args...]
-omtc device close <alias> <session_name|session_id>
+static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
 
-Connect one omtc directly (or over Tailscale DERP) to another omtc device.
-Pass `omtc tofu` output directly as an argument, via --file, or on stdin.";
+fn set_json_output(enabled: bool) {
+    JSON_OUTPUT.store(enabled, Ordering::Relaxed);
+}
+
+fn is_json_output() -> bool {
+    JSON_OUTPUT.load(Ordering::Relaxed)
+}
+
+fn fail_exit(code: i32, msg: impl AsRef<str>) -> ! {
+    let msg = msg.as_ref();
+    if is_json_output() {
+        println!("{}", serde_json::json!({ "ok": false, "error": msg }));
+    } else {
+        eprintln!("Error: {msg}");
+    }
+    std::process::exit(code);
+}
+
+pub(crate) const DEVICE_USAGE: &str = "\
+Usage: omtc device <subcommand> [options]
+
+Subcommands:
+  exec    Run a one-shot command on a remote device (like `ssh <host> <cmd>`, no session created)
+  ls      List configured remote devices, or list sessions on <alias>
+  add     Register and trust a remote omtc device (paste `omtc tofu`, file, stdin, or host:port)
+  rm      Remove a saved remote device alias
+  pubkey  Print the local omtc OpenSSH public key (for remote ~/.ssh/authorized_keys)
+  new     Create a persistent background PTY session on <alias> (prints session ID; add -a to attach)
+  attach  Attach interactively to a live remote PTY session
+  run     Run a command inheriting an existing session's live cwd & env (alias for `exec -s <session>`)
+  close   Close/delete a remote session
+  help    Show detailed help and examples for any subcommand (`omtc device help <subcommand>`)
+
+All non-interactive subcommands support `--json` for structured machine-readable output.
+
+Quick examples:
+  omtc device exec mybox ls -la
+  omtc device exec mybox --cwd ~/proj --json -- git status -s
+  omtc device ls mybox --json
+  omtc device new mybox -n dev -a
+  omtc device help exec";
+
+pub(crate) fn device_help_text(sub: Option<&str>) -> Option<&'static str> {
+    match sub {
+        None => Some(DEVICE_USAGE),
+        Some("help") => Some("\
+Usage: omtc device help [<subcommand>]
+
+Show detailed usage, flags, JSON output format, and examples for `omtc device`
+or a specific subcommand (exec, ls, add, rm, pubkey, new, attach, run, close)."),
+        Some("exec") => Some("\
+Usage: omtc device exec <alias> [options] [--] <cmd> [args...]
+
+Run a one-shot command directly on a remote omtc device without creating a
+persistent session (a direct replacement for `ssh <host> <cmd>`). Streams
+stdout/stderr over E2E encryption, returns the remote exit code, and leaves
+zero session state behind.
+
+Options:
+  --cwd <dir>              Working directory on the remote device (supports `~`; default: remote $HOME)
+  -s, --session <name|id>  Optional: inherit an existing session's live cwd & environment
+  --sh, -c                 Execute <cmd> through the remote shell (for pipes, &&, redirects, $VAR)
+  --timeout <secs>         Abort remote command if it exceeds <secs> seconds
+  --json                   Emit a single JSON result object on stdout (buffers stdout/stderr)
+  --                       Separate omtc options from command flags (e.g. `-- ls -la`)
+
+JSON output:
+  {\"ok\":true,\"device\":\"...\",\"session_id\":null,\"cwd\":\"...\",\"cmd\":\"...\",\"args\":[...],\"shell\":false,\"exit_code\":0,\"stdout\":\"...\",\"stderr\":\"...\",\"timed_out\":false,\"cancelled\":false}
+
+Examples:
+  omtc device exec mbp ls -la
+  omtc device exec mbp --cwd ~/work -- git status -s
+  omtc device exec mbp -c \"df -h | head -5\"
+  omtc device exec mbp --json -- uname -a
+  omtc device exec mbp -s my-dev -- cargo test"),
+        Some("run") => Some("\
+Usage: omtc device run <alias> <session_name|session_id> [options] [--] <cmd> [args...]
+
+Run a command asynchronously on <alias> inheriting the target session's live
+working directory and environment without writing to or disturbing its PTY.
+For commands that do not need an existing session, prefer `omtc device exec`.
+
+Options:
+  --cwd <dir>       Override working directory (relative to session cwd if not absolute)
+  --sh, -c          Execute through the remote shell
+  --timeout <secs>  Kill remote command after <secs> seconds
+  --json            Emit a single JSON result object on stdout
+  --                Separate omtc options from command flags
+
+Examples:
+  omtc device run mbp dev-shell -- git status
+  omtc device run mbp dev-shell --json -c \"ls -la | wc -l\""),
+        Some("new") => Some("\
+Usage: omtc device new <alias> [options] [--] [<shell> [args...]]
+
+Create a persistent PTY session on <alias>. By default it starts in the
+background and prints the new session UUID (ideal for scripting). Pass `-a`
+to attach interactively right away. For one-shot commands like `ssh host ls`,
+use `omtc device exec` instead so no session is left behind.
+
+Options:
+  -n, --name <name>  Assign a human-readable session name
+  --cwd <dir>        Initial working directory on the remote device
+  -a, --attach       Attach interactively after creating the session (incompatible with --json)
+  --json             Output {\"ok\":true,\"device\":\"...\",\"session_id\":\"...\",\"name\":\"...\",\"cmd\":\"...\",\"args\":[...],\"cwd\":\"...\"}
+  --                 Separate omtc options from shell/command flags
+
+Examples:
+  omtc device new mbp -n work -a
+  omtc device new mbp -n bg-shell --cwd ~/proj --json"),
+        Some("ls") | Some("list") | Some("ps") => Some("\
+Usage: omtc device ls [<alias>] [--json]
+
+Without <alias>: list all locally saved remote device aliases.
+With <alias>:    connect to <alias> and list all its remote sessions.
+
+Options:
+  --json  Output structured JSON (`{\"ok\":true,\"devices\":[...]}` or `{\"ok\":true,\"device\":\"...\",\"os\":\"...\",\"sessions\":[...]}`)
+
+Examples:
+  omtc device ls
+  omtc device ls --json
+  omtc device ls mbp --json"),
+        Some("add") => Some("\
+Usage: omtc device add <alias> [<tofu-yaml|file|-|host:port>] [options]
+
+Register and trust a remote omtc device under <alias>. Accepts `omtc tofu`
+YAML directly as an argument, via `--file`, on stdin (`-` / `--stdin`), or
+explicit `--addr` / `--derp` options.
+
+Options:
+  --file <path>          Read `omtc tofu` YAML from file
+  --stdin, -             Read `omtc tofu` YAML from stdin
+  --addr <host:port>     Direct listener address (repeatable)
+  --derp <url>           Tailscale DERP relay URL (with --node-key)
+  --node-key <key>       Remote Tailscale DERP node key
+  --ip-derp              Enable IP-pinned DERP mode
+  --cert-sha256 <pin>    TLS certificate SHA-256 pin for DERP
+  --sni <host>           TLS SNI hostname override
+  --stun-port <port>     Custom STUN port
+  --fingerprint <sha>    Pin remote device identity SHA256:...
+  --tofu <16-hex>        Pin 16-hex TOFU bootstrap commit
+  -n, --name <label>     Display label override
+  --identity <path>      Custom local private key path
+  --password             Prompt for remote device password to register pubkey
+  --no-verify            Save without connecting/verifying first
+  -f, --force            Overwrite existing alias
+  --json                 Output structured JSON on success/failure
+
+Examples:
+  ssh mbp omtc tofu | omtc device add mbp -
+  omtc device add mbp 192.168.1.10:4222 --fingerprint SHA256:... --json"),
+        Some("rm") | Some("remove") => Some("\
+Usage: omtc device rm <alias> [--json]
+
+Remove a saved remote device alias from the local device store.
+
+Options:
+  --json  Output {\"ok\":true,\"alias\":\"...\",\"removed\":true}"),
+        Some("pubkey") => Some("\
+Usage: omtc device pubkey [--identity <path>] [--json]
+
+Print the local omtc OpenSSH public key line to add to a remote host's
+~/.ssh/authorized_keys.
+
+Options:
+  --identity <path>  Read/initialize identity key at a custom path
+  --json             Output {\"ok\":true,\"pubkey\":\"ssh-...\"}"),
+        Some("attach") => Some("\
+Usage: omtc device attach <alias> [<session_name|session_id>]
+
+Attach interactively to a live remote PTY session. If <session> is omitted or
+matches multiple sessions on a TTY, opens an interactive picker. Detach at
+any time with Ctrl+A then D.
+
+Note: `attach` is interactive and does not support `--json`; use `exec --json`
+or `run --json` for structured command output."),
+        Some("close") => Some("\
+Usage: omtc device close <alias> <session_name|session_id> [--json]
+
+Close and remove a remote session on <alias> (sends immediate kill if a PTY
+is running).
+
+Options:
+  --json  Output {\"ok\":true,\"device\":\"...\",\"session_id\":\"...\",\"name\":\"...\",\"closed\":true}
+
+Examples:
+  omtc device close mbp de8c0772
+  omtc device close mbp work --json"),
+        Some(_) => None,
+    }
+}
+
+fn cmd_device_help(args: &[String]) {
+    let sub = args.first().map(String::as_str);
+    match device_help_text(sub) {
+        Some(text) => println!("{text}"),
+        None => {
+            let unknown = sub.unwrap_or("");
+            eprintln!("Unknown device subcommand '{unknown}'.\n\n{DEVICE_USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RemoteSession {
@@ -104,13 +296,18 @@ pub(crate) enum SessionMatch {
 }
 
 pub(crate) async fn cmd_device(args: &[String]) {
+    set_json_output(false);
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!("{DEVICE_USAGE}");
         std::process::exit(1);
     };
     let rest = &args[1..];
-    if matches!(sub, "-h" | "--help" | "help") {
+    if matches!(sub, "-h" | "--help") {
         println!("{DEVICE_USAGE}");
+        return;
+    }
+    if sub == "help" {
+        cmd_device_help(rest);
         return;
     }
     match sub {
@@ -118,6 +315,7 @@ pub(crate) async fn cmd_device(args: &[String]) {
         "ls" | "list" | "ps" => cmd_device_ls(rest).await,
         "rm" | "remove" => cmd_device_rm(rest),
         "pubkey" => cmd_device_pubkey(rest),
+        "exec" => cmd_device_exec(rest).await,
         "new" => cmd_device_new(rest).await,
         "attach" => cmd_device_attach(rest).await,
         "run" => cmd_device_run(rest).await,
@@ -135,34 +333,41 @@ pub(crate) async fn cmd_device(args: &[String]) {
 
 fn cmd_device_pubkey(args: &[String]) {
     let mut identity_path: Option<PathBuf> = None;
+    let mut json_out = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--identity" => {
                 let Some(val) = args.get(i + 1) else {
-                    eprintln!("Error: --identity requires a path");
-                    std::process::exit(2);
+                    fail_exit(2, "--identity requires a path");
                 };
                 identity_path = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--json" => {
+                json_out = true;
+                set_json_output(true);
+                i += 1;
+            }
             "-h" | "--help" => {
-                println!("Usage: omtc device pubkey [--identity <path>]");
+                println!("{}", device_help_text(Some("pubkey")).unwrap());
                 return;
             }
             other => {
-                eprintln!("unknown argument: {other}");
-                std::process::exit(2);
+                fail_exit(2, format!("unknown argument: {other}"));
             }
         }
     }
     let key = load_client_identity(identity_path.as_deref());
     match format_openssh_pubkey(&key) {
-        Ok(line) => println!("{line}"),
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
+        Ok(line) => {
+            if json_out {
+                println!("{}", serde_json::json!({ "ok": true, "pubkey": line }));
+            } else {
+                println!("{line}");
+            }
         }
+        Err(e) => fail_exit(1, e),
     }
 }
 
@@ -171,26 +376,61 @@ fn cmd_device_pubkey(args: &[String]) {
 // ---------------------------------------------------------------------------
 
 fn cmd_device_rm(args: &[String]) {
-    if args.len() != 1 || matches!(args[0].as_str(), "-h" | "--help") {
-        eprintln!("Usage: omtc device rm <alias>");
-        std::process::exit(if args.first().is_some_and(|a| a == "-h" || a == "--help") {
-            0
-        } else {
-            2
-        });
+    let mut alias: Option<String> = None;
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{}", device_help_text(Some("rm")).unwrap());
+                return;
+            }
+            "--json" => {
+                json_out = true;
+                set_json_output(true);
+            }
+            other if other.starts_with('-') => {
+                fail_exit(2, format!("unknown option '{other}'"));
+            }
+            other => {
+                if alias.is_some() {
+                    fail_exit(2, "Usage: omtc device rm <alias> [--json]");
+                }
+                alias = Some(other.to_string());
+            }
+        }
     }
-    let alias = &args[0];
+    let Some(alias) = alias else {
+        fail_exit(2, "Usage: omtc device rm <alias> [--json]");
+    };
     let path = default_devices_path();
-    match remove_device_at(&path, alias) {
-        Ok(true) => println!("removed device '{alias}'"),
+    match remove_device_at(&path, &alias) {
+        Ok(true) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "alias": alias, "removed": true })
+                );
+            } else {
+                println!("removed device '{alias}'");
+            }
+        }
         Ok(false) => {
-            eprintln!("device alias '{alias}' not found");
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "alias": alias,
+                        "removed": false,
+                        "error": format!("device alias '{alias}' not found")
+                    })
+                );
+            } else {
+                eprintln!("device alias '{alias}' not found");
+            }
             std::process::exit(1);
         }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => fail_exit(1, e),
     }
 }
 
@@ -200,13 +440,15 @@ fn cmd_device_rm(args: &[String]) {
 
 async fn cmd_device_add(args: &[String]) {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        println!("{DEVICE_USAGE}");
+        println!("{}", device_help_text(Some("add")).unwrap());
         std::process::exit(if args.is_empty() { 2 } else { 0 });
+    }
+    if args.iter().any(|a| a == "--json") {
+        set_json_output(true);
     }
     let alias = args[0].clone();
     if let Err(e) = validate_alias(&alias) {
-        eprintln!("Error: invalid alias '{alias}': {e}");
-        std::process::exit(2);
+        fail_exit(2, format!("invalid alias '{alias}': {e}"));
     }
 
     let mut file_path: Option<PathBuf> = None;
@@ -226,6 +468,7 @@ async fn cmd_device_add(args: &[String]) {
     let mut use_password = false;
     let mut no_verify = false;
     let mut force = false;
+    let mut json_out = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -341,8 +584,13 @@ async fn cmd_device_add(args: &[String]) {
                 force = true;
                 i += 1;
             }
+            "--json" => {
+                json_out = true;
+                set_json_output(true);
+                i += 1;
+            }
             "-h" | "--help" => {
-                println!("{DEVICE_USAGE}");
+                println!("{}", device_help_text(Some("add")).unwrap());
                 return;
             }
             "-" => {
@@ -636,33 +884,81 @@ async fn cmd_device_add(args: &[String]) {
     client.close().await;
 
     if let Err(e) = upsert_device_at(&store_path, device.clone(), force) {
-        eprintln!("Error saving device: {e}");
-        std::process::exit(1);
+        fail_exit(1, format!("saving device: {e}"));
     }
 
-    println!(
-        "added device '{}' ({}) via {} — identity {}",
-        device.alias,
-        device.name.as_deref().unwrap_or(&device.alias),
-        via_desc,
-        device.identity_sha256
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "alias": device.alias,
+                "name": device.name,
+                "via": via_desc,
+                "endpoint": device.summary_endpoint(),
+                "addresses": device.addresses,
+                "identity_sha256": device.identity_sha256,
+            })
+        );
+    } else {
+        println!(
+            "added device '{}' ({}) via {} — identity {}",
+            device.alias,
+            device.name.as_deref().unwrap_or(&device.alias),
+            via_desc,
+            device.identity_sha256
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
-// omtc device ls [<alias>]
+// omtc device ls [<alias>] [--json]
 // ---------------------------------------------------------------------------
 
 async fn cmd_device_ls(args: &[String]) {
-    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
-        println!("Usage: omtc device ls [<alias>]");
-        return;
+    let mut alias: Option<String> = None;
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{}", device_help_text(Some("ls")).unwrap());
+                return;
+            }
+            "--json" => {
+                json_out = true;
+                set_json_output(true);
+            }
+            other if other.starts_with('-') => {
+                fail_exit(2, format!("unknown option '{other}'"));
+            }
+            other => {
+                if alias.is_some() {
+                    fail_exit(2, "Usage: omtc device ls [<alias>] [--json]");
+                }
+                alias = Some(other.to_string());
+            }
+        }
     }
-    if args.is_empty() {
-        let devices = list_devices_at(&default_devices_path()).unwrap_or_else(|e| {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        });
+    let Some(alias) = alias else {
+        let devices = list_devices_at(&default_devices_path()).unwrap_or_else(|e| fail_exit(1, e));
+        if json_out {
+            let items: Vec<serde_json::Value> = devices
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "alias": d.alias,
+                        "name": d.name,
+                        "endpoint": d.summary_endpoint(),
+                        "addresses": d.addresses,
+                        "last_address": d.last_address,
+                        "identity_sha256": d.identity_sha256,
+                        "tofu_fingerprint": d.tofu_fingerprint,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::json!({ "ok": true, "devices": items }));
+            return;
+        }
         if devices.is_empty() {
             println!("no remote devices configured (run `omtc device add <alias>` to add one)");
             return;
@@ -681,15 +977,36 @@ async fn cmd_device_ls(args: &[String]) {
             );
         }
         return;
-    }
-    if args.len() > 1 {
-        eprintln!("Usage: omtc device ls [<alias>]");
-        std::process::exit(2);
-    }
-    let alias = &args[0];
-    let (device, mut client, _) = connect_authenticated_device(alias).await;
-    let (sessions, _os) = fetch_all_remote_sessions(&mut client).await;
+    };
+    let (device, mut client, _) = connect_authenticated_device(&alias).await;
+    let (sessions, remote_os) = fetch_all_remote_sessions(&mut client).await;
     client.close().await;
+    if json_out {
+        let items: Vec<serde_json::Value> = sorted_remote_sessions(&sessions)
+            .into_iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "cmd": s.cmd,
+                    "status": s.status,
+                    "cwd": s.cwd,
+                    "session_kind": s.session_kind,
+                    "updated_ms": s.updated_ms,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "device": device.alias,
+                "os": remote_os,
+                "sessions": items,
+            })
+        );
+        return;
+    }
     print_remote_session_table(&device.alias, &sessions);
 }
 
@@ -722,15 +1039,14 @@ fn print_remote_session_table(alias: &str, sessions: &[RemoteSession]) {
 
 async fn cmd_device_new(args: &[String]) {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        println!(
-            "Usage: omtc device new <alias> [-n|--name <session-name>] [--cwd <dir>] [-a|--attach] [--] [<shell> [args...]]"
-        );
+        println!("{}", device_help_text(Some("new")).unwrap());
         std::process::exit(if args.is_empty() { 2 } else { 0 });
     }
     let alias = &args[0];
     let mut session_name = String::new();
     let mut cwd = String::new();
     let mut attach_after = false;
+    let mut json_out = false;
     let mut cmd_parts: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -738,16 +1054,14 @@ async fn cmd_device_new(args: &[String]) {
         match args[i].as_str() {
             "-n" | "--name" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("Error: --name requires a value");
-                    std::process::exit(2);
+                    fail_exit(2, "--name requires a value");
                 };
                 session_name = v.clone();
                 i += 2;
             }
             "--cwd" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("Error: --cwd requires a directory");
-                    std::process::exit(2);
+                    fail_exit(2, "--cwd requires a directory");
                 };
                 cwd = v.clone();
                 i += 2;
@@ -756,25 +1070,30 @@ async fn cmd_device_new(args: &[String]) {
                 attach_after = true;
                 i += 1;
             }
+            "--json" => {
+                json_out = true;
+                set_json_output(true);
+                i += 1;
+            }
             "--" => {
                 cmd_parts.extend_from_slice(&args[i + 1..]);
                 break;
             }
             "-h" | "--help" => {
-                println!(
-                    "Usage: omtc device new <alias> [-n|--name <session-name>] [--cwd <dir>] [-a|--attach] [--] [<shell> [args...]]"
-                );
+                println!("{}", device_help_text(Some("new")).unwrap());
                 return;
             }
             other if other.starts_with('-') => {
-                eprintln!("Error: unknown option '{other}' (use `--` before command flags)");
-                std::process::exit(2);
+                fail_exit(2, format!("unknown option '{other}' (use `--` before command flags)"));
             }
             _ => {
                 cmd_parts.extend_from_slice(&args[i..]);
                 break;
             }
         }
+    }
+    if attach_after && json_out {
+        fail_exit(2, "--attach cannot be combined with --json");
     }
 
     let (device, mut client, client_key) = connect_authenticated_device(alias).await;
@@ -840,7 +1159,22 @@ async fn cmd_device_new(args: &[String]) {
         run_remote_attach_loop(client, &device.alias, &sid, &label).await;
     } else {
         client.close().await;
-        println!("{sid}");
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "device": device.alias,
+                    "session_id": sid,
+                    "name": if session_name.is_empty() { None } else { Some(&session_name) },
+                    "cmd": cmd,
+                    "args": cmd_args,
+                    "cwd": if cwd.is_empty() { None } else { Some(&cwd) },
+                })
+            );
+        } else {
+            println!("{sid}");
+        }
     }
 }
 
@@ -849,8 +1183,15 @@ async fn cmd_device_new(args: &[String]) {
 // ---------------------------------------------------------------------------
 
 async fn cmd_device_attach(args: &[String]) {
+    if args.iter().any(|a| a == "--json") {
+        set_json_output(true);
+        fail_exit(
+            2,
+            "attach is interactive and does not support --json; use `omtc device exec --json` or `omtc device run --json`",
+        );
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") || args.len() > 2 {
-        println!("Usage: omtc device attach <alias> [<session_name|session_id>]");
+        println!("{}", device_help_text(Some("attach")).unwrap());
         std::process::exit(if args.first().is_some_and(|a| a == "-h" || a == "--help") {
             0
         } else {
@@ -1154,57 +1495,94 @@ async fn run_remote_attach_loop(
 }
 
 // ---------------------------------------------------------------------------
-// omtc device run <alias> <session> [--sh|-c] [--timeout <secs>] [--] <cmd> [args...]
+// omtc device exec <alias> [--cwd <dir>] [-s <session>] [--sh|-c] [--timeout <secs>] [--json] [--] <cmd> [args...]
+// omtc device run <alias> <session> [--cwd <dir>] [--sh|-c] [--timeout <secs>] [--json] [--] <cmd> [args...]
 // ---------------------------------------------------------------------------
 
-async fn cmd_device_run(args: &[String]) {
-    if args.len() < 3 || matches!(args[0].as_str(), "-h" | "--help") {
-        println!(
-            "Usage: omtc device run <alias> <session_name|session_id> [--sh|-c] [--timeout <secs>] [--] <command> [args...]"
-        );
-        std::process::exit(if args.first().is_some_and(|a| a == "-h" || a == "--help") {
-            0
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedExecArgs {
+    alias: String,
+    session: Option<String>,
+    cwd: Option<String>,
+    force_shell: bool,
+    timeout_secs: Option<u64>,
+    json_out: bool,
+    cmd_parts: Vec<String>,
+}
+
+fn parse_exec_or_run_args(
+    args: &[String],
+    require_session_positional: bool,
+) -> Result<Option<ParsedExecArgs>, String> {
+    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        return Ok(None);
+    }
+    let min_len = if require_session_positional { 3 } else { 2 };
+    if args.len() < min_len {
+        return Err(if require_session_positional {
+            "Usage: omtc device run <alias> <session_name|session_id> [--cwd <dir>] [--sh|-c] [--timeout <secs>] [--json] [--] <command> [args...]".into()
         } else {
-            2
+            "Usage: omtc device exec <alias> [--cwd <dir>] [-s|--session <name|id>] [--sh|-c] [--timeout <secs>] [--json] [--] <command> [args...]".into()
         });
     }
-    let alias = &args[0];
-    let session_arg = &args[1];
+    let alias = args[0].clone();
+    let mut session: Option<String> = if require_session_positional {
+        Some(args[1].clone())
+    } else {
+        None
+    };
+    let mut cwd: Option<String> = None;
     let mut force_shell = false;
     let mut timeout_secs: Option<u64> = None;
+    let mut json_out = false;
     let mut cmd_parts: Vec<String> = Vec::new();
 
-    let mut i = 2;
+    let mut i = if require_session_positional { 2 } else { 1 };
     while i < args.len() {
         match args[i].as_str() {
             "--sh" | "-c" => {
                 force_shell = true;
                 i += 1;
             }
+            "--cwd" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--cwd requires a directory".into());
+                };
+                cwd = Some(v.clone());
+                i += 2;
+            }
+            "-s" | "--session" if !require_session_positional => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--session requires a session name or ID".into());
+                };
+                session = Some(v.clone());
+                i += 2;
+            }
             "--timeout" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("Error: --timeout requires seconds");
-                    std::process::exit(2);
+                    return Err("--timeout requires seconds".into());
                 };
-                timeout_secs = Some(v.parse::<u64>().unwrap_or_else(|_| {
-                    eprintln!("Error: invalid --timeout '{v}'");
-                    std::process::exit(2);
-                }));
+                let secs = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout '{v}'"))?;
+                timeout_secs = Some(secs);
                 i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
             }
             "--" => {
                 cmd_parts.extend_from_slice(&args[i + 1..]);
                 break;
             }
             "-h" | "--help" => {
-                println!(
-                    "Usage: omtc device run <alias> <session_name|session_id> [--sh|-c] [--timeout <secs>] [--] <command> [args...]"
-                );
-                return;
+                return Ok(None);
             }
             other if other.starts_with('-') => {
-                eprintln!("Error: unknown option '{other}' (use `--` before command flags)");
-                std::process::exit(2);
+                return Err(format!(
+                    "unknown option '{other}' (use `--` before command flags)"
+                ));
             }
             _ => {
                 cmd_parts.extend_from_slice(&args[i..]);
@@ -1214,30 +1592,78 @@ async fn cmd_device_run(args: &[String]) {
     }
 
     if cmd_parts.is_empty() {
-        eprintln!("Error: command is required");
-        std::process::exit(2);
+        return Err("command is required".into());
     }
 
-    let (cmd, cmd_args, use_shell) = prepare_run_command(&cmd_parts, force_shell);
+    Ok(Some(ParsedExecArgs {
+        alias,
+        session,
+        cwd,
+        force_shell,
+        timeout_secs,
+        json_out,
+        cmd_parts,
+    }))
+}
 
-    let (device, mut client, _) = connect_authenticated_device(alias).await;
-    let (sessions, _) = fetch_all_remote_sessions(&mut client).await;
-    let chosen = match select_remote_session(&device.alias, &sessions, Some(session_arg), "run").await {
-        Some(s) => s,
-        None => {
-            client.close().await;
+async fn cmd_device_exec(args: &[String]) {
+    if args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "--json") {
+        set_json_output(true);
+    }
+    let parsed = match parse_exec_or_run_args(args, false) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            println!("{}", device_help_text(Some("exec")).unwrap());
             return;
         }
+        Err(msg) => fail_exit(2, msg),
+    };
+    set_json_output(parsed.json_out);
+    execute_remote_command(parsed).await;
+}
+
+async fn cmd_device_run(args: &[String]) {
+    if args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "--json") {
+        set_json_output(true);
+    }
+    let parsed = match parse_exec_or_run_args(args, true) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            println!("{}", device_help_text(Some("run")).unwrap());
+            return;
+        }
+        Err(msg) => fail_exit(2, msg),
+    };
+    set_json_output(parsed.json_out);
+    execute_remote_command(parsed).await;
+}
+
+async fn execute_remote_command(parsed: ParsedExecArgs) {
+    let (cmd, cmd_args, use_shell) = prepare_run_command(&parsed.cmd_parts, parsed.force_shell);
+    let (device, mut client, _) = connect_authenticated_device(&parsed.alias).await;
+
+    let resolved_session_id: Option<String> = if let Some(ref session_arg) = parsed.session {
+        let (sessions, _) = fetch_all_remote_sessions(&mut client).await;
+        match select_remote_session(&device.alias, &sessions, Some(session_arg), "exec").await {
+            Some(s) => Some(s.id),
+            None => {
+                client.close().await;
+                return;
+            }
+        }
+    } else {
+        None
     };
 
     let req_id = omt_common::crypto::random_hex(12);
     let payload = serde_json::json!({
         "op": "exec_start",
-        "session_id": chosen.id,
+        "session_id": resolved_session_id.as_deref().unwrap_or(""),
+        "cwd": parsed.cwd,
         "cmd": cmd,
         "args": cmd_args,
         "shell": use_shell,
-        "timeout_secs": timeout_secs,
+        "timeout_secs": parsed.timeout_secs,
     });
     if let Err(e) = client
         .send_msg(&TerminalMessage {
@@ -1249,12 +1675,17 @@ async fn cmd_device_run(args: &[String]) {
         })
         .await
     {
-        eprintln!("Error sending remote exec request: {e}");
-        std::process::exit(1);
+        fail_exit(1, format!("sending remote exec request: {e}"));
     }
 
     let (sender, mut receiver) = client.into_split();
     let mut cancel_sent = false;
+    let mut stdout_buf: Vec<u8> = Vec::new();
+    let mut stderr_buf: Vec<u8> = Vec::new();
+    let mut remote_cwd: Option<String> = None;
+    let mut remote_error: Option<String> = None;
+    let mut timed_out = false;
+
     let exit_code: i32 = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c(), if !cancel_sent => {
@@ -1274,18 +1705,18 @@ async fn cmd_device_run(args: &[String]) {
             ev = receiver.recv_event() => {
                 match ev {
                     Ok(None) => {
-                        eprintln!("Error: remote device closed connection before command finished");
+                        remote_error = Some("remote device closed connection before command finished".into());
                         break 2;
                     }
                     Err(e) => {
-                        eprintln!("Error: {e}");
+                        remote_error = Some(e.to_string());
                         break 2;
                     }
                     Ok(Some(ViewerEvent::ListSessionsReply { sid, req_id: rid, data }))
                         if sid == DEVICE_CONTROL_SID && rid == req_id =>
                     {
                         let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) else {
-                            eprintln!("Error: invalid remote exec response");
+                            remote_error = Some("invalid remote exec response".into());
                             break 2;
                         };
                         if let Some(ev_type) = val.get("exec_event").and_then(|v| v.as_str()) {
@@ -1294,17 +1725,29 @@ async fn cmd_device_run(args: &[String]) {
                                     if let Some(b64) = val.get("data_b64").and_then(|v| v.as_str())
                                         && let Ok(bytes) = STANDARD.decode(b64)
                                     {
-                                        let _ = write_stdout_bytes(&bytes);
+                                        if parsed.json_out {
+                                            stdout_buf.extend_from_slice(&bytes);
+                                        } else {
+                                            let _ = write_stdout_bytes(&bytes);
+                                        }
                                     }
                                 }
                                 "stderr" => {
                                     if let Some(b64) = val.get("data_b64").and_then(|v| v.as_str())
                                         && let Ok(bytes) = STANDARD.decode(b64)
                                     {
-                                        let _ = write_stderr_bytes(&bytes);
+                                        if parsed.json_out {
+                                            stderr_buf.extend_from_slice(&bytes);
+                                        } else {
+                                            let _ = write_stderr_bytes(&bytes);
+                                        }
                                     }
                                 }
                                 "exit" => {
+                                    remote_cwd = val
+                                        .get("cwd")
+                                        .and_then(|v| v.as_str())
+                                        .map(ToOwned::to_owned);
                                     let code = val
                                         .get("exit_code")
                                         .and_then(|v| v.as_i64())
@@ -1312,24 +1755,36 @@ async fn cmd_device_run(args: &[String]) {
                                     break code;
                                 }
                                 "error" => {
-                                    let msg = val
+                                    let raw_msg = val
                                         .get("error")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("remote exec failed");
-                                    eprintln!("Error: {msg}");
+                                    let msg = if raw_msg == "session_id is required" && resolved_session_id.is_none() {
+                                        format!(
+                                            "remote omtc on '{}' does not yet support sessionless `device exec` (upgrade remote omtc, or pass `-s <session>`)",
+                                            device.alias
+                                        )
+                                    } else {
+                                        raw_msg.to_string()
+                                    };
+                                    if msg.contains("timed out") {
+                                        timed_out = true;
+                                    }
+                                    remote_error = Some(msg);
                                     break if cancel_sent { 130 } else { 1 };
                                 }
                                 _ => {}
                             }
                         } else if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
-                            if err == "session_catalog_unavailable" {
-                                eprintln!(
-                                    "Error: remote omtc on '{}' does not support `device run` (upgrade remote omtc)",
+                            let msg = if err == "session_catalog_unavailable" {
+                                format!(
+                                    "remote omtc on '{}' does not support remote exec (upgrade remote omtc)",
                                     device.alias
-                                );
+                                )
                             } else {
-                                eprintln!("Error: remote device returned '{err}'");
-                            }
+                                format!("remote device returned '{err}'")
+                            };
+                            remote_error = Some(msg);
                             break 1;
                         }
                     }
@@ -1340,6 +1795,28 @@ async fn cmd_device_run(args: &[String]) {
     };
 
     sender.close().await;
+    if parsed.json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": remote_error.is_none() && exit_code == 0,
+                "device": device.alias,
+                "session_id": resolved_session_id,
+                "cwd": remote_cwd.or(parsed.cwd),
+                "cmd": cmd,
+                "args": cmd_args,
+                "shell": use_shell,
+                "exit_code": exit_code,
+                "stdout": String::from_utf8_lossy(&stdout_buf),
+                "stderr": String::from_utf8_lossy(&stderr_buf),
+                "timed_out": timed_out,
+                "cancelled": cancel_sent,
+                "error": remote_error,
+            })
+        );
+    } else if let Some(msg) = remote_error {
+        eprintln!("Error: {msg}");
+    }
     if exit_code != 0 {
         std::process::exit(normalize_exit_code(exit_code));
     }
@@ -1373,22 +1850,32 @@ fn looks_like_shell_expr(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 async fn cmd_device_close(args: &[String]) {
-    if args.len() != 2 || matches!(args[0].as_str(), "-h" | "--help") {
-        println!("Usage: omtc device close <alias> <session_name|session_id>");
-        std::process::exit(if args.first().is_some_and(|a| a == "-h" || a == "--help") {
-            0
-        } else {
-            2
-        });
+    let mut positional: Vec<String> = Vec::new();
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{}", device_help_text(Some("close")).unwrap());
+                return;
+            }
+            "--json" => {
+                json_out = true;
+                set_json_output(true);
+            }
+            other if other.starts_with('-') => {
+                fail_exit(2, format!("unknown option '{other}'"));
+            }
+            other => positional.push(other.to_string()),
+        }
     }
-    let alias = &args[0];
-    let target = &args[1];
+    if positional.len() != 2 {
+        fail_exit(2, "Usage: omtc device close <alias> <session_name|session_id> [--json]");
+    }
+    let alias = &positional[0];
+    let target = &positional[1];
 
     let (device, mut client, client_key) = connect_authenticated_device(alias).await;
-    let trust = device.trust().unwrap_or_else(|e| {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
-    });
+    let trust = device.trust().unwrap_or_else(|e| fail_exit(1, e));
     let (sessions, _) = fetch_all_remote_sessions(&mut client).await;
     let chosen = match select_remote_session(&device.alias, &sessions, Some(target), "close").await {
         Some(s) => s,
@@ -1406,9 +1893,8 @@ async fn cmd_device_close(args: &[String]) {
         )
         .await
     {
-        eprintln!("Error closing session on '{}': {e}", device.alias);
         client.close().await;
-        std::process::exit(1);
+        fail_exit(1, format!("closing session on '{}': {e}", device.alias));
     }
 
     // 2. If running, also send immediate encrypted TypeKill so the PTY exits
@@ -1418,12 +1904,25 @@ async fn cmd_device_close(args: &[String]) {
     }
     client.close().await;
 
-    println!(
-        "closed session {} ({}) on '{}'",
-        id_prefix(&chosen.id),
-        chosen.display_label(),
-        device.alias
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "device": device.alias,
+                "session_id": chosen.id,
+                "name": chosen.display_label(),
+                "closed": true,
+            })
+        );
+    } else {
+        println!(
+            "closed session {} ({}) on '{}'",
+            id_prefix(&chosen.id),
+            chosen.display_label(),
+            device.alias
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1495,8 +1994,10 @@ async fn select_remote_session(
         Some(q) => match resolve_remote_session(sessions, q) {
             SessionMatch::Single(id) => sessions.iter().find(|s| s.id == id).cloned(),
             SessionMatch::NotFound(msg) => {
-                eprintln!("{msg} on device '{alias}'; run `omtc device ls {alias}` to list sessions");
-                std::process::exit(1);
+                fail_exit(
+                    1,
+                    format!("{msg} on device '{alias}'; run `omtc device ls {alias}` to list sessions"),
+                );
             }
             SessionMatch::Ambiguous { reason, candidates } => {
                 let subset: Vec<RemoteSession> = sessions
@@ -1504,9 +2005,21 @@ async fn select_remote_session(
                     .filter(|s| candidates.contains(&s.id))
                     .cloned()
                     .collect();
-                if tty {
+                if tty && !is_json_output() {
                     let id = run_remote_picker(alias, &subset, action).await?;
                     subset.into_iter().find(|s| s.id == id)
+                } else if is_json_output() {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": false,
+                            "error": format!("{reason} on '{alias}'; specify a unique session ID"),
+                            "candidates": sorted_remote_sessions(&subset).into_iter().map(|s| serde_json::json!({
+                                "id": s.id, "name": s.name, "status": s.status
+                            })).collect::<Vec<_>>(),
+                        })
+                    );
+                    std::process::exit(1);
                 } else {
                     eprintln!("{reason} on '{alias}'; specify a session ID:");
                     for s in sorted_remote_sessions(&subset) {
@@ -1650,10 +2163,7 @@ async fn connect_with_error(device: &SavedDevice) -> ViewerClient {
     let target = device.connect_target();
     match ViewerClient::connect(&target, CONNECT_TIMEOUT).await {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("Error connecting to device '{}': {e}", device.alias);
-            std::process::exit(1);
-        }
+        Err(e) => fail_exit(1, format!("connecting to device '{}': {e}", device.alias)),
     }
 }
 
@@ -1663,22 +2173,16 @@ async fn connect_authenticated_device(
     let store_path = default_devices_path();
     let device = match get_device_at(&store_path, alias) {
         Ok(Some(d)) => d,
-        Ok(None) => {
-            eprintln!(
-                "Error: unknown device alias '{alias}' (run `omtc device ls` or `omtc device add {alias}`)"
-            );
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("Error reading devices store: {e}");
-            std::process::exit(1);
-        }
+        Ok(None) => fail_exit(
+            1,
+            format!(
+                "unknown device alias '{alias}' (run `omtc device ls` or `omtc device add {alias}`)"
+            ),
+        ),
+        Err(e) => fail_exit(1, format!("reading devices store: {e}")),
     };
     let client_key = load_client_identity(device.identity_path.as_deref().map(Path::new));
-    let trust = device.trust().unwrap_or_else(|e| {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
-    });
+    let trust = device.trust().unwrap_or_else(|e| fail_exit(1, e));
     let mut client = connect_with_error(&device).await;
     if let ConnectedVia::Direct(ref addr) = *client.via() {
         let _ = update_last_address_at(&store_path, &device.alias, addr);
@@ -1687,13 +2191,29 @@ async fn connect_authenticated_device(
         .authenticate_sid(DEVICE_CONTROL_SID, &client_key, &AuthMode::AuthorizedKeys, &trust)
         .await
     {
+        client.close().await;
+        if is_json_output() {
+            let pubkey = if matches!(e, ViewerAuthError::Unauthorized(_)) {
+                format_openssh_pubkey(&client_key).ok()
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "error": format!("authenticating to '{}': {e}", device.alias),
+                    "pubkey": pubkey,
+                })
+            );
+            std::process::exit(1);
+        }
         eprintln!("Error authenticating to '{}': {e}", device.alias);
         if matches!(e, ViewerAuthError::Unauthorized(_))
             && let Ok(pub_line) = format_openssh_pubkey(&client_key)
         {
             eprintln!("Add this public key to remote ~/.ssh/authorized_keys:\n  {pub_line}");
         }
-        client.close().await;
         std::process::exit(1);
     }
     (device, client, client_key)
@@ -1930,5 +2450,81 @@ mod tests {
         assert_eq!(c, "echo $HOME");
         assert!(a.is_empty());
         assert!(sh);
+    }
+
+    #[test]
+    fn device_help_covers_every_subcommand_and_exec_arg_parser() {
+        for sub in [
+            None,
+            Some("help"),
+            Some("exec"),
+            Some("run"),
+            Some("new"),
+            Some("ls"),
+            Some("add"),
+            Some("rm"),
+            Some("pubkey"),
+            Some("attach"),
+            Some("close"),
+        ] {
+            let txt = device_help_text(sub).expect("help text present");
+            assert!(txt.contains("Usage:"), "missing Usage for {sub:?}");
+        }
+        assert!(device_help_text(Some("nonexistent")).is_none());
+
+        let parsed = parse_exec_or_run_args(
+            &[
+                "box1".into(),
+                "--cwd".into(),
+                "~/proj".into(),
+                "--json".into(),
+                "--timeout".into(),
+                "30".into(),
+                "--".into(),
+                "ls".into(),
+                "-la".into(),
+            ],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.alias, "box1");
+        assert_eq!(parsed.session, None);
+        assert_eq!(parsed.cwd.as_deref(), Some("~/proj"));
+        assert_eq!(parsed.timeout_secs, Some(30));
+        assert!(parsed.json_out);
+        assert_eq!(parsed.cmd_parts, vec!["ls", "-la"]);
+
+        let with_sess = parse_exec_or_run_args(
+            &[
+                "box1".into(),
+                "-s".into(),
+                "dev".into(),
+                "-c".into(),
+                "pwd && ls".into(),
+            ],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(with_sess.session.as_deref(), Some("dev"));
+        assert!(with_sess.force_shell);
+        assert_eq!(with_sess.cmd_parts, vec!["pwd && ls"]);
+
+        let run_parsed = parse_exec_or_run_args(
+            &[
+                "box1".into(),
+                "dev".into(),
+                "--json".into(),
+                "git".into(),
+                "status".into(),
+            ],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(run_parsed.session.as_deref(), Some("dev"));
+        assert!(run_parsed.json_out);
+        assert_eq!(run_parsed.cmd_parts, vec!["git", "status"]);
     }
 }

@@ -209,13 +209,72 @@ fn device_cli_full_e2e_flow() {
         String::from_utf8_lossy(&add_stdin.stderr)
     );
 
-    // 5. `omtc device ls` lists all added devices.
+    // 5. `omtc device ls` lists all added devices (text & --json), and `device help <subcommand>` works.
+    let help_exec = client.run(&["device", "help", "exec"]);
+    assert!(help_exec.status.success());
+    assert!(String::from_utf8_lossy(&help_exec.stdout).contains("Usage: omtc device exec"));
+
+    let pub_json = client.run(&["device", "pubkey", "--json"]);
+    assert!(pub_json.status.success());
+    let pub_doc: serde_json::Value =
+        serde_json::from_slice(&pub_json.stdout).expect("valid pubkey json");
+    assert_eq!(pub_doc["ok"], true);
+    let pk = pub_doc["pubkey"].as_str().unwrap_or("");
+    assert!(pk.starts_with("ecdsa-") || pk.starts_with("ssh-"), "unexpected pubkey: {pk}");
+
     let ls_dev = client.run(&["device", "ls"]);
     assert!(ls_dev.status.success());
     let ls_dev_str = String::from_utf8_lossy(&ls_dev.stdout);
     assert!(ls_dev_str.contains("argbox"));
     assert!(ls_dev_str.contains("filebox"));
     assert!(ls_dev_str.contains("stdinbox"));
+
+    let ls_dev_json = client.run(&["device", "ls", "--json"]);
+    assert!(ls_dev_json.status.success());
+    let ls_dev_doc: serde_json::Value =
+        serde_json::from_slice(&ls_dev_json.stdout).expect("valid ls devices json");
+    assert_eq!(ls_dev_doc["ok"], true);
+    assert_eq!(ls_dev_doc["devices"].as_array().unwrap().len(), 3);
+
+    // 5b. Sessionless `omtc device exec` runs directly without creating or leaving any session!
+    let exec_dir = remote.path().join("exec-only-dir");
+    std::fs::create_dir_all(&exec_dir).unwrap();
+    let exec_json = client.run(&[
+        "device",
+        "exec",
+        "argbox",
+        "--cwd",
+        exec_dir.to_str().unwrap(),
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "pwd; echo EXEC_ERR >&2",
+    ]);
+    assert!(
+        exec_json.status.success(),
+        "device exec --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&exec_json.stdout),
+        String::from_utf8_lossy(&exec_json.stderr)
+    );
+    let exec_doc: serde_json::Value =
+        serde_json::from_slice(&exec_json.stdout).expect("valid exec json");
+    assert_eq!(exec_doc["ok"], true);
+    assert_eq!(exec_doc["exit_code"], 0);
+    assert!(exec_doc["session_id"].is_null());
+    assert_eq!(
+        std::fs::canonicalize(exec_doc["stdout"].as_str().unwrap().trim()).unwrap(),
+        std::fs::canonicalize(&exec_dir).unwrap()
+    );
+    assert!(exec_doc["stderr"].as_str().unwrap().contains("EXEC_ERR"));
+
+    // Confirm zero sessions were created by `device exec`.
+    let ls_zero = client.run(&["device", "ls", "argbox", "--json"]);
+    assert!(ls_zero.status.success());
+    let ls_zero_doc: serde_json::Value =
+        serde_json::from_slice(&ls_zero.stdout).expect("valid ls sessions json");
+    assert_eq!(ls_zero_doc["ok"], true);
+    assert_eq!(ls_zero_doc["sessions"].as_array().unwrap().len(), 0);
 
     // 6. Create two sessions with the same name ("work") — first one in a custom subdir.
     let work_dir = remote.path().join("project-sub");
@@ -321,13 +380,18 @@ fn device_cli_full_e2e_flow() {
         String::from_utf8_lossy(&attach_out.stdout)
     );
 
-    // 11. `omtc device close` closes sid2 and removes it from remote listing.
-    let close_out = client.run(&["device", "close", "argbox", &sid2]);
+    // 11. `omtc device close --json` closes sid2 and removes it from remote listing.
+    let close_out = client.run(&["device", "close", "argbox", &sid2, "--json"]);
     assert!(
         close_out.status.success(),
         "device close failed: {}",
         String::from_utf8_lossy(&close_out.stderr)
     );
+    let close_doc: serde_json::Value =
+        serde_json::from_slice(&close_out.stdout).expect("valid close json");
+    assert_eq!(close_doc["ok"], true);
+    assert_eq!(close_doc["closed"], true);
+    assert_eq!(close_doc["session_id"], sid2);
     let ls_after = client.run(&["device", "ls", "argbox"]);
     assert!(ls_after.status.success());
     assert!(
@@ -336,8 +400,13 @@ fn device_cli_full_e2e_flow() {
         String::from_utf8_lossy(&ls_after.stdout)
     );
 
-    // 12. `omtc device rm` removes aliases cleanly.
-    assert!(client.run(&["device", "rm", "filebox"]).status.success());
+    // 12. `omtc device rm` removes aliases cleanly (including --json).
+    let rm_json = client.run(&["device", "rm", "filebox", "--json"]);
+    assert!(rm_json.status.success());
+    let rm_doc: serde_json::Value =
+        serde_json::from_slice(&rm_json.stdout).expect("valid rm json");
+    assert_eq!(rm_doc["ok"], true);
+    assert_eq!(rm_doc["removed"], true);
     assert!(client.run(&["device", "rm", "stdinbox"]).status.success());
     let ls_final = client.run(&["device", "ls"]);
     let ls_final_str = String::from_utf8_lossy(&ls_final.stdout);
