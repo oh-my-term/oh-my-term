@@ -192,8 +192,21 @@ impl AcpSubTerm {
             return;
         }
         self.exited.store(true, Ordering::Release);
-        self.pty.kill();
+        // Close the PTY master fd BEFORE kill(): interactive shells (zsh/bash)
+        // ignore SIGTERM, so closing the master delivers SIGHUP immediately and
+        // lets the shell exit cleanly in milliseconds instead of waiting for
+        // PtySession::kill()'s 2-second SIGTERM -> SIGKILL timeout.
         self.pty.close();
+        #[cfg(unix)]
+        {
+            let pid = self.pty.pid() as i32;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGHUP);
+                }
+            }
+        }
+        self.pty.kill();
     }
 }
 
@@ -213,9 +226,12 @@ impl AcpSession {
         }
     }
 
+    pub(in crate::acp) fn take_sub_term(&self) -> Option<Arc<AcpSubTerm>> {
+        self.sub_term.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     pub(in crate::acp) fn close_sub_term(&self) {
-        let existing = self.sub_term.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(sub) = existing {
+        if let Some(sub) = self.take_sub_term() {
             sub.shutdown();
         }
     }
@@ -479,9 +495,15 @@ impl AcpSession {
                 }
             }
         }
-        self.close_sub_term();
-        self.broadcast_ephemeral_event(json!({
-            "type": "sub_term_closed",
-        }));
+        let taken = self.take_sub_term();
+        let closed_ev = json!({ "type": "sub_term_closed" });
+        // Notify the requesting viewer reliably AND broadcast to other windows
+        // immediately, then tear down the PTY on a blocking thread so closing
+        // never stalls the UI or Tokio worker thread.
+        self.send_sub_term_event(viewer_tx, closed_ev.clone()).await;
+        self.broadcast_ephemeral_event(closed_ev);
+        if let Some(sub) = taken {
+            tokio::task::spawn_blocking(move || sub.shutdown());
+        }
     }
 }
