@@ -1656,7 +1656,12 @@ export class AgentHarness {
             '  Commands can affect the real device: inspect the target and command',
             "  before execution and honor the user's stated scope.",
             '- Prefer terminal_exec or terminal_wait over repeated terminal_read polling.',
-            '- For long-running tasks (waiting for an ACP agent to finish its turn or a long PTY command to complete), NEVER poll in a loop with sleep/read. Instead call watch_subscribe (e.g. events: ["acp_turn_done", "acp_permission_needed", "acp_error"] for ACP, or ["pty_pattern", "pty_idle", "session_ended"] for PTY), then end your turn concisely stating what you are watching. The harness will automatically wake you with zero polling token cost as soon as the event fires.',
+            '- For long-running tasks (waiting for an ACP agent to finish its turn or a long PTY command to complete), NEVER poll in a loop with sleep/read, and NEVER use schedule_create as a task watchdog (schedules start disabled and run in detached sessions). Instead call watch_subscribe (e.g. events: ["acp_turn_done", "acp_permission_needed", "acp_error", "session_ended"] for ACP, or ["pty_pattern", "pty_idle", "session_ended"] for PTY) AND decide check_interval_ms + timeout_ms based on task complexity so a stalled or silently stuck session is never left waiting indefinitely:\n'
+                + '  * Quick/trivial wait (< 2 min): omit check_interval_ms and set a short timeout_ms (120000–300000).\n'
+                + '  * Small task (single-file edit, quick test/build): check_interval_ms 180000–300000 (3–5 min), timeout_ms 900000–1800000 (15–30 min).\n'
+                + '  * Medium coding/debug/PR task: check_interval_ms 300000–600000 (5–10 min), timeout_ms 3600000 (1 h).\n'
+                + '  * Heavy multi-step refactor / long build / multi-session orchestration: check_interval_ms 900000–1800000 (15–30 min), timeout_ms 7200000–14400000 (2–4 h).\n'
+                + '  After subscribing, end your turn concisely stating what you are watching and your watchdog interval. On watch_checkin or watch_timeout, inspect the session (acp_session_read / terminal_read): nudge or recover if stuck/errored, or report briefly and keep waiting (re-subscribing after watch_timeout if still healthy).',
             '',
             'Tool usage:',
             '- For oh-my-term self-diagnosis, call omt_diagnose, omt_console_logs, and omt_network_probe first to gather concrete evidence.',

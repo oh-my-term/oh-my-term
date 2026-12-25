@@ -704,4 +704,122 @@ describe('Osan UX polish (9 reported issues)', () => {
         expect(app._agentState.harness.config.maxDurationMs).toBe(45 * 60000);
         expect(app._agentState.harness.config.maxRunTokens).toBe(500000);
     });
+
+    it('17: supports inline Rename (including draft chats), 3-way limit toggles with ? help tooltip, and complexity-aware watch_subscribe watchdog/timeout', async () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+
+        // 1. Draft chat can be renamed directly from #agentInfoBtn popover.
+        app._agentState.sessionId = 'draft-rename-1';
+        app._agentState.draftMeta = { id: 'draft-rename-1', title: '' };
+        app._agentState.sessionMeta = { id: 'draft-rename-1', title: '' };
+        app._agentState.harness = { sessionId: 'draft-rename-1', config: { maxIterations: 200, maxDurationMs: 0, maxRunTokens: 0 } };
+        app._agentTextModal = vi.fn(async () => 'Renamed Draft Session');
+        document.getElementById('agentInfoBtn').click();
+        const renameBtn = document.getElementById('agentInfoRenameBtn');
+        expect(renameBtn).toBeTruthy();
+        renameBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(app._agentState.draftMeta.title).toBe('Renamed Draft Session');
+        expect(app._agentState.draftMeta.title_source).toBe('manual');
+
+        // 2. ? help icon & 3-way segmented limit controls (Global / Unlimited / Custom).
+        document.getElementById('agentInfoBtn').click();
+        const helpBtn = document.getElementById('agentLimitsHelpBtn');
+        expect(helpBtn).toBeTruthy();
+        expect(helpBtn.getAttribute('aria-expanded')).toBe('false');
+        helpBtn.click();
+        expect(helpBtn.getAttribute('aria-expanded')).toBe('true');
+        expect(document.querySelector('.agent-info-help-wrap').classList.contains('is-open')).toBe(true);
+        expect(document.querySelector('.agent-info-help-tip').textContent).toBe('agent_chat_limits_help_tip');
+
+        const limitRows = Array.from(document.querySelectorAll('.agent-info-limit-row'));
+        expect(limitRows.length).toBe(3);
+        // Click Unlimited on Steps, Custom(30) on Duration, keep Global on Tokens.
+        limitRows[0].querySelector('[data-limit-mode="unlimited"]').click();
+        expect(document.getElementById('agentSessionMaxSteps').value).toBe('0');
+        expect(document.getElementById('agentSessionMaxSteps').hidden).toBe(true);
+        limitRows[1].querySelector('[data-limit-mode="custom"]').click();
+        expect(document.getElementById('agentSessionMaxDuration').hidden).toBe(false);
+        document.getElementById('agentSessionMaxDuration').value = '30';
+        limitRows[2].querySelector('[data-limit-mode="global"]').click();
+        document.getElementById('agentSessionLimitsApply').click();
+        expect(app._agentState.harness.config.maxIterations).toBe(0);
+        expect(app._agentState.harness.config.maxDurationMs).toBe(30 * 60000);
+        expect(app._agentState.harness.config.maxRunTokens).toBe(0);
+
+        // 3. watch_subscribe check_interval_ms fires non-terminal watch_checkin, and timeout_ms wakes with watch_timeout.
+        vi.useFakeTimers();
+        try {
+            const received = [];
+            const mockHarness = {
+                sessionId: 'chat-wd-1',
+                state: { running: false },
+                goal: { text: 'watch build', status: 'waiting' },
+                sendUserMessage: vi.fn((text) => {
+                    received.push(text);
+                    return Promise.resolve({ status: 'completed' });
+                }),
+                steer: vi.fn((text) => received.push(text)),
+                _persist: vi.fn(async () => {}),
+            };
+            app._agentState.sessionId = 'chat-wd-1';
+            app._agentState.harness = mockHarness;
+            app._agentState.draftMeta = null;
+            app._agentState.sessionMeta = { id: 'chat-wd-1', title: 'Watchdog Chat' };
+            app.sessions = [{ id: 'sess-wd', name: 'claude-wd', device_id: 'd1', session_kind: 'acp', agent_state: 'thinking' }];
+            app.terminals = { 'sess-wd': { isAcp: true, acpView: { agentState: 'thinking', transcript: { items: [] } } } };
+
+            const reg = app._agentRegisterWatcher({
+                chatId: 'chat-wd-1',
+                sessionId: 'sess-wd',
+                events: ['acp_turn_done', 'acp_error'],
+                checkIntervalMs: 60000,
+                timeoutMs: 150000,
+                once: true,
+                note: 'check progress',
+            });
+            expect(reg.check_interval_ms).toBe(60000);
+            expect(app._agentListWatchers('chat-wd-1')[0].check_interval_ms).toBe(60000);
+
+            // Advance 60s -> first watch_checkin fires, watcher stays alive, /goal reactivated.
+            vi.advanceTimersByTime(60000);
+            expect(received.length).toBe(1);
+            expect(received[0]).toContain('[event: watch_checkin]');
+            expect(received[0]).toContain('"checkin_count": 1');
+            expect(mockHarness.goal.status).toBe('active');
+            expect(app._agentListWatchers('chat-wd-1').length).toBe(1);
+
+            // Advance another 60s (120s total) -> second watch_checkin fires, watcher still alive.
+            vi.advanceTimersByTime(60000);
+            expect(received.length).toBe(2);
+            expect(received[1]).toContain('"checkin_count": 2');
+            expect(app._agentListWatchers('chat-wd-1').length).toBe(1);
+
+            // Advance remaining 30s (150s total) -> watch_timeout wakes Osan & unregisters watcher.
+            vi.advanceTimersByTime(30000);
+            expect(received.length).toBe(3);
+            expect(received[2]).toContain('[event: watch_timeout]');
+            expect(app._agentListWatchers('chat-wd-1').length).toBe(0);
+
+            // Register another watcher and fire real acp_turn_done before checkin -> cancels timers cleanly.
+            app._agentRegisterWatcher({
+                chatId: 'chat-wd-1',
+                sessionId: 'sess-wd',
+                events: ['acp_turn_done'],
+                checkIntervalMs: 60000,
+                timeoutMs: 180000,
+                once: true,
+            });
+            app._agentNotifySessionEvent('acp_state', 'sess-wd', { state: 'idle' });
+            expect(received.length).toBe(4);
+            expect(received[3]).toContain('[event: acp_turn_done]');
+            expect(app._agentListWatchers('chat-wd-1').length).toBe(0);
+            vi.advanceTimersByTime(200000);
+            expect(received.length).toBe(4);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });

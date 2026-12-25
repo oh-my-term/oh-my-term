@@ -3960,7 +3960,8 @@
 
     async _agentRenameSession(id) {
         const meta = (this._agentState.sessions || []).find((m) => m.id === id)
-            || (this._agentState.draftMeta && this._agentState.draftMeta.id === id && this._agentState.draftMeta);
+            || (this._agentState.draftMeta && this._agentState.draftMeta.id === id && this._agentState.draftMeta)
+            || (this._agentState.sessionMeta && this._agentState.sessionMeta.id === id && this._agentState.sessionMeta);
         if (!meta) return false;
         try {
             const title = await this._agentTextModal(this._agentT('agent_rename_chat_title'), meta.title || meta.preview || '');
@@ -9093,7 +9094,7 @@
             head.textContent = this._agentT('agent_chat_info_title');
             pop.appendChild(head);
 
-            const addRow = (labelKey, value, { mono = false, copyValue = '' } = {}) => {
+            const addRow = (labelKey, value, { mono = false, copyValue = '', actionBtn = null } = {}) => {
                 const row = document.createElement('div');
                 row.className = 'agent-info-row';
                 const k = document.createElement('span');
@@ -9105,6 +9106,9 @@
                 v.className = 'agent-info-val' + (mono ? ' is-mono' : '');
                 v.textContent = value;
                 valWrap.appendChild(v);
+                if (actionBtn) {
+                    valWrap.appendChild(actionBtn);
+                }
                 if (copyValue) {
                     const copyBtn = document.createElement('button');
                     copyBtn.type = 'button';
@@ -9125,7 +9129,20 @@
                 pop.appendChild(row);
             };
 
-            addRow('agent_chat_info_name', fullTitle);
+            let inlineRenameBtn = null;
+            if (sessionId) {
+                inlineRenameBtn = document.createElement('button');
+                inlineRenameBtn.type = 'button';
+                inlineRenameBtn.id = 'agentInfoRenameBtn';
+                inlineRenameBtn.className = 'agent-info-copy-btn';
+                inlineRenameBtn.textContent = this._agentT('agent_chat_info_rename');
+                inlineRenameBtn.title = this._agentT('agent_rename_chat');
+                inlineRenameBtn.addEventListener('click', () => {
+                    this._agentClosePopover();
+                    void this._agentRenameSession(sessionId);
+                });
+            }
+            addRow('agent_chat_info_name', fullTitle, { actionBtn: inlineRenameBtn });
             addRow('agent_chat_info_id', isDraft || !sessionId
                 ? this._agentT('agent_chat_info_draft')
                 : sessionId, { mono: true, copyValue: !isDraft && sessionId ? sessionId : '' });
@@ -9135,35 +9152,148 @@
                 addRow('agent_chat_info_created', this._agentFmtTs(meta.created_at), { mono: true });
             }
 
-            // Per-session run limits (override global or set 0 = unlimited).
+            // Per-session run limits: explicit Global / Unlimited / Custom switch + help tooltip.
+            const behavior = this._agentBehavior();
+            const core = this._agentMods().core || {};
+            const defaultIter = core.MAX_ITERATIONS || 200;
+            const globalStepsVal = behavior.maxIterations !== null ? behavior.maxIterations : defaultIter;
+            const fmtGlobalVal = (val, unit) => (val === 0
+                ? this._agentT('agent_chat_limits_unlimited')
+                : (unit ? `${val}${unit}` : String(val)));
+
             const limitsBox = document.createElement('div');
             limitsBox.className = 'agent-info-limits';
             const limitsHead = document.createElement('div');
-            limitsHead.className = 'agent-info-key';
-            limitsHead.textContent = this._agentT('agent_chat_limits_title');
+            limitsHead.className = 'agent-info-limits-head';
+            const limitsTitle = document.createElement('span');
+            limitsTitle.className = 'agent-info-key';
+            limitsTitle.textContent = this._agentT('agent_chat_limits_title');
+            const helpWrap = document.createElement('span');
+            helpWrap.className = 'agent-info-help-wrap';
+            const helpBtn = document.createElement('button');
+            helpBtn.type = 'button';
+            helpBtn.id = 'agentLimitsHelpBtn';
+            helpBtn.className = 'agent-info-help-btn';
+            helpBtn.textContent = '?';
+            helpBtn.setAttribute('aria-label', this._agentT('agent_chat_limits_help_aria'));
+            helpBtn.setAttribute('aria-expanded', 'false');
+            const helpTip = document.createElement('div');
+            helpTip.className = 'agent-info-help-tip';
+            helpTip.setAttribute('role', 'tooltip');
+            helpTip.textContent = this._agentT('agent_chat_limits_help_tip');
+            helpBtn.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const open = helpWrap.classList.toggle('is-open');
+                helpBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            });
+            helpWrap.append(helpBtn, helpTip);
+            limitsHead.append(limitsTitle, helpWrap);
             limitsBox.appendChild(limitsHead);
-            const limitsGrid = document.createElement('div');
-            limitsGrid.className = 'agent-info-limits-grid';
-            const makeLimitInput = (id, labelKey, val) => {
-                const wrap = document.createElement('label');
-                wrap.className = 'agent-info-limit-field';
+
+            const limitsList = document.createElement('div');
+            limitsList.className = 'agent-info-limits-list';
+            const makeLimitControl = (id, labelKey, rawVal, globalDisplay, placeholderVal) => {
+                const parsed = this._agentParseOptionalNonNegInt(rawVal);
+                let mode = parsed === null ? 'global' : (parsed === 0 ? 'unlimited' : 'custom');
+                let lastCustom = parsed !== null && parsed > 0 ? String(parsed) : '';
+
+                const row = document.createElement('div');
+                row.className = 'agent-info-limit-row';
+                const rowHead = document.createElement('div');
+                rowHead.className = 'agent-info-limit-row-head';
                 const lbl = document.createElement('span');
+                lbl.className = 'agent-info-limit-label';
                 lbl.textContent = this._agentT(labelKey);
+                const gHint = document.createElement('span');
+                gHint.className = 'agent-info-limit-global';
+                gHint.textContent = this._agentT('agent_chat_limits_global_val', { val: globalDisplay });
+                rowHead.append(lbl, gHint);
+
+                const controls = document.createElement('div');
+                controls.className = 'agent-info-limit-controls';
+                const seg = document.createElement('div');
+                seg.className = 'agent-limit-seg';
+                seg.setAttribute('role', 'radiogroup');
+                seg.setAttribute('aria-label', this._agentT(labelKey));
+
                 const inp = document.createElement('input');
                 inp.type = 'number';
                 inp.id = id;
+                inp.className = 'agent-limit-custom-input';
                 inp.min = '0';
                 inp.step = '1';
-                inp.placeholder = this._agentT('agent_chat_limits_inherit');
-                inp.value = val !== undefined && val !== null && val !== '' ? String(val) : '';
-                wrap.append(lbl, inp);
-                return { wrap, inp };
+                inp.placeholder = String(placeholderVal);
+                inp.value = parsed !== null ? String(parsed) : '';
+                inp.setAttribute('aria-label', this._agentT(labelKey));
+
+                const modes = [
+                    { key: 'global', label: this._agentT('agent_chat_limits_inherit') },
+                    { key: 'unlimited', label: this._agentT('agent_chat_limits_unlimited') },
+                    { key: 'custom', label: this._agentT('agent_chat_limits_custom') },
+                ];
+                const buttons = {};
+                const syncUi = (nextMode, { focusInput = false } = {}) => {
+                    mode = nextMode;
+                    for (const m of modes) {
+                        const active = m.key === mode;
+                        buttons[m.key].classList.toggle('is-active', active);
+                        buttons[m.key].setAttribute('aria-checked', active ? 'true' : 'false');
+                    }
+                    inp.hidden = mode !== 'custom';
+                    if (mode === 'global') {
+                        inp.value = '';
+                    } else if (mode === 'unlimited') {
+                        inp.value = '0';
+                    } else {
+                        inp.value = lastCustom || '';
+                        if (focusInput) {
+                            try { inp.focus(); } catch (_) { /* noop */ }
+                        }
+                    }
+                };
+                for (const m of modes) {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'agent-limit-seg-btn';
+                    btn.setAttribute('role', 'radio');
+                    btn.dataset.limitMode = m.key;
+                    btn.textContent = m.label;
+                    btn.addEventListener('click', () => {
+                        if (mode === 'custom' && inp.value.trim() && Number(inp.value) > 0) {
+                            lastCustom = inp.value.trim();
+                        }
+                        syncUi(m.key, { focusInput: m.key === 'custom' });
+                    });
+                    buttons[m.key] = btn;
+                    seg.appendChild(btn);
+                }
+                inp.addEventListener('input', () => {
+                    const v = this._agentParseOptionalNonNegInt(inp.value);
+                    if (v !== null && v > 0) lastCustom = String(v);
+                    if (v === 0 && mode === 'custom') {
+                        syncUi('unlimited');
+                    }
+                });
+                syncUi(mode);
+                controls.append(seg, inp);
+                row.append(rowHead, controls);
+                return { row, inp, getMode: () => mode };
             };
-            const stepsInp = makeLimitInput('agentSessionMaxSteps', 'agent_chat_limits_steps', meta && meta.max_iterations);
-            const durInp = makeLimitInput('agentSessionMaxDuration', 'agent_chat_limits_duration', meta && meta.max_duration_min);
-            const tokInp = makeLimitInput('agentSessionMaxTokens', 'agent_chat_limits_tokens', meta && meta.max_run_tokens_k);
-            limitsGrid.append(stepsInp.wrap, durInp.wrap, tokInp.wrap);
-            limitsBox.appendChild(limitsGrid);
+            const stepsCtrl = makeLimitControl(
+                'agentSessionMaxSteps', 'agent_chat_limits_steps',
+                meta && meta.max_iterations, fmtGlobalVal(globalStepsVal, ''), defaultIter,
+            );
+            const durCtrl = makeLimitControl(
+                'agentSessionMaxDuration', 'agent_chat_limits_duration',
+                meta && meta.max_duration_min, fmtGlobalVal(behavior.maxDurationMin, 'm'), 60,
+            );
+            const tokCtrl = makeLimitControl(
+                'agentSessionMaxTokens', 'agent_chat_limits_tokens',
+                meta && meta.max_run_tokens_k, fmtGlobalVal(behavior.maxRunTokensK, 'k'), 500,
+            );
+            limitsList.append(stepsCtrl.row, durCtrl.row, tokCtrl.row);
+            limitsBox.appendChild(limitsList);
             const applyLimitsBtn = document.createElement('button');
             applyLimitsBtn.type = 'button';
             applyLimitsBtn.id = 'agentSessionLimitsApply';
@@ -9171,9 +9301,9 @@
             applyLimitsBtn.textContent = this._agentT('agent_chat_limits_apply');
             applyLimitsBtn.addEventListener('click', () => {
                 void this._agentSaveSessionLimits({
-                    maxIterations: stepsInp.inp.value,
-                    maxDurationMin: durInp.inp.value,
-                    maxRunTokensK: tokInp.inp.value,
+                    maxIterations: stepsCtrl.inp.value,
+                    maxDurationMin: durCtrl.inp.value,
+                    maxRunTokensK: tokCtrl.inp.value,
                 });
                 this._agentClosePopover();
             });
@@ -9194,18 +9324,6 @@
                 void this._agentExportCurrentSession();
             });
             actions.appendChild(exportBtn);
-
-            if (!isDraft && sessionId) {
-                const renameBtn = document.createElement('button');
-                renameBtn.type = 'button';
-                renameBtn.className = 'modal-btn';
-                renameBtn.textContent = this._agentT('agent_rename_chat');
-                renameBtn.addEventListener('click', () => {
-                    this._agentClosePopover();
-                    void this._agentRenameSession(sessionId);
-                });
-                actions.appendChild(renameBtn);
-            }
             pop.appendChild(actions);
         });
     }
@@ -10202,62 +10320,117 @@
         const behavior = this._agentBehavior();
         const core = this._agentMods().core || {};
 
-        const stepsField = document.createElement('label');
-        stepsField.className = 'agent-field agent-behavior-field';
-        const stepsLabel = document.createElement('span');
-        stepsLabel.textContent = this._agentT('agent_behavior_steps');
-        stepsField.appendChild(stepsLabel);
-        const steps = document.createElement('input');
-        steps.type = 'number';
-        steps.id = 'agentMaxSteps';
-        steps.min = '0';
-        steps.step = '1';
-        steps.placeholder = String(core.MAX_ITERATIONS || 200);
-        steps.value = behavior.maxIterations !== null ? String(behavior.maxIterations) : '';
-        stepsField.appendChild(steps);
-        section.appendChild(stepsField);
-        const stepsHint = document.createElement('p');
-        stepsHint.className = 'agent-settings-section-description';
-        stepsHint.textContent = this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 200 });
-        section.appendChild(stepsHint);
+        const makeGlobalLimitRow = ({
+            id, labelKey, hintText, value, placeholder, step = '1',
+            isUnlimited, onToggleUnlimited,
+        }) => {
+            const field = document.createElement('div');
+            field.className = 'agent-field agent-behavior-field';
+            const lbl = document.createElement('label');
+            lbl.setAttribute('for', id);
+            lbl.textContent = this._agentT(labelKey);
+            field.appendChild(lbl);
+            const row = document.createElement('div');
+            row.className = 'agent-behavior-limit-row';
+            const inp = document.createElement('input');
+            inp.type = 'number';
+            inp.id = id;
+            inp.min = '0';
+            inp.step = step;
+            inp.placeholder = String(placeholder);
+            inp.value = value;
+            const unlimBtn = document.createElement('button');
+            unlimBtn.type = 'button';
+            unlimBtn.className = 'agent-limit-unlimited-btn';
+            unlimBtn.textContent = this._agentT('agent_chat_limits_unlimited');
+            const syncUnlim = (active) => {
+                unlimBtn.classList.toggle('is-active', active);
+                unlimBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+                inp.disabled = active;
+            };
+            syncUnlim(isUnlimited);
+            unlimBtn.addEventListener('click', () => {
+                const nextActive = !unlimBtn.classList.contains('is-active');
+                onToggleUnlimited(nextActive, inp, syncUnlim);
+            });
+            row.append(inp, unlimBtn);
+            field.appendChild(row);
+            section.appendChild(field);
+            const hint = document.createElement('p');
+            hint.className = 'agent-settings-section-description';
+            hint.textContent = hintText;
+            section.appendChild(hint);
+            return { inp, syncUnlim };
+        };
 
-        const durationField = document.createElement('label');
-        durationField.className = 'agent-field agent-behavior-field';
-        const durationLabel = document.createElement('span');
-        durationLabel.textContent = this._agentT('agent_behavior_duration');
-        durationField.appendChild(durationLabel);
-        const durationInput = document.createElement('input');
-        durationInput.type = 'number';
-        durationInput.id = 'agentMaxDurationMin';
-        durationInput.min = '0';
-        durationInput.step = '1';
-        durationInput.placeholder = '0';
-        durationInput.value = behavior.maxDurationMin ? String(behavior.maxDurationMin) : '';
-        durationField.appendChild(durationInput);
-        section.appendChild(durationField);
-        const durationHint = document.createElement('p');
-        durationHint.className = 'agent-settings-section-description';
-        durationHint.textContent = this._agentT('agent_behavior_duration_hint');
-        section.appendChild(durationHint);
+        let triggerBehaviorSave = () => {};
+        let lastGlobalSteps = behavior.maxIterations !== null && behavior.maxIterations > 0
+            ? String(behavior.maxIterations) : '';
+        const stepsCtrl = makeGlobalLimitRow({
+            id: 'agentMaxSteps',
+            labelKey: 'agent_behavior_steps',
+            hintText: this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 200 }),
+            value: behavior.maxIterations !== null ? String(behavior.maxIterations) : '',
+            placeholder: String(core.MAX_ITERATIONS || 200),
+            isUnlimited: behavior.maxIterations === 0,
+            onToggleUnlimited: (active, inp, sync) => {
+                if (active) {
+                    if (inp.value && Number(inp.value) > 0) lastGlobalSteps = inp.value;
+                    inp.value = '0';
+                } else {
+                    inp.value = lastGlobalSteps || '';
+                }
+                sync(active);
+                if (!active) { try { inp.focus(); } catch (_) { /* noop */ } }
+                triggerBehaviorSave();
+            },
+        });
+        const steps = stepsCtrl.inp;
 
-        const tokensField = document.createElement('label');
-        tokensField.className = 'agent-field agent-behavior-field';
-        const tokensLabel = document.createElement('span');
-        tokensLabel.textContent = this._agentT('agent_behavior_tokens');
-        tokensField.appendChild(tokensLabel);
-        const tokensInput = document.createElement('input');
-        tokensInput.type = 'number';
-        tokensInput.id = 'agentMaxRunTokensK';
-        tokensInput.min = '0';
-        tokensInput.step = '10';
-        tokensInput.placeholder = '0';
-        tokensInput.value = behavior.maxRunTokensK ? String(behavior.maxRunTokensK) : '';
-        tokensField.appendChild(tokensInput);
-        section.appendChild(tokensField);
-        const tokensHint = document.createElement('p');
-        tokensHint.className = 'agent-settings-section-description';
-        tokensHint.textContent = this._agentT('agent_behavior_tokens_hint');
-        section.appendChild(tokensHint);
+        let lastGlobalDur = behavior.maxDurationMin > 0 ? String(behavior.maxDurationMin) : '';
+        const durCtrl = makeGlobalLimitRow({
+            id: 'agentMaxDurationMin',
+            labelKey: 'agent_behavior_duration',
+            hintText: this._agentT('agent_behavior_duration_hint'),
+            value: behavior.maxDurationMin ? String(behavior.maxDurationMin) : '',
+            placeholder: '60',
+            isUnlimited: !behavior.maxDurationMin,
+            onToggleUnlimited: (active, inp, sync) => {
+                if (active) {
+                    if (inp.value && Number(inp.value) > 0) lastGlobalDur = inp.value;
+                    inp.value = '';
+                } else {
+                    inp.value = lastGlobalDur || '60';
+                }
+                sync(active);
+                if (!active) { try { inp.focus(); } catch (_) { /* noop */ } }
+                triggerBehaviorSave();
+            },
+        });
+        const durationInput = durCtrl.inp;
+
+        let lastGlobalTok = behavior.maxRunTokensK > 0 ? String(behavior.maxRunTokensK) : '';
+        const tokCtrl = makeGlobalLimitRow({
+            id: 'agentMaxRunTokensK',
+            labelKey: 'agent_behavior_tokens',
+            hintText: this._agentT('agent_behavior_tokens_hint'),
+            value: behavior.maxRunTokensK ? String(behavior.maxRunTokensK) : '',
+            placeholder: '500',
+            step: '10',
+            isUnlimited: !behavior.maxRunTokensK,
+            onToggleUnlimited: (active, inp, sync) => {
+                if (active) {
+                    if (inp.value && Number(inp.value) > 0) lastGlobalTok = inp.value;
+                    inp.value = '';
+                } else {
+                    inp.value = lastGlobalTok || '500';
+                }
+                sync(active);
+                if (!active) { try { inp.focus(); } catch (_) { /* noop */ } }
+                triggerBehaviorSave();
+            },
+        });
+        const tokensInput = tokCtrl.inp;
 
         const clockField = document.createElement('label');
         clockField.className = 'agent-enable-toggle agent-behavior-field';
@@ -10341,6 +10514,12 @@
         // Applied when a field is left — like the switches above, these are
         // not part of the provider form's unsaved draft.
         const save = () => {
+            const parsedSteps = this._agentParseOptionalNonNegInt(steps.value);
+            const parsedDur = this._agentParseOptionalNonNegInt(durationInput.value);
+            const parsedTok = this._agentParseOptionalNonNegInt(tokensInput.value);
+            stepsCtrl.syncUnlim(parsedSteps === 0);
+            durCtrl.syncUnlim(!parsedDur);
+            tokCtrl.syncUnlim(!parsedTok);
             const ok = this._agentSaveBehavior({
                 steps: steps.value,
                 durationMin: durationInput.value,
@@ -10350,6 +10529,7 @@
             });
             status.textContent = this._agentT(ok ? 'agent_behavior_saved' : 'agent_storage_error');
         };
+        triggerBehaviorSave = save;
         steps.addEventListener('change', save);
         durationInput.addEventListener('change', save);
         tokensInput.addEventListener('change', save);
@@ -10420,8 +10600,59 @@
         return s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
     }
 
+    _agentWatcherSessionSnapshot(watcher) {
+        const sid = watcher.sessionId;
+        const entry = this.terminals && this.terminals[sid];
+        const sess = (Array.isArray(this.sessions) ? this.sessions : []).find((s) => s && s.id === sid);
+        const currentState = (entry && entry.acpView && entry.acpView.agentState)
+            || (sess && sess.agent_state)
+            || (entry && entry.ended ? 'exited' : (sess && sess.status) || watcher.lastState || 'unknown');
+        const acpView = entry && entry.acpView;
+        const lastAssistant = acpView && acpView.transcript && Array.isArray(acpView.transcript.items)
+            ? acpView.transcript.items.slice().reverse().find((it) => it && it.kind === 'assistant' && it.text)
+            : null;
+        const snap = { current_state: currentState };
+        if (lastAssistant) snap.last_reply_snippet = String(lastAssistant.text).slice(-1200);
+        if (watcher.recentTail) snap.tail = watcher.recentTail.slice(-1200);
+        return snap;
+    }
+
+    _agentArmWatcherCheckin(watcher) {
+        if (!watcher) return;
+        if (watcher.checkinTimer) {
+            clearTimeout(watcher.checkinTimer);
+            watcher.checkinTimer = null;
+        }
+        if (!watcher.checkIntervalMs || !this._agentWatcherMap().has(watcher.id)) {
+            watcher.nextCheckinAt = 0;
+            return;
+        }
+        const now = Date.now();
+        const remaining = watcher.expiresAt - now;
+        if (remaining <= 0) {
+            watcher.nextCheckinAt = 0;
+            return;
+        }
+        watcher.nextCheckinAt = now + watcher.checkIntervalMs;
+        watcher.checkinTimer = setTimeout(() => {
+            watcher.checkinTimer = null;
+            if (!this._agentWatcherMap().has(watcher.id)) return;
+            watcher.checkinCount = (watcher.checkinCount || 0) + 1;
+            const firedAt = Date.now();
+            const snap = this._agentWatcherSessionSnapshot(watcher);
+            this._agentArmWatcherCheckin(watcher);
+            this._agentTriggerWatcher(watcher, 'watch_checkin', {
+                checkin_count: watcher.checkinCount,
+                check_interval_ms: watcher.checkIntervalMs,
+                elapsed_ms: Math.max(0, firedAt - watcher.createdAt),
+                remaining_ms: Math.max(0, watcher.expiresAt - firedAt),
+                ...snap,
+            }, { keepAlive: true });
+        }, watcher.checkIntervalMs);
+    }
+
     _agentRegisterWatcher({
-        chatId, sessionId, events, pattern = '', idleMs, timeoutMs, once = true, note = '',
+        chatId, sessionId, events, pattern = '', idleMs, timeoutMs, checkIntervalMs = 0, once = true, note = '',
     } = {}) {
         const sid = String(sessionId || '').trim();
         const cid = String(chatId || (this._agentState && this._agentState.sessionId) || '').trim();
@@ -10447,6 +10678,10 @@
         }
         const safeIdleMs = Math.max(500, Math.min(300000, Number(idleMs) || 5000));
         const safeTimeoutMs = Math.max(5000, Math.min(86400000, Number(timeoutMs) || 1800000));
+        const rawCheckMs = Number(checkIntervalMs);
+        const safeCheckIntervalMs = Number.isFinite(rawCheckMs) && rawCheckMs > 0
+            ? Math.max(30000, Math.min(86400000, Math.floor(rawCheckMs)))
+            : 0;
         const entry = this.terminals && this.terminals[sid];
         const sess = (Array.isArray(this.sessions) ? this.sessions : []).find((s) => s && s.id === sid);
         const currentState = (entry && entry.acpView && entry.acpView.agentState)
@@ -10462,6 +10697,10 @@
             pattern: compiledPattern,
             patternRaw,
             idleMs: safeIdleMs,
+            timeoutMs: safeTimeoutMs,
+            checkIntervalMs: safeCheckIntervalMs,
+            checkinCount: 0,
+            nextCheckinAt: 0,
             once: once !== false,
             note: String(note || '').trim().slice(0, 400),
             createdAt: now,
@@ -10469,11 +10708,24 @@
             lastState: currentState,
             recentTail: '',
             idleTimer: null,
+            checkinTimer: null,
             expireTimer: null,
         };
+        this._agentWatcherMap().set(id, watcher);
         watcher.expireTimer = setTimeout(() => {
-            this._agentUnregisterWatcher(watcher.id);
+            watcher.expireTimer = null;
+            if (!this._agentWatcherMap().has(watcher.id)) return;
+            const snap = this._agentWatcherSessionSnapshot(watcher);
+            this._agentTriggerWatcher(watcher, 'watch_timeout', {
+                elapsed_ms: Math.max(0, Date.now() - watcher.createdAt),
+                timeout_ms: safeTimeoutMs,
+                checkin_count: watcher.checkinCount,
+                ...snap,
+            }, { forceRemove: true });
         }, safeTimeoutMs);
+        if (safeCheckIntervalMs > 0) {
+            this._agentArmWatcherCheckin(watcher);
+        }
         if (watcher.events.has('pty_idle')) {
             watcher.idleTimer = setTimeout(() => {
                 watcher.idleTimer = null;
@@ -10483,10 +10735,9 @@
                 });
             }, watcher.idleMs);
         }
-        this._agentWatcherMap().set(id, watcher);
         this._agentRebuildWatchedSessionIndex();
         this._agentRenderWatchBadge();
-        return {
+        const res = {
             watch_id: id,
             session_id: sid,
             session_kind: (entry && entry.isAcp) || (sess && sess.session_kind === 'acp') ? 'acp' : 'terminal',
@@ -10496,6 +10747,8 @@
             timeout_ms: safeTimeoutMs,
             active_watches: this._agentListWatchers(cid).length,
         };
+        if (safeCheckIntervalMs > 0) res.check_interval_ms = safeCheckIntervalMs;
+        return res;
     }
 
     _agentUnregisterWatcher(watchId, chatId = null) {
@@ -10504,6 +10757,7 @@
         if (!w) return false;
         if (chatId && w.chatId !== chatId) return false;
         if (w.idleTimer) { clearTimeout(w.idleTimer); w.idleTimer = null; }
+        if (w.checkinTimer) { clearTimeout(w.checkinTimer); w.checkinTimer = null; }
         if (w.expireTimer) { clearTimeout(w.expireTimer); w.expireTimer = null; }
         map.delete(watchId);
         this._agentRebuildWatchedSessionIndex();
@@ -10529,7 +10783,7 @@
         for (const w of this._agentWatcherMap().values()) {
             if (cid && w.chatId !== cid) continue;
             const meta = this._agentResolveTargetMeta('', w.sessionId);
-            out.push({
+            const item = {
                 watch_id: w.id,
                 session_id: w.sessionId,
                 session_name: meta.sessionName || w.sessionId,
@@ -10539,7 +10793,14 @@
                 once: w.once,
                 note: w.note || undefined,
                 expires_in_ms: Math.max(0, w.expiresAt - now),
-            });
+            };
+            if (w.checkIntervalMs > 0) {
+                item.check_interval_ms = w.checkIntervalMs;
+                if (w.nextCheckinAt > 0) {
+                    item.next_checkin_in_ms = Math.max(0, w.nextCheckinAt - now);
+                }
+            }
+            out.push(item);
         }
         return out;
     }
@@ -10608,24 +10869,41 @@
         }
     }
 
-    _agentTriggerWatcher(watcher, eventKind, detail = {}) {
+    _agentTriggerWatcher(watcher, eventKind, detail = {}, { keepAlive = false, forceRemove = false } = {}) {
         if (!watcher || !this._agentWatcherMap().has(watcher.id)) return false;
         const chatId = watcher.chatId;
         const sessionId = watcher.sessionId;
         const note = watcher.note;
-        if (watcher.once) this._agentUnregisterWatcher(watcher.id);
+        if (forceRemove || (watcher.once && !keepAlive)) {
+            this._agentUnregisterWatcher(watcher.id);
+        } else if (!keepAlive && watcher.checkIntervalMs > 0) {
+            // Reset periodic watchdog after a real event on a persistent watcher.
+            this._agentArmWatcherCheckin(watcher);
+        }
         const meta = this._agentResolveTargetMeta('', sessionId);
         const sessLabel = meta.sessionName ? `${meta.sessionName} (${sessionId})` : sessionId;
         const devPart = meta.deviceName ? ` on device "${meta.deviceName}"` : '';
         const payloadJson = JSON.stringify(detail || {}, null, 2);
-        const lines = [
-            `[event: ${eventKind}] Watched session "${sessLabel}"${devPart} triggered "${eventKind}".`,
-        ];
+        const lines = [];
+        if (eventKind === 'watch_checkin') {
+            const count = detail && detail.checkin_count ? ` #${detail.checkin_count}` : '';
+            lines.push(`[event: watch_checkin] Periodic watchdog check-in${count} for watched session "${sessLabel}"${devPart} (watcher remains active).`);
+        } else if (eventKind === 'watch_timeout') {
+            lines.push(`[event: watch_timeout] Watcher for session "${sessLabel}"${devPart} timed out before target events fired (watcher removed).`);
+        } else {
+            lines.push(`[event: ${eventKind}] Watched session "${sessLabel}"${devPart} triggered "${eventKind}".`);
+        }
         if (note) lines.push(`Context note: ${note}`);
         lines.push('<tool_output source="event" untrusted="true">');
         lines.push(payloadJson);
         lines.push('</tool_output>');
-        lines.push('Inspect the session if needed and proceed with the next authorized step.');
+        if (eventKind === 'watch_checkin') {
+            lines.push('Inspect the session (acp_session_read / terminal_read) if needed: if it is stuck, errored, or waiting on an unhandled prompt, nudge or recover; if progress looks healthy, report briefly and end your turn to keep waiting.');
+        } else if (eventKind === 'watch_timeout') {
+            lines.push('Inspect the session to check whether it finished silently, stalled, or is still making progress; recover if needed or call watch_subscribe again if more time is warranted.');
+        } else {
+            lines.push('Inspect the session if needed and proceed with the next authorized step.');
+        }
         const promptText = lines.join('\n');
 
         const deliver = (harness) => {
@@ -10718,6 +10996,16 @@
         }
     }
 
+    _agentFormatShortDuration(ms) {
+        const sec = Math.max(1, Math.round((Number(ms) || 0) / 1000));
+        if (sec < 60) return `${sec}s`;
+        const min = Math.round(sec / 60);
+        if (min < 60) return `${min}m`;
+        const h = Math.floor(min / 60);
+        const rem = min % 60;
+        return rem ? `${h}h${rem}m` : `${h}h`;
+    }
+
     _agentRenderWatchBadge() {
         const btn = document.getElementById('agentWatchBtn');
         if (!btn) return;
@@ -10726,7 +11014,12 @@
         btn.hidden = !list.length;
         if (!list.length) return;
         btn.textContent = '👁 ' + this._agentT('agent_watch_badge', { n: list.length });
-        btn.title = list.map((w) => `${w.session_name}: ${w.events.join(', ')}`).join('\n');
+        btn.title = list.map((w) => {
+            const extra = w.check_interval_ms
+                ? ` (${this._agentT('agent_watch_checkin_every', { t: this._agentFormatShortDuration(w.check_interval_ms) })})`
+                : '';
+            return `${w.session_name}: ${w.events.join(', ')}${extra}`;
+        }).join('\n');
     }
 
     _agentOpenWatchPopover(anchor) {
@@ -10755,7 +11048,18 @@
                 title.textContent = w.session_name + (w.device_name ? ` · ${w.device_name}` : '');
                 const meta = document.createElement('div');
                 meta.className = 'agent-watch-item-meta';
-                meta.textContent = w.events.join(', ') + (w.pattern ? ` /${w.pattern}/` : '');
+                const metaParts = [w.events.join(', ') + (w.pattern ? ` /${w.pattern}/` : '')];
+                if (w.check_interval_ms) {
+                    metaParts.push(this._agentT('agent_watch_checkin_every', {
+                        t: this._agentFormatShortDuration(w.check_interval_ms),
+                    }));
+                }
+                if (w.expires_in_ms > 0) {
+                    metaParts.push(this._agentT('agent_watch_expires_in', {
+                        t: this._agentFormatShortDuration(w.expires_in_ms),
+                    }));
+                }
+                meta.textContent = metaParts.join(' · ');
                 info.append(title, meta);
                 if (w.note) {
                     const note = document.createElement('div');

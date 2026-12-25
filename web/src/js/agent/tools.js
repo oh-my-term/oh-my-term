@@ -1265,7 +1265,7 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'watch_subscribe',
-        description: 'Subscribe to asynchronous events on an authorized ACP or PTY session so Osan is woken automatically without polling (zero token burn while waiting). After subscribing, end your turn; when a matching event fires, the harness wakes this conversation with the event payload.',
+        description: 'Subscribe to asynchronous events on an authorized ACP or PTY session so Osan is woken automatically without polling (zero token burn while waiting). Optionally attach check_interval_ms for periodic watchdog check-ins (watch_checkin) based on task complexity so stalled or stuck sessions are never left waiting indefinitely; timeout_ms also wakes Osan with watch_timeout on expiry. After subscribing, end your turn.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
@@ -1288,8 +1288,9 @@ export function createBuiltinTools({ app, state }) {
                 },
                 pattern: { type: 'string', description: 'Regex or substring pattern for pty_pattern.' },
                 idle_ms: { type: 'number', description: 'Quiet window in ms before pty_idle triggers (default 5000, range 500..300000).' },
-                timeout_ms: { type: 'number', description: 'Optional listener lifetime in ms (default 1800000 = 30 min, max 86400000 = 24 h).' },
-                once: { type: 'boolean', description: 'Auto-unsubscribe after first trigger (default true).' },
+                check_interval_ms: { type: 'number', description: 'Optional periodic watchdog check-in interval in ms (range 30000..86400000, e.g. 300000 = 5m, 900000 = 15m, 1800000 = 30m). Fires non-terminal watch_checkin wakeups while keeping this watcher active. Choose based on task complexity.' },
+                timeout_ms: { type: 'number', description: 'Listener lifetime in ms (default 1800000 = 30 min, max 86400000 = 24 h). On expiry without a target event, wakes Osan with watch_timeout instead of silently disappearing.' },
+                once: { type: 'boolean', description: 'Auto-unsubscribe after first target event trigger (default true; watch_checkin never unsubscribes).' },
                 note: { type: 'string', description: 'Short context note echoed back when the event fires (e.g. next step to execute).' },
             },
             required: ['session_id', 'events'],
@@ -1324,6 +1325,7 @@ export function createBuiltinTools({ app, state }) {
                 events: rawEvents,
                 pattern: args.pattern ? String(args.pattern) : '',
                 idleMs: args.idle_ms,
+                checkIntervalMs: args.check_interval_ms,
                 timeoutMs: args.timeout_ms,
                 once: args.once !== false,
                 note: args.note ? String(args.note).slice(0, 400) : '',
