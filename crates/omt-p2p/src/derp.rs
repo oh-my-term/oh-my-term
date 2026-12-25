@@ -72,7 +72,7 @@ const DERP_P2P_GATHER_TIMEOUT: Duration = Duration::from_secs(4);
 const DERP_P2P_SIGNAL_TIMEOUT: Duration = Duration::from_secs(8);
 const DERP_P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(4);
 const DERP_P2P_SELECT_ACK_TIMEOUT: Duration = Duration::from_secs(6);
-const DERP_P2P_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const DERP_P2P_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DERP_P2P_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_P2P_SIGNAL_LEN: usize = 32 * 1024;
 const P2P_BRIDGE_CHUNK: usize = 16 * 1024;
@@ -459,7 +459,13 @@ enum InboundStop {
     Closed,
 }
 
-async fn bridge_p2p_direct(pipe: DuplexStream, endpoint: Endpoint, mut path: PathHandle) {
+async fn bridge_p2p_direct(
+    pipe: DuplexStream,
+    endpoint: Endpoint,
+    mut path: PathHandle,
+    stream_id: u32,
+    transport: TransportKind,
+) {
     // Run read & write directions independently so bidirectional backpressure on
     // `DuplexStream` can never stall the reverse direction.
     let (mut pipe_read, mut pipe_write) = tokio::io::split(pipe);
@@ -469,11 +475,16 @@ async fn bridge_p2p_direct(pipe: DuplexStream, endpoint: Endpoint, mut path: Pat
     let tx_stop = stop.clone();
     let tx_task = tokio::spawn(async move {
         let mut chunk = vec![0u8; P2P_BRIDGE_CHUNK];
+        let mut exit_reason: Option<String> = None;
         loop {
             let count = tokio::select! {
                 _ = tx_stop.cancelled() => break,
                 res = pipe_read.read(&mut chunk) => match res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(err) => {
+                        exit_reason = Some(format!("local pipe read error: {err}"));
+                        break;
+                    }
                     Ok(n) => n,
                 }
             };
@@ -484,15 +495,25 @@ async fn bridge_p2p_direct(pipe: DuplexStream, endpoint: Endpoint, mut path: Pat
                     tx_ep.send_frame(chunk[..count].to_vec()),
                 ) => r,
             };
-            if !matches!(send_res, Ok(Ok(()))) {
-                break;
+            match send_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    exit_reason = Some(format!("p2p send error: {err}"));
+                    break;
+                }
+                Err(_) => {
+                    exit_reason = Some(format!("p2p send timed out after {DERP_P2P_IO_TIMEOUT:?}"));
+                    break;
+                }
             }
         }
         tx_stop.cancel();
+        exit_reason
     });
 
     let rx_stop = stop.clone();
     let rx_task = tokio::spawn(async move {
+        let mut exit_reason: Option<String> = None;
         loop {
             let next = tokio::select! {
                 _ = rx_stop.cancelled() => break,
@@ -504,19 +525,47 @@ async fn bridge_p2p_direct(pipe: DuplexStream, endpoint: Endpoint, mut path: Pat
                         _ = rx_stop.cancelled() => break,
                         r = tokio::time::timeout(DERP_P2P_IO_TIMEOUT, pipe_write.write_all(&frame)) => r,
                     };
-                    if !matches!(write_res, Ok(Ok(()))) {
-                        break;
+                    match write_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            exit_reason = Some(format!("local pipe write error: {err}"));
+                            break;
+                        }
+                        Err(_) => {
+                            exit_reason = Some(format!("local pipe write timed out after {DERP_P2P_IO_TIMEOUT:?}"));
+                            break;
+                        }
                     }
                 }
-                Some(PathEvent::Failed(_)) | None => break,
+                Some(PathEvent::Failed(reason)) => {
+                    exit_reason = Some(format!("p2p path failed: {reason}"));
+                    break;
+                }
+                None => {
+                    exit_reason = Some("p2p path closed".into());
+                    break;
+                }
                 Some(_) => {}
             }
         }
         rx_stop.cancel();
         let _ = pipe_write.shutdown().await;
+        exit_reason
     });
 
-    let _ = tokio::join!(tx_task, rx_task);
+    let (tx_res, rx_res) = tokio::join!(tx_task, rx_task);
+    let reason = rx_res
+        .ok()
+        .flatten()
+        .or_else(|| tx_res.ok().flatten());
+    if let Some(reason) = reason {
+        tracing::info!(
+            stream_id,
+            transport = transport.as_str(),
+            %reason,
+            "direct P2P stream bridge ended"
+        );
+    }
     endpoint.close().await;
 }
 

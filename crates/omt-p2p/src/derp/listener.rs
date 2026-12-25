@@ -673,7 +673,7 @@ fn spawn_server_derp_stream(
                         transport = kind.as_str(),
                         "omtc seamlessly cut over Tailscale stream to direct P2P"
                     );
-                    bridge_p2p_direct(reunited_pipe, endpoint, path).await;
+                    bridge_p2p_direct(reunited_pipe, endpoint, path, stream_id, kind).await;
                     return;
                 }
                 Ok(Err(err)) => {
