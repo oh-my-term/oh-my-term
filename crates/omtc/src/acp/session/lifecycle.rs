@@ -214,6 +214,7 @@ impl AcpSession {
                 confirmed.map(String::from),
             )
         };
+        let prev_provider_is_proxy = state_provider_id.is_some();
         let current_provider_id = match &provider_override {
             Some(ov) => ov.clone(),
             None => state_provider_id,
@@ -427,9 +428,20 @@ impl AcpSession {
             .to_string();
 
         let resumed_meta: Value;
+        let mut codex_forked_for_provider = false;
         let open_timeout = session_open_timeout(&self.agent_id, resume_init_timeout, configured_init_timeout());
         let active_sid = if let Some(old_sid) = prev_sid.as_deref() {
-            self.emit_startup_step("opening_session", "Restoring ACP conversation context…");
+            let codex_cross_provider = self.agent_id.eq_ignore_ascii_case("codex")
+                && provider_override.is_some()
+                && prev_provider_is_proxy != current_provider_id.is_some();
+            self.emit_startup_step(
+                "opening_session",
+                if codex_cross_provider && supports_fork {
+                    "Forking Codex conversation onto the new provider…"
+                } else {
+                    "Restoring ACP conversation context…"
+                },
+            );
             let mut load_params = json!({
                 "sessionId": old_sid,
                 "cwd": wake_cwd,
@@ -441,19 +453,77 @@ impl AcpSession {
             ) {
                 load_params["_meta"] = meta;
             }
-            let load_res = self
-                .send_rpc_request_checked(
-                    "session/load",
+            // Codex `thread/resume` (`session/load`) forbids changing `model_provider`
+            // (e.g. default `openai` <-> 3rd-party `omt_proxy`), while `session/fork`
+            // creates a new thread bound to the target provider with full prior context.
+            let open_res = if codex_cross_provider && supports_fork {
+                self.send_rpc_request_checked(
+                    "session/fork",
                     load_params,
                     Some(open_timeout),
                     my_gen,
                     |_| Ok(()),
                 )
-                .await;
-            match load_res {
-                Ok(v) => {
+                .await
+                .map(|v| {
+                    let sid = v
+                        .get("sessionId")
+                        .or_else(|| v.get("session_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| old_sid.to_string());
+                    (sid, v, true)
+                })
+            } else {
+                let first = self
+                    .send_rpc_request_checked(
+                        "session/load",
+                        load_params.clone(),
+                        Some(open_timeout),
+                        my_gen,
+                        |_| Ok(()),
+                    )
+                    .await;
+                match first {
+                    Ok(v) => Ok((old_sid.to_string(), v, false)),
+                    Err(err)
+                        if self.agent_id.eq_ignore_ascii_case("codex")
+                            && supports_fork
+                            && crate::acp_history_replay::is_codex_model_provider_mismatch_error(&err) =>
+                    {
+                        tracing::info!(
+                            sid = %self.id,
+                            old_sid = %old_sid,
+                            "Codex session/load hit model_provider_mismatch on wake; retrying via session/fork"
+                        );
+                        self.send_rpc_request_checked(
+                            "session/fork",
+                            load_params,
+                            Some(open_timeout),
+                            my_gen,
+                            |_| Ok(()),
+                        )
+                        .await
+                        .map(|v| {
+                            let sid = v
+                                .get("sessionId")
+                                .or_else(|| v.get("session_id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .map(String::from)
+                                .unwrap_or_else(|| old_sid.to_string());
+                            (sid, v, true)
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            match open_res {
+                Ok((sid, v, forked)) => {
                     resumed_meta = v;
-                    old_sid.to_string()
+                    codex_forked_for_provider = forked;
+                    sid
                 }
                 Err(err) => {
                     // Never silently wipe conversation context with `session/new`:
@@ -715,6 +785,12 @@ impl AcpSession {
                         "model_id": st.selected_model_id,
                     });
                     st.emit_event(event);
+                    if codex_forked_for_provider {
+                        st.emit_event(json!({
+                            "type": "system_notice",
+                            "text": "Codex forked this conversation onto the new provider while preserving prior context.",
+                        }));
+                    }
                 }
                 if provider_changed || st.selected_model_id != previous_model {
                     let event = json!({"type": "model_update", "model_id": st.selected_model_id});

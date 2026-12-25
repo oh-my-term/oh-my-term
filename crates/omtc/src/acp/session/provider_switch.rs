@@ -170,6 +170,7 @@ impl AcpSession {
                         cwd: &target_cwd,
                         do_fork: fork,
                         supports_load,
+                        supports_fork,
                         expected_gen: my_gen,
                         timeout: open_timeout,
                         buffered_replay: true,
