@@ -151,7 +151,10 @@
                 if (this._agentMcp) this._agentMcp.closeAll();
             });
         }
-        window.addEventListener('pagehide', () => this._agentSettingsCancelProbe());
+        window.addEventListener('pagehide', () => {
+            this._agentSettingsCancelProbe();
+            this._agentPersistOnExit();
+        });
         // Another window turned auto-approve off: so is it here. Turning it
         // on stays with the window (and the dialog) it was confirmed in.
         window.addEventListener('storage', (event) => {
@@ -185,7 +188,7 @@
         this._agentRenderGoal(null);
         this._agentUpdateChatTitle(null);
         this._agentRenderProfiles();
-        this._agentRefreshSessionList();
+        void Promise.resolve(this._agentRefreshSessionList()).then(() => this._agentRestoreSessionOnInit());
         this._agentUpdateStatus();
         this._agentOpenChannel();
         if (this._agentInOwnWindow()) this._agentPost({ type: 'ready' });
@@ -204,7 +207,12 @@
             if (!show) return;
         }
         this.switchAgentViewFullPage(show);
-        if (show) this._agentRenderPlacement();
+        if (show) {
+            if (this._agentState) this._agentSaveUiState();
+            this._agentRenderPlacement();
+        } else if (this._agentState) {
+            this._agentSaveUiState();
+        }
     }
 
     // Osan as the whole page: the terminal chrome stays mounted underneath
@@ -520,7 +528,9 @@
             const bottomBtn = document.getElementById('agentScrollBottom');
             if (bottomBtn) bottomBtn.hidden = nearBottom;
         });
-        chat.appendChild(transcript);
+        const transcriptWrap = document.createElement('div');
+        transcriptWrap.className = 'agent-transcript-wrap';
+        transcriptWrap.appendChild(transcript);
         const activity = document.createElement('div');
         activity.id = 'agentActivity';
         activity.className = 'agent-activity';
@@ -540,9 +550,10 @@
         bottomBtn.id = 'agentScrollBottom';
         bottomBtn.className = 'agent-scroll-bottom';
         bottomBtn.hidden = true;
-        bottomBtn.textContent = this._agentT('agent_scroll_bottom');
+        bottomBtn.textContent = '↓ ' + this._agentT('agent_scroll_bottom');
         bottomBtn.addEventListener('click', () => this._agentScrollTranscript(true));
-        chat.appendChild(bottomBtn);
+        transcriptWrap.appendChild(bottomBtn);
+        chat.appendChild(transcriptWrap);
 
         const composer = document.createElement('div');
         composer.className = 'agent-composer';
@@ -568,6 +579,7 @@
         input.addEventListener('input', () => {
             this._agentResizeInput(input);
             this._agentUpdateSlashMenu();
+            this._agentScheduleSaveDraft();
         });
         // Files on the clipboard (a screenshot, a copied file) attach
         // instead of pasting their name as text.
@@ -700,7 +712,7 @@
             if (signal && signal.aborted) return Promise.reject(this._agentAbortError());
             host.textContent = '';
             const panel = document.createElement('div');
-            panel.className = 'agent-modal';
+            panel.className = 'agent-modal' + (options && options.className ? ' ' + options.className : '');
             panel.setAttribute('role', 'dialog');
             panel.setAttribute('aria-modal', 'true');
             const h = document.createElement('h3');
@@ -753,6 +765,9 @@
                     row.appendChild(el);
                 }
                 if (signal) signal.addEventListener('abort', onAbort, { once: true });
+                if (options && typeof options.onMount === 'function') {
+                    options.onMount((value) => finish(resolve, value), panel);
+                }
             });
             panel.appendChild(row);
             host.appendChild(panel);
@@ -1091,25 +1106,83 @@
 
     async _agentAskUser(info = {}) {
         const { question, options, signal } = info;
-        const q = document.createElement('p');
-        q.textContent = question;
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.className = 'agent-text-input';
-        input.placeholder = this._agentT('agent_ask_input_placeholder');
-        const buttons = [];
-        for (const opt of options || []) {
-            buttons.push({ label: String(opt), value: { __opt: String(opt) } });
+        const optList = Array.isArray(options) ? options.map((o) => String(o)).filter(Boolean) : [];
+        const bodyNodes = [];
+
+        const qWrap = document.createElement('div');
+        qWrap.className = 'agent-ask-question';
+        this._agentMarkdownRender(qWrap, String(question || ''));
+        bodyNodes.push(qWrap);
+
+        let resolveDirect = null;
+        if (optList.length) {
+            const optGroup = document.createElement('div');
+            optGroup.className = 'agent-ask-options';
+            optGroup.setAttribute('role', 'group');
+            optList.forEach((optText, idx) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'agent-ask-option';
+                const num = document.createElement('span');
+                num.className = 'agent-ask-option-num';
+                num.textContent = String(idx + 1);
+                const lbl = document.createElement('span');
+                lbl.className = 'agent-ask-option-text';
+                lbl.textContent = optText;
+                const arrow = document.createElement('span');
+                arrow.className = 'agent-ask-option-arrow';
+                arrow.setAttribute('aria-hidden', 'true');
+                arrow.textContent = '↵';
+                btn.append(num, lbl, arrow);
+                btn.addEventListener('click', () => {
+                    if (typeof resolveDirect === 'function') resolveDirect({ __opt: optText });
+                });
+                optGroup.appendChild(btn);
+            });
+            bodyNodes.push(optGroup);
         }
-        buttons.push({ label: this._agentT('agent_ask_submit'), value: '__submit__', kind: 'primary' });
-        buttons.push({
-            label: this._agentT('agent_cancel'),
-            value: { answer: null, declined: true, cancelled: true },
-            kind: 'danger',
-            id: 'agentAskCancel',
-            cancel: true,
+
+        const replyWrap = document.createElement('div');
+        replyWrap.className = 'agent-ask-reply-wrap';
+        if (optList.length) {
+            const replyLbl = document.createElement('label');
+            replyLbl.className = 'agent-ask-reply-label';
+            replyLbl.textContent = this._agentT('agent_ask_custom_label');
+            replyWrap.appendChild(replyLbl);
+        }
+        const input = document.createElement('textarea');
+        input.rows = 2;
+        input.className = 'agent-ask-textarea';
+        input.placeholder = this._agentT('agent_ask_input_placeholder');
+        input.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) {
+                if ((ev.ctrlKey || ev.metaKey) || (!this.isMobile && !ev.shiftKey)) {
+                    ev.preventDefault();
+                    if (typeof resolveDirect === 'function') resolveDirect('__submit__');
+                }
+            }
         });
-        const chosen = await this._agentModal(this._agentT('agent_ask_title'), [q, input], buttons, { signal });
+        replyWrap.appendChild(input);
+        bodyNodes.push(replyWrap);
+
+        const buttons = [
+            {
+                label: this._agentT('agent_cancel'),
+                value: { answer: null, declined: true, cancelled: true },
+                id: 'agentAskCancel',
+                cancel: true,
+            },
+            { label: this._agentT('agent_ask_submit'), value: '__submit__', kind: 'primary' },
+        ];
+        const chosen = await this._agentModal(this._agentT('agent_ask_title'), bodyNodes, buttons, {
+            signal,
+            className: 'agent-ask-modal',
+            onMount: (finish, box) => {
+                resolveDirect = finish;
+                if (box) box.classList.add('agent-ask-modal');
+                setTimeout(() => { try { input.focus(); } catch (_) {} }, 10);
+            },
+        });
         if (chosen === '__submit__') return { answer: input.value };
         if (chosen && typeof chosen === 'object' && '__opt' in chosen) return { answer: chosen.__opt };
         return chosen || { answer: null, declined: true, cancelled: true };
@@ -2327,6 +2400,7 @@
         el.appendChild(yoloSection);
 
         this._agentRenderBehaviorSection(el);
+        this._agentRenderToolsSection(el);
         this._agentRenderMemorySection(el);
 
         // workspace grants (P2): desktop shells expose list + add + remove,
@@ -3749,6 +3823,7 @@
     _agentSwitchSidebarTab(tab) {
         const next = tab === 'schedules' ? 'schedules' : 'sessions';
         if (this._agentState) this._agentState.sidebarTab = next;
+        this._agentSaveUiState();
         const tabSessions = document.getElementById('agentSidebarTabSessions');
         const tabSchedules = document.getElementById('agentSidebarTabSchedules');
         const search = document.getElementById('agentSessionSearch');
@@ -4321,10 +4396,14 @@
             // Opened again in the meantime: it is the chat on screen now.
             if (this._agentRunMap().get(id) !== run) return;
             this._agentDisposeRun(run);
-            this._agentFinishedMap().set(id, outcome || { status: 'done' });
+            const stillWaiting = this._agentListWatchers(id).length > 0 || this._agentListSessionCrons(id).length > 0;
+            if (!stillWaiting) {
+                this._agentFinishedMap().set(id, outcome || { status: 'done' });
+            }
+            this._agentSaveRecoverySnapshot();
             this._agentRenderSessionList();
             this._agentRenderAttention();
-            if (harness._agentScheduleId) return;   // says for itself what needs the user
+            if (harness._agentScheduleId || stillWaiting) return;
             const name = this._agentCurrentTitle((this._agentState.sessions || []).find((m) => m.id === id) || run.meta);
             if (!outcome || outcome.status !== 'stopped') {
                 this._agentNotifyBackground(id, this._agentT(outcome && outcome.status !== 'done'
@@ -4394,6 +4473,7 @@
         if (run && run.pendingAsks.length) return 'question';
         if (run) return 'running';
         if (this._agentState.sessionId === id && this._agentState.running) return 'running';
+        if (this._agentListWatchers(id).length > 0 || this._agentListSessionCrons(id).length > 0) return 'waiting';
         const outcome = this._agentFinishedMap().get(id);
         if (!outcome) return '';
         return outcome.status === 'done' || outcome.status === 'stopped' ? 'finished' : 'failed';
@@ -4533,6 +4613,7 @@
     }
 
     async _agentSwitchSessionUnlocked(id, options = {}) {
+        await this._agentSaveDraftNow();
         if (!id) {
             return await this._agentNewSessionUnlocked();
         }
@@ -4818,6 +4899,8 @@
                 // Nobody to ask, and no run sets up further runs or timers.
                 allowedTools: options.unattended ? registry.defs(null).map((d) => d.name)
                     .filter((name) => name !== 'ask_user' && !/^(?:schedule|cron)_/.test(name)) : null,
+                disabledTools: () => (mods.tools && typeof mods.tools.loadDisabledTools === 'function'
+                    ? mods.tools.loadDisabledTools(localStorage) : new Set()),
                 maxIterations: options.maxIterations !== undefined
                     ? options.maxIterations : this._agentEffectiveRunLimits(meta).maxIterations,
                 maxDurationMs: options.maxDurationMs !== undefined
@@ -4898,6 +4981,8 @@
         }
         this._agentRenderSessionList();
         this._agentRenderAttention();
+        this._agentSaveUiState();
+        void this._agentRestoreDraftFor(harness.sessionId);
         const input = document.getElementById('agentInput');
         if (input) input.focus();
         if (this._agentCompactLayout()) this._agentToggleSessionSidebar(false);
@@ -6164,6 +6249,7 @@
                 input.value = '';
                 this._agentResizeInput(input);
             }
+            this._agentClearDraftFor(harness && harness.sessionId);
         };
         // Attachments leave the composer together with the text, and come
         // back with it when the message could not be handed over.
@@ -6477,8 +6563,9 @@
         const node = ui.deltaMsg || delta.closest('.agent-msg');
         if (node) {
             node.dataset.ts = String(ts);
-            const meta = this._agentMessageMeta(ts, durMs);
-            if (meta) node.appendChild(meta);
+            node._agentRawText = String(ui.deltaRaw || delta.textContent || '');
+            node._agentKind = 'assistant';
+            this._agentAttachBubbleFooter(node, { ts, durationMs: durMs });
         }
         ui.deltaNode = null;
         ui.deltaRaw = '';
@@ -6856,17 +6943,24 @@
         const el = document.createElement('div');
         el.className = 'agent-msg agent-msg-' + kind;
         if (opts.ts) el.dataset.ts = String(opts.ts);
+        el._agentKind = kind;
+        el._agentRawText = String(text || '');
+        el._agentShowSource = kind === 'user';
         const label = document.createElement('span');
         label.className = 'agent-msg-label';
         label.textContent = kind === 'user' ? 'you' : 'agent';
         el.appendChild(label);
         const body = document.createElement('div');
         body.className = 'agent-msg-body';
-        if (kind === 'assistant') this._agentMarkdownRender(body, text || '');
-        else body.textContent = text;
+        if (kind === 'assistant') this._agentMarkdownRender(body, el._agentRawText);
+        else {
+            body.classList.add('agent-md-source');
+            body.textContent = el._agentRawText;
+        }
         el.appendChild(body);
-        const meta = this._agentMessageMeta(opts.ts, opts.durationMs);
-        if (meta) el.appendChild(meta);
+        if (kind === 'user' || (kind === 'assistant' && !opts.streaming)) {
+            this._agentAttachBubbleFooter(el, { ts: opts.ts, durationMs: opts.durationMs });
+        }
         return el;
     }
 
@@ -6943,6 +7037,7 @@
             watch_checkin: ['👁', 'agent_event_watch_checkin', 'is-info'],
             watch_timeout: ['⏰', 'agent_event_watch_timeout', 'is-warn'],
             cron_tick: ['⏱', 'agent_event_cron_tick', 'is-cron'],
+            session_interrupted_recovery: ['🔄', 'agent_event_interrupted_recovery', 'is-warn'],
         };
         const [icon, labelKey, tone] = metaMap[parsed.eventType] || ['⚡', 'agent_strip_event', 'is-info'];
         const card = document.createElement('div');
@@ -7300,6 +7395,13 @@
             const msgNode = this._agentFinalizeDelta(ts);
             if (text) {
                 this._agentMarkdownRender(delta, text);
+                if (msgNode) {
+                    msgNode._agentRawText = text;
+                    this._agentAttachBubbleFooter(msgNode, {
+                        ts,
+                        durationMs: this._agentTurnUserTs ? ts - this._agentTurnUserTs : 0,
+                    });
+                }
                 if (!this._agentReplaying && msgNode && this._agentTurnNodes
                     && !this._agentTurnNodes.includes(msgNode)) {
                     this._agentTurnNodes.push(msgNode);
@@ -7537,6 +7639,27 @@
         out.textContent = this._agentToolResultText(block, shown, code);
         const body = card.querySelector('.agent-tool-body');
         (body || card).appendChild(out);
+        if (Array.isArray(block.images) && block.images.length) {
+            const imgWrap = document.createElement('div');
+            imgWrap.className = 'agent-tool-images';
+            for (const img of block.images) {
+                if (!img || !img.data) continue;
+                const fig = document.createElement('figure');
+                fig.className = 'agent-tool-image-item';
+                const el = document.createElement('img');
+                el.className = 'agent-tool-image-thumb';
+                el.src = 'data:' + (img.media_type || 'image/png') + ';base64,' + img.data;
+                el.alt = String(img.name || 'image');
+                fig.appendChild(el);
+                if (img.name) {
+                    const cap = document.createElement('figcaption');
+                    cap.textContent = String(img.name);
+                    fig.appendChild(cap);
+                }
+                imgWrap.appendChild(fig);
+            }
+            (body || card).appendChild(imgWrap);
+        }
         const foldGroup = card.closest('.agent-fold-group');
         if (foldGroup) this._agentRefreshFoldGroup(foldGroup);
         this._agentScrollTranscript();
@@ -8867,7 +8990,10 @@
         }
         this._agentToggleSessionSidebar(false);
         this._agentRenderPlacement();
-        if (this._agentState) this._agentRenderSessionList();
+        if (this._agentState) {
+            this._agentRenderSessionList();
+            this._agentSaveUiState();
+        }
         this._agentScrollTranscript(true);
         this._agentNotifyLayoutChanged();
     }
@@ -8879,6 +9005,7 @@
         if (view) view.style.display = 'none';
         this._agentDocked = false;
         this._agentDockOnce = false;
+        if (this._agentState) this._agentSaveUiState();
         const tab = document.getElementById('viewTabAgent');
         if (tab) {
             tab.classList.remove('is-docked');
@@ -9161,6 +9288,7 @@
                 }));
             }
             this._agentRenderAttachments();
+            void this._agentSaveDraftNow();
         }
         const input = document.getElementById('agentInput');
         if (input) input.focus();
@@ -9207,6 +9335,7 @@
                 this._agentState.attachments = (this._agentState.attachments || [])
                     .filter((other) => other.id !== item.id);
                 this._agentRenderAttachments();
+                void this._agentSaveDraftNow();
             });
             chip.appendChild(remove);
             row.appendChild(chip);
@@ -11125,6 +11254,8 @@
         const allowedEvents = new Set([
             'acp_turn_done', 'acp_permission_needed', 'acp_error',
             'pty_pattern', 'pty_idle', 'session_ended',
+            'page_intervention', 'page_dom_idle', 'page_navigation',
+            'page_error', 'page_script_event', 'page_yolo_approved', 'page_turn_done',
         ]);
         const evList = Array.from(new Set((Array.isArray(events) ? events : []).filter((e) => allowedEvents.has(e))));
         if (!evList.length) throw new Error('watch_subscribe: no valid events requested');
@@ -11201,10 +11332,14 @@
         }
         this._agentRebuildWatchedSessionIndex();
         this._agentRenderWatchBadge();
+        this._agentRenderSessionList();
+        this._agentSaveRecoverySnapshot();
         const res = {
             watch_id: id,
             session_id: sid,
-            session_kind: (entry && entry.isAcp) || (sess && sess.session_kind === 'acp') ? 'acp' : 'terminal',
+            session_kind: (sess && sess.session_kind === 'page') || (this._isPageSession && this._isPageSession(sid))
+                ? 'page'
+                : ((entry && entry.isAcp) || (sess && sess.session_kind === 'acp') ? 'acp' : 'terminal'),
             current_state: currentState,
             events: evList,
             once: watcher.once,
@@ -11226,6 +11361,8 @@
         map.delete(watchId);
         this._agentRebuildWatchedSessionIndex();
         this._agentRenderWatchBadge();
+        this._agentRenderSessionList();
+        this._agentSaveRecoverySnapshot();
         return true;
     }
 
@@ -11328,6 +11465,58 @@
                     status: payload.status || 'exited',
                     exit_code: payload.exitCode ?? null,
                     reason: payload.reason || '',
+                });
+            }
+        }
+    }
+
+    _agentNotifyPageEvent(pageId, kind, payload = {}) {
+        if (!pageId || !this._agentWatchersBySession) return;
+        const watchers = Array.from(this._agentWatchersBySession.get(pageId) || []);
+        if (!watchers.length) return;
+        const ts = (payload && payload.timestamp) || new Date().toISOString();
+        for (const w of watchers) {
+            if (!this._agentWatcherMap().has(w.id)) continue;
+            if (kind === 'approval_needed' && w.events.has('page_intervention')) {
+                this._agentTriggerWatcher(w, 'page_intervention', {
+                    ...payload,
+                    timestamp: ts,
+                });
+            } else if (kind === 'dom_idle' && w.events.has('page_dom_idle')) {
+                this._agentTriggerWatcher(w, 'page_dom_idle', {
+                    ...payload,
+                    timestamp: ts,
+                });
+            } else if (kind === 'turn_done') {
+                if (w.events.has('page_turn_done')) {
+                    this._agentTriggerWatcher(w, 'page_turn_done', { ...payload, timestamp: ts });
+                } else if (w.events.has('page_dom_idle')) {
+                    this._agentTriggerWatcher(w, 'page_dom_idle', { ...payload, timestamp: ts });
+                }
+            } else if (kind === 'navigated' && w.events.has('page_navigation')) {
+                this._agentTriggerWatcher(w, 'page_navigation', {
+                    url: payload.url || '',
+                    title: payload.title || '',
+                    host: payload.host || '',
+                    timestamp: ts,
+                });
+            } else if (kind === 'page_error' && w.events.has('page_error')) {
+                this._agentTriggerWatcher(w, 'page_error', {
+                    ...payload,
+                    timestamp: ts,
+                });
+            } else if (kind === 'script_event' && w.events.has('page_script_event')) {
+                this._agentTriggerWatcher(w, 'page_script_event', {
+                    event_name: payload.event_name || '',
+                    data: payload.data ?? null,
+                    url: payload.url || '',
+                    title: payload.title || '',
+                    timestamp: ts,
+                });
+            } else if (kind === 'yolo_approved' && w.events.has('page_yolo_approved')) {
+                this._agentTriggerWatcher(w, 'page_yolo_approved', {
+                    ...payload,
+                    timestamp: ts,
                 });
             }
         }
@@ -11505,6 +11694,8 @@
             throw new Error('cron_create: no upcoming fire time within expires_ms');
         }
         this._agentRenderWatchBadge();
+        this._agentRenderSessionList();
+        this._agentSaveRecoverySnapshot();
         return {
             cron_id: id,
             mode,
@@ -11927,4 +12118,689 @@
         // are built dynamically and bind their own listeners (remote-debug
         // modal precedent), so this table is empty for now.
         return { click: {} };
+    }
+
+    // --- Bubble actions (edit / markdown source preview / copy rich & plain) ---
+
+    _agentBubbleSvg(paths, size = 13) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('width', String(size));
+        svg.setAttribute('height', String(size));
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '2');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('aria-hidden', 'true');
+        for (const p of paths) {
+            const el = document.createElementNS(ns, p.tag || 'path');
+            for (const [k, v] of Object.entries(p)) {
+                if (k === 'tag') continue;
+                el.setAttribute(k, String(v));
+            }
+            svg.appendChild(el);
+        }
+        return svg;
+    }
+
+    async _agentCopyBubbleText(btn, text, { richHtml = null } = {}) {
+        const plain = String(text ?? '');
+        let ok = false;
+        try {
+            if (richHtml && typeof ClipboardItem === 'function' && navigator.clipboard && typeof navigator.clipboard.write === 'function') {
+                await navigator.clipboard.write([new ClipboardItem({
+                    'text/html': new Blob([richHtml], { type: 'text/html' }),
+                    'text/plain': new Blob([plain], { type: 'text/plain' }),
+                })]);
+                ok = true;
+            }
+        } catch (_) { /* fall back to plain text */ }
+        if (!ok) {
+            try {
+                const sb = window.__omtShellBridge;
+                if (sb && typeof sb.writeClipboardText === 'function') {
+                    await sb.writeClipboardText(plain);
+                    ok = true;
+                } else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    await navigator.clipboard.writeText(plain);
+                    ok = true;
+                }
+            } catch (_) { ok = false; }
+        }
+        if (ok && btn) {
+            const prev = Array.from(btn.childNodes);
+            btn.classList.add('is-copied');
+            btn.replaceChildren(this._agentBubbleSvg([{ d: 'M20 6 9 17l-5-5' }], 13));
+            setTimeout(() => {
+                btn.classList.remove('is-copied');
+                if (btn.isConnected) btn.replaceChildren(...prev);
+            }, 1400);
+        }
+    }
+
+    _agentAttachBubbleFooter(node, { ts = null, durationMs = 0 } = {}) {
+        if (!node) return;
+        const oldMeta = node.querySelector(':scope > .agent-msg-meta');
+        if (oldMeta) oldMeta.remove();
+        let footer = node.querySelector(':scope > .agent-msg-footer');
+        if (footer) footer.remove();
+        footer = document.createElement('div');
+        footer.className = 'agent-msg-footer';
+
+        const meta = this._agentMessageMeta(ts, durationMs);
+        if (meta) footer.appendChild(meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'agent-bubble-actions';
+
+        const kind = node._agentKind || (node.classList.contains('agent-msg-user') ? 'user' : 'assistant');
+        const body = node.querySelector(':scope > .agent-msg-body');
+        const getPlain = () => String(node._agentRawText ?? (body ? body.textContent : '') ?? '');
+
+        if (kind === 'user') {
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'agent-bubble-btn agent-bubble-edit';
+            const editLbl = this._agentT('agent_bubble_edit');
+            editBtn.title = editLbl;
+            editBtn.setAttribute('aria-label', editLbl);
+            editBtn.appendChild(this._agentBubbleSvg([
+                { d: 'M12 20h9' },
+                { d: 'M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z' },
+            ], 13));
+            editBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                this._agentRecallMessageToComposer(getPlain());
+            });
+            actions.appendChild(editBtn);
+        }
+
+        if (body) {
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'agent-bubble-btn agent-bubble-toggle-md';
+            const refreshToggle = () => {
+                const isSource = !!node._agentShowSource;
+                const lbl = this._agentT(isSource ? 'agent_bubble_show_rendered' : 'agent_bubble_show_source');
+                toggleBtn.title = lbl;
+                toggleBtn.setAttribute('aria-label', lbl);
+                toggleBtn.replaceChildren(this._agentBubbleSvg(isSource ? [
+                    { d: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7Z' },
+                    { tag: 'circle', cx: '12', cy: '12', r: '3' },
+                ] : [
+                    { d: 'M7 6 1 12l6 6M17 6l6 6-6 6M14 3l-4 18' },
+                ], 13));
+            };
+            refreshToggle();
+            toggleBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                node._agentShowSource = !node._agentShowSource;
+                const rawText = getPlain();
+                if (node._agentShowSource) {
+                    body.classList.add('agent-md-source');
+                    body.textContent = rawText;
+                } else {
+                    body.classList.remove('agent-md-source');
+                    this._agentMarkdownRender(body, rawText);
+                }
+                refreshToggle();
+            });
+            actions.appendChild(toggleBtn);
+        }
+
+        const richBtn = document.createElement('button');
+        richBtn.type = 'button';
+        richBtn.className = 'agent-bubble-btn agent-bubble-copy-rich';
+        const richLbl = this._agentT('agent_bubble_copy_rich');
+        richBtn.title = richLbl;
+        richBtn.setAttribute('aria-label', richLbl);
+        richBtn.appendChild(this._agentBubbleSvg([
+            { tag: 'rect', x: '9', y: '9', width: '13', height: '13', rx: '2' },
+            { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' },
+            { d: 'M12 13h7M12 16h5M12 19h4' },
+        ], 13));
+        richBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const plain = getPlain();
+            let html = '';
+            if (body && !node._agentShowSource) {
+                html = body.innerHTML;
+            } else {
+                const tmp = document.createElement('div');
+                this._agentMarkdownRender(tmp, plain);
+                html = tmp.innerHTML;
+            }
+            void this._agentCopyBubbleText(richBtn, plain, { richHtml: html });
+        });
+        actions.appendChild(richBtn);
+
+        const plainBtn = document.createElement('button');
+        plainBtn.type = 'button';
+        plainBtn.className = 'agent-bubble-btn agent-bubble-copy-plain';
+        const plainLbl = this._agentT('agent_bubble_copy_plain');
+        plainBtn.title = plainLbl;
+        plainBtn.setAttribute('aria-label', plainLbl);
+        plainBtn.appendChild(this._agentBubbleSvg([
+            { tag: 'rect', x: '9', y: '9', width: '13', height: '13', rx: '2' },
+            { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' },
+        ], 13));
+        plainBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            void this._agentCopyBubbleText(plainBtn, getPlain());
+        });
+        actions.appendChild(plainBtn);
+
+        footer.appendChild(actions);
+        node.appendChild(footer);
+    }
+
+    _agentRecallMessageToComposer(text) {
+        const input = document.getElementById('agentInput');
+        if (!input) return;
+        input.value = String(text || '');
+        this._agentResizeInput(input);
+        this._agentScheduleSaveDraft();
+        input.focus();
+        try { input.setSelectionRange(input.value.length, input.value.length); } catch (_) {}
+    }
+
+    // --- Settings: Tool Groups & Per-Tool Enable/Disable Toggles ---------------
+
+    _agentRenderToolsSection(el) {
+        const toolsMod = window.__omtAgentTools;
+        if (!toolsMod || !Array.isArray(toolsMod.TOOL_GROUPS)) return;
+        const section = document.createElement('section');
+        section.className = 'agent-settings-section agent-tools-section';
+        const title = document.createElement('h4');
+        title.textContent = this._agentT('agent_tools_title');
+        section.appendChild(title);
+        const desc = document.createElement('p');
+        desc.className = 'agent-settings-section-description';
+        desc.textContent = this._agentT('agent_tools_desc');
+        section.appendChild(desc);
+
+        const dummyReg = (() => {
+            try { return toolsMod.createBuiltinTools({ app: this, state: { createdSessions: new Map(), plan: [] } }); }
+            catch (_) { return null; }
+        })();
+
+        const container = document.createElement('div');
+        container.id = 'agentToolsBox';
+        container.className = 'agent-tools-groups';
+
+        const renderAll = () => {
+            const disabled = toolsMod.loadDisabledTools(localStorage);
+            container.textContent = '';
+            for (const group of toolsMod.TOOL_GROUPS) {
+                const details = document.createElement('details');
+                details.className = 'agent-tool-group';
+                details.dataset.groupId = group.id;
+                if (group.id === 'remote_files' || group.id === 'local_files' || group.id === 'network' || group.id === 'local_utils') {
+                    details.open = true;
+                }
+                const summary = document.createElement('summary');
+                summary.className = 'agent-tool-group-head';
+
+                const left = document.createElement('div');
+                left.className = 'agent-tool-group-info';
+                const gTitle = document.createElement('strong');
+                gTitle.textContent = this._agentT(group.titleKey);
+                const enabledCount = group.tools.filter((n) => !disabled.has(n)).length;
+                const countPill = document.createElement('span');
+                countPill.className = 'agent-tool-group-count';
+                countPill.textContent = `${enabledCount}/${group.tools.length}`;
+                left.append(gTitle, countPill);
+                if (group.descKey) {
+                    const gDesc = document.createElement('span');
+                    gDesc.className = 'agent-tool-group-desc';
+                    gDesc.textContent = this._agentT(group.descKey);
+                    left.appendChild(gDesc);
+                }
+
+                const gToggle = document.createElement('input');
+                gToggle.type = 'checkbox';
+                gToggle.className = 'agent-tool-toggle';
+                gToggle.checked = enabledCount === group.tools.length;
+                gToggle.indeterminate = enabledCount > 0 && enabledCount < group.tools.length;
+                gToggle.setAttribute('aria-label', this._agentT(group.titleKey));
+                gToggle.addEventListener('click', (ev) => ev.stopPropagation());
+                gToggle.addEventListener('change', (ev) => {
+                    ev.stopPropagation();
+                    const next = toolsMod.loadDisabledTools(localStorage);
+                    if (gToggle.checked) {
+                        for (const t of group.tools) next.delete(t);
+                    } else {
+                        for (const t of group.tools) next.add(t);
+                    }
+                    toolsMod.saveDisabledTools(localStorage, next);
+                    renderAll();
+                });
+
+                summary.append(left, gToggle);
+                details.appendChild(summary);
+
+                const list = document.createElement('div');
+                list.className = 'agent-tool-group-list';
+                for (const toolName of group.tools) {
+                    const row = document.createElement('label');
+                    row.className = 'agent-tool-item-row';
+                    const meta = dummyReg && dummyReg.get(toolName);
+                    const info = document.createElement('div');
+                    info.className = 'agent-tool-item-info';
+                    const headLine = document.createElement('div');
+                    headLine.className = 'agent-tool-item-head';
+                    const code = document.createElement('code');
+                    code.textContent = toolName;
+                    headLine.appendChild(code);
+                    const risk = (meta && meta.risk) || 'readonly';
+                    const riskBadge = document.createElement('span');
+                    riskBadge.className = 'agent-tool-risk-badge is-' + risk;
+                    riskBadge.textContent = this._agentT('agent_tool_risk_' + risk);
+                    headLine.appendChild(riskBadge);
+                    info.appendChild(headLine);
+                    if (meta && meta.description) {
+                        const d = document.createElement('span');
+                        d.className = 'agent-tool-item-desc';
+                        d.textContent = meta.description.slice(0, 140) + (meta.description.length > 140 ? '…' : '');
+                        info.appendChild(d);
+                    }
+                    const chk = document.createElement('input');
+                    chk.type = 'checkbox';
+                    chk.className = 'agent-tool-toggle';
+                    chk.checked = !disabled.has(toolName);
+                    chk.dataset.toolName = toolName;
+                    chk.addEventListener('change', () => {
+                        const next = toolsMod.loadDisabledTools(localStorage);
+                        if (chk.checked) next.delete(toolName);
+                        else next.add(toolName);
+                        toolsMod.saveDisabledTools(localStorage, next);
+                        renderAll();
+                    });
+                    row.append(info, chk);
+                    list.appendChild(row);
+                }
+                details.appendChild(list);
+                container.appendChild(details);
+            }
+        };
+
+        renderAll();
+        section.appendChild(container);
+        el.appendChild(section);
+    }
+
+    // --- Osan self provider/model switching (tool + UI helper) -----------------
+
+    async _agentSwitchProviderModel({ provider = null, model = '', agent = null } = {}) {
+        const mods = this._agentMods();
+        const profiles = this._agentProfiles();
+        if (!profiles.length) throw new Error('osan_switch_model: no provider profiles configured');
+        const active = (agent && agent.profile) || this._agentActiveProfile();
+        let entry = null;
+        if (provider) {
+            const lower = String(provider).toLowerCase();
+            entry = profiles.find((p) => String(p.id).toLowerCase() === lower
+                || String(p.name || '').toLowerCase() === lower) || null;
+            if (!entry) {
+                throw new Error('osan_switch_model: unknown provider "' + provider + '" — available: '
+                    + profiles.map((p) => `${p.name || p.id} (${p.id})`).join(', '));
+            }
+        } else {
+            entry = profiles.find((p) => active && p.id === active.id) || profiles[0];
+        }
+        const rawModels = Array.isArray(entry.models) && entry.models.length
+            ? entry.models.map((m) => (typeof m === 'string' ? m : m && m.id)).filter(Boolean)
+            : (entry.model ? [entry.model] : []);
+        let targetModel = String(model || '').trim();
+        if (!targetModel) targetModel = entry.model || rawModels[0] || '';
+        if (rawModels.length && !rawModels.includes(targetModel)) {
+            const lowerM = targetModel.toLowerCase();
+            const matched = rawModels.find((m) => String(m).toLowerCase() === lowerM);
+            if (!matched) {
+                throw new Error(`osan_switch_model: model "${targetModel}" is not listed on provider "${entry.name || entry.id}" — available: ${rawModels.join(', ')}`);
+            }
+            targetModel = matched;
+        }
+        entry.model = targetModel;
+        mods.store.saveProfiles(localStorage, profiles);
+        if (this._agentState) this._agentState.activeProfileId = entry.id;
+        this._agentPersistSelection();
+        const targetHarness = agent || this._agentCurrentHarness();
+        if (targetHarness && typeof this._agentApplyProfile === 'function') {
+            this._agentApplyProfile(targetHarness, entry);
+        }
+        if (this._agentState && this._agentState.sessionId === (targetHarness && targetHarness.sessionId)) {
+            void this._agentPatchCurrentMeta({ provider: entry.id, model: targetModel });
+            this._agentRenderModels();
+            this._agentRenderContextMeter();
+            this._agentUpdateStatus();
+        }
+        return {
+            switched: true,
+            provider_id: entry.id,
+            provider_name: entry.name || entry.id,
+            model: targetModel,
+        };
+    }
+
+    // --- Osan composer draft persistence (text + images + attachments) ---------
+
+    _agentDraftKey(chatId) {
+        return 'osan:' + String(chatId || '__new__');
+    }
+
+    _agentDraftStore() {
+        const acpView = typeof window !== 'undefined' ? window.__omtAcpView : null;
+        return acpView && typeof acpView.getAcpDraftStore === 'function'
+            ? acpView.getAcpDraftStore() : null;
+    }
+
+    _agentScheduleSaveDraft() {
+        clearTimeout(this._agentDraftTimer);
+        this._agentDraftTimer = setTimeout(() => { void this._agentSaveDraftNow(); }, 220);
+    }
+
+    async _agentSaveDraftNow(chatIdOverride = null) {
+        clearTimeout(this._agentDraftTimer);
+        const input = document.getElementById('agentInput');
+        if (!input || !this._agentState) return;
+        const cid = chatIdOverride || this._agentState.sessionId || '__new__';
+        const key = this._agentDraftKey(cid);
+        const text = String(input.value || '');
+        const attachments = (this._agentState.attachments || [])
+            .filter((item) => item && !item.reading && !item.error)
+            .map((item) => (item.kind === 'image'
+                ? { kind: 'image', id: item.id, name: item.name, size: item.size, media_type: item.media_type, data: item.data }
+                : { kind: 'file', id: item.id, name: item.name, size: item.size, text: item.text }));
+        try {
+            const raw = localStorage.getItem('omt_agent_draft_text_v1');
+            const map = raw ? JSON.parse(raw) : {};
+            if (text.trim()) map[cid] = { text: text.slice(0, 16000), updatedAt: Date.now() };
+            else delete map[cid];
+            const keys = Object.keys(map);
+            if (keys.length > 20) {
+                keys.sort((a, b) => (map[a].updatedAt || 0) - (map[b].updatedAt || 0));
+                for (const oldKey of keys.slice(0, keys.length - 20)) delete map[oldKey];
+            }
+            if (Object.keys(map).length) localStorage.setItem('omt_agent_draft_text_v1', JSON.stringify(map));
+            else localStorage.removeItem('omt_agent_draft_text_v1');
+        } catch (_) { /* best effort */ }
+
+        const store = this._agentDraftStore();
+        if (!store) return;
+        try {
+            if (!text.trim() && !attachments.length) {
+                await store.remove(key);
+            } else {
+                await store.save(key, {
+                    text,
+                    attachments,
+                    updatedAt: Date.now(),
+                });
+            }
+        } catch (_) { /* best effort */ }
+    }
+
+    _agentClearDraftFor(chatId) {
+        const cid = chatId || '__new__';
+        const key = this._agentDraftKey(cid);
+        try {
+            const raw = localStorage.getItem('omt_agent_draft_text_v1');
+            if (raw) {
+                const map = JSON.parse(raw);
+                delete map[cid];
+                if (Object.keys(map).length) localStorage.setItem('omt_agent_draft_text_v1', JSON.stringify(map));
+                else localStorage.removeItem('omt_agent_draft_text_v1');
+            }
+        } catch (_) { /* ignore */ }
+        const store = this._agentDraftStore();
+        if (store) void store.remove(key).catch(() => {});
+    }
+
+    async _agentRestoreDraftFor(chatId) {
+        const cid = chatId || '__new__';
+        const input = document.getElementById('agentInput');
+        if (!input || !this._agentState) return;
+        let restoredText = '';
+        let restoredAttachments = [];
+        const store = this._agentDraftStore();
+        if (store) {
+            try {
+                const snap = await store.load(this._agentDraftKey(cid));
+                if (snap && typeof snap === 'object') {
+                    if (typeof snap.text === 'string') restoredText = snap.text;
+                    if (Array.isArray(snap.attachments)) restoredAttachments = snap.attachments;
+                }
+            } catch (_) { /* fall back to localStorage */ }
+        }
+        if (!restoredText) {
+            try {
+                const raw = localStorage.getItem('omt_agent_draft_text_v1');
+                const map = raw ? JSON.parse(raw) : {};
+                if (map && map[cid] && typeof map[cid].text === 'string') restoredText = map[cid].text;
+            } catch (_) { /* ignore */ }
+        }
+        const currentCid = this._agentState.sessionId || '__new__';
+        if (currentCid !== cid) return;
+        if (!input.value && restoredText) {
+            input.value = restoredText;
+            this._agentResizeInput(input);
+        }
+        if (!(this._agentState.attachments || []).length && restoredAttachments.length) {
+            this._agentState.attachments = restoredAttachments.map((item, idx) => ({
+                id: item.id || ('att-restored-' + idx),
+                name: String(item.name || 'file'),
+                size: Number(item.size) || 0,
+                kind: item.kind === 'image' ? 'image' : 'file',
+                media_type: item.media_type,
+                data: item.data,
+                text: item.text,
+                reading: false,
+            }));
+            this._agentRenderAttachments();
+        }
+    }
+
+    // --- Window exit state persistence & interrupted session recovery ----------
+
+    _agentSaveUiState() {
+        if (!this._agentState) return;
+        try {
+            const isOpen = this._agentInOwnWindow()
+                || this._agentDocked === true
+                || document.body.classList.contains('agent-mode');
+            const payload = {
+                open: isOpen,
+                placement: this._agentInOwnWindow() ? 'window' : (this._agentDocked ? 'dock' : (document.body.classList.contains('agent-mode') ? 'page' : this._agentPlacement())),
+                lastSessionId: this._agentState.sessionId || null,
+                sidebarTab: this._agentState.sidebarTab || 'sessions',
+                updatedAt: Date.now(),
+            };
+            localStorage.setItem('omt_agent_ui_state', JSON.stringify(payload));
+        } catch (_) { /* best effort */ }
+    }
+
+    _agentReadUiState() {
+        try {
+            const raw = localStorage.getItem('omt_agent_ui_state');
+            const parsed = raw ? JSON.parse(raw) : null;
+            return parsed && typeof parsed === 'object' ? parsed : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    _agentMaybeRestoreOpenOnStartup() {
+        if (this._agentStartupRestoreRan || this._agentInOwnWindow()) return;
+        this._agentStartupRestoreRan = true;
+        if (typeof this._agentEnabled === 'function' && !this._agentEnabled()) return;
+        const ui = this._agentReadUiState();
+        if (!ui || !ui.open) return;
+        if (ui.placement === 'dock' || ui.placement === 'page') {
+            this._agentLocalPlacement = ui.placement;
+            this.switchAgentView(true);
+        }
+    }
+
+    _agentSaveRecoverySnapshot() {
+        try {
+            const byChat = new Map();
+            const ensureEntry = (cid) => {
+                if (!cid) return null;
+                let rec = byChat.get(cid);
+                if (!rec) {
+                    rec = {
+                        chat_id: cid,
+                        was_running: false,
+                        goal: null,
+                        watches: [],
+                        crons: [],
+                        interrupted_at: Date.now(),
+                    };
+                    byChat.set(cid, rec);
+                }
+                return rec;
+            };
+            const captureHarness = (cid, h, isRunning) => {
+                if (!cid || !h) return;
+                const goal = h.goal && (h.goal.status === 'active' || h.goal.status === 'waiting') ? h.goal : null;
+                if (!isRunning && !goal) return;
+                const rec = ensureEntry(cid);
+                if (isRunning) rec.was_running = true;
+                if (goal) rec.goal = { text: goal.text || goal.objective || '', status: goal.status, started_at: goal.started_at || null };
+            };
+            if (this._agentState && this._agentState.sessionId && this._agentState.harness) {
+                captureHarness(this._agentState.sessionId, this._agentState.harness, !!this._agentState.running);
+            }
+            for (const [cid, run] of this._agentRunMap().entries()) {
+                if (run && run.harness) captureHarness(cid, run.harness, true);
+            }
+            for (const w of this._agentWatcherMap().values()) {
+                if (!w || !w.chatId) continue;
+                const rec = ensureEntry(w.chatId);
+                const meta = this._agentResolveTargetMeta('', w.sessionId);
+                rec.watches.push({
+                    watch_id: w.id,
+                    session_id: w.sessionId,
+                    session_name: meta.sessionName || w.sessionId,
+                    device_name: meta.deviceName || '',
+                    events: Array.from(w.events || []),
+                    pattern: w.patternRaw || undefined,
+                    once: !!w.once,
+                    check_interval_ms: w.checkIntervalMs || 0,
+                    timeout_ms: w.timeoutMs || 0,
+                    note: w.note || '',
+                });
+            }
+            for (const c of this._agentSessionCronMap().values()) {
+                if (!c || !c.chatId) continue;
+                const rec = ensureEntry(c.chatId);
+                rec.crons.push({
+                    cron_id: c.id,
+                    mode: c.mode,
+                    cron: c.cronRaw || undefined,
+                    interval_ms: c.intervalMs || undefined,
+                    delay_ms: c.delayMs || undefined,
+                    max_runs: c.maxRuns,
+                    run_count: c.runCount,
+                    note: c.note || '',
+                });
+            }
+            const entries = Array.from(byChat.values()).filter(
+                (e) => e.was_running || e.goal || e.watches.length > 0 || e.crons.length > 0
+            );
+            if (!entries.length) {
+                localStorage.removeItem('omt_agent_recovery_v1');
+            } else {
+                localStorage.setItem('omt_agent_recovery_v1', JSON.stringify({
+                    updated_at: Date.now(),
+                    entries,
+                }));
+            }
+        } catch (_) { /* best effort */ }
+    }
+
+    _agentPersistOnExit() {
+        this._agentSaveUiState();
+        void this._agentSaveDraftNow();
+        this._agentSaveRecoverySnapshot();
+    }
+
+    async _agentRestoreSessionOnInit() {
+        if (this._agentInitRestored) return;
+        this._agentInitRestored = true;
+        const ui = this._agentReadUiState();
+        if (ui && ui.sidebarTab === 'schedules') {
+            this._agentSwitchSidebarTab('schedules');
+        }
+        const lastId = ui && ui.lastSessionId;
+        if (lastId && !this._agentState.sessionId && (this._agentState.sessions || []).some((m) => m.id === lastId)) {
+            await this._agentSwitchSession(lastId);
+        } else if (!this._agentState.sessionId) {
+            await this._agentRestoreDraftFor('__new__');
+        }
+        setTimeout(() => { void this._agentRecoverInterruptedSessions(); }, 1500);
+    }
+
+    async _agentRecoverInterruptedSessions() {
+        if (this._agentRecoveryAttempted) return;
+        this._agentRecoveryAttempted = true;
+        if (!this._agentActiveProfile()) return;
+        let snap = null;
+        try {
+            const raw = localStorage.getItem('omt_agent_recovery_v1');
+            snap = raw ? JSON.parse(raw) : null;
+        } catch (_) { snap = null; }
+        if (!snap || !Array.isArray(snap.entries) || !snap.entries.length) return;
+        if (snap.updated_at && Date.now() - snap.updated_at > 24 * 60 * 60 * 1000) {
+            try { localStorage.removeItem('omt_agent_recovery_v1'); } catch (_) {}
+            return;
+        }
+        try { localStorage.removeItem('omt_agent_recovery_v1'); } catch (_) {}
+
+        const knownIds = new Set((this._agentState && this._agentState.sessions || []).map((m) => m.id));
+        const targets = snap.entries.filter((e) => e && e.chat_id && knownIds.has(e.chat_id));
+        if (!targets.length) return;
+
+        for (const rec of targets) {
+            const lines = [
+                '[event: session_interrupted_recovery] The Oh My Term window restarted or reloaded (omtn launch / omta update) and interrupted this Osan session.',
+            ];
+            if (rec.interrupted_at) {
+                lines.push('Interrupted at: ' + new Date(rec.interrupted_at).toISOString());
+            }
+            if (rec.was_running) {
+                lines.push('Status before interruption: an active turn was in progress and was terminated by the reload.');
+            }
+            if (rec.goal && rec.goal.text) {
+                lines.push('Active /goal before interruption: ' + rec.goal.text);
+            }
+            const payload = {
+                was_running: !!rec.was_running,
+                goal: rec.goal || null,
+                dropped_watches: rec.watches || [],
+                dropped_crons: rec.crons || [],
+            };
+            lines.push('<tool_output source="event" untrusted="true">');
+            lines.push(JSON.stringify(payload, null, 2));
+            lines.push('</tool_output>');
+            lines.push(
+                'In-memory watches and session crons do not survive a reload. Please inspect the current status of the relevant sessions (acp_session_read / terminal_read), re-register any watch_subscribe or cron_create entries that are still needed, and continue your active goal / interrupted task without repeating completed side effects.'
+            );
+            const promptText = lines.join('\n');
+            if (this._agentState && this._agentState.sessionId === rec.chat_id && this._agentState.harness) {
+                this._agentDeliverEventPrompt(rec.chat_id, promptText, rec.chat_id, 'session_interrupted_recovery');
+            } else {
+                if (this._agentState && !this._agentState.sessionId) {
+                    const opened = await this._agentSwitchSession(rec.chat_id);
+                    if (opened) {
+                        this._agentDeliverEventPrompt(rec.chat_id, promptText, rec.chat_id, 'session_interrupted_recovery');
+                    }
+                } else {
+                    this._agentDeliverEventPrompt(rec.chat_id, promptText, rec.chat_id, 'session_interrupted_recovery');
+                }
+            }
+        }
     }

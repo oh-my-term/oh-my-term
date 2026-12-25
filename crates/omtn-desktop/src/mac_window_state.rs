@@ -991,8 +991,9 @@ mod platform {
         }
         let mut restored = 0;
         for entry in saved_snapshot.iter().filter(|entry| entry.label != "main") {
-            let split = entry.split_layout.is_some();
-            let label = if split {
+            let agent = entry.label.starts_with("terminal-agent-");
+            let split = !agent && entry.split_layout.is_some();
+            let label = if split || agent {
                 None
             } else {
                 Some(entry.label.as_str())
@@ -1002,10 +1003,14 @@ mod platform {
                 &entry.profile_id,
                 None,
                 split,
-                entry.split_layout.as_deref(),
+                if split {
+                    entry.split_layout.as_deref()
+                } else {
+                    None
+                },
                 label,
                 false,
-                false,
+                agent,
             ) {
                 tracing::warn!(%error, label = %entry.label, "could not reopen a Mac terminal window");
             } else {

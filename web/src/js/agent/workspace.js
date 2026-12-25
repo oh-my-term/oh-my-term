@@ -55,16 +55,32 @@ function b64decodeText(b64) {
     return new TextDecoder().decode(bytes);
 }
 
-// Invoke agent_fs_read and decode; throws on native errors (invoke rejects
-// or the response carries {error}).
-export async function fsRead(invoke, rootId, relPath, maxBytes) {
+// Invoke agent_fs_read and return the raw base64 + byte size (used for binary/image reads).
+export async function fsReadRaw(invoke, rootId, relPath, maxBytes) {
     const res = await invoke('agent_fs_read', {
         root_id: rootId,
         rel_path: String(relPath),
         max_bytes: maxBytes || 65536,
     });
     if (!res || res.error) throw new Error('agent_fs_read: ' + ((res && res.error) || 'no result'));
-    return b64decodeText(res.data_b64);
+    return { data_b64: String(res.data_b64 || ''), size: Number(res.size) || 0 };
+}
+
+// Invoke agent_fs_read and decode; throws on native errors (invoke rejects
+// or the response carries {error}).
+export async function fsRead(invoke, rootId, relPath, maxBytes) {
+    const raw = await fsReadRaw(invoke, rootId, relPath, maxBytes);
+    return b64decodeText(raw.data_b64);
+}
+
+// List all confirmed native directory grants sorted stably by path.
+export async function listGrants(invoke) {
+    const res = await invoke('agent_fs_grant_list', {});
+    const grants = Array.isArray(res) ? res : ((res && res.grants) || []);
+    return grants
+        .filter((g) => g && g.root_id && g.path)
+        .map((g) => ({ root_id: String(g.root_id), path: String(g.path), mode: String(g.mode || 'read') }))
+        .sort((a, b) => a.path.localeCompare(b.path));
 }
 
 export async function fsList(invoke, rootId, relPath) {

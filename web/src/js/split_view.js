@@ -2125,6 +2125,7 @@
         this._splitRenderDividers(view);
         this._renderSplitChrome();
         this._splitSaveLayout();
+        this._schedulePageBoundsSync?.();
     }
 
     _renderSplitChrome() {
@@ -2168,16 +2169,21 @@
             pane.transfer.hidden = conflict;
             pane.transfer.disabled = !!view.connection.transferring;
             const isAcp = !!this._isAcpSession?.(pane.sid);
+            const isPage = !!this._isPageSession?.(pane.sid);
             if (pane.subTerm) {
                 pane.subTerm.hidden = !isAcp;
                 pane.subTerm.disabled = !isAcp || preview || entry?.ws?.readyState !== WebSocket.OPEN;
                 pane.subTerm.setAttribute('aria-pressed', String(Boolean(view.subTermPanels?.has(pane.sid))));
             }
-            pane.freeze.hidden = isAcp;
-            pane.freeze.disabled = isAcp || preview || conflict || !entry;
-            if (!isAcp) this._syncFreezeButton(pane.freeze, !!entry?.splitFrozen);
+            if (pane.files) pane.files.hidden = isPage;
+            if (pane.nav) pane.nav.hidden = isPage;
+            if (pane.fontToggle) pane.fontToggle.hidden = isPage;
+            if (pane.font) pane.font.hidden = isPage;
+            pane.freeze.hidden = isAcp || isPage;
+            pane.freeze.disabled = isAcp || isPage || preview || conflict || !entry;
+            if (!isAcp && !isPage) this._syncFreezeButton(pane.freeze, !!entry?.splitFrozen);
             const cached = entry?.frozenView?.state === 'done';
-            pane.frozenBadge.hidden = isAcp || (!entry?.splitFrozen && !cached);
+            pane.frozenBadge.hidden = isAcp || isPage || (!entry?.splitFrozen && !cached);
             pane.frozenBadge.title = this.t(cached ? 'overlay_session_frozen_title' : 'split_frozen_hint');
             pane.nav.disabled = preview || conflict || !entry;
             pane.files.disabled = preview || entry?.ws?.readyState !== WebSocket.OPEN;
@@ -2388,7 +2394,12 @@
         entry.splitConflict = false;
         if (entry.el.parentNode !== pane.terminal) {
             pane.terminal.append(entry.el);
-            entry.el.style.display = '';
+            entry.el.style.display = entry.isPage ? 'flex' : '';
+        }
+        if (entry.isPage) {
+            this._schedulePageBoundsSync?.();
+            if (this.currentSessionId === pane.sid) this._splitActivate(pane.sid);
+            return;
         }
         entry.userDetached = false;
         entry.paywallDetached = false;
@@ -2592,6 +2603,7 @@
             if (fit) {
                 this._renderSplitChrome();
             }
+            this._schedulePageBoundsSync?.();
         });
     }
 
@@ -2638,6 +2650,9 @@
         if (entry?.el) {
             entry.el.style.display = 'none';
             document.getElementById('terminal').append(entry.el);
+        }
+        if (entry?.isPage) {
+            this._schedulePageBoundsSync?.();
         }
         view.panes.delete(sid);
         pane.element.remove();

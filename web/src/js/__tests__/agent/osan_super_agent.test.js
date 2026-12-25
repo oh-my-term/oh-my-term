@@ -710,7 +710,7 @@ describe('Osan about itself', () => {
         expect(status.tools).toContain('osan_status');
         expect(status.tools).toContain('terminal_exec');
         expect(status.last_turn).toMatchObject({ status: 'error', class: 'unauthorized' });
-        expect(status.host.capabilities).toEqual({ secrets: true, http: true, fs: false, mcp: false });
+        expect(status.host.capabilities).toEqual({ secrets: true, http: true, fs: false, mcp: false, bash: false, page_sessions: false });
         expect(status.mcp_servers).toBeNull();
         expect(status.runbooks).toContain('self-check');
         const text = JSON.stringify(status);

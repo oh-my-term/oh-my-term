@@ -34,8 +34,12 @@ export function estimateMessageTokens(messages) {
     let total = 0;
     for (const m of messages || []) {
         for (const b of m.blocks || []) {
-            if (b.type === 'tool_result') total += estimateTokens(b.content);
-            else if (b.type === 'raw') total += estimateTokens(JSON.stringify(b.raw));
+            if (b.type === 'tool_result') {
+                total += estimateTokens(b.content);
+                if (Array.isArray(b.images) && b.images.length) {
+                    total += IMAGE_BLOCK_TOKENS * b.images.length;
+                }
+            } else if (b.type === 'raw') total += estimateTokens(JSON.stringify(b.raw));
             else if (b.type === 'image') total += IMAGE_BLOCK_TOKENS;
             else total += estimateTokens(b.text || b.input && JSON.stringify(b.input) || '');
         }
@@ -50,7 +54,9 @@ function imagePlaceholder(block) {
 }
 
 export function messagesHaveImages(messages) {
-    return (messages || []).some((m) => (m.blocks || []).some((b) => b && b.type === 'image'));
+    return (messages || []).some((m) => (m.blocks || []).some((b) => (
+        b && (b.type === 'image' || (b.type === 'tool_result' && Array.isArray(b.images) && b.images.length > 0))
+    )));
 }
 
 // Middle truncation keeping head+tail, with an explicit marker so the model
@@ -129,6 +135,7 @@ export function blocksToOpenAIMessages(messages, { images = true, reasoningOrigi
         let assistantText = '';
         let assistantReasoning = '';
         const afterTools = [];
+        const pendingToolImages = [];
         const pushUserPart = (part) => {
             const last = afterTools[afterTools.length - 1];
             if (last && last.role === 'user' && Array.isArray(last.content)) {
@@ -176,8 +183,27 @@ export function blocksToOpenAIMessages(messages, { images = true, reasoningOrigi
                     tool_call_id: block.tool_use_id,
                     content: (block.is_error ? '[tool execution failed] ' : '') + content,
                 });
+                if (Array.isArray(block.images) && block.images.length) {
+                    for (const img of block.images) {
+                        if (img) pendingToolImages.push(img);
+                    }
+                }
             }
             // raw blocks are dropped on the openai wire.
+        }
+        if (pendingToolImages.length && msg.role !== 'assistant') {
+            for (const img of pendingToolImages) {
+                const label = img && img.name ? String(img.name).replace(/[\r\n\]]/g, ' ').slice(0, 120) : 'image';
+                if (images && img.data) {
+                    pushUserPart({ type: 'text', text: '[Tool image attachment: ' + label + ']' });
+                    pushUserPart({
+                        type: 'image_url',
+                        image_url: { url: 'data:' + (img.media_type || 'image/png') + ';base64,' + img.data },
+                    });
+                } else {
+                    pushUserPart({ type: 'text', text: imagePlaceholder(img) });
+                }
+            }
         }
         if (msg.role === 'assistant') {
             const m = { role: 'assistant' };
@@ -293,7 +319,21 @@ export function anthropicRequestBody({ model, system, messages, tools, maxTokens
             // blocks are internal-only.
             const content = [];
             for (const b of m.blocks || []) {
-                if (b.type === 'text' || b.type === 'tool_use' || b.type === 'tool_result') {
+                if (b.type === 'tool_result' && Array.isArray(b.images) && b.images.length) {
+                    const parts = [];
+                    if (b.content !== undefined && b.content !== null && b.content !== '') {
+                        parts.push({ type: 'text', text: typeof b.content === 'string' ? b.content : JSON.stringify(b.content) });
+                    }
+                    for (const img of b.images) {
+                        if (!img) continue;
+                        parts.push(images && img.data
+                            ? { type: 'image', source: { type: 'base64', media_type: img.media_type || 'image/png', data: img.data } }
+                            : { type: 'text', text: imagePlaceholder(img) });
+                    }
+                    const tr = { type: 'tool_result', tool_use_id: b.tool_use_id, content: parts };
+                    if (b.is_error) tr.is_error = true;
+                    content.push(tr);
+                } else if (b.type === 'text' || b.type === 'tool_use' || b.type === 'tool_result') {
                     content.push(b);
                 } else if (b.type === 'image' && m.role !== 'assistant') {
                     content.push(images && b.data

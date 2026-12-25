@@ -508,12 +508,20 @@ impl omtn_agent::HttpFetchEvents for WindowScopedHttpEvents {
     }
 }
 
-/// Resolve the fetch against the secret store, enforcing the P1a policy that
-/// every fetch spends a stored secret (so the origin pin always applies).
+/// Resolve the fetch against the secret store. When `public_fetch` is false
+/// (the default for provider calls), every fetch must spend a stored secret so
+/// its origin pin always applies. When `public_fetch` is explicitly true and no
+/// secret is requested, validate the request without attaching any secret so
+/// Osan's user-approved `http_fetch` tool can reach arbitrary public endpoints
+/// via the native egress stack (bypassing WebView CORS).
 async fn validated_fetch_with_secret(
     profile_id: &str,
     req: HttpFetchReq,
+    public_fetch: bool,
 ) -> Result<ValidatedFetch, String> {
+    if public_fetch && req.secret_name.is_none() && req.secret_scheme.is_none() {
+        return omtn_agent::validate_fetch(req, None);
+    }
     let secret_name = req.secret_name.clone().ok_or_else(|| {
         "agent_http_fetch requires secret_name — store a secret and pin its allowed_origins first"
             .to_string()
@@ -549,6 +557,7 @@ pub async fn agent_http_fetch(
     secret_name: Option<String>,
     secret_scheme: Option<String>,
     headers_only: Option<bool>,
+    public_fetch: Option<bool>,
 ) -> Result<(), String> {
     let profile_id = crate::require_window_profile(&window)?.id;
     let owner = window.label().to_string();
@@ -565,7 +574,7 @@ pub async fn agent_http_fetch(
         secret_scheme,
         headers_only: headers_only.unwrap_or(false),
     };
-    let spec = match validated_fetch_with_secret(&profile_id, req).await {
+    let spec = match validated_fetch_with_secret(&profile_id, req, public_fetch.unwrap_or(false)).await {
         Ok(spec) => spec,
         Err(error) => {
             state.http.release_scoped(&profile_id, &request_id, &owner);
@@ -821,6 +830,170 @@ pub async fn agent_fs_delete(
     tokio::task::spawn_blocking(move || omtn_agent::fs_delete(&grant, &rel_path))
         .await
         .map_err(|e| e.to_string())?
+}
+
+// ---------- §5.2b agent_local_bash ----------
+
+const LOCAL_BASH_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const LOCAL_BASH_MAX_TIMEOUT_MS: u64 = 120_000;
+const LOCAL_BASH_DEFAULT_MAX_BYTES: usize = 65_536;
+const LOCAL_BASH_MAX_BYTES: usize = 262_144;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LocalBashOut {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub cwd: String,
+}
+
+async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_local_bash(
+    window: tauri::WebviewWindow,
+    command: String,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<LocalBashOut, String> {
+    let _profile_id = crate::require_window_profile(&window)?.id;
+    if cfg!(feature = "app-store") {
+        return Err("agent_local_bash is unavailable in App Store sandboxed builds".to_string());
+    }
+    let cmd_text = command.trim().to_string();
+    if cmd_text.is_empty() {
+        return Err("agent_local_bash: command is empty".to_string());
+    }
+    let eff_timeout = timeout_ms
+        .unwrap_or(LOCAL_BASH_DEFAULT_TIMEOUT_MS)
+        .clamp(1_000, LOCAL_BASH_MAX_TIMEOUT_MS);
+    let eff_max_bytes = max_bytes
+        .unwrap_or(LOCAL_BASH_DEFAULT_MAX_BYTES)
+        .clamp(1_024, LOCAL_BASH_MAX_BYTES);
+
+    let resolved_cwd = match cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+                dirs::home_dir()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| std::path::PathBuf::from(raw))
+            } else if raw == "~" {
+                dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(raw))
+            } else {
+                std::path::PathBuf::from(raw)
+            };
+            if !expanded.is_dir() {
+                return Err(format!(
+                    "agent_local_bash: cwd does not exist or is not a directory: {}",
+                    expanded.display()
+                ));
+            }
+            expanded
+        }
+        None => dirs::home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from(".")),
+    };
+
+    let started = std::time::Instant::now();
+    #[cfg(windows)]
+    let mut child_cmd = {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd_text]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut child_cmd = {
+        let shell = if std::path::Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
+        let mut c = tokio::process::Command::new(shell);
+        c.args(["-lc", &cmd_text]);
+        c
+    };
+    child_cmd
+        .current_dir(&resolved_cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = child_cmd
+        .spawn()
+        .map_err(|e| format!("agent_local_bash spawn failed: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(p) => read_bounded_pipe(p, eff_max_bytes).await,
+            None => (Vec::new(), false),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(p) => read_bounded_pipe(p, eff_max_bytes).await,
+            None => (Vec::new(), false),
+        }
+    });
+
+    let mut timed_out = false;
+    let status = match tokio::time::timeout(
+        std::time::Duration::from_millis(eff_timeout),
+        child.wait(),
+    )
+    .await
+    {
+        Ok(res) => res.ok(),
+        Err(_) => {
+            timed_out = true;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
+    };
+    let (stdout_bytes, out_trunc) = stdout_task.await.unwrap_or_default();
+    let (stderr_bytes, err_trunc) = stderr_task.await.unwrap_or_default();
+    Ok(LocalBashOut {
+        exit_code: status.and_then(|s| s.code()),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        timed_out,
+        truncated: out_trunc || err_trunc,
+        duration_ms: started.elapsed().as_millis() as u64,
+        cwd: resolved_cwd.to_string_lossy().into_owned(),
+    })
 }
 
 // ---------- §5.3 agent_mcp_* ----------

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod page_session;
 mod clipboard;
 mod identity;
 mod identity_registry;
@@ -2673,6 +2674,7 @@ mod tests {
                 "agent_fs_list",
                 "agent_fs_glob",
                 "agent_fs_delete",
+                "agent_local_bash",
                 "agent_mcp_registry_add",
                 "agent_mcp_registry_list",
                 "agent_mcp_registry_remove",
@@ -2712,6 +2714,32 @@ mod tests {
         assert!(
             !windows.iter().any(|w| w == "admin"),
             "the agent capability must exclude the admin window"
+        );
+        // Embedded page-* child webviews may ONLY reach the passive
+        // nonce-validated `page_session_report` bridge, never omta-shell,
+        // agent, or page-sessions management commands.
+        assert_eq!(
+            permission_items("allow-page-bridge"),
+            vec!["page_session_report".to_string()],
+            "allow-page-bridge must stay strictly report-only"
+        );
+        let page_bridge_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/page-bridge.json"))
+                .expect("capabilities/page-bridge.json parses");
+        assert_eq!(
+            page_bridge_cap["permissions"],
+            serde_json::json!(["allow-page-bridge"])
+        );
+        assert_eq!(
+            page_bridge_cap["webviews"],
+            serde_json::json!(["page-*"])
+        );
+        let page_sessions_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/page-sessions.json"))
+                .expect("capabilities/page-sessions.json parses");
+        assert_eq!(
+            page_sessions_cap["windows"],
+            serde_json::json!(["main", "terminal-*"])
         );
         assert!(identity.contains("#[tauri::command]"));
         assert!(ws_proxy_src.contains("#[tauri::command]"));
@@ -9368,6 +9396,7 @@ fn main() {
         .manage(ssh_install::SshInstallState::default())
         .manage(omtn_p2p_host::HostState::new())
         .manage(peer::PeerState::default())
+        .manage(std::sync::Arc::new(page_session::PageSessionState::new()))
         .manage(GlobalShortcutState::default())
         .on_window_event(|window, event| {
             // Closing the confirmation window without deciding = denial —
@@ -9401,6 +9430,7 @@ fn main() {
                 // opened them; a closed window must not leave a listener or
                 // an active transfer behind.
                 peer::close_window_sessions(&app, window.label());
+                page_session::close_window_pages(&app, window.label());
                 // issue #16 W5-11 (r3): a destroyed window's unconsumed
                 // paste authorization must not survive — the gate only
                 // knows the label, and the next window may reuse it.
@@ -9416,6 +9446,14 @@ fn main() {
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 ws_proxy::close_connections_for_window(webview.label());
+                if !webview.label().starts_with("page-") {
+                    page_session::close_window_pages(webview.app_handle(), webview.label());
+                }
+            }
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                && webview.label().starts_with("page-")
+            {
+                page_session::on_child_page_loaded(webview.app_handle(), webview, payload.url());
             }
             #[cfg(target_os = "macos")]
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
@@ -9598,6 +9636,7 @@ fn main() {
             agent::agent_fs_list,
             agent::agent_fs_glob,
             agent::agent_fs_delete,
+            agent::agent_local_bash,
             #[cfg(feature = "agent-mcp")]
             agent::agent_mcp_registry_add,
             #[cfg(feature = "agent-mcp")]
@@ -9612,6 +9651,20 @@ fn main() {
             agent::agent_mcp_close,
             #[cfg(feature = "agent-mcp")]
             agent::agent_mcp_list,
+            page_session::page_session_open,
+            page_session::page_session_set_bounds,
+            page_session::page_session_navigate,
+            page_session::page_session_reload,
+            page_session::page_session_history,
+            page_session::page_session_set_yolo,
+            page_session::page_session_set_rules,
+            page_session::page_session_inject_script,
+            page_session::page_session_eject_script,
+            page_session::page_session_list_scripts,
+            page_session::page_session_action,
+            page_session::page_session_close,
+            page_session::page_session_list,
+            page_session::page_session_report,
         ]))
         .setup(move |app| {
             omtn_network_path::start(app.handle());

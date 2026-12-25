@@ -17,6 +17,8 @@ pub struct AgentCaps {
     pub fs: bool,
     /// `agent_mcp_*` (registry-driven MCP processes, §5.3).
     pub mcp: bool,
+    /// `agent_local_bash` (local shell execution on direct desktop builds).
+    pub bash: bool,
 }
 
 /// The window's own omts profile, as exposed to omta (issue #18). Deliberately
@@ -140,6 +142,9 @@ pub struct ShellInfo {
     /// Built-in ephemeral local shell + SSH client — mobile only (desktop users
     /// have native OS terminals / local omtc). Mirrors omtn-android's field.
     pub ephemeral_shell: bool,
+    /// Native embedded Page Sessions (`page_session_*`, Tauri v2 child Webviews
+    /// with isolated persistent storage and DOM/YOLO bridge). Desktop only.
+    pub page_sessions: bool,
     /// `omtn_update_check_settings` / `omtn_update_check_set` /
     /// `omtn_update_check_now` — the shell's own update-check policy storage
     /// and signed-catalog probe behind the Sources & Updates omtn block
@@ -428,6 +433,7 @@ pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
         peer_transfer: true,
         peer_local: true,
         ephemeral_shell: false,
+        page_sessions: true,
         omtn_update_check: !cfg!(feature = "app-store"),
         omtn_store_update_check: cfg!(feature = "app-store"),
         app_store_managed: cfg!(feature = "app-store"),
@@ -438,6 +444,7 @@ pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
             http_cancel: true,
             fs: true,
             mcp: cfg!(feature = "agent-mcp"),
+            bash: !cfg!(feature = "app-store"),
         },
     }
 }

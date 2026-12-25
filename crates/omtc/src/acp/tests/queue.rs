@@ -800,3 +800,100 @@ async fn e2e_multi_agent_provider_smoke() {
         failures.join(", ")
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_prompts_auto_merge_when_eligible_and_isolate_slash_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("merge_adapter.py");
+    let log_path = dir.path().join("prompts.jsonl");
+    let gate_path = dir.path().join("release_turn1");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+
+log_path = Path(os.environ["ACP_MERGE_LOG"])
+gate_path = Path(os.environ["ACP_MERGE_GATE"])
+turn = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-merge-1"}})
+    elif method == "session/prompt":
+        turn += 1
+        blocks = params.get("prompt") or []
+        text = blocks[0].get("text", "") if blocks else ""
+        with log_path.open("a") as fh:
+            fh.write(json.dumps({"turn": turn, "text": text}) + "\n")
+        if turn == 1:
+            while not gate_path.exists():
+                time.sleep(0.01)
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    let cwd_str = dir.path().to_string_lossy().into_owned();
+    let mgr = Arc::new(AcpManager::new(None));
+    let mut desc = python_agent("claude", "Claude", &script);
+    desc.env.insert("ACP_MERGE_LOG".into(), log_path.to_string_lossy().into_owned());
+    desc.env.insert("ACP_MERGE_GATE".into(), gate_path.to_string_lossy().into_owned());
+    let (sess, _tx, mut rx) = spawn_test_acp_ready(&mgr, "merge-drain-1", &cwd_str, desc).await;
+    wait_test_acp_idle(&sess).await;
+
+    // Start turn 1 (blocked on gate_path).
+    sess.submit_prompt("turn one".into(), vec![], None, None).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !log_path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn 1 did not start");
+
+    // Queue 2 normal messages (including a leading path, NOT a slash command),
+    // followed by a slash command `/compact`, followed by 2 more normal messages.
+    sess.submit_prompt("follow-up A".into(), vec![], None, None).await;
+    sess.submit_prompt("/Users/liam/ai/shots/view-01.png check this".into(), vec![], None, None).await;
+    sess.submit_prompt("/compact".into(), vec![], None, None).await;
+    sess.submit_prompt("after compact 1".into(), vec![], None, None).await;
+    sess.submit_prompt("after compact 2".into(), vec![], None, None).await;
+    assert_eq!(sess.state.lock().unwrap().queued_prompts.len(), 5);
+
+    // Release turn 1: expect 3 more turns (not 5!):
+    //   turn 2 = "follow-up A\n\n/Users/liam/ai/shots/view-01.png check this"
+    //   turn 3 = "/compact"
+    //   turn 4 = "after compact 1\n\nafter compact 2"
+    std::fs::write(&gate_path, "go").unwrap();
+    for _ in 0..4 {
+        wait_for_wake_event(&mut rx, "merge", "turn_done", |ev| ev["type"] == "turn_done").await;
+    }
+    wait_test_acp_idle(&sess).await;
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4, "expected 4 turns total, got: {lines:?}");
+    assert_eq!(lines[0]["text"], "turn one");
+    assert_eq!(lines[1]["text"], "follow-up A\n\n/Users/liam/ai/shots/view-01.png check this");
+    assert_eq!(lines[2]["text"], "/compact");
+    assert_eq!(lines[3]["text"], "after compact 1\n\nafter compact 2");
+
+    sess.kill().await;
+}

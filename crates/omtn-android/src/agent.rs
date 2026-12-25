@@ -500,10 +500,19 @@ pub async fn agent_secret_status(name: String, origin: String) -> Result<String,
         .to_string())
 }
 
-/// Resolve the fetch against the secret store, enforcing the P1a policy
-/// that every fetch spends a stored secret (so the origin pin always
-/// applies — a no-secret fetch would be an arbitrary readable-egress
-/// primitive for the page).
+/// Resolve the fetch against the secret store. Default calls require a stored
+/// secret (origin-pinned); explicit `public_fetch` calls with no secret allow
+/// Osan's user-approved `http_fetch` tool without attaching any stored secret.
+async fn validated_fetch_with_secret_or_public(
+    req: HttpFetchReq,
+    public_fetch: bool,
+) -> Result<ValidatedFetch, String> {
+    if public_fetch && req.secret_name.is_none() && req.secret_scheme.is_none() {
+        return omtn_agent::validate_fetch(req, None);
+    }
+    validated_fetch_with_secret(req).await
+}
+
 async fn validated_fetch_with_secret(req: HttpFetchReq) -> Result<ValidatedFetch, String> {
     let secret_name = req.secret_name.clone().ok_or_else(|| {
         "agent_http_fetch requires secret_name — store a secret and pin its allowed_origins first"
@@ -540,6 +549,7 @@ pub async fn agent_http_fetch(
     secret_name: Option<String>,
     secret_scheme: Option<String>,
     headers_only: Option<bool>,
+    public_fetch: Option<bool>,
 ) -> Result<(), String> {
     let owner = window.label().to_string();
     let cancel = state.http.reserve_scoped("", &request_id, &owner)?;
@@ -553,7 +563,7 @@ pub async fn agent_http_fetch(
         secret_scheme,
         headers_only: headers_only.unwrap_or(false),
     };
-    let spec = match validated_fetch_with_secret(req).await {
+    let spec = match validated_fetch_with_secret_or_public(req, public_fetch.unwrap_or(false)).await {
         Ok(spec) => spec,
         Err(error) => {
             state.http.release_scoped("", &request_id, &owner);

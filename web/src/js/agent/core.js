@@ -121,11 +121,18 @@ const UNTRUSTED_SOURCE = {
     osan_status: 'diagnostics',
     omt_console_logs: 'diagnostics',
     omt_network_probe: 'network',
+    http_fetch: 'network',
+    bash: 'local',
+    clipboard_read: 'local',
     memory_search: 'memory',
+    file_roots: 'file',
     file_read: 'file',
     file_list: 'file',
     file_glob: 'file',
     skill_read: 'file',
+    session_file_list: 'file',
+    session_file_read: 'file',
+    file_view_image: 'file',
     mcp_call: 'mcp',
     mcp_list_tools: 'mcp',
     session_list: 'relay',
@@ -135,6 +142,20 @@ const UNTRUSTED_SOURCE = {
     watch_subscribe: 'diagnostics',
     watch_list: 'diagnostics',
     js_run: 'sandbox',
+    page_session_create: 'page',
+    page_session_close: 'page',
+    page_session_read: 'page',
+    page_dom_snapshot: 'page',
+    page_wait_for: 'page',
+    page_click: 'page',
+    page_type: 'page',
+    page_press: 'page',
+    page_screenshot: 'page',
+    page_inject_script: 'page',
+    page_eject_script: 'page',
+    page_list_scripts: 'page',
+    page_session_prompt: 'page',
+    page_session_control: 'page',
 };
 
 const SESSION_SCOPED_PERM_TOOLS = new Set([
@@ -143,6 +164,13 @@ const SESSION_SCOPED_PERM_TOOLS = new Set([
     'terminal_exec',
     'acp_session_prompt',
     'acp_session_control',
+    'page_click',
+    'page_type',
+    'page_press',
+    'page_session_prompt',
+    'page_session_control',
+    'page_inject_script',
+    'page_eject_script',
 ]);
 
 const SCOPE_DEVICE_TOOLS = new Set(['session_create', 'acp_session_create']);
@@ -153,9 +181,24 @@ const SCOPE_SESSION_TOOLS = new Set([
     'terminal_wait',
     'terminal_exec',
     'session_close',
+    'session_file_list',
+    'session_file_read',
     'acp_session_read',
     'acp_session_prompt',
     'acp_session_control',
+    'page_session_close',
+    'page_session_read',
+    'page_dom_snapshot',
+    'page_wait_for',
+    'page_click',
+    'page_type',
+    'page_press',
+    'page_screenshot',
+    'page_inject_script',
+    'page_eject_script',
+    'page_list_scripts',
+    'page_session_prompt',
+    'page_session_control',
     'watch_subscribe',
 ]);
 const SCOPE_INVENTORY_TOOLS = new Set([
@@ -546,6 +589,7 @@ export class AgentHarness {
             compactReserveTokens: config.compactReserveTokens || 4096,
             customPrompt: config.customPrompt || null,
             allowedTools: config.allowedTools || null,
+            disabledTools: config.disabledTools || null,
         };
         this.storage = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
         this.rules = this.deps.perm.loadRules(this.storage);
@@ -1591,7 +1635,7 @@ export class AgentHarness {
                     transport: this.transportFor(this.profile),
                     system,
                     messages: this._messagesWithRuntimeClock(),
-                    tools: this.registry.defs(this.config.allowedTools || null),
+                    tools: this.registry.defs(this._effectiveAllowedTools()),
                     signal: this._abort ? this._abort.signal : undefined,
                     directApiKey: this._directApiKey,
                     sessionId: this.sessionId,
@@ -1685,7 +1729,9 @@ export class AgentHarness {
             'Tool usage:',
             '- For oh-my-term self-diagnosis, call omt_diagnose, omt_console_logs, and omt_network_probe first to gather concrete evidence.',
             '- For shell tasks on a device, prefer terminal_exec on a reusable or newly created terminal session; use terminal_write + terminal_key + terminal_wait for interactive TUIs.',
-            '- For coding tasks delegated to Claude Code, Codex, Antigravity, Pi, etc., use acp_session_create, acp_session_prompt, acp_session_read, and acp_session_control. To withdraw or prioritize a queued prompt, read queued_prompts via acp_session_read and call acp_session_control(action: "cancel_queued" | "send_queued_now", queue_id: ...) — NEVER fake a withdrawal by sending a follow-up "cancel previous message" prompt. To replace the last sent prompt when idle, use acp_session_control(action: "edit_last_message", ...).',
+            '- For coding tasks delegated to Claude Code, Codex, Antigravity, Pi, etc., use acp_session_create, acp_session_prompt, acp_session_read, and acp_session_control. acp_session_read reports available_models, available_providers, and config_options — inspect them before calling set_model or set_provider instead of guessing IDs. To withdraw or prioritize a queued prompt, read queued_prompts via acp_session_read and call acp_session_control(action: "cancel_queued" | "send_queued_now", queue_id: ...) — NEVER fake a withdrawal by sending a follow-up "cancel previous message" prompt. To replace the last sent prompt when idle, use acp_session_control(action: "edit_last_message", ...).',
+            '- To read remote files or inspect remote images/screenshots on an authorized session (ACP or terminal), use session_file_list and session_file_read directly — no extra terminal session needed. When session_file_read or file_read opens an image (PNG/JPEG/WebP/GIF), the image is attached visually into the tool result.',
+            '- For local capabilities (when enabled in Settings): use bash for local shell commands on desktop, file_roots + file_read/file_list/file_glob/file_write across granted local folders, http_fetch for web/API requests, clipboard_read/clipboard_write for clipboard access, and osan_switch_model to switch your own configured provider/model when a task needs vision or a stronger model.',
             '- Fan out: terminal_exec and acp_session_prompt calls on DIFFERENT sessions issued in the same reply run concurrently once allowed. For the same step on several devices, issue all the calls together instead of one device per reply; then compare the results side by side and report per device.',
             '- Start multi-device work from device_list and session_list, not from names you remember: devices go offline and sessions end.',
             '- When the user explicitly provides specific session_id(s) or device_id(s) that are not yet authorized in scope, call scope_request with those exact session_ids / device_ids first (instead of blind device_list) so the approval dialog pre-selects them for one-click confirmation and returns their metadata.',
@@ -1826,7 +1872,7 @@ export class AgentHarness {
         try { host = new URL(this.profile.base_url).host; } catch (e) { host = ''; }
         const usage = this.contextUsage();
         const defs = this.registry && typeof this.registry.defs === 'function'
-            ? this.registry.defs(this.config.allowedTools || null) : [];
+            ? this.registry.defs(this._effectiveAllowedTools()) : [];
         return {
             provider: this.profile ? {
                 name: this.profile.name || this.profile.id,
@@ -2296,7 +2342,7 @@ export class AgentHarness {
             const execStartedAt = Date.now();
             this._emitEvent('toolExecute', { call, decision, startedAt: execStartedAt });
             const outcome = await this.registry.execute(call.name, call.input, this._toolContext(call, tool, approved),
-                this.config.allowedTools || null, tool);
+                this._effectiveAllowedTools(), tool);
             const execCompletedAt = Date.now();
             if (approved && approved.deferred) await this._rememberAfterCall(call, tool, approved, outcome);
             return this._resultFor(call, outcome, tool, null, {
@@ -2408,7 +2454,7 @@ export class AgentHarness {
             throw new Error(lapsed.code === 'stale_call' ? STALE_CALL_ERROR : lapsed.error + ': ' + call.name);
         }
         const outcome = await this.registry.execute(call.name, call.input || {},
-            this._toolContext(call, tool, approved), this.config.allowedTools || null, tool);
+            this._toolContext(call, tool, approved), this._effectiveAllowedTools(), tool);
         if (approved && approved.deferred) await this._rememberAfterCall(call, tool, approved, outcome);
         if (!outcome || !outcome.ok) {
             throw new Error(String((outcome && outcome.error) || 'tool failed'));
@@ -3162,10 +3208,42 @@ export class AgentHarness {
     // what the model reads and what is stored — text, as ever; the code goes
     // with the toolEnd event to the panel, which shows the refusal in the
     // page language by it and by nothing else.
+    _effectiveAllowedTools() {
+        const base = this.config.allowedTools || null;
+        const rawDisabled = typeof this.config.disabledTools === 'function'
+            ? this.config.disabledTools()
+            : this.config.disabledTools;
+        const disabled = rawDisabled instanceof Set
+            ? rawDisabled
+            : (Array.isArray(rawDisabled) ? new Set(rawDisabled) : null);
+        if (!disabled || !disabled.size) return base;
+        if (base) return base.filter((n) => !disabled.has(n));
+        if (this.registry && this.registry.tools && typeof this.registry.tools.keys === 'function') {
+            return Array.from(this.registry.tools.keys()).filter((n) => !disabled.has(n));
+        }
+        return base;
+    }
+
     _resultFor(call, outcome, tool, code = null, timing = null) {
         let content;
+        let toolImages = null;
         if (outcome && outcome.ok) {
-            content = JSON.stringify(outcome.result === undefined ? null : outcome.result);
+            let payload = outcome.result === undefined ? null : outcome.result;
+            if (payload && typeof payload === 'object' && Array.isArray(payload._tool_images)) {
+                const imgs = payload._tool_images
+                    .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
+                    .slice(0, 4)
+                    .map((img) => ({
+                        media_type: String(img.media_type || 'image/png'),
+                        data: img.data,
+                        name: String(img.name || 'image').slice(0, 160),
+                    }));
+                if (imgs.length) toolImages = imgs;
+                const copy = Object.assign({}, payload);
+                delete copy._tool_images;
+                payload = copy;
+            }
+            content = JSON.stringify(payload);
         } else {
             content = 'ERROR: ' + String((outcome && outcome.error) || 'unknown error');
         }
@@ -3177,6 +3255,7 @@ export class AgentHarness {
             content: this.deps.provider.truncateMiddle(content, this.config.toolOutputMaxBytes),
             is_error: !(outcome && outcome.ok),
         };
+        if (toolImages) block.images = toolImages;
         const kind = !(outcome && outcome.ok)
             ? (HARNESS_ERROR_CODES.has(code) ? code : outcomeCode(call, outcome))
             : null;

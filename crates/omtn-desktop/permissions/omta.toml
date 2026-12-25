@@ -221,6 +221,7 @@ commands.allow = [
     "agent_fs_list",
     "agent_fs_glob",
     "agent_fs_delete",
+    "agent_local_bash",
     "agent_mcp_registry_add",
     "agent_mcp_registry_list",
     "agent_mcp_registry_remove",
@@ -285,4 +286,33 @@ commands.allow = [
     "peer_send_file",
     "peer_unpair",
     "peer_refresh_cert",
+]
+
+# Embedded Page Sessions (Gemini Carbon, ChatGPT web, etc.): business windows
+# (main / terminal-*) manage child webviews; child page-* webviews receive ONLY
+# the passive nonce-authenticated `page_session_report` bridge.
+[[permission]]
+identifier = "allow-page-sessions"
+description = "Embedded page session management commands for business windows (main / terminal-*)."
+commands.allow = [
+    "page_session_open",
+    "page_session_set_bounds",
+    "page_session_navigate",
+    "page_session_reload",
+    "page_session_history",
+    "page_session_set_yolo",
+    "page_session_set_rules",
+    "page_session_inject_script",
+    "page_session_eject_script",
+    "page_session_list_scripts",
+    "page_session_action",
+    "page_session_close",
+    "page_session_list",
+]
+
+[[permission]]
+identifier = "allow-page-bridge"
+description = "Passive report-only callback from embedded page-* child webviews (validated by label + per-webview random nonce)."
+commands.allow = [
+    "page_session_report",
 ]

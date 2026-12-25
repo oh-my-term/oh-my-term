@@ -20,6 +20,8 @@ pub struct AgentCaps {
     /// mobile: every agent_mcp_* command is a symmetric "not supported"
     /// stub there.
     pub mcp: bool,
+    /// `agent_local_bash` (desktop-only; always false on mobile).
+    pub bash: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -133,6 +135,8 @@ pub struct ShellInfo {
     /// pure-Rust sandboxed shell running inside the mobile app process (exits
     /// immediately when the app closes). True on mobile; false on desktop.
     pub ephemeral_shell: bool,
+    /// Native embedded Page Sessions — desktop only (always false on mobile).
+    pub page_sessions: bool,
     pub agent: AgentCaps,
 }
 
@@ -399,6 +403,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         peer_transfer: true,
         peer_local: true,
         ephemeral_shell: true,
+        page_sessions: false,
         // The agent harness rides the default `agent` feature on mobile builds
         // (opt-in / off by default in omta Settings → Osan). MCP process
         // spawning stays desktop-only (`mcp: false`).
@@ -408,6 +413,7 @@ pub fn mobile_shell_info() -> ShellInfo {
             http_cancel: cfg!(feature = "agent"),
             fs: cfg!(feature = "agent"),
             mcp: false,
+            bash: false,
         },
     }
 }

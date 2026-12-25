@@ -405,6 +405,18 @@
           "markdownDescription": "Full omtn-desktop command set for the bundled omta in the main, admin, and terminal windows."
         },
         {
+          "description": "Passive report-only callback from embedded page-* child webviews (validated by label + per-webview random nonce).",
+          "type": "string",
+          "const": "allow-page-bridge",
+          "markdownDescription": "Passive report-only callback from embedded page-* child webviews (validated by label + per-webview random nonce)."
+        },
+        {
+          "description": "Embedded page session management commands for business windows (main / terminal-*).",
+          "type": "string",
+          "const": "allow-page-sessions",
+          "markdownDescription": "Embedded page session management commands for business windows (main / terminal-*)."
+        },
+        {
           "description": "Peer transfer: the per-window native service, pairing roster and encrypted transfer commands. Granted only to business windows (main / terminal-*).",
           "type": "string",
           "const": "allow-peer-transfer",

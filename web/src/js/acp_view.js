@@ -9054,8 +9054,14 @@ export class AcpSessionView {
             hdr.appendChild(insertAllBtn);
             this.queueBar.appendChild(hdr);
         }
+        if (!this._expandedQueuedIds) this._expandedQueuedIds = new Set();
+        const activeIds = new Set(this.queuedPrompts.map((q) => q && q.queue_id).filter(Boolean));
+        for (const id of Array.from(this._expandedQueuedIds)) {
+            if (!activeIds.has(id)) this._expandedQueuedIds.delete(id);
+        }
         for (const q of this.queuedPrompts) {
             const row = this._node('div', 'acp-queue-row');
+            const main = this._node('div', 'acp-queue-main');
             const badge = this._node('span', 'acp-queue-badge');
             const unknown = q.delivery_unknown === true;
             badge.textContent = unknown
@@ -9063,8 +9069,25 @@ export class AcpSessionView {
                 : q.inserting ? this._tr('acp_inserting', 'Inserting…')
                 : q.prioritized ? this._tr('acp_prioritized', 'Next after this turn')
                 : this._tr('acp_queued_badge', 'Queued');
+            const displayText = q.text || `[${q.attachments_count || 1} attachment(s)]`;
+            const fullText = String(q.full_text || displayText);
+            const isExpanded = this._expandedQueuedIds.has(q.queue_id);
+            const canExpand = fullText.length > 36 || fullText.includes('\n') || fullText !== displayText;
             const txt = this._node('span', 'acp-queue-text');
-            txt.textContent = q.text || `[${q.attachments_count || 1} attachment(s)]`;
+            txt.textContent = displayText;
+            const expandBtn = canExpand ? this._node('button', 'acp-queue-expand-btn') : null;
+            if (expandBtn) {
+                expandBtn.type = 'button';
+                expandBtn.textContent = isExpanded
+                    ? this._tr('acp_queue_collapse', 'Collapse')
+                    : this._tr('acp_queue_expand', 'Expand');
+                expandBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+                expandBtn.addEventListener('click', () => {
+                    if (this._expandedQueuedIds.has(q.queue_id)) this._expandedQueuedIds.delete(q.queue_id);
+                    else this._expandedQueuedIds.add(q.queue_id);
+                    this._renderQueueBar();
+                });
+            }
             const editBtn = this._node('button', 'acp-queue-edit-btn');
             editBtn.textContent = this._tr('acp_queue_edit', 'Edit');
             editBtn.title = this._tr('acp_queue_edit_hint', 'Withdraw from queue and edit in input');
@@ -9087,15 +9110,25 @@ export class AcpSessionView {
             if (unknown) rmBtn.title = remove;
             rmBtn.addEventListener('click', () => {
                 if (q.client_req_id) this._queuedDrafts.delete(q.client_req_id);
+                this._expandedQueuedIds.delete(q.queue_id);
                 this.sendCommand({ op: 'cancel_queued', queue_id: q.queue_id });
             });
-            txt.title = q.full_text || txt.textContent;
+            txt.title = fullText;
             if (q.inserting) editBtn.disabled = nowBtn.disabled = rmBtn.disabled = true;
             if (q.prioritized) {
                 nowBtn.hidden = this._interruptOffer?.queue_id !== q.queue_id;
                 nowBtn.textContent = this._tr('acp_insert_change', 'Options');
             }
-            row.append(badge, txt, editBtn, nowBtn, rmBtn);
+            main.append(badge, txt);
+            if (expandBtn) main.append(expandBtn);
+            main.append(editBtn, nowBtn, rmBtn);
+            row.append(main);
+            if (isExpanded && canExpand) {
+                row.classList.add('is-expanded');
+                const detail = this._node('pre', 'acp-queue-detail');
+                detail.textContent = fullText;
+                row.append(detail);
+            }
             this.queueBar.appendChild(row);
         }
     }

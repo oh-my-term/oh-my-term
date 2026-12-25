@@ -64,7 +64,7 @@
                 id: 'agent',
                 keys: ['omt_agent_enabled', 'omt_agent_active_profile', 'omt_acp_enter_mode',
                     'omt_acp_install_npmmirror', 'omt_acp_install_npm_registry',
-                    'omt_agent_dock', 'omt_agent_placement', 'omt_agent_dock_width', 'omt_agent_max_steps', 'omt_agent_max_duration_min', 'omt_agent_max_run_tokens_k', 'omt_agent_inject_clock', 'omt_agent_max_parallel', 'omt_agent_memory_off'],
+                    'omt_agent_dock', 'omt_agent_placement', 'omt_agent_dock_width', 'omt_agent_max_steps', 'omt_agent_max_duration_min', 'omt_agent_max_run_tokens_k', 'omt_agent_inject_clock', 'omt_agent_max_parallel', 'omt_agent_memory_off', 'omt_agent_disabled_tools', 'omt_agent_ui_state'],
             },
             {
                 // Device-keyed documents (`terminalDeviceUi`, the paste-off
@@ -220,6 +220,9 @@
             // name sits there.
             omt_agent_plugins: 'derived-trust',
             // Rebuildable caches, one-time migration flags, in-flight state.
+            omt_agent_draft_text_v1: 'device-local-ephemeral',
+            omt_agent_recovery_v1: 'device-local-ephemeral',
+            omt_page_sessions_v1: 'device-local-page-sessions',
             omt_startup_colors_v1: 'derived-cache',
             omt_reload_diag: 'device-local-diagnostics',
             omt_diag_alive: 'device-local-diagnostics',

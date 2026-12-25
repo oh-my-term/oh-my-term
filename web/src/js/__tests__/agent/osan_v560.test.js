@@ -124,7 +124,11 @@ describe('Osan v5.6.0: Scope Isolation, Introspection & Multi-Session Orchestrat
 
         const devRes = await reg.execute('device_list', {}, ctx);
         expect(devRes.ok).toBe(true);
-        expect(devRes.result.devices.map((d) => d.device_id)).toEqual(['dev-a']);
+        // Directly authorized devices: only dev-a. dev-b is included read-only
+        // (derived_from_scope: true, device_authorized: false) because sess-b2 lives on it.
+        expect(devRes.result.devices.filter((d) => !d.derived_from_scope).map((d) => d.device_id)).toEqual(['dev-a']);
+        const derived = devRes.result.devices.find((d) => d.device_id === 'dev-b');
+        expect(derived).toMatchObject({ device_id: 'dev-b', derived_from_scope: true, device_authorized: false });
 
         const sessRes = await reg.execute('session_list', {}, ctx);
         expect(sessRes.ok).toBe(true);

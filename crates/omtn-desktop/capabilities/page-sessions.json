@@ -1,0 +1,11 @@
+{
+  "identifier": "page-sessions",
+  "description": "Embedded Page Session management commands for business windows only (main and terminal-*). Admin, confirm, switcher and OAuth windows are excluded.",
+  "windows": [
+    "main",
+    "terminal-*"
+  ],
+  "permissions": [
+    "allow-page-sessions"
+  ]
+}

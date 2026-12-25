@@ -15,7 +15,7 @@ omt-peer = { path = "../omt-peer" }
 # logging feature: the daemon runs on its own thread and we use `tracing`.
 mdns-sd = { version = "0.22", default-features = false }
 omta-updater = { workspace = true }
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "unstable"] }
 tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"

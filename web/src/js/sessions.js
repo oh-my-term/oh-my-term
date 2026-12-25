@@ -2548,7 +2548,7 @@
     _forgetPrimarySnapshot() {
         const key = this._sessionSnapshotKeys().get('');
         this._primarySnapshot = null;
-        this.sessions = (this.sessions || []).filter(row => row.profile_id);
+        this.sessions = (this.sessions || []).filter(row => row.profile_id || row.is_local_page);
         this.devices = (this.devices || []).filter(row => row.profile_id);
         this.allDevices = (this.allDevices || []).filter(row => row.profile_id);
         try { if (key) localStorage.removeItem(key); } catch (_) {}
@@ -2594,6 +2594,7 @@
         }
         if (!sessions.length && !devices.length) return false;
         this.sessions = sessions;
+        this._mergeLocalPageSessions?.();
         this.allDevices = this.devices = devices;
         return true;
     }
@@ -2605,7 +2606,7 @@
             const devices = (this.devices || []).filter(belongs).map(d =>
                 ({ ...this._snapshotFields(d, true), at: d._cachedAt || now }));
             const ids = new Set(devices.map(d => d.id));
-            const sessions = (this.sessions || []).filter(s => belongs(s) && ids.has(s.device_id))
+            const sessions = (this.sessions || []).filter(s => belongs(s) && !s.is_local_page && ids.has(s.device_id))
                 .map(s => ({ ...this._snapshotFields(s, false), at: s._cachedAt || now }));
             try {
                 const layoutUserId = profile ? undefined : this._userId ?? this._primarySnapshot?.layoutUserId;
@@ -2723,6 +2724,7 @@
             const previousSessions = this.sessions;
             this._refreshSessionMetadata?.(sessions, refresh);
             this.sessions = sessions;
+            this._mergeLocalPageSessions?.();
             this._lastCatalogSync = Date.now();
             this._saveSessionSnapshot?.();
             this._resumeSnapshotViews?.();
@@ -3941,6 +3943,7 @@
 
     _isSessionAttached(sessionId) {
         const entry = this.terminals[sessionId];
+        if (entry?.isPage) return !!(this._pageNativeOpen?.has(sessionId) || entry.el?.isConnected);
         return entry && entry.ws && entry.ws.readyState === WebSocket.OPEN;
     }
 
@@ -4180,6 +4183,13 @@
 
     _sessionActivityLabel(session) {
         const done = session.activity_completed_unread === true ? 'session_activity_completed' : '';
+        if (session.session_kind === 'page') {
+            if (session.page_state === 'awaiting_approval' || session.page_state === 'login_required') {
+                return 'acp_state_awaiting_permission';
+            }
+            if (session.page_state === 'thinking') return 'acp_state_thinking';
+            return '';
+        }
         if (session.session_kind === 'acp') {
             switch (session.agent_state) {
                 case 'awaiting_permission':
@@ -4288,15 +4298,18 @@
             ? ` title="${this.escAttr(displayName + ' — ' + nameTitleParts.join(' — '))}"`
             : ` title="${this.escAttr(displayName)}"`;
         const isAcp = s.session_kind === 'acp';
+        const isPage = s.session_kind === 'page';
         const acpIconHtml = isAcp
             ? (window.__omtAcpView?.renderAgentLogoHtml?.(s.agent_id, 13) || '✦')
             : '';
         const acpBadge = isAcp
             ? `<span class="session-acp-chip" title="${this.escAttr(s.agent_name || s.agent_id || 'ACP')}">${acpIconHtml}<span class="session-acp-chip-name">${this.escHtml(s.agent_name || s.agent_id || 'ACP')}</span></span>`
-            : '';
-        return `<div class="session-item ${isActive ? 'active' : ''}${isAcp ? ' is-acp-session' : ''}" data-session-id="${id}" data-group="${this.escAttr(s.group_name || '')}"
+            : (isPage
+                ? `<span class="session-page-chip${s.yolo ? ' is-yolo' : ''}" title="${this.escAttr(s.url || 'Page Session')}">${this.escHtml(s.yolo ? 'PAGE · YOLO' : 'PAGE')}</span>`
+                : '');
+        return `<div class="session-item ${isActive ? 'active' : ''}${isAcp ? ' is-acp-session' : ''}${isPage ? ' is-page-session' : ''}" data-session-id="${id}" data-group="${this.escAttr(s.group_name || '')}"
             data-act="session-item" data-arg-id="${id}">
-            <span class="status-badge ${statusClass}${attachedClass}${p2pLive ? ' p2p-live' : ''}" data-initial="${this.escAttr(isAcp ? '✦' : initial)}" tabindex="0" role="img" aria-keyshortcuts="Shift+F10" aria-label="${this.escAttr(statusText + ' ' + this._sessionT(p2pLive ? 'session_p2p_tooltip' : 'session_p2p_off_tooltip'))}"></span>
+            <span class="status-badge ${statusClass}${attachedClass}${p2pLive ? ' p2p-live' : ''}" data-initial="${this.escAttr(isAcp ? '✦' : (isPage ? '🌐' : initial))}" tabindex="0" role="img" aria-keyshortcuts="Shift+F10" aria-label="${this.escAttr(statusText + ' ' + this._sessionT(p2pLive ? 'session_p2p_tooltip' : 'session_p2p_off_tooltip'))}"></span>
             ${itemTip}
             <div class="session-name"${nameTitle}>${name}${acpBadge}${unverifiedBadge}${!s._cachedAt && s.status === 'lost' ? ' <span class="session-lost-tag">' + this.escHtml(this._sessionT('session_lost_tag')) + '</span>' : ''}</div>
             ${this._sessionDownloadIndicatorHtml ? this._sessionDownloadIndicatorHtml(s.id) : ''}

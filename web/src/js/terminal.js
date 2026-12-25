@@ -5148,6 +5148,11 @@
     _getOrCreateTerminal(sessionId) {
         const existing = this.terminals[sessionId];
         const session = (this.sessions || []).find(s => s && s.id === sessionId);
+        if (session?.session_kind === 'page' || this._isPageSession?.(sessionId)) {
+            if (existing?.isPage) return existing;
+            if (existing) this._destroyTerminal(sessionId);
+            return this._createPageTerminalEntry(sessionId);
+        }
         const { localCreate, agentPending } = this._resolveAcpCreateMeta(sessionId);
         const isAcp = session?.session_kind === 'acp'
             || localCreate?.cmd === '__omt_acp__'
@@ -5467,6 +5472,9 @@
         entry._longPressTouchedRange = null;
         this._logObserverDiagnostic('destroy_terminal', sessionId, entry);
         this._detachSession(sessionId);
+        if (entry.isPage) {
+            void this._closeNativePageSession?.(sessionId);
+        }
         if (entry.dispose) {
             entry.dispose();
         } else {
@@ -5843,6 +5851,21 @@
             entry = this._getOrCreateTerminal(sessionId);
         } catch (error) {
             this._showTerminalStartFailure(sessionId, error);
+            return;
+        }
+        if (entry?.isPage) {
+            entry.el.style.display = 'flex';
+            this.term = entry.term;
+            this.fitAddon = entry.fitAddon;
+            this._resetSessionLoading?.(sessionId);
+            this.switchView?.('terminal');
+            const session = this.sessions?.find(s => s && s.id === sessionId);
+            this.setSessionLabel?.(session ? (session.name || session.url || sessionId) : sessionId);
+            this.setConnected?.(true);
+            this._updateInputboxVisibility?.();
+            this._updateSoftKeyboardVisibility?.();
+            this._schedulePageBoundsSync?.();
+            this.renderSessionList?.();
             return;
         }
         this._updateInputboxVisibility();

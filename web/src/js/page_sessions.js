@@ -1,0 +1,992 @@
+    // ---- Embedded Page Sessions (Gemini Carbon / ChatGPT / Generic Web) ----
+    //
+    // A Page Session is a local first-class session (`session_kind: 'page'`)
+    // backed by an isolated native Tauri v2 child WebView (`omtn-desktop`).
+    // Cookies persist per OMT profile in a dedicated WebView data store
+    // separate from OMT's own tokens, while participating natively in the
+    // Sidebar, Split View (drag/resize/expand/minimize), and Osan orchestration.
+
+    _pageSessionsStorageKey() {
+        const pid = this._shellInfo?.profile?.id || 'default';
+        return pid === 'default' ? 'omt_page_sessions_v1' : `omt_page_sessions_v1:${pid}`;
+    }
+
+    _pageSessionPresets() {
+        return [
+            {
+                id: 'gemini',
+                name: 'Gemini (Carbon)',
+                url: 'https://gemini.google.com/app',
+                hint: 'Google Gemini / Carbon',
+            },
+            {
+                id: 'chatgpt',
+                name: 'ChatGPT',
+                url: 'https://chatgpt.com/',
+                hint: 'OpenAI ChatGPT Web',
+            },
+            {
+                id: 'claude',
+                name: 'Claude',
+                url: 'https://claude.ai/',
+                hint: 'Anthropic Claude Web',
+            },
+        ];
+    }
+
+    _pageSessionsSupported() {
+        return Boolean(
+            this._shellInfo?.page_sessions === true
+            && typeof window !== 'undefined'
+            && window.__omtShellBridge?.invokeCommand,
+        );
+    }
+
+    _pageInvoke(cmd, args = {}) {
+        const invoke = window.__omtShellBridge?.invokeCommand?.(window);
+        if (typeof invoke !== 'function') {
+            return Promise.reject(new Error('Native desktop shell (omtn) is required for embedded Page Sessions'));
+        }
+        return invoke(cmd, args);
+    }
+
+    _isPageSession(sessionId) {
+        if (!sessionId) return false;
+        const local = this._pageSessionsById?.get(sessionId);
+        if (local) return true;
+        const row = (this.sessions || []).find(s => s && s.id === sessionId);
+        return row?.session_kind === 'page';
+    }
+
+    _loadLocalPageSessions() {
+        const map = new Map();
+        try {
+            const raw = localStorage.getItem('omt_page_sessions_v1');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                    for (const item of parsed) {
+                        if (!item || typeof item.id !== 'string' || !item.id.startsWith('page_')) continue;
+                        map.set(item.id, {
+                            id: item.id,
+                            name: String(item.name || 'Page Session'),
+                            url: String(item.url || 'https://gemini.google.com/app'),
+                            preset: String(item.preset || 'custom'),
+                            yolo: item.yolo === true,
+                            rules: (item.rules && typeof item.rules === 'object') ? item.rules : {},
+                            group_name: String(item.group_name || 'Web Pages'),
+                            created_at: item.created_at || new Date().toISOString(),
+                            updated_at: item.updated_at || item.created_at || new Date().toISOString(),
+                            last_title: String(item.last_title || ''),
+                            page_state: 'idle',
+                            model_label: String(item.model_label || ''),
+                            steps: '',
+                            auto_approved_count: 0,
+                        });
+                    }
+                }
+            }
+        } catch (_) { /* ignore corrupt storage */ }
+        this._pageSessionsById = map;
+        return map;
+    }
+
+    _saveLocalPageSessions() {
+        try {
+            const arr = Array.from((this._pageSessionsById || new Map()).values()).map(p => ({
+                id: p.id,
+                name: p.name,
+                url: p.url,
+                preset: p.preset,
+                yolo: !!p.yolo,
+                rules: p.rules || {},
+                group_name: p.group_name || 'Web Pages',
+                created_at: p.created_at,
+                updated_at: p.updated_at,
+                last_title: p.last_title || '',
+                model_label: p.model_label || '',
+            }));
+            localStorage.setItem('omt_page_sessions_v1', JSON.stringify(arr));
+        } catch (_) { /* ignore quota errors */ }
+    }
+
+    _pageSessionRow(rec) {
+        return {
+            id: rec.id,
+            name: rec.name,
+            session_kind: 'page',
+            is_local_page: true,
+            status: 'running',
+            device_id: '',
+            group_name: rec.group_name || 'Web Pages',
+            url: rec.url,
+            preset: rec.preset || 'custom',
+            yolo: !!rec.yolo,
+            rules: rec.rules || {},
+            page_state: rec.page_state || 'idle',
+            model_label: rec.model_label || '',
+            steps: rec.steps || '',
+            last_title: rec.last_title || '',
+            auto_approved_count: rec.auto_approved_count || 0,
+            cmd: rec.url,
+            created_at: rec.created_at,
+            updated_at: rec.updated_at,
+        };
+    }
+
+    _mergeLocalPageSessions() {
+        if (!this._pageSessionsById) this._loadLocalPageSessions();
+        const remote = (Array.isArray(this.sessions) ? this.sessions : []).filter(
+            s => s && s.session_kind !== 'page' && !s.is_local_page,
+        );
+        const pages = Array.from(this._pageSessionsById.values()).map(r => this._pageSessionRow(r));
+        this.sessions = remote.concat(pages);
+        return this.sessions;
+    }
+
+    _initPageSessions() {
+        if (this._pageSessionsInitialized) return;
+        this._pageSessionsInitialized = true;
+        this._pageNativeOpen = new Set();
+        this._pageLastBounds = new Map();
+        this._pageEventCallbacks = new Set();
+        this._loadLocalPageSessions();
+        this._mergeLocalPageSessions();
+
+        if (typeof window !== 'undefined' && typeof window.__omtListenEvent === 'function') {
+            this._pageEventUnlisten = window.__omtListenEvent('omt-page-event', (payload) => {
+                this._handleNativePageEvent(payload);
+            });
+        }
+
+        if (typeof window !== 'undefined') {
+            window.addEventListener('resize', () => this._schedulePageBoundsSync());
+            document.addEventListener('visibilitychange', () => this._schedulePageBoundsSync());
+            if (typeof MutationObserver !== 'undefined' && document.body) {
+                this._pageOcclusionObserver = new MutationObserver(() => {
+                    if (this._pageNativeOpen && this._pageNativeOpen.size > 0) {
+                        this._schedulePageBoundsSync();
+                    }
+                });
+                this._pageOcclusionObserver.observe(document.body, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['style', 'class', 'hidden', 'open'],
+                });
+            }
+            this._pageReconcileInterval = setInterval(() => {
+                if (this._pageNativeOpen && this._pageNativeOpen.size > 0) {
+                    this._syncPageSessionsBounds();
+                }
+            }, 350);
+        }
+    }
+
+    _handleNativePageEvent(evt) {
+        if (!evt || typeof evt !== 'object') return;
+        const pageId = String(evt.page_id || '').trim();
+        const kind = String(evt.kind || '').trim();
+        const payload = (evt.payload && typeof evt.payload === 'object') ? evt.payload : {};
+        const rec = this._pageSessionsById?.get(pageId);
+        if (!rec) return;
+
+        let changed = false;
+        if (payload.url && payload.url !== rec.url) {
+            rec.url = String(payload.url);
+            changed = true;
+        }
+        if (typeof payload.title === 'string' && payload.title !== rec.last_title) {
+            rec.last_title = payload.title;
+            changed = true;
+        }
+        if (typeof payload.state === 'string' && payload.state !== rec.page_state) {
+            rec.page_state = payload.state;
+            changed = true;
+        }
+        if (typeof payload.model_label === 'string' && payload.model_label !== rec.model_label) {
+            rec.model_label = payload.model_label;
+            changed = true;
+        }
+        if (typeof payload.steps === 'string') {
+            rec.steps = payload.steps;
+        }
+        if (typeof payload.auto_approved_count === 'number') {
+            rec.auto_approved_count = payload.auto_approved_count;
+            changed = true;
+        }
+        if (kind === 'approval_needed') {
+            rec.page_state = 'awaiting_approval';
+            rec.pending_approval = payload;
+            changed = true;
+        } else if (kind === 'yolo_approved') {
+            rec.pending_approval = null;
+            rec.auto_approved_count = Number(payload.auto_approved_count) || ((rec.auto_approved_count || 0) + 1);
+            rec.audit_log = Array.isArray(rec.audit_log) ? rec.audit_log : [];
+            rec.audit_log.push({
+                timestamp: payload.timestamp || new Date().toISOString(),
+                page_id: pageId,
+                url: payload.url || rec.url,
+                selector: payload.selector || '',
+                button_text: payload.button_text || '',
+                matched_rule: payload.matched_rule || 'default_allowlist',
+                summary: payload.summary || '',
+            });
+            if (rec.audit_log.length > 100) rec.audit_log.shift();
+            try { console.info('[omt-page-yolo-audit]', JSON.stringify(rec.audit_log[rec.audit_log.length - 1])); } catch (_) {}
+            changed = true;
+            this.showToast?.(this._pageT('page_yolo_auto_approved_toast', {
+                name: rec.name,
+                button: payload.button_text || 'Allow',
+                count: rec.auto_approved_count,
+            }));
+        } else if (kind === 'turn_done' || kind === 'dom_idle') {
+            rec.page_state = 'idle';
+            rec.pending_approval = null;
+            if (payload.last_reply) rec.last_reply = String(payload.last_reply);
+            changed = true;
+        } else if (kind === 'page_error') {
+            try { console.warn('[omt-page-error]', JSON.stringify({ page_id: pageId, ...payload })); } catch (_) {}
+        }
+
+        if (changed) {
+            rec.updated_at = new Date().toISOString();
+            this._saveLocalPageSessions();
+            this._syncPageRowInSessions(rec);
+            this._updatePageViewChrome(pageId);
+            this.renderSessionList?.();
+            this._renderSplitChrome?.();
+        }
+
+        // Notify in-process waiters (e.g. page_session_prompt wait=true)
+        for (const cb of Array.from(this._pageEventCallbacks || [])) {
+            try { cb(pageId, kind, payload); } catch (_) {}
+        }
+
+        // Forward to Osan event watchers (watch_subscribe)
+        if (typeof this._agentNotifyPageEvent === 'function') {
+            this._agentNotifyPageEvent(pageId, kind, payload);
+        }
+    }
+
+    _syncPageRowInSessions(rec) {
+        const row = this._pageSessionRow(rec);
+        if (!Array.isArray(this.sessions)) this.sessions = [];
+        const idx = this.sessions.findIndex(s => s && s.id === rec.id);
+        if (idx >= 0) this.sessions[idx] = row;
+        else this.sessions.push(row);
+        return row;
+    }
+
+    _pageT(key, vars = null) {
+        if (typeof this.t === 'function') return this.t(key, vars);
+        return key;
+    }
+
+    async createPageSession({
+        url = 'https://gemini.google.com/app',
+        name = '',
+        preset = '',
+        yolo = false,
+        rules = {},
+        group_name = 'Web Pages',
+        open = true,
+        openInSplit = false,
+    } = {}) {
+        if (!this._pageSessionsById) this._initPageSessions();
+        const rawUrl = String(url || 'https://gemini.google.com/app').trim();
+        const normalizedUrl = (rawUrl.includes('://') || rawUrl === 'about:blank') ? rawUrl : `https://${rawUrl}`;
+        let parsedHost = 'Page';
+        try { parsedHost = new URL(normalizedUrl).hostname || 'Page'; } catch (_) {
+            throw new Error(`Invalid URL: ${rawUrl}`);
+        }
+        const detectedPreset = preset || (
+            parsedHost.includes('gemini.google.com') ? 'gemini'
+                : (parsedHost.includes('chatgpt.com') || parsedHost.includes('openai.com')) ? 'chatgpt'
+                    : parsedHost.includes('claude.ai') ? 'claude' : 'custom'
+        );
+        const defaultName = name.trim() || (
+            detectedPreset === 'gemini' ? 'Gemini (Carbon)'
+                : detectedPreset === 'chatgpt' ? 'ChatGPT'
+                    : detectedPreset === 'claude' ? 'Claude' : parsedHost
+        );
+        const id = 'page_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+        const now = new Date().toISOString();
+        const rec = {
+            id,
+            name: defaultName,
+            url: normalizedUrl,
+            preset: detectedPreset,
+            yolo: !!yolo,
+            rules: (rules && typeof rules === 'object') ? rules : {},
+            group_name: group_name || 'Web Pages',
+            created_at: now,
+            updated_at: now,
+            last_title: defaultName,
+            page_state: 'idle',
+            model_label: '',
+            steps: '',
+            auto_approved_count: 0,
+        };
+        this._pageSessionsById.set(id, rec);
+        this._saveLocalPageSessions();
+        const row = this._syncPageRowInSessions(rec);
+        this.renderSessionList?.();
+
+        if (open) {
+            if (openInSplit && this._splitView) {
+                const slot = this._splitFirstSlot?.(1, 1);
+                if (slot) this._splitAddPane?.(id, slot);
+                else this._splitConnectSelection?.(id);
+            } else if (this._splitView) {
+                this._splitConnectSelection?.(id);
+            } else {
+                this.connectTerminal?.(id);
+            }
+            this._schedulePageBoundsSync();
+        }
+        return row;
+    }
+
+    async deletePageSession(sessionId) {
+        if (!sessionId) return;
+        await this._closeNativePageSession(sessionId);
+        this._pageSessionsById?.delete(sessionId);
+        this._saveLocalPageSessions();
+        if (this._splitViewForSession?.(sessionId)) {
+            this._splitRemovePane(sessionId);
+        } else if (this.currentSessionId === sessionId) {
+            this.currentSessionId = null;
+            this.term = null;
+            this.fitAddon = null;
+            const termEl = document.getElementById('terminal');
+            const placeholder = document.getElementById('terminalPlaceholder');
+            if (termEl) termEl.style.display = 'none';
+            if (placeholder) placeholder.style.display = 'flex';
+            this.setSessionLabel?.('');
+        }
+        const entry = this.terminals?.[sessionId];
+        if (entry) {
+            try { entry.pageView?.destroy?.(); } catch (_) {}
+            try { entry.el?.remove?.(); } catch (_) {}
+            delete this.terminals[sessionId];
+        }
+        this.sessions = (this.sessions || []).filter(s => s && s.id !== sessionId);
+        this.renderSessionList?.();
+        this._renderSplitChrome?.();
+        this._schedulePageBoundsSync();
+    }
+
+    async _closeNativePageSession(sessionId) {
+        this._pageNativeOpen?.delete(sessionId);
+        this._pageLastBounds?.delete(sessionId);
+        if (!this._pageSessionsSupported()) return;
+        try {
+            await this._pageInvoke('page_session_close', { pageId: sessionId });
+        } catch (_) { /* already closed */ }
+    }
+
+    async _ensureNativePageOpen(sessionId, bounds) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec || !this._pageSessionsSupported()) return false;
+        if (this._pageNativeOpen?.has(sessionId)) return true;
+        if (this._pageOpeningPromises?.has(sessionId)) {
+            return this._pageOpeningPromises.get(sessionId);
+        }
+        this._pageOpeningPromises ||= new Map();
+        const safeBounds = bounds || { x: 0, y: 0, width: 100, height: 100, visible: false };
+        const p = this._pageInvoke('page_session_open', {
+            pageId: sessionId,
+            url: rec.url,
+            bounds: safeBounds,
+            yolo: !!rec.yolo,
+            rules: rec.rules || {},
+        }).then(() => {
+            this._pageNativeOpen.add(sessionId);
+            this._pageLastBounds.set(sessionId, safeBounds);
+            this.renderSessionList?.();
+            return true;
+        }).catch((err) => {
+            this._setPageFallbackError(sessionId, String((err && err.message) || err));
+            return false;
+        }).finally(() => {
+            this._pageOpeningPromises.delete(sessionId);
+        });
+        this._pageOpeningPromises.set(sessionId, p);
+        return p;
+    }
+
+    _setPageFallbackError(sessionId, message) {
+        const vp = this.terminals?.[sessionId]?.pageView?.viewport;
+        if (!vp) return;
+        const msg = vp.querySelector('.page-session-fallback-msg');
+        if (msg) msg.textContent = message;
+    }
+
+    _createPageTerminalEntry(sessionId) {
+        const rec = this._pageSessionsById?.get(sessionId) || this.sessions?.find(s => s && s.id === sessionId);
+        const terminalRoot = this._splitPane?.(sessionId)?.terminal || document.getElementById('terminal');
+        const el = document.createElement('div');
+        el.className = 'terminal-instance omt-page-session-host';
+        el.dataset.pageSessionId = sessionId;
+
+        const bar = document.createElement('div');
+        bar.className = 'page-session-bar';
+
+        const mkBtn = (label, title, cls, onClick) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'page-bar-btn ' + (cls || '');
+            b.textContent = label;
+            b.title = title;
+            b.setAttribute('aria-label', title);
+            b.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                onClick(ev);
+            });
+            return b;
+        };
+
+        const backBtn = mkBtn('‹', this._pageT('page_nav_back'), 'page-nav-btn', () => {
+            void this._pageNavigateHistory(sessionId, 'back');
+        });
+        const fwdBtn = mkBtn('›', this._pageT('page_nav_forward'), 'page-nav-btn', () => {
+            void this._pageNavigateHistory(sessionId, 'forward');
+        });
+        const reloadBtn = mkBtn('↻', this._pageT('page_nav_reload'), 'page-nav-btn', () => {
+            void this._pageReload(sessionId);
+        });
+
+        const urlForm = document.createElement('form');
+        urlForm.className = 'page-url-form';
+        const urlInput = document.createElement('input');
+        urlInput.type = 'url';
+        urlInput.className = 'page-url-input';
+        urlInput.value = rec?.url || 'https://gemini.google.com/app';
+        urlInput.spellcheck = false;
+        urlInput.autocomplete = 'off';
+        urlInput.setAttribute('aria-label', 'URL');
+        urlForm.addEventListener('submit', (ev) => {
+            ev.preventDefault();
+            void this._pageNavigate(sessionId, urlInput.value);
+        });
+        urlForm.appendChild(urlInput);
+
+        const statePill = document.createElement('span');
+        statePill.className = 'page-state-pill';
+        statePill.hidden = true;
+
+        const yoloBtn = document.createElement('button');
+        yoloBtn.type = 'button';
+        yoloBtn.className = 'page-yolo-btn' + (rec?.yolo ? ' is-active' : '');
+        yoloBtn.title = this._pageT('page_yolo_tooltip');
+        yoloBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const cur = this._pageSessionsById?.get(sessionId);
+            void this._pageSetYolo(sessionId, !(cur?.yolo));
+        });
+
+        const extBtn = mkBtn('↗', this._pageT('page_open_external'), 'page-ext-btn', () => {
+            const cur = this._pageSessionsById?.get(sessionId);
+            const target = cur?.url || urlInput.value;
+            if (typeof this.openExternalUrl === 'function') this.openExternalUrl(target);
+            else window.open(target, '_blank', 'noopener,noreferrer');
+        });
+
+        bar.append(backBtn, fwdBtn, reloadBtn, urlForm, statePill, yoloBtn, extBtn);
+
+        const viewport = document.createElement('div');
+        viewport.className = 'page-session-viewport';
+        const fallback = document.createElement('div');
+        fallback.className = 'page-session-fallback';
+        const msg = document.createElement('div');
+        msg.className = 'page-session-fallback-msg';
+        msg.textContent = this._pageSessionsSupported()
+            ? this._pageT('page_loading_webview')
+            : this._pageT('page_desktop_shell_required');
+        fallback.appendChild(msg);
+        if (!this._pageSessionsSupported()) {
+            const openBtn = document.createElement('button');
+            openBtn.type = 'button';
+            openBtn.className = 'modal-btn primary';
+            openBtn.textContent = this._pageT('page_open_external');
+            openBtn.addEventListener('click', () => {
+                const cur = this._pageSessionsById?.get(sessionId);
+                window.open(cur?.url || urlInput.value, '_blank', 'noopener,noreferrer');
+            });
+            fallback.appendChild(openBtn);
+        }
+        viewport.appendChild(fallback);
+
+        el.append(bar, viewport);
+        if (terminalRoot) terminalRoot.appendChild(el);
+
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined') {
+            ro = new ResizeObserver(() => this._schedulePageBoundsSync());
+            ro.observe(viewport);
+        }
+
+        const pageView = {
+            sessionId,
+            el,
+            bar,
+            urlInput,
+            statePill,
+            yoloBtn,
+            viewport,
+            destroy: () => {
+                if (ro) { try { ro.disconnect(); } catch (_) {} ro = null; }
+            },
+        };
+
+        const entry = {
+            sessionId,
+            el,
+            isPage: true,
+            pageView,
+            ws: null,
+            wsConfirmed: true,
+            e2eReady: true,
+            hasConnected: true,
+            ended: false,
+            term: {
+                cols: 80,
+                rows: 24,
+                options: {},
+                buffer: { active: { viewportY: 0, baseY: 0, length: 0 } },
+                unicode: {},
+                focus: () => {},
+                blur: () => {},
+                write: () => {},
+                clear: () => {},
+                reset: () => {},
+                resize: () => {},
+                scrollToBottom: () => {},
+                dispose: () => pageView.destroy(),
+            },
+            fitAddon: {
+                fit: () => this._schedulePageBoundsSync(),
+                proposeDimensions: () => ({ cols: 80, rows: 24 }),
+            },
+            scrollState: { autoFollow: true, dispose: () => {} },
+        };
+        this.terminals[sessionId] = entry;
+        this._updatePageViewChrome(sessionId);
+        this._schedulePageBoundsSync();
+        return entry;
+    }
+
+    _updatePageViewChrome(sessionId) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        const pv = this.terminals?.[sessionId]?.pageView;
+        if (!rec || !pv) return;
+        if (document.activeElement !== pv.urlInput && pv.urlInput.value !== rec.url) {
+            pv.urlInput.value = rec.url;
+        }
+        pv.yoloBtn.classList.toggle('is-active', !!rec.yolo);
+        pv.yoloBtn.setAttribute('aria-pressed', String(!!rec.yolo));
+        const count = rec.auto_approved_count || 0;
+        pv.yoloBtn.textContent = rec.yolo
+            ? (count > 0 ? `YOLO · ${count}` : 'YOLO ON')
+            : 'YOLO';
+
+        const st = rec.page_state || 'idle';
+        if (st === 'awaiting_approval') {
+            pv.statePill.hidden = false;
+            pv.statePill.className = 'page-state-pill is-approval';
+            pv.statePill.textContent = this._pageT('page_state_approval');
+        } else if (st === 'thinking') {
+            pv.statePill.hidden = false;
+            pv.statePill.className = 'page-state-pill is-thinking';
+            pv.statePill.textContent = rec.steps || this._pageT('page_state_thinking');
+        } else if (st === 'login_required') {
+            pv.statePill.hidden = false;
+            pv.statePill.className = 'page-state-pill is-login';
+            pv.statePill.textContent = this._pageT('page_state_login');
+        } else {
+            pv.statePill.hidden = true;
+        }
+    }
+
+    _isPageViewportOccluded(viewport) {
+        if (!viewport || !viewport.isConnected || document.hidden) return true;
+        const style = window.getComputedStyle?.(viewport);
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) return true;
+        const rect = viewport.getBoundingClientRect();
+        if (rect.width < 16 || rect.height < 16) return true;
+        if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
+            return true;
+        }
+        if (typeof document.elementFromPoint !== 'function') return false;
+        const padX = Math.min(18, rect.width * 0.2);
+        const padY = Math.min(18, rect.height * 0.2);
+        const pts = [
+            [rect.left + rect.width / 2, rect.top + rect.height / 2],
+            [rect.left + padX, rect.top + padY],
+            [rect.right - padX, rect.top + padY],
+            [rect.left + padX, rect.bottom - padY],
+            [rect.right - padX, rect.bottom - padY],
+        ];
+        for (const [x, y] of pts) {
+            if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) continue;
+            const top = document.elementFromPoint(x, y);
+            if (!top) continue;
+            if (top !== viewport && !viewport.contains(top)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    _schedulePageBoundsSync() {
+        if (this._pageBoundsRaf) return;
+        const raf = typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame
+            : (fn) => setTimeout(fn, 16);
+        this._pageBoundsRaf = raf(() => {
+            this._pageBoundsRaf = 0;
+            void this._syncPageSessionsBounds();
+        });
+    }
+
+    async _syncPageSessionsBounds() {
+        if (!this._pageSessionsSupported()) return;
+        const pageIds = new Set([
+            ...Array.from(this._pageNativeOpen || []),
+            ...Object.keys(this.terminals || {}).filter(sid => this.terminals[sid]?.isPage),
+        ]);
+        for (const sid of pageIds) {
+            const entry = this.terminals?.[sid];
+            const vp = entry?.pageView?.viewport;
+            let bounds = { x: 0, y: 0, width: 1, height: 1, visible: false };
+            if (vp && entry.el?.style?.display !== 'none' && !this._isPageViewportOccluded(vp)) {
+                const rect = vp.getBoundingClientRect();
+                bounds = {
+                    x: Math.round(rect.left),
+                    y: Math.round(rect.top),
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height),
+                    visible: true,
+                };
+            }
+            if (!this._pageNativeOpen?.has(sid)) {
+                if (bounds.visible) {
+                    await this._ensureNativePageOpen(sid, bounds);
+                }
+                continue;
+            }
+            const prev = this._pageLastBounds?.get(sid);
+            if (prev
+                && prev.visible === bounds.visible
+                && (!bounds.visible || (
+                    Math.abs(prev.x - bounds.x) <= 1
+                    && Math.abs(prev.y - bounds.y) <= 1
+                    && Math.abs(prev.width - bounds.width) <= 1
+                    && Math.abs(prev.height - bounds.height) <= 1
+                ))) {
+                continue;
+            }
+            this._pageLastBounds.set(sid, bounds);
+            try {
+                await this._pageInvoke('page_session_set_bounds', { pageId: sid, bounds });
+            } catch (_) { /* ignore transient close races */ }
+        }
+    }
+
+    async _pageNavigate(sessionId, url) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) return;
+        const raw = String(url || '').trim();
+        if (!raw) return;
+        const normalized = (raw.includes('://') || raw === 'about:blank') ? raw : `https://${raw}`;
+        rec.url = normalized;
+        rec.updated_at = new Date().toISOString();
+        this._saveLocalPageSessions();
+        this._syncPageRowInSessions(rec);
+        this._updatePageViewChrome(sessionId);
+        if (this._pageSessionsSupported()) {
+            await this._ensureNativePageOpen(sessionId);
+            await this._pageInvoke('page_session_navigate', { pageId: sessionId, url: normalized });
+        }
+        return normalized;
+    }
+
+    async _pageReload(sessionId) {
+        if (!this._pageSessionsSupported()) return;
+        await this._ensureNativePageOpen(sessionId);
+        await this._pageInvoke('page_session_reload', { pageId: sessionId });
+    }
+
+    async _pageNavigateHistory(sessionId, direction) {
+        if (!this._pageSessionsSupported()) return;
+        await this._ensureNativePageOpen(sessionId);
+        await this._pageInvoke('page_session_history', { pageId: sessionId, direction });
+    }
+
+    async _pageSetYolo(sessionId, enabled) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        rec.yolo = !!enabled;
+        rec.updated_at = new Date().toISOString();
+        this._saveLocalPageSessions();
+        this._syncPageRowInSessions(rec);
+        this._updatePageViewChrome(sessionId);
+        this.renderSessionList?.();
+        if (this._pageSessionsSupported() && this._pageNativeOpen?.has(sessionId)) {
+            await this._pageInvoke('page_session_set_yolo', { pageId: sessionId, enabled: rec.yolo });
+        }
+        return rec.yolo;
+    }
+
+    async _pageSetRules(sessionId, rules) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        rec.rules = (rules && typeof rules === 'object') ? rules : {};
+        rec.updated_at = new Date().toISOString();
+        this._saveLocalPageSessions();
+        this._syncPageRowInSessions(rec);
+        if (this._pageSessionsSupported() && this._pageNativeOpen?.has(sessionId)) {
+            await this._pageInvoke('page_session_set_rules', { pageId: sessionId, rules: rec.rules });
+        }
+        return rec.rules;
+    }
+
+    async _pageRunAction(sessionId, action, payload = {}, timeoutMs = 15000) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageSessionsSupported()) {
+            throw new Error('Embedded Page Session actions require the desktop native shell (omtn-desktop)');
+        }
+        if (!this._pageNativeOpen?.has(sessionId)) {
+            await this._ensureNativePageOpen(sessionId);
+            // Allow newly opened webview a moment to boot its bridge.
+            await new Promise(r => setTimeout(r, 400));
+        }
+        return this._pageInvoke('page_session_action', {
+            pageId: sessionId,
+            action,
+            payload: payload || {},
+            timeoutMs,
+        });
+    }
+
+    async _pageInjectScript(sessionId, { code, name = '', world = 'isolated', persist = false, origin = '' } = {}) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageSessionsSupported()) {
+            throw new Error('Embedded Page Session script injection requires desktop native shell (omtn-desktop)');
+        }
+        if (!this._pageNativeOpen?.has(sessionId)) {
+            await this._ensureNativePageOpen(sessionId);
+            await new Promise(r => setTimeout(r, 400));
+        }
+        const res = await this._pageInvoke('page_session_inject_script', {
+            pageId: sessionId,
+            code: String(code || ''),
+            name: name || null,
+            world: world || 'isolated',
+            persist: !!persist,
+            origin: origin || null,
+        });
+        try {
+            console.info('[omt-page-script-audit]', JSON.stringify({
+                action: 'inject',
+                page_id: sessionId,
+                injection: res && res.injection,
+                ok: res && res.ok,
+            }));
+        } catch (_) {}
+        return res;
+    }
+
+    async _pageEjectScript(sessionId, injectionId) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageSessionsSupported()) {
+            throw new Error('Embedded Page Session script ejection requires desktop native shell (omtn-desktop)');
+        }
+        const res = await this._pageInvoke('page_session_eject_script', {
+            pageId: sessionId,
+            injectionId: String(injectionId || ''),
+        });
+        try {
+            console.info('[omt-page-script-audit]', JSON.stringify({
+                action: 'eject',
+                page_id: sessionId,
+                ejected: res && res.ejected,
+            }));
+        } catch (_) {}
+        return res;
+    }
+
+    async _pageListScripts(sessionId) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageSessionsSupported()) {
+            throw new Error('Embedded Page Session script listing requires desktop native shell (omtn-desktop)');
+        }
+        if (!this._pageNativeOpen?.has(sessionId)) {
+            await this._ensureNativePageOpen(sessionId);
+            await new Promise(r => setTimeout(r, 400));
+        }
+        return this._pageInvoke('page_session_list_scripts', { pageId: sessionId });
+    }
+
+    _waitForPageEvent(sessionId, wantedKinds, timeoutMs = 120000, signal = null) {
+        const wanted = new Set(Array.isArray(wantedKinds) ? wantedKinds : [wantedKinds]);
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                cleanup();
+                resolve({ timed_out: true, kind: 'timeout' });
+            }, Math.max(1000, Math.min(Number(timeoutMs) || 120000, 600000)));
+
+            const onAbort = () => {
+                cleanup();
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+            };
+            const cb = (pid, kind, payload) => {
+                if (pid !== sessionId || !wanted.has(kind)) return;
+                cleanup();
+                resolve({ timed_out: false, kind, payload });
+            };
+            const cleanup = () => {
+                clearTimeout(timer);
+                this._pageEventCallbacks?.delete(cb);
+                if (signal) signal.removeEventListener('abort', onAbort);
+            };
+            this._pageEventCallbacks ||= new Set();
+            this._pageEventCallbacks.add(cb);
+            if (signal) {
+                if (signal.aborted) { onAbort(); return; }
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+        });
+    }
+
+    async openNewPageSessionDialog() {
+        const presets = this._pageSessionPresets();
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-overlay show page-create-modal';
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+
+        const box = document.createElement('div');
+        box.className = 'modal-box';
+        box.style.maxWidth = '460px';
+
+        const h3 = document.createElement('h3');
+        h3.textContent = this._pageT('page_new_title');
+        box.appendChild(h3);
+
+        const hint = document.createElement('p');
+        hint.className = 'page-create-hint';
+        hint.textContent = this._pageSessionsSupported()
+            ? this._pageT('page_new_hint')
+            : this._pageT('page_desktop_shell_required');
+        box.appendChild(hint);
+
+        const presetRow = document.createElement('div');
+        presetRow.className = 'page-preset-row';
+        let selectedPreset = 'gemini';
+
+        const urlInput = document.createElement('input');
+        urlInput.type = 'url';
+        urlInput.className = 'modal-input';
+        urlInput.value = presets[0].url;
+        urlInput.placeholder = 'https://gemini.google.com/app';
+
+        const nameInput = document.createElement('input');
+        nameInput.type = 'text';
+        nameInput.className = 'modal-input';
+        nameInput.value = presets[0].name;
+        nameInput.placeholder = this._pageT('page_name_placeholder');
+
+        const presetBtns = [];
+        for (const p of presets) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'page-preset-btn' + (p.id === selectedPreset ? ' is-active' : '');
+            b.textContent = p.name;
+            b.addEventListener('click', () => {
+                selectedPreset = p.id;
+                urlInput.value = p.url;
+                nameInput.value = p.name;
+                for (const other of presetBtns) other.classList.toggle('is-active', other === b);
+            });
+            presetBtns.push(b);
+            presetRow.appendChild(b);
+        }
+        box.appendChild(presetRow);
+
+        const urlLabel = document.createElement('label');
+        urlLabel.className = 'page-field-label';
+        urlLabel.textContent = 'URL';
+        urlLabel.appendChild(urlInput);
+        box.appendChild(urlLabel);
+
+        const nameLabel = document.createElement('label');
+        nameLabel.className = 'page-field-label';
+        nameLabel.textContent = this._pageT('page_name_label');
+        nameLabel.appendChild(nameInput);
+        box.appendChild(nameLabel);
+
+        const yoloRow = document.createElement('label');
+        yoloRow.className = 'page-yolo-checkbox';
+        const yoloInput = document.createElement('input');
+        yoloInput.type = 'checkbox';
+        yoloInput.checked = false;
+        const yoloText = document.createElement('span');
+        yoloText.textContent = this._pageT('page_yolo_enable_label');
+        yoloRow.append(yoloInput, yoloText);
+        box.appendChild(yoloRow);
+
+        const actions = document.createElement('div');
+        actions.className = 'modal-actions';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'modal-btn';
+        cancelBtn.textContent = this._pageT('cancel');
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = 'modal-btn primary';
+        okBtn.textContent = this._pageT('create');
+        actions.append(cancelBtn, okBtn);
+        box.appendChild(actions);
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+        this._schedulePageBoundsSync();
+
+        const close = () => {
+            overlay.remove();
+            this._schedulePageBoundsSync();
+        };
+        cancelBtn.addEventListener('click', close);
+        overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(); });
+        const submit = async () => {
+            const url = urlInput.value.trim();
+            if (!url) return;
+            okBtn.disabled = true;
+            try {
+                await this.createPageSession({
+                    url,
+                    name: nameInput.value.trim(),
+                    preset: selectedPreset,
+                    yolo: yoloInput.checked,
+                    open: true,
+                });
+                close();
+            } catch (e) {
+                okBtn.disabled = false;
+                this.showToast?.(String((e && e.message) || e));
+            }
+        };
+        okBtn.addEventListener('click', () => { void submit(); });
+        urlInput.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); void submit(); }
+            if (ev.key === 'Escape') close();
+        });
+        urlInput.focus();
+    }

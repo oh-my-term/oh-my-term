@@ -1,0 +1,16 @@
+{
+  "identifier": "page-bridge",
+  "description": "Minimal passive report bridge for embedded third-party page-* child webviews. Grants ONLY page_session_report (validated by webview label + per-webview closure-private 256-bit nonce). Never grants omta-shell, agent, page-sessions, ssh-install, or shell plugin permissions.",
+  "webviews": [
+    "page-*"
+  ],
+  "remote": {
+    "urls": [
+      "https://*/*",
+      "http://*/*"
+    ]
+  },
+  "permissions": [
+    "allow-page-bridge"
+  ]
+}

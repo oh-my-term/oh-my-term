@@ -6,6 +6,7 @@
         }
         this._authRequestTimeoutMs = authRequestTimeoutMs;
         this.sessions = [];
+        this._initPageSessions?.();
         this.devices = [];
         // Per-session download tasks (user feedback 2026-10-19): downloads
         // collapse to the session row, one ACTIVE task per session, sessions
@@ -292,6 +293,7 @@
                 'add-account-direct-device': () => this.addAccountDirectDevice(),
                 'add-local-direct-device': () => this.addLocalDirectDevice(),
                 'open-new-session-dialog': () => this.openNewSessionDialog(),
+                'open-new-page-session-dialog': () => this.openNewPageSessionDialog(),
                 'toggle-attached-only': () => this.toggleAttachedOnlySessions(),
                 'toggle-recent-sessions': () => this.toggleRecentSessions(),
                 'toggle-done-only': () => this.toggleSessionListFilter('done'),
@@ -6016,6 +6018,7 @@
             clearTimeout(startupLoadingTimeout);
             this._hideStartupLoading();
             if (!splitWindow) this._consumeSessionDeepLink();
+            if (!agentWindow) this._agentMaybeRestoreOpenOnStartup?.();
         });
         this._ready = true;
         this._emitCdpEvent('ready', {});

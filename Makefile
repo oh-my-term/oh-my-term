@@ -294,7 +294,7 @@ assemble: proto-js
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/tools.js; \
-		printf '\nwindow.__omtAgentTools = { ToolRegistry, createBuiltinTools, ensureAttached, readTerminalTail, keySequenceFor, TERMINAL_WRITE_MAX_BYTES, registerPendingCreate, agentPendingCreateFor, handleAgentCreateAck, markCreateAbandoned, isCreateAbandoned, normalizeScope, isDeviceInScope, isSessionInScope };\n'; \
+		printf '\nwindow.__omtAgentTools = { ToolRegistry, createBuiltinTools, ensureAttached, readTerminalTail, keySequenceFor, TERMINAL_WRITE_MAX_BYTES, registerPendingCreate, agentPendingCreateFor, handleAgentCreateAck, markCreateAbandoned, isCreateAbandoned, normalizeScope, isDeviceInScope, isSessionInScope, TOOL_GROUPS, DISABLED_TOOLS_KEY, loadDisabledTools, saveDisabledTools };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/store.js; \
@@ -302,7 +302,7 @@ assemble: proto-js
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/workspace.js; \
-		printf '\nwindow.__omtAgentWorkspace = { parseSkillDoc, encodeText, fsRead, fsList, resolveWorkspace, loadWorkspaceContext, listPlugins, readPluginSource };\n'; \
+		printf '\nwindow.__omtAgentWorkspace = { parseSkillDoc, encodeText, fsRead, fsReadRaw, fsList, listGrants, resolveWorkspace, loadWorkspaceContext, listPlugins, readPluginSource };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/mcp.js; \
@@ -347,6 +347,7 @@ assemble: proto-js
 		cat $(JS_DIR)/sessions.js; \
 		cat $(JS_DIR)/dialog.js; \
 		cat $(JS_DIR)/terminal.js; \
+		cat $(JS_DIR)/page_sessions.js; \
 		cat $(JS_DIR)/split_view.js; \
 		cat $(JS_DIR)/keyboard.js; \
 		cat $(JS_DIR)/shortcuts.js; \

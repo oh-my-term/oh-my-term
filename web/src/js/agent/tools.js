@@ -8,6 +8,484 @@
 
 export const TERMINAL_WRITE_MAX_BYTES = 4096;
 
+export const DISABLED_TOOLS_KEY = 'omt_agent_disabled_tools';
+
+// Canonical tool groups for Settings UI (per-group + per-tool enable/disable).
+export const TOOL_GROUPS = [
+    {
+        id: 'sessions',
+        titleKey: 'agent_tool_group_sessions',
+        descKey: 'agent_tool_group_sessions_desc',
+        tools: ['session_list', 'device_list', 'scope_request', 'session_create', 'session_close'],
+    },
+    {
+        id: 'terminal',
+        titleKey: 'agent_tool_group_terminal',
+        descKey: 'agent_tool_group_terminal_desc',
+        tools: ['terminal_read', 'terminal_write', 'terminal_key', 'terminal_wait', 'terminal_exec'],
+    },
+    {
+        id: 'acp',
+        titleKey: 'agent_tool_group_acp',
+        descKey: 'agent_tool_group_acp_desc',
+        tools: ['acp_session_create', 'acp_session_read', 'acp_session_prompt', 'acp_session_control'],
+    },
+    {
+        id: 'page_sessions',
+        titleKey: 'agent_tool_group_page_sessions',
+        descKey: 'agent_tool_group_page_sessions_desc',
+        tools: [
+            'page_session_create', 'page_session_close', 'page_session_read',
+            'page_dom_snapshot', 'page_wait_for',
+            'page_click', 'page_type', 'page_press', 'page_screenshot',
+            'page_inject_script', 'page_eject_script', 'page_list_scripts',
+            'page_session_prompt', 'page_session_control',
+        ],
+    },
+    {
+        id: 'remote_files',
+        titleKey: 'agent_tool_group_remote_files',
+        descKey: 'agent_tool_group_remote_files_desc',
+        tools: ['session_file_list', 'session_file_read', 'file_view_image'],
+    },
+    {
+        id: 'local_files',
+        titleKey: 'agent_tool_group_local_files',
+        descKey: 'agent_tool_group_local_files_desc',
+        tools: ['file_roots', 'file_read', 'file_write', 'file_list', 'file_glob', 'file_delete', 'skill_read'],
+    },
+    {
+        id: 'network',
+        titleKey: 'agent_tool_group_network',
+        descKey: 'agent_tool_group_network_desc',
+        tools: ['http_fetch', 'omt_network_probe'],
+    },
+    {
+        id: 'local_utils',
+        titleKey: 'agent_tool_group_local_utils',
+        descKey: 'agent_tool_group_local_utils_desc',
+        tools: ['bash', 'clipboard_read', 'clipboard_write', 'js_run', 'mcp_list_tools', 'mcp_call'],
+    },
+    {
+        id: 'automation',
+        titleKey: 'agent_tool_group_automation',
+        descKey: 'agent_tool_group_automation_desc',
+        tools: ['watch_subscribe', 'watch_list', 'watch_unsubscribe', 'cron_create', 'cron_list', 'cron_delete', 'schedule_list', 'schedule_create', 'schedule_delete'],
+    },
+    {
+        id: 'diagnostics',
+        titleKey: 'agent_tool_group_diagnostics',
+        descKey: 'agent_tool_group_diagnostics_desc',
+        tools: ['omt_diagnose', 'omt_console_logs', 'osan_status', 'osan_runbook', 'osan_switch_model', 'memory_save', 'memory_search', 'memory_delete'],
+    },
+    {
+        id: 'control',
+        titleKey: 'agent_tool_group_control',
+        descKey: 'agent_tool_group_control_desc',
+        tools: ['plan_update', 'goal_complete', 'ask_user'],
+    },
+];
+
+export function loadDisabledTools(storage = (typeof localStorage !== 'undefined' ? localStorage : null)) {
+    try {
+        const raw = storage && storage.getItem(DISABLED_TOOLS_KEY);
+        if (!raw) return new Set();
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return new Set();
+        return new Set(parsed.filter((n) => typeof n === 'string' && /^[a-z][a-z0-9_]*$/.test(n)));
+    } catch (_) {
+        return new Set();
+    }
+}
+
+export function saveDisabledTools(storage, tools) {
+    if (!storage || typeof storage.setItem !== 'function') return;
+    const list = Array.from(new Set(Array.from(tools || []).filter((n) => typeof n === 'string' && /^[a-z][a-z0-9_]*$/.test(n)))).sort();
+    if (!list.length) {
+        try { storage.removeItem(DISABLED_TOOLS_KEY); } catch (_) { /* ignore */ }
+        return;
+    }
+    storage.setItem(DISABLED_TOOLS_KEY, JSON.stringify(list));
+}
+
+// --- Image & remote/local file helpers ---------------------------------------
+
+const IMAGE_EXT_MIME = {
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    gif: 'image/gif',
+};
+
+const BINARY_EXT_MIME = {
+    pdf: 'application/pdf',
+    zip: 'application/zip',
+    gz: 'application/gzip',
+    tar: 'application/x-tar',
+    wasm: 'application/wasm',
+    glb: 'model/gltf-binary',
+    gltf: 'model/gltf+json',
+    mp4: 'video/mp4',
+    mov: 'video/quicktime',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+function bytesFromBase64(b64) {
+    if (!b64) return new Uint8Array(0);
+    const bin = typeof atob === 'function' ? atob(b64) : Buffer.from(b64, 'base64').toString('binary');
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+}
+
+function base64FromBytes(bytes) {
+    if (!bytes || !bytes.length) return '';
+    if (typeof btoa === 'function') {
+        let bin = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return btoa(bin);
+    }
+    return Buffer.from(bytes).toString('base64');
+}
+
+function detectImageMime(filePath, bytes) {
+    if (bytes && bytes.length >= 12) {
+        if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+        if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+        if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+        if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+            && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+    }
+    const ext = String(filePath || '').split('.').pop().toLowerCase();
+    return IMAGE_EXT_MIME[ext] || null;
+}
+
+function detectBinaryMime(filePath, bytes) {
+    const img = detectImageMime(filePath, bytes);
+    if (img) return img;
+    const ext = String(filePath || '').split('.').pop().toLowerCase();
+    if (BINARY_EXT_MIME[ext]) return BINARY_EXT_MIME[ext];
+    if (bytes && bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+        return 'application/pdf';
+    }
+    // Check for NUL bytes in first 4 KiB as a binary heuristic.
+    const probe = Math.min(bytes ? bytes.length : 0, 4096);
+    for (let i = 0; i < probe; i += 1) {
+        if (bytes[i] === 0) return 'application/octet-stream';
+    }
+    return null;
+}
+
+function providerAcceptsImages(ctx) {
+    const agent = ctx && ctx.agent;
+    if (!agent || !agent.profile) return true;
+    const profile = agent.profile;
+    const store = (typeof window !== 'undefined' && window.__omtAgentStore) || null;
+    const entry = store && typeof store.selectedModelEntry === 'function'
+        ? store.selectedModelEntry(profile) : null;
+    if (entry && entry.vision === false) return false;
+    const key = String(profile.id || '') + '/' + String(profile.model || '');
+    if (agent._noVisionModels && typeof agent._noVisionModels.has === 'function' && agent._noVisionModels.has(key)) {
+        return false;
+    }
+    return true;
+}
+
+async function prepareImageForModel(bytes, rawMime, name, { maxEdge = 1280, format = null } = {}) {
+    const clampedEdge = Math.min(Math.max(256, Number(maxEdge) || 1280), 2048);
+    const wantedMime = format === 'png' ? 'image/png'
+        : format === 'jpeg' || format === 'jpg' ? 'image/jpeg'
+            : format === 'webp' ? 'image/webp'
+                : null;
+    const hasDomCanvas = typeof document !== 'undefined' && typeof Image === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+    if (hasDomCanvas && (bytes.length > 600_000 || wantedMime || clampedEdge < 2048)) {
+        try {
+            const blob = new Blob([bytes], { type: rawMime || 'image/png' });
+            const objUrl = URL.createObjectURL(blob);
+            try {
+                const img = await new Promise((resolve, reject) => {
+                    const el = new Image();
+                    el.onload = () => resolve(el);
+                    el.onerror = () => reject(new Error('image decode failed'));
+                    el.src = objUrl;
+                });
+                const origW = img.naturalWidth || img.width || 0;
+                const origH = img.naturalHeight || img.height || 0;
+                if (origW > 0 && origH > 0) {
+                    const longEdge = Math.max(origW, origH);
+                    const scale = longEdge > clampedEdge ? clampedEdge / longEdge : 1;
+                    const needsTranscode = scale < 1 || bytes.length > 900_000 || (wantedMime && wantedMime !== rawMime);
+                    if (!needsTranscode) {
+                        return {
+                            media_type: rawMime,
+                            data: base64FromBytes(bytes),
+                            name,
+                            width: origW,
+                            height: origH,
+                            original_width: origW,
+                            original_height: origH,
+                            downscaled: false,
+                        };
+                    }
+                    const targetW = Math.max(1, Math.round(origW * scale));
+                    const targetH = Math.max(1, Math.round(origH * scale));
+                    const canvas = document.createElement('canvas');
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+                    const c2d = canvas.getContext('2d');
+                    if (c2d) {
+                        c2d.drawImage(img, 0, 0, targetW, targetH);
+                        const outMime = wantedMime || (rawMime === 'image/png' && bytes.length < 1_200_000 ? 'image/png' : 'image/jpeg');
+                        const dataUrl = canvas.toDataURL(outMime, 0.86);
+                        const comma = dataUrl.indexOf(',');
+                        if (comma > 0) {
+                            const actualMime = (dataUrl.slice(5, comma).split(';')[0]) || outMime;
+                            return {
+                                media_type: actualMime,
+                                data: dataUrl.slice(comma + 1),
+                                name,
+                                width: targetW,
+                                height: targetH,
+                                original_width: origW,
+                                original_height: origH,
+                                downscaled: scale < 1 || actualMime !== rawMime,
+                            };
+                        }
+                    }
+                }
+            } finally {
+                URL.revokeObjectURL(objUrl);
+            }
+        } catch (_) {
+            // Fall through to raw base64 below.
+        }
+    }
+    if (bytes.length > 4 * 1024 * 1024) {
+        throw new Error(`image is too large (${bytes.length} bytes > 4 MiB) and canvas downscaling is unavailable`);
+    }
+    return {
+        media_type: rawMime || 'image/png',
+        data: base64FromBytes(bytes),
+        name,
+        width: null,
+        height: null,
+        original_width: null,
+        original_height: null,
+        downscaled: false,
+    };
+}
+
+function sliceTextLines(text, offset, limit) {
+    const lines = String(text || '').split(/\r?\n/);
+    const totalLines = lines.length;
+    const startLine = Math.max(1, Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 1);
+    const maxLines = Number.isFinite(Number(limit)) && Number(limit) > 0
+        ? Math.min(Math.floor(Number(limit)), 1000)
+        : null;
+    if (startLine === 1 && maxLines === null) {
+        return { content: text, total_lines: totalLines, offset: 1, lines_returned: totalLines, truncated: false };
+    }
+    const endIdx = maxLines === null ? totalLines : Math.min(totalLines, startLine - 1 + maxLines);
+    const sliced = lines.slice(startLine - 1, endIdx).join('\n');
+    return {
+        content: sliced,
+        total_lines: totalLines,
+        offset: startLine,
+        lines_returned: Math.max(0, endIdx - (startLine - 1)),
+        truncated: endIdx < totalLines,
+    };
+}
+
+function resolveRemoteSessionPath(rawPath, sessionCwd) {
+    const p = String(rawPath || '').trim();
+    if (!p) return sessionCwd || '~';
+    if (p.startsWith('/') || p.startsWith('~') || /^[A-Za-z]:[\\/]/.test(p)) return p;
+    const base = String(sessionCwd || '').replace(/\/+$/, '');
+    if (!base) return p;
+    return base + '/' + p.replace(/^\.\//, '');
+}
+
+function isTraversalUnsafeLocal(relPath) {
+    const norm = String(relPath || '').replace(/\\/g, '/');
+    return norm.split('/').some((seg) => seg === '..');
+}
+
+function extractReadableHtmlText(html) {
+    return String(html || '')
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+        .replace(/<\/?(?:p|div|br|li|tr|h[1-6]|section|article|header|footer|pre|blockquote)\b[^>]*>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/gi, "'")
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n[ \t]+/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+async function resolveSessionForFileOp(app, state, ctx, args, signal) {
+    let sid = String((args && args.session_id) || '').trim();
+    const did = String((args && args.device_id) || '').trim();
+    if (!sid && did) {
+        assertDeviceInScope(app, state, ctx, did);
+        const sessions = Array.isArray(app && app.sessions) ? app.sessions : [];
+        const candidates = sessions.filter((s) => {
+            const recDid = s && (s.device_id || (typeof s.id === 'string' && s.id.includes('~') ? s.id.split('~')[0] : ''));
+            return recDid === did && s.status !== 'exited';
+        });
+        const pick = candidates.find((s) => app.terminals && app.terminals[s.id]) || candidates[0];
+        if (!pick) {
+            throw new Error(`No active session found on authorized device "${did}" to run remote file operations; pass a session_id or create a session first.`);
+        }
+        sid = pick.id;
+    }
+    if (!sid) {
+        throw new Error('session_id (or authorized device_id) is required for remote file access');
+    }
+    assertSessionInScope(app, state, ctx, sid);
+    const entry = await ensureAttached(app, sid, { needE2E: true, signal });
+    throwIfAborted(signal);
+    assertSessionInScope(app, state, ctx, sid);
+    if (!app || typeof app._fileSend !== 'function') {
+        throw new Error('remote file channel is unavailable in this host');
+    }
+    const cwd = (entry && entry.acpView && entry.acpView.cwd)
+        || (findSessionRecord(app, sid)?.cwd)
+        || '~';
+    return { sid, entry, cwd };
+}
+
+async function remoteSessionFileReadBytes(app, sid, entry, remotePath, { maxBytes = 8 * 1024 * 1024, timeoutMs = 25000, signal } = {}) {
+    return await new Promise((resolve, reject) => {
+        let settled = false;
+        const chunks = [];
+        let totalBytes = 0;
+        let encoding = '';
+        let timer = null;
+        const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            if (err) reject(err);
+            else resolve(value);
+        };
+        const onAbort = () => finish(abortError());
+        if (signal) {
+            if (signal.aborted) { finish(abortError()); return; }
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        const resetTimer = () => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => finish(new Error(`session_file_read timed out after ${timeoutMs}ms`)), timeoutMs);
+        };
+        resetTimer();
+        const sent = app._fileSend({
+            type: 'file_read',
+            session_id: sid,
+            cwd: remotePath,
+            data: 'chunked-v1',
+            _notifyOnTimeout: true,
+        }, (msg) => {
+            if (settled) return;
+            if (msg && msg.error) {
+                finish(new Error(String(msg.error)));
+                return;
+            }
+            if (msg && msg.env) encoding = String(msg.env);
+            if (msg && msg.data) {
+                try {
+                    const part = bytesFromBase64(msg.data);
+                    totalBytes += part.length;
+                    if (totalBytes > maxBytes) {
+                        finish(new Error(`remote file exceeds ${maxBytes} byte limit`));
+                        return;
+                    }
+                    chunks.push(part);
+                } catch (e) {
+                    finish(new Error('failed to decode remote file chunk: ' + ((e && e.message) || e)));
+                    return;
+                }
+            }
+            if (msg && msg.status === 'more') {
+                resetTimer();
+                return;
+            }
+            const joined = new Uint8Array(totalBytes);
+            let off = 0;
+            for (const part of chunks) {
+                joined.set(part, off);
+                off += part.length;
+            }
+            finish(null, { bytes: joined, encoding: encoding || 'UTF-8' });
+        }, entry && entry.ws, { quiet: true });
+        if (sent === false) {
+            finish(new Error('remote file request could not be sent (session disconnected or E2E not ready)'));
+        }
+    });
+}
+
+async function remoteSessionFileList(app, sid, entry, remotePath, { timeoutMs = 20000, signal } = {}) {
+    return await new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = null;
+        const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            if (err) reject(err);
+            else resolve(value);
+        };
+        const onAbort = () => finish(abortError());
+        if (signal) {
+            if (signal.aborted) { finish(abortError()); return; }
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => finish(new Error(`session_file_list timed out after ${timeoutMs}ms`)), timeoutMs);
+        const sent = app._fileSend({
+            type: 'file_list',
+            session_id: sid,
+            cwd: remotePath,
+            _notifyOnTimeout: true,
+        }, (msg) => {
+            if (settled) return;
+            if (msg && msg.error) {
+                finish(new Error(String(msg.error)));
+                return;
+            }
+            let items = [];
+            try {
+                items = JSON.parse((msg && msg.data) || '[]');
+            } catch (e) {
+                finish(new Error('failed to parse remote file_list response'));
+                return;
+            }
+            finish(null, {
+                path: (msg && msg.cwd) || remotePath,
+                entries: Array.isArray(items) ? items : [],
+            });
+        }, entry && entry.ws, { quiet: true });
+        if (sent === false) {
+            finish(new Error('remote file_list request could not be sent (session disconnected or E2E not ready)'));
+        }
+    });
+}
+
 const DEFAULT_INPUT_SCHEMA = { type: 'object', properties: {} };
 
 function abortError(message = 'operation cancelled') {
@@ -990,6 +1468,9 @@ export function isSessionInScope(scope, sessionId, deviceId, createdSessions = n
         if (binding && binding.deviceId && binding.deviceId !== did) return false;
         return s.deviceIds.includes(did);
     }
+    if (binding && binding.kind === 'page' && sid.startsWith('page_')) {
+        return true;
+    }
     if (binding && binding.deviceId && s.deviceIds.includes(binding.deviceId)) {
         if (app && binding.pubkeyB64) {
             const e2e = app._e2e && app._e2e[sid];
@@ -1119,7 +1600,7 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'session_list',
-        description: 'List terminal and ACP agent sessions visible in this Osan session scope. Returns id, name, kind (terminal|acp), status, device, agent metadata, and whether this page is attached.',
+        description: 'List terminal, ACP agent, and embedded Page Sessions (Gemini/ChatGPT/Web) visible in this Osan session scope. Returns id, name, session_kind (terminal|acp|page), status, device, URL/YOLO/page_state for page sessions, and whether this page is attached.',
         risk: 'readonly',
         input_schema: { type: 'object', properties: {} },
         async run(args, ctx) {
@@ -1132,16 +1613,23 @@ export function createBuiltinTools({ app, state }) {
                 // app.api() can resolve undefined (e.g. 401 → login redirect) —
                 // that must surface as an error, never as an empty success.
                 if (!Array.isArray(sessions)) throw new Error('session_list: API call failed (auth expired?)');
-                list = sessions;
+                list = sessions.slice();
             } else if (Array.isArray(app && app.sessions)) {
-                list = app.sessions;
+                list = app.sessions.slice();
             } else {
                 throw new Error('session_list: API call failed (auth expired?)');
             }
             const localById = new Map();
+            const listedIds = new Set(list.map((s) => s && s.id).filter(Boolean));
             if (Array.isArray(app && app.sessions)) {
                 for (const s of app.sessions) {
-                    if (s && s.id) localById.set(s.id, s);
+                    if (s && s.id) {
+                        localById.set(s.id, s);
+                        if ((s.session_kind === 'page' || s.is_local_page) && !listedIds.has(s.id)) {
+                            list.push(s);
+                            listedIds.add(s.id);
+                        }
+                    }
                 }
             }
             const scope = activeScopeOf(state, ctx);
@@ -1160,7 +1648,9 @@ export function createBuiltinTools({ app, state }) {
                         status: s.status || local.status,
                         device_id: s.device_id || local.device_id || undefined,
                         group: s.group_name || local.group_name || undefined,
-                        attached: !!(entry && entry.ws && entry.ws.readyState === WebSocket.OPEN),
+                        attached: kind === 'page'
+                            ? !!(app && app._pageNativeOpen && app._pageNativeOpen.has(s.id))
+                            : !!(entry && entry.ws && entry.ws.readyState === WebSocket.OPEN),
                         agent_created: (state && state.createdSessions && state.createdSessions.has(s.id)) || undefined,
                     };
                     if (kind === 'acp' || (entry && entry.isAcp)) {
@@ -1170,6 +1660,14 @@ export function createBuiltinTools({ app, state }) {
                         item.agent_state = s.agent_state || local.agent_state || (entry && entry.acpView && entry.acpView.agentState) || undefined;
                         item.provider_id = s.provider_id || local.provider_id || (entry && entry.acpView && entry.acpView.providerId) || undefined;
                         item.cwd = s.cwd || local.cwd || (entry && entry.acpView && entry.acpView.cwd) || undefined;
+                    } else if (kind === 'page' || s.is_local_page) {
+                        item.session_kind = 'page';
+                        item.url = s.url || local.url || undefined;
+                        item.preset = s.preset || local.preset || undefined;
+                        item.yolo = !!(s.yolo ?? local.yolo);
+                        item.page_state = s.page_state || local.page_state || 'idle';
+                        item.model_label = s.model_label || local.model_label || undefined;
+                        item.auto_approved_count = Number(s.auto_approved_count ?? local.auto_approved_count ?? 0);
                     }
                     return item;
                 }),
@@ -1179,7 +1677,7 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'device_list',
-        description: 'List devices (with client keys, OS, online status, installed ACP agents, and LLM providers) authorized in this Osan session scope.',
+        description: 'List devices (with client keys, OS, online status, installed ACP agents, and LLM providers) authorized in this Osan session scope. Under a session-only scope, also returns read-only metadata (marked derived_from_scope: true, device_authorized: false) for devices that host the authorized sessions.',
         risk: 'readonly',
         input_schema: { type: 'object', properties: {} },
         async run(args, ctx) {
@@ -1195,8 +1693,33 @@ export function createBuiltinTools({ app, state }) {
                 clients = [];
             }
             const scope = activeScopeOf(state, ctx);
+            const derivedDeviceIds = new Set();
+            if (scope.mode === 'scoped') {
+                const collectSid = (sid) => {
+                    if (!sid) return;
+                    const rec = findSessionRecord(app, sid);
+                    if (rec && rec.device_id) derivedDeviceIds.add(String(rec.device_id));
+                    else if (typeof sid === 'string' && sid.includes('~')) derivedDeviceIds.add(sid.split('~')[0]);
+                };
+                for (const sid of scope.sessionIds || []) collectSid(sid);
+                if (state && state.createdSessions && typeof state.createdSessions.entries === 'function') {
+                    for (const [sid, info] of state.createdSessions.entries()) {
+                        if (info && info.deviceId) derivedDeviceIds.add(String(info.deviceId));
+                        else collectSid(sid);
+                    }
+                }
+            }
             const merged = buildDeviceInventory(app, clients)
-                .filter((d) => isDeviceInScope(scope, d.device_id));
+                .filter((d) => isDeviceInScope(scope, d.device_id) || derivedDeviceIds.has(d.device_id))
+                .map((d) => {
+                    const direct = isDeviceInScope(scope, d.device_id);
+                    if (direct) return d;
+                    return {
+                        ...d,
+                        device_authorized: false,
+                        derived_from_scope: true,
+                    };
+                });
             return { devices: merged };
         },
     });
@@ -1265,12 +1788,12 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'watch_subscribe',
-        description: 'Subscribe to asynchronous events on an authorized ACP or PTY session so Osan is woken automatically without polling (zero token burn while waiting). Optionally attach check_interval_ms for periodic watchdog check-ins (watch_checkin) based on task complexity so stalled or stuck sessions are never left waiting indefinitely; timeout_ms also wakes Osan with watch_timeout on expiry. After subscribing, end your turn.',
+        description: 'Subscribe to asynchronous events on an authorized ACP, PTY, or Page Session so Osan is woken automatically without polling (zero token burn while waiting). Optionally attach check_interval_ms for periodic watchdog check-ins (watch_checkin) based on task complexity so stalled or stuck sessions are never left waiting indefinitely; timeout_ms also wakes Osan with watch_timeout on expiry. After subscribing, end your turn.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
             properties: {
-                session_id: { type: 'string', description: 'Authorized target session_id to watch.' },
+                session_id: { type: 'string', description: 'Authorized target session_id (ACP, PTY, or Page Session) to watch.' },
                 events: {
                     type: 'array',
                     items: {
@@ -1282,9 +1805,16 @@ export function createBuiltinTools({ app, state }) {
                             'pty_pattern',
                             'pty_idle',
                             'session_ended',
+                            'page_intervention',
+                            'page_dom_idle',
+                            'page_navigation',
+                            'page_error',
+                            'page_script_event',
+                            'page_yolo_approved',
+                            'page_turn_done',
                         ],
                     },
-                    description: 'Events to listen for (e.g. ["acp_turn_done", "acp_permission_needed", "acp_error"] for ACP, or ["pty_pattern", "pty_idle", "session_ended"] for PTY).',
+                    description: 'Events to listen for (ACP: acp_turn_done/acp_permission_needed/acp_error; PTY: pty_pattern/pty_idle/session_ended; Page: page_intervention/page_dom_idle/page_navigation/page_error/page_script_event/page_yolo_approved/page_turn_done).',
                 },
                 pattern: { type: 'string', description: 'Regex or substring pattern for pty_pattern.' },
                 idle_ms: { type: 'number', description: 'Quiet window in ms before pty_idle triggers (default 5000, range 500..300000).' },
@@ -1309,12 +1839,19 @@ export function createBuiltinTools({ app, state }) {
             if (!app || typeof app._agentRegisterWatcher !== 'function') {
                 throw new Error('watch_subscribe: event watcher is not available on this host');
             }
-            // Ensure the watched session is attached so live state/output events stream in.
-            try {
-                await ensureAttached(app, sid, { needE2E: false, waitMs: 8000, signal });
-            } catch (e) {
-                if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
-                throw e;
+            const isPage = !!(app && typeof app._isPageSession === 'function' && app._isPageSession(sid));
+            if (isPage) {
+                if (typeof app._ensureNativePageOpen === 'function' && app._pageSessionsSupported?.()) {
+                    await callWithSignal(() => app._ensureNativePageOpen(sid), signal);
+                }
+            } else {
+                // Ensure the watched ACP/PTY session is attached so live state/output events stream in.
+                try {
+                    await ensureAttached(app, sid, { needE2E: false, waitMs: 8000, signal });
+                } catch (e) {
+                    if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
+                    throw e;
+                }
             }
             throwIfAborted(signal);
             const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
@@ -2135,13 +2672,43 @@ export function createBuiltinTools({ app, state }) {
             const textFilter = args && typeof args.filter === 'string' ? args.filter.toLowerCase() : '';
             let entries = Array.isArray(raw.entries) ? raw.entries : [];
             if (scope.mode === 'scoped') {
-                // Never leak untagged or out-of-scope global console logs under scoped isolation.
+                // Filter to entries related to authorized sessions or devices (either via
+                // structured metadata or text mentions of authorized IDs) so scoped runs
+                // can diagnose authorized targets without leaking unrelated sessions.
+                const allowedSids = new Set(Array.from(scope.sessionIds || []).map(String));
+                const allowedDids = new Set(Array.from(scope.deviceIds || []).map(String));
+                if (state && state.createdSessions && typeof state.createdSessions.entries === 'function') {
+                    for (const [sid, info] of state.createdSessions.entries()) {
+                        allowedSids.add(String(sid));
+                        if (info && info.deviceId) allowedDids.add(String(info.deviceId));
+                    }
+                }
+                for (const sid of allowedSids) {
+                    const rec = findSessionRecord(app, sid);
+                    if (rec && rec.device_id) allowedDids.add(String(rec.device_id));
+                    else if (sid.includes('~')) allowedDids.add(sid.split('~')[0]);
+                }
+                const sidNeedles = [];
+                for (const sid of allowedSids) {
+                    sidNeedles.push(sid.toLowerCase());
+                    const tail = sid.includes('~') ? sid.split('~').pop() : '';
+                    if (tail && tail.length >= 8) sidNeedles.push(tail.toLowerCase());
+                }
+                const didNeedles = Array.from(allowedDids).filter((d) => d.length >= 6).map((d) => d.toLowerCase());
                 entries = entries.filter((e) => {
                     if (!e || typeof e !== 'object') return false;
                     const esid = String(e.sessionId || e.session_id || '').trim();
-                    if (!esid) return false;
-                    const rec = findSessionRecord(app, esid);
-                    return isSessionInScope(scope, esid, rec && rec.device_id || '', state && state.createdSessions, app);
+                    if (esid) {
+                        const rec = findSessionRecord(app, esid);
+                        return isSessionInScope(scope, esid, rec && rec.device_id || '', state && state.createdSessions, app);
+                    }
+                    const edid = String(e.deviceId || e.device_id || '').trim();
+                    if (edid) {
+                        return allowedDids.has(edid);
+                    }
+                    const hay = String(e.text || '').toLowerCase();
+                    if (!hay) return false;
+                    return sidNeedles.some((n) => hay.includes(n)) || didNeedles.some((n) => hay.includes(n));
                 });
             }
             if (levelFilter) {
@@ -2152,8 +2719,15 @@ export function createBuiltinTools({ app, state }) {
             }
             const sliced = entries.slice(-requestedLimit);
             return {
-                available: scope.mode === 'scoped' ? sliced.length > 0 : !!raw.available,
+                available: !!raw.available,
                 restricted_by_scope: scope.mode === 'scoped',
+                scope_filter: scope.mode === 'scoped'
+                    ? {
+                        mode: 'scoped',
+                        session_ids: Array.from(scope.sessionIds || []),
+                        device_ids: Array.from(scope.deviceIds || []),
+                    }
+                    : null,
                 total_buffered: scope.mode === 'scoped' ? entries.length : (raw.totalEntries || 0),
                 matched: entries.length,
                 returned: sliced.length,
@@ -2628,6 +3202,38 @@ export function createBuiltinTools({ app, state }) {
                     delivery_unknown: Boolean(q.delivery_unknown),
                 }))
                 : [];
+            const modelSummary = view._getModelSummary ? view._getModelSummary() : null;
+            const availableModels = modelSummary && Array.isArray(modelSummary.options)
+                ? modelSummary.options.map((o) => ({ id: o.id, name: o.name }))
+                : [];
+            const availableProviders = Array.isArray(view.availableProviders)
+                ? view.availableProviders.filter(Boolean).map((p) => ({
+                    id: String(p.id || ''),
+                    name: String(p.name || p.id || ''),
+                    default_model: p.default_model || null,
+                }))
+                : [];
+            const configOptions = Array.isArray(view.configOptions)
+                ? view.configOptions.filter(Boolean).map((o) => ({
+                    id: String(o.id || o.category || ''),
+                    category: o.category || null,
+                    name: String(o.name || o.id || ''),
+                    current_value: o.currentValue ?? o.current_value ?? null,
+                    options: Array.isArray(o.options)
+                        ? o.options.map((opt) => ({
+                            value: String(opt?.value ?? opt?.id ?? ''),
+                            name: String(opt?.name || opt?.label || opt?.value || ''),
+                        })).filter((opt) => opt.value)
+                        : [],
+                }))
+                : [];
+            const interruptOffer = view._interruptOffer
+                ? {
+                    queue_id: view._interruptOffer.queue_id || null,
+                    turn_id: view._interruptOffer.turn_id || null,
+                    child_gen: view._interruptOffer.child_gen ?? null,
+                }
+                : null;
             return {
                 session_id: sid,
                 agent_id: view.agentId || '',
@@ -2636,13 +3242,18 @@ export function createBuiltinTools({ app, state }) {
                 cwd: view.cwd || '',
                 permission_mode: view.permissionMode || 'ask',
                 provider_id: view.providerId || null,
-                model: view._getModelSummary ? view._getModelSummary().id : (view.selectedModelId || null),
+                model: modelSummary ? (modelSummary.id || null) : (view.selectedModelId || null),
+                model_name: modelSummary ? (modelSummary.name || null) : null,
+                available_models: availableModels,
+                available_providers: availableProviders,
+                config_options: configOptions,
                 usage: view.usage || null,
                 keep_alive: Boolean(view.keepAlive),
                 goal: view.activeGoal && view.activeGoal.objective ? view.activeGoal : null,
                 can_edit_last_message: Boolean(view.canEditLastMessage),
                 edit_last_message_mode: view.editLastMessageMode || null,
                 queued_prompts: queuedPrompts,
+                interrupt_offer: interruptOffer,
                 pending_permissions: pendingPerms,
                 total_items: Array.isArray(view.items) ? view.items.length : 0,
                 items,
@@ -2774,7 +3385,7 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'acp_session_control',
-        description: 'Control an authorized ACP agent session: cancel active turn (cancel), withdraw queued prompt(s) (cancel_queued), immediately insert/prioritize queued prompt(s) (send_queued_now), edit/rewind/fork the last user message when idle (edit_last_message), answer a pending permission request (respond_permission), switch model (set_model), switch LLM provider (set_provider), change permission mode (set_permission_mode), change cwd (set_cwd), set/clear goal (set_goal), set config option (set_config), toggle keep_alive (set_keep_alive), retry immediately (retry_now), or start a fresh conversation (new_session).',
+        description: 'Control an authorized ACP agent session: cancel active turn (cancel), withdraw queued prompt(s) (cancel_queued), prioritize or steer queued prompt(s) (send_queued_now; pass interrupt=true only if urgent and safe to interrupt the active turn), explicitly interrupt active turn to dispatch a prioritized queued prompt (interrupt_queued), edit/rewind/fork the last user message when idle (edit_last_message), answer a pending permission request (respond_permission), switch model (set_model — inspect acp_session_read().available_models first), switch LLM provider (set_provider — inspect acp_session_read().available_providers first), change permission mode (set_permission_mode), change cwd (set_cwd), set/clear goal (set_goal), set config option (set_config), toggle keep_alive (set_keep_alive), retry immediately (retry_now), or start a fresh conversation (new_session).',
         risk: 'mutating',
         input_schema: {
             type: 'object',
@@ -2786,6 +3397,7 @@ export function createBuiltinTools({ app, state }) {
                         'cancel',
                         'cancel_queued',
                         'send_queued_now',
+                        'interrupt_queued',
                         'edit_last_message',
                         'respond_permission',
                         'set_model',
@@ -2800,7 +3412,8 @@ export function createBuiltinTools({ app, state }) {
                     ],
                 },
                 value: { type: 'string', description: 'model_id, provider_id (empty for default), permission_mode (ask|auto_edit|yolo), new text for edit_last_message, cwd path, goal text (empty to clear), config value, or "true"/"false" for set_keep_alive.' },
-                queue_id: { type: 'string', description: 'For cancel_queued / send_queued_now: target queue_id from acp_session_read().queued_prompts, or "all" to act on all queued prompts.' },
+                queue_id: { type: 'string', description: 'For cancel_queued / send_queued_now / interrupt_queued: target queue_id from acp_session_read().queued_prompts, or "all" to act on all queued prompts.' },
+                interrupt: { type: 'boolean', description: 'For send_queued_now: if true and the agent cannot live-steer mid-turn, interrupt the active turn once omtc offers interrupt_queued (use with caution when tools are mutating files).' },
                 request_id: { type: 'string', description: 'For respond_permission: request_id from acp_session_read().pending_permissions.' },
                 option_id: { type: 'string', description: 'For respond_permission: chosen option_id (omit or set cancelled=true to reject/cancel).' },
                 cancelled: { type: 'boolean', description: 'For respond_permission: true to cancel/reject the permission prompt.' },
@@ -2848,6 +3461,7 @@ export function createBuiltinTools({ app, state }) {
                 };
             }
             let cmd;
+            let normalizedModelId = null;
             if (args.action === 'send_queued_now') {
                 const qid = String(args.queue_id || args.value || '').trim();
                 if (!qid || qid === 'all') {
@@ -2855,6 +3469,15 @@ export function createBuiltinTools({ app, state }) {
                 } else {
                     cmd = { op: 'send_queued_now', queue_id: qid };
                 }
+            } else if (args.action === 'interrupt_queued') {
+                const offer = view && view._interruptOffer ? view._interruptOffer : null;
+                const qid = String(args.queue_id || (offer && offer.queue_id) || '').trim();
+                const turnId = String((offer && offer.turn_id) || '').trim();
+                const childGen = offer && offer.child_gen !== undefined ? offer.child_gen : null;
+                if (!qid || !turnId || childGen === null) {
+                    throw new Error('acp_session_control(interrupt_queued): no active interrupt_offer available; call send_queued_now first or check acp_session_read().interrupt_offer.');
+                }
+                cmd = { op: 'interrupt_queued', queue_id: qid, turn_id: turnId, child_gen: childGen };
             } else if (args.action === 'edit_last_message') {
                 const nextText = String(args.value || '').trim();
                 if (!nextText) throw new Error('acp_session_control(edit_last_message): value (replacement text) is required');
@@ -2881,11 +3504,24 @@ export function createBuiltinTools({ app, state }) {
                     cancelled: args.cancelled === true || !optId,
                 };
             } else if (args.action === 'set_model') {
-                const mid = String(args.value || '').trim();
+                let mid = String(args.value || '').trim();
                 if (!mid) throw new Error('acp_session_control: set_model requires value');
+                const opts = view && view._getModelSummary ? (view._getModelSummary().options || []) : [];
+                if (opts.length && !opts.some((o) => o.id === mid)) {
+                    const lower = mid.toLowerCase();
+                    const matched = opts.find((o) => String(o.id).toLowerCase() === lower || String(o.name || '').toLowerCase() === lower);
+                    if (matched) mid = matched.id;
+                }
+                normalizedModelId = mid;
                 cmd = { op: 'set_model', model_id: mid };
             } else if (args.action === 'set_provider') {
-                const pid = String(args.value || '').trim();
+                let pid = String(args.value || '').trim();
+                const provs = Array.isArray(view && view.availableProviders) ? view.availableProviders : [];
+                if (pid && provs.length && !provs.some((p) => p && String(p.id) === pid)) {
+                    const lower = pid.toLowerCase();
+                    const matched = provs.find((p) => p && (String(p.id).toLowerCase() === lower || String(p.name || '').toLowerCase() === lower));
+                    if (matched) pid = String(matched.id);
+                }
                 cmd = { op: 'set_provider', provider_id: pid || null };
             } else if (args.action === 'set_permission_mode') {
                 const mode = String(args.value || '').trim();
@@ -2923,6 +3559,72 @@ export function createBuiltinTools({ app, state }) {
             const beforeSeq = view ? Number(view.lastSeq || 0) : 0;
             const payload = JSON.stringify(cmd);
             await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, payload, entry.ws, onSettled));
+
+            // For send_queued_now on live views, inspect whether the agent steered
+            // mid-turn or queued at turn boundary (and optionally fire interrupt_queued).
+            if (view && args.action === 'send_queued_now' && typeof app?._sendFrame === 'function') {
+                const wantInterrupt = args.interrupt === true;
+                const probeDeadline = Date.now() + (wantInterrupt ? 3000 : 600);
+                const targetQid = cmd.queue_id || null;
+                while (Date.now() < probeDeadline) {
+                    throwIfAborted(signal);
+                    const offer = view._interruptOffer;
+                    const qList = Array.isArray(view.queuedPrompts) ? view.queuedPrompts : [];
+                    const stillQueued = targetQid ? qList.some((q) => q && q.queue_id === targetQid) : qList.length > 0;
+                    if (!stillQueued) {
+                        return {
+                            sent: true,
+                            session_id: sid,
+                            action: 'send_queued_now',
+                            delivery_mode: 'steered_mid_turn',
+                            interrupted: false,
+                            interrupt_offer: null,
+                        };
+                    }
+                    if (offer && (!targetQid || offer.queue_id === targetQid)) {
+                        if (wantInterrupt) {
+                            const intPayload = JSON.stringify({
+                                op: 'interrupt_queued',
+                                queue_id: offer.queue_id,
+                                turn_id: offer.turn_id,
+                                child_gen: offer.child_gen,
+                            });
+                            await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, intPayload, entry.ws, onSettled));
+                            return {
+                                sent: true,
+                                session_id: sid,
+                                action: 'send_queued_now',
+                                delivery_mode: 'interrupted_and_sent',
+                                interrupted: true,
+                                queue_id: offer.queue_id,
+                            };
+                        }
+                        return {
+                            sent: true,
+                            session_id: sid,
+                            action: 'send_queued_now',
+                            delivery_mode: 'queued_at_turn_boundary',
+                            interrupted: false,
+                            interrupt_offer: {
+                                queue_id: offer.queue_id,
+                                turn_id: offer.turn_id,
+                                child_gen: offer.child_gen,
+                            },
+                            note: 'Agent does not support mid-turn steering; prompt is prioritized for the next turn boundary. Pass interrupt=true (or call interrupt_queued) only if it is safe to cancel the active turn.',
+                        };
+                    }
+                    await sleep(100, signal);
+                }
+                return {
+                    sent: true,
+                    session_id: sid,
+                    action: 'send_queued_now',
+                    delivery_mode: 'queued_at_turn_boundary',
+                    interrupted: false,
+                    interrupt_offer: view._interruptOffer || null,
+                };
+            }
+
             // On live omta (or when wait=true), wait for omtc confirmation of
             // provider/model/permission_mode changes before returning so a
             // follow-up acp_session_prompt cannot race ahead of an uncommitted switch.
@@ -2931,9 +3633,13 @@ export function createBuiltinTools({ app, state }) {
                 && (args.wait === true || (args.wait !== false && typeof app?._sendFrame === 'function'));
             if (shouldWaitConfirm) {
                 const deadline = Date.now() + Math.min(Math.max(1000, Number(args.timeout_ms) || 15000), 60000);
-                const wantPid = args.action === 'set_provider' ? String(args.value || '').trim() : null;
-                const wantModel = args.action === 'set_model' ? String(args.value || '').trim() : null;
+                const wantPid = args.action === 'set_provider' ? String(cmd.provider_id || '') : null;
+                const wantModel = args.action === 'set_model' ? String(normalizedModelId || args.value || '').trim() : null;
                 const wantMode = args.action === 'set_permission_mode' ? String(args.value || '').trim() : null;
+                const currentModelId = () => {
+                    const summaryId = view._getModelSummary ? String(view._getModelSummary().id || '') : '';
+                    return summaryId || String(view.selectedModelId || view.models?.currentModelId || view.models?.current_model_id || '');
+                };
                 while (Date.now() < deadline) {
                     throwIfAborted(signal);
                     assertSessionInScope(app, state, ctx, sid);
@@ -2947,28 +3653,234 @@ export function createBuiltinTools({ app, state }) {
                     if (seqAdvanced && args.action === 'set_provider' && String(view.providerId || '') === wantPid) {
                         return { sent: true, confirmed: true, session_id: sid, action: args.action, value: wantPid || null };
                     }
-                    if (seqAdvanced && args.action === 'set_model' && String(view.selectedModelId || '') === wantModel) {
-                        return { sent: true, confirmed: true, session_id: sid, action: args.action, value: wantModel };
+                    if (seqAdvanced && args.action === 'set_model') {
+                        const cur = currentModelId();
+                        if (cur === wantModel || cur.toLowerCase() === wantModel.toLowerCase()) {
+                            return { sent: true, confirmed: true, session_id: sid, action: args.action, value: cur };
+                        }
                     }
                     if (seqAdvanced && args.action === 'set_permission_mode' && String(view.permissionMode || '') === wantMode) {
                         return { sent: true, confirmed: true, session_id: sid, action: args.action, value: wantMode };
                     }
                     await sleep(150, signal);
                 }
-                throw new Error(`acp_session_control(${args.action}) timed out waiting for confirmation from omtc.`);
+                const hintParts = [];
+                if (args.action === 'set_model') {
+                    const opts = view._getModelSummary ? (view._getModelSummary().options || []) : [];
+                    if (opts.length) hintParts.push('available_models=' + opts.map((o) => o.id).join(', '));
+                    hintParts.push('current_model=' + (currentModelId() || 'unknown'));
+                } else if (args.action === 'set_provider') {
+                    const provs = Array.isArray(view.availableProviders) ? view.availableProviders : [];
+                    if (provs.length) hintParts.push('available_providers=' + provs.map((p) => p.id).join(', '));
+                }
+                throw new Error(`acp_session_control(${args.action}) timed out waiting for confirmation from omtc` + (hintParts.length ? ` (${hintParts.join('; ')})` : '') + '.');
             }
-            return { sent: true, session_id: sid, action: args.action, value: args.value ?? null };
+            return { sent: true, session_id: sid, action: args.action, value: normalizedModelId ?? args.value ?? null };
         },
     });
 
+    registerRemoteFileTools(registry, { app, state });
+    registerPageSessionTools(registry, { app, state });
     registerSelfTools(registry, { app, state });
     registerMemoryTools(registry, { app, state });
     registerScheduleTools(registry, { app });
     registerWorkspaceTools(registry, { app, state });
+    registerLocalCapabilityTools(registry, { app, state });
     registerMcpTools(registry, { app });
     registerSandboxTool(registry, { app, state });
 
     return registry;
+}
+
+// --- Remote session file tools (session_file_list, session_file_read, file_view_image) ---
+function registerRemoteFileTools(registry, { app, state }) {
+    registry.register({
+        name: 'session_file_list',
+        description: 'List directory contents on the remote host of an authorized session (ACP or terminal) or authorized device using OMT\'s built-in file channel — no extra terminal session required.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'authorized session_id (preferred)' },
+                device_id: { type: 'string', description: 'optional authorized device_id if session_id is omitted' },
+                path: { type: 'string', description: 'directory path on the remote host (defaults to the session cwd or ~)' },
+            },
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const { sid, entry, cwd } = await resolveSessionForFileOp(app, state, ctx, args, signal);
+            const targetPath = resolveRemoteSessionPath(args && args.path, cwd);
+            const res = await remoteSessionFileList(app, sid, entry, targetPath, { signal });
+            const maxEntries = 200;
+            const sorted = res.entries.slice().sort((a, b) => {
+                const ad = a && a.is_dir ? 0 : 1;
+                const bd = b && b.is_dir ? 0 : 1;
+                if (ad !== bd) return ad - bd;
+                return String(a && a.name || '').localeCompare(String(b && b.name || ''));
+            });
+            return {
+                session_id: sid,
+                path: res.path,
+                total: sorted.length,
+                truncated: sorted.length > maxEntries,
+                entries: sorted.slice(0, maxEntries).map((it) => ({
+                    name: String(it && it.name || ''),
+                    is_dir: Boolean(it && it.is_dir),
+                    size: Number(it && it.size) || 0,
+                    mod_time: (it && it.mod_time) || null,
+                })),
+            };
+        },
+    });
+
+    registry.register({
+        name: 'session_file_read',
+        description: 'Read a file from the remote host of an authorized session (ACP or terminal) or authorized device. Reads UTF-8 text files (with optional line offset/limit) AND automatically attaches image files (PNG/JPEG/WebP/GIF) as visual image blocks when the current model supports images.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'authorized session_id (preferred)' },
+                device_id: { type: 'string', description: 'optional authorized device_id if session_id is omitted' },
+                path: { type: 'string', description: 'file path on the remote host (absolute, ~, or relative to session cwd)' },
+                offset: { type: 'number', description: 'optional 1-based start line for text files' },
+                limit: { type: 'number', description: 'optional max lines to return for text files (max 1000)' },
+                max_bytes: { type: 'number', description: 'max bytes to fetch (default 262144 for text, up to 8388608 for images)' },
+            },
+            required: ['path'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const { sid, entry, cwd } = await resolveSessionForFileOp(app, state, ctx, args, signal);
+            const targetPath = resolveRemoteSessionPath(args.path, cwd);
+            const looksImage = !!detectImageMime(targetPath, null);
+            const maxBytes = args.max_bytes !== undefined
+                ? Math.min(Math.max(1024, Number(args.max_bytes) || 262144), 8 * 1024 * 1024)
+                : (looksImage ? 8 * 1024 * 1024 : 262144);
+            const { bytes, encoding } = await remoteSessionFileReadBytes(app, sid, entry, targetPath, { maxBytes, signal });
+            throwIfAborted(signal);
+            const imgMime = detectImageMime(targetPath, bytes);
+            if (imgMime) {
+                if (!providerAcceptsImages(ctx)) {
+                    throw new Error('image_not_supported_by_provider: the active Osan model does not accept image input; switch to a vision-capable model (e.g. via osan_switch_model) to inspect images.');
+                }
+                const name = targetPath.split(/[\\/]/).pop() || 'image';
+                const prepared = await prepareImageForModel(bytes, imgMime, name);
+                return {
+                    session_id: sid,
+                    path: targetPath,
+                    kind: 'image',
+                    mime_type: prepared.media_type,
+                    size: bytes.length,
+                    width: prepared.width,
+                    height: prepared.height,
+                    downscaled: prepared.downscaled,
+                    note: 'Image attached directly to tool result for visual inspection.',
+                    _tool_images: [{ media_type: prepared.media_type, data: prepared.data, name }],
+                };
+            }
+            const binMime = detectBinaryMime(targetPath, bytes);
+            if (binMime) {
+                return {
+                    session_id: sid,
+                    path: targetPath,
+                    kind: 'binary',
+                    mime_type: binMime,
+                    size: bytes.length,
+                    note: 'Binary file cannot be decoded as UTF-8 text.',
+                };
+            }
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+            const sliced = sliceTextLines(text, args.offset, args.limit);
+            return {
+                session_id: sid,
+                path: targetPath,
+                kind: 'text',
+                encoding,
+                size: bytes.length,
+                ...sliced,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'file_view_image',
+        description: 'Read an image (PNG/JPEG/WebP/GIF) and attach it visually as an image content block in the tool result. Works for BOTH authorized remote sessions (pass session_id or device_id) AND granted local directories (omit session_id, optionally pass root_id). Automatically downscales large images to max_edge. Fails explicitly with image_not_supported_by_provider if the current model does not accept images.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                path: { type: 'string', description: 'image file path (remote path when session_id/device_id is given; local workspace-relative or granted absolute path otherwise)' },
+                session_id: { type: 'string', description: 'optional authorized session_id to read the image from that session\'s remote host' },
+                device_id: { type: 'string', description: 'optional authorized device_id to read from an active session on that device' },
+                root_id: { type: 'string', description: 'optional local grant root_id from file_roots (for local reads)' },
+                max_edge: { type: 'number', description: 'max width/height in pixels for downscaling (default 1280, range 256..2048)' },
+                format: { type: 'string', enum: ['png', 'jpeg', 'webp'], description: 'optional output image format' },
+            },
+            required: ['path'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            if (!providerAcceptsImages(ctx)) {
+                throw new Error('image_not_supported_by_provider: the active Osan model does not accept image input; switch to a vision-capable model (e.g. via osan_switch_model) first.');
+            }
+            const rawPath = String(args.path || '').trim();
+            if (!rawPath) throw new Error('file_view_image: path is required');
+            let bytes;
+            let resolvedPath = rawPath;
+            let sourceKind = 'local';
+            let sid = null;
+            if (args.session_id || args.device_id) {
+                const remote = await resolveSessionForFileOp(app, state, ctx, args, signal);
+                sid = remote.sid;
+                resolvedPath = resolveRemoteSessionPath(rawPath, remote.cwd);
+                const fetched = await remoteSessionFileReadBytes(app, remote.sid, remote.entry, resolvedPath, {
+                    maxBytes: 8 * 1024 * 1024,
+                    signal,
+                });
+                bytes = fetched.bytes;
+                sourceKind = 'remote_session';
+            } else {
+                const wsMods = (typeof window !== 'undefined' && window.__omtAgentWorkspace) || null;
+                const invoke = app && app._hostInvoke;
+                const caps = app && app._shellInfo && app._shellInfo.agent;
+                if (!wsMods || typeof invoke !== 'function' || !(caps && caps.fs)) {
+                    throw new Error('Local file reading requires the omtn desktop/mobile app with a granted folder (Settings → Osan → Workspace), or pass session_id to read from an authorized remote session.');
+                }
+                const target = await resolveLocalGrantTarget(wsMods, invoke, state, args, signal, { write: false });
+                const raw = await callWithSignal(
+                    () => wsMods.fsReadRaw(invoke, target.grant.root_id, target.relPath, 4 * 1024 * 1024),
+                    signal,
+                );
+                throwIfAborted(signal);
+                bytes = bytesFromBase64(raw.data_b64);
+                resolvedPath = target.displayPath;
+            }
+            const imgMime = detectImageMime(resolvedPath, bytes);
+            if (!imgMime) {
+                throw new Error(`file_view_image: "${resolvedPath}" is not a supported PNG/JPEG/WebP/GIF image`);
+            }
+            const name = resolvedPath.split(/[\\/]/).pop() || 'image';
+            const prepared = await prepareImageForModel(bytes, imgMime, name, {
+                maxEdge: args.max_edge,
+                format: args.format,
+            });
+            return {
+                source: sourceKind,
+                ...(sid ? { session_id: sid } : {}),
+                path: resolvedPath,
+                mime_type: prepared.media_type,
+                size: bytes.length,
+                width: prepared.width,
+                height: prepared.height,
+                original_width: prepared.original_width,
+                original_height: prepared.original_height,
+                downscaled: prepared.downscaled,
+                note: 'Image attached visually to tool result.',
+                _tool_images: [{ media_type: prepared.media_type, data: prepared.data, name }],
+            };
+        },
+    });
 }
 
 // --- long-term memory (memory.js) ---------------------------------------------
@@ -3161,7 +4073,8 @@ function registerSelfTools(registry, { app, state }) {
                 platform: (shell && shell.platform) || null,
                 web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
                 capabilities: {
-                    secrets: !!caps.secrets, http: !!caps.http, fs: !!caps.fs, mcp: !!caps.mcp,
+                    secrets: !!caps.secrets, http: !!caps.http, fs: !!caps.fs, mcp: !!caps.mcp, bash: !!caps.bash,
+                    page_sessions: !!(shell && shell.page_sessions),
                 },
             };
             const ws = state && state.workspaceCtx;
@@ -3184,6 +4097,21 @@ function registerSelfTools(registry, { app, state }) {
                 } catch (e) { out.memory.error = e.message; }
             }
             out.runbooks = skills ? skills.listBuiltinSkills().map((s) => s.name) : [];
+            if (app && typeof app._agentProfiles === 'function') {
+                const activePid = profile && profile.id;
+                out.available_profiles = app._agentProfiles().map((p) => ({
+                    id: p.id,
+                    name: p.name || p.id,
+                    protocol: p.protocol || 'openai',
+                    model: p.model || '',
+                    models: Array.isArray(p.models)
+                        ? p.models.map((m) => (typeof m === 'string' ? { id: m } : { id: m.id, vision: m.vision ?? null }))
+                        : [],
+                    active: p.id === activePid,
+                }));
+            }
+            const disabled = loadDisabledTools();
+            if (disabled.size) out.disabled_tools = Array.from(disabled).sort();
             if (app && app._agentMcp && typeof app._agentMcp.listRegistry === 'function') {
                 try {
                     const entries = await callWithSignal(() => app._agentMcp.listRegistry(), signal);
@@ -3197,6 +4125,32 @@ function registerSelfTools(registry, { app, state }) {
             }
             throwIfAborted(signal);
             return out;
+        },
+    });
+
+    registry.register({
+        name: 'osan_switch_model',
+        description: 'Switch Osan\'s OWN configured LLM provider profile and/or model for subsequent turns in this conversation (e.g. switch to a vision-capable model or stronger reasoning model). Inspect osan_status().available_profiles first.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                provider: { type: 'string', description: 'optional provider profile id or name (defaults to current provider)' },
+                model: { type: 'string', description: 'target model id listed on the chosen provider profile' },
+            },
+            required: ['model'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            if (!app || typeof app._agentSwitchProviderModel !== 'function') {
+                throw new Error('osan_switch_model: provider/model switching is not wired in this host');
+            }
+            const switched = await app._agentSwitchProviderModel({
+                provider: args.provider ? String(args.provider).trim() : null,
+                model: String(args.model || '').trim(),
+                agent: ctx && ctx.agent,
+            });
+            return switched;
         },
     });
 
@@ -3368,12 +4322,70 @@ function registerMcpTools(registry, { app }) {
     });
 }
 
-// --- P2 workspace tools (file_* + skill_read) --------------------------------
+// Resolve a local grant target from args ({ root_id?, path? }) across all
+// natively granted directories (matching either explicit root_id, an absolute
+// path prefix under a granted directory, or the default workspace).
+async function resolveLocalGrantTarget(mods, invoke, state, args, signal, { write = false } = {}) {
+    const rawPath = args && args.path !== undefined ? String(args.path).trim() : '';
+    const rootIdArg = args && args.root_id ? String(args.root_id).trim() : '';
+    const grants = typeof mods.listGrants === 'function'
+        ? await callWithSignal(() => mods.listGrants(invoke), signal)
+        : [];
+    throwIfAborted(signal);
+    const noGrantMsg = 'No local directory granted — open Settings → Osan → Workspace / Local Folders to grant a directory (or pass session_id to session_file_read / file_view_image for remote files).';
+    let chosen = null;
+    let relPath = rawPath;
+    if (rootIdArg) {
+        chosen = grants.find((g) => g.root_id === rootIdArg) || null;
+        if (!chosen) {
+            throw new Error(`Unknown local root_id "${rootIdArg}". Call file_roots to list granted directories.`);
+        }
+        if (isTraversalUnsafeLocal(relPath)) throw new Error('Path traversal ("..") is not allowed.');
+    } else if (rawPath && (rawPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rawPath))) {
+        const normRaw = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
+        // Match longest granted directory prefix first.
+        const sorted = grants.slice().sort((a, b) => b.path.length - a.path.length);
+        for (const g of sorted) {
+            const normGrant = String(g.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+            if (!normGrant) continue;
+            if (normRaw === normGrant) {
+                chosen = g;
+                relPath = '';
+                break;
+            }
+            if (normRaw.startsWith(normGrant + '/')) {
+                chosen = g;
+                relPath = normRaw.slice(normGrant.length + 1);
+                break;
+            }
+        }
+        if (!chosen) {
+            const listed = grants.length
+                ? ' Granted roots: ' + grants.map((g) => `${g.path} (${g.mode})`).join(', ') + '.'
+                : '';
+            throw new Error(`Local path "${rawPath}" is outside granted directories.${listed} ${noGrantMsg}`);
+        }
+        if (isTraversalUnsafeLocal(relPath)) throw new Error('Path traversal ("..") is not allowed.');
+    } else {
+        const ws = await callWithSignal(() => mods.resolveWorkspace(invoke, state), signal);
+        throwIfAborted(signal);
+        if (!ws) throw new Error(noGrantMsg);
+        chosen = ws;
+        if (isTraversalUnsafeLocal(relPath)) throw new Error('Path traversal ("..") is not allowed.');
+    }
+    if (write && chosen.mode !== 'read_write') {
+        throw new Error(`Local directory "${chosen.path}" is read-only; grant read-write access in Settings → Osan → Workspace.`);
+    }
+    const base = String(chosen.path || '').replace(/\/+$/, '');
+    const displayPath = relPath ? (base ? base + '/' + relPath : relPath) : base;
+    return { grant: chosen, relPath, displayPath };
+}
+
+// --- P2 workspace & local file tools (file_* + skill_read) -------------------
 //
 // Registered ONLY inside the omtn shell with the agent.fs capability: they
-// bridge to agent_fs_* over _hostInvoke and are bound to the single
-// workspace root (first read_write grant). Outside omtn they are absent from
-// defs AND execution (registry view double-guard).
+// bridge to agent_fs_* over _hostInvoke across all user-confirmed directory
+// grants. Outside omtn they are absent from defs AND execution.
 function registerWorkspaceTools(registry, { app, state }) {
     const mods = (typeof window !== 'undefined' && window.__omtAgentWorkspace) || null;
     const invoke = app._hostInvoke;
@@ -3383,30 +4395,83 @@ function registerWorkspaceTools(registry, { app, state }) {
     async function workspace(signal) {
         const ws = await callWithSignal(() => mods.resolveWorkspace(invoke, state), signal);
         throwIfAborted(signal);
-        if (!ws) throw new Error('no workspace — add a read-write directory grant in the agent settings (omtn shell required)');
+        if (!ws) throw new Error('No local directory granted — open Settings → Osan → Workspace / Local Folders to grant a directory.');
         return ws;
     }
 
     registry.register({
+        name: 'file_roots',
+        description: 'List local directories granted to Osan in Settings → Osan → Workspace / Local Folders (root_id, path, mode: read | read_write).',
+        risk: 'readonly',
+        input_schema: { type: 'object', properties: {} },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const grants = typeof mods.listGrants === 'function'
+                ? await callWithSignal(() => mods.listGrants(invoke), signal)
+                : [];
+            throwIfAborted(signal);
+            return {
+                roots: grants,
+                hint: grants.length ? null : 'No local folders granted yet. Open Settings → Osan → Workspace / Local Folders to grant read or read-write access.',
+            };
+        },
+    });
+
+    registry.register({
         name: 'file_read',
-        description: 'Read a UTF-8 text file from the agent workspace (relative path). Returns {content}.',
+        description: 'Read a local file from the agent workspace or any granted local directory (relative path, or absolute path inside a granted directory, or pass root_id). Supports UTF-8 text (with optional offset/limit lines) AND attaches PNG/JPEG/WebP/GIF images visually when the model supports images.',
         risk: 'readonly',
         cancel_note: 'The native file request may still complete after cancellation; check the actual file state.',
         input_schema: {
             type: 'object',
             properties: {
-                path: { type: 'string', description: 'workspace-relative path' },
-                max_bytes: { type: 'number', description: 'default 65536' },
+                path: { type: 'string', description: 'workspace-relative path, or absolute path inside a granted directory' },
+                root_id: { type: 'string', description: 'optional root_id from file_roots' },
+                offset: { type: 'number', description: 'optional 1-based start line for text files' },
+                limit: { type: 'number', description: 'optional max lines for text files (max 1000)' },
+                max_bytes: { type: 'number', description: 'default 65536 (up to 4 MiB for images)' },
             },
             required: ['path'],
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
-            const ws = await workspace(signal);
+            const target = await resolveLocalGrantTarget(mods, invoke, state, args, signal, { write: false });
+            const looksImage = !!detectImageMime(target.relPath, null);
             const maxBytes = args.max_bytes === undefined
-                ? 65536 : Math.min(args.max_bytes, 1048576);
+                ? (looksImage ? 4 * 1024 * 1024 : 65536)
+                : Math.min(Math.max(1, Number(args.max_bytes) || 65536), looksImage ? 4 * 1024 * 1024 : 1048576);
+            if (typeof mods.fsReadRaw === 'function') {
+                const raw = await callWithSignal(
+                    () => mods.fsReadRaw(invoke, target.grant.root_id, target.relPath, maxBytes), signal);
+                throwIfAborted(signal);
+                const bytes = bytesFromBase64(raw.data_b64);
+                const imgMime = detectImageMime(target.relPath, bytes);
+                if (imgMime) {
+                    if (!providerAcceptsImages(ctx)) {
+                        throw new Error('image_not_supported_by_provider: the active Osan model does not accept image input.');
+                    }
+                    const name = target.relPath.split(/[\\/]/).pop() || 'image';
+                    const prepared = await prepareImageForModel(bytes, imgMime, name);
+                    return {
+                        path: target.displayPath,
+                        kind: 'image',
+                        mime_type: prepared.media_type,
+                        size: bytes.length,
+                        width: prepared.width,
+                        height: prepared.height,
+                        downscaled: prepared.downscaled,
+                        note: 'Image attached directly to tool result for visual inspection.',
+                        _tool_images: [{ media_type: prepared.media_type, data: prepared.data, name }],
+                    };
+                }
+                const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+                if (args.offset !== undefined || args.limit !== undefined) {
+                    return { path: target.displayPath, ...sliceTextLines(text, args.offset, args.limit) };
+                }
+                return { content: text };
+            }
             const content = await callWithSignal(
-                () => mods.fsRead(invoke, ws.root_id, args.path, maxBytes), signal);
+                () => mods.fsRead(invoke, target.grant.root_id, target.relPath, maxBytes), signal);
             throwIfAborted(signal);
             return { content };
         },
@@ -3414,13 +4479,14 @@ function registerWorkspaceTools(registry, { app, state }) {
 
     registry.register({
         name: 'file_write',
-        description: 'Write (create or overwrite) a UTF-8 text file in the agent workspace.',
+        description: 'Write (create or overwrite) a UTF-8 text file in the agent workspace or a read-write granted local directory.',
         risk: 'mutating',
         cancel_note: 'The native file write may still complete after cancellation; check the actual file state.',
         input_schema: {
             type: 'object',
             properties: {
                 path: { type: 'string' },
+                root_id: { type: 'string', description: 'optional root_id from file_roots' },
                 content: { type: 'string' },
                 create_parents: { type: 'boolean' },
             },
@@ -3428,87 +4494,92 @@ function registerWorkspaceTools(registry, { app, state }) {
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
-            const ws = await workspace(signal);
+            const target = await resolveLocalGrantTarget(mods, invoke, state, args, signal, { write: true });
             const res = await callWithSignal(() => invoke('agent_fs_write', {
-                root_id: ws.root_id,
-                rel_path: args.path,
+                root_id: target.grant.root_id,
+                rel_path: target.relPath,
                 data_b64: mods.encodeText(args.content),
                 create_parents: args.create_parents !== false,
             }), signal);
             throwIfAborted(signal);
             if (!res || res.error) throw new Error('agent_fs_write: ' + ((res && res.error) || 'no result'));
-            return { size: res.size, path: args.path };
+            return { size: res.size, path: target.displayPath };
         },
     });
 
     registry.register({
         name: 'file_list',
-        description: 'List a directory in the agent workspace. Returns entries [{name, is_dir, size}].',
+        description: 'List a directory in the agent workspace or a granted local directory. Returns entries [{name, is_dir, size}].',
         risk: 'readonly',
         cancel_note: 'The native file request may still complete after cancellation; check the actual workspace state.',
         input_schema: {
             type: 'object',
-            properties: { path: { type: 'string', description: 'default: workspace root' } },
+            properties: {
+                path: { type: 'string', description: 'default: workspace root (or absolute path inside a granted directory)' },
+                root_id: { type: 'string', description: 'optional root_id from file_roots' },
+            },
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
-            const ws = await workspace(signal);
+            const target = await resolveLocalGrantTarget(mods, invoke, state, args || {}, signal, { write: false });
             const entries = await callWithSignal(
-                () => mods.fsList(invoke, ws.root_id, args.path === undefined ? '' : args.path), signal);
+                () => mods.fsList(invoke, target.grant.root_id, target.relPath || ''), signal);
             throwIfAborted(signal);
-            return { entries };
+            return { path: target.displayPath, entries };
         },
     });
 
     registry.register({
         name: 'file_glob',
-        description: 'Glob-match paths in the agent workspace (* / ? / ** supported by the native side). Returns matching relative paths.',
+        description: 'Glob-match paths in the agent workspace or a granted local directory (* / ? / ** supported). Returns matching relative paths.',
         risk: 'readonly',
         cancel_note: 'The native file request may still complete after cancellation; check the actual workspace state.',
         input_schema: {
             type: 'object',
             properties: {
                 pattern: { type: 'string', description: 'e.g. "**/*.log" or "reports/*.json"' },
+                root_id: { type: 'string', description: 'optional root_id from file_roots' },
                 limit: { type: 'number', description: 'default 200' },
             },
             required: ['pattern'],
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
-            const ws = await workspace(signal);
+            const target = await resolveLocalGrantTarget(mods, invoke, state, { root_id: args.root_id }, signal, { write: false });
             const res = await callWithSignal(() => invoke('agent_fs_glob', {
-                root_id: ws.root_id,
+                root_id: target.grant.root_id,
                 pattern: args.pattern,
                 limit: args.limit === undefined ? 200 : Math.min(args.limit, 1000),
             }), signal);
             throwIfAborted(signal);
             if (!res || res.error) throw new Error('agent_fs_glob: ' + ((res && res.error) || 'no result'));
-            // Bare Vec<String> from both shells (same unwrap rule as
-            // grant_list / list).
             return { paths: Array.isArray(res) ? res : (res.paths || []) };
         },
     });
 
     registry.register({
         name: 'file_delete',
-        description: 'Delete a file (or empty directory) in the agent workspace. Irreversible.',
+        description: 'Delete a file (or empty directory) in the agent workspace or a read-write granted local directory. Irreversible.',
         risk: 'dangerous',
         cancel_note: 'The native file delete may still complete after cancellation; check the actual file state.',
         input_schema: {
             type: 'object',
-            properties: { path: { type: 'string' } },
+            properties: {
+                path: { type: 'string' },
+                root_id: { type: 'string', description: 'optional root_id from file_roots' },
+            },
             required: ['path'],
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
-            const ws = await workspace(signal);
+            const target = await resolveLocalGrantTarget(mods, invoke, state, args, signal, { write: true });
             const res = await callWithSignal(() => invoke('agent_fs_delete', {
-                root_id: ws.root_id,
-                rel_path: args.path,
+                root_id: target.grant.root_id,
+                rel_path: target.relPath,
             }), signal);
             throwIfAborted(signal);
             if (!res || res.error) throw new Error('agent_fs_delete: ' + ((res && res.error) || 'no result'));
-            return { deleted: true, path: args.path };
+            return { deleted: true, path: target.displayPath };
         },
     });
 
@@ -3531,6 +4602,737 @@ function registerWorkspaceTools(registry, { app, state }) {
                 '.agents/skills/' + name + '/SKILL.md', 131072), signal);
             throwIfAborted(signal);
             return { content };
+        },
+    });
+}
+
+// --- Local capabilities (http_fetch, clipboard_read, clipboard_write) --------
+function registerLocalCapabilityTools(registry, { app }) {
+    const invokeBash = app && app._hostInvoke;
+    const bashCaps = app && app._shellInfo && app._shellInfo.agent;
+    if (typeof invokeBash === 'function' && bashCaps && bashCaps.bash) {
+        registry.register({
+            name: 'bash',
+            description: 'Execute a local shell command on this desktop machine (bash -lc on macOS/Linux, PowerShell on Windows) with bounded output and timeout. Requires explicit user confirmation unless remembered or auto-approved; can be toggled in Settings → Osan → Tools.',
+            risk: 'mutating',
+            timeout_ms: 125000,
+            cancel_note: 'The local command may have already made filesystem or network changes; inspect local state before retrying.',
+            input_schema: {
+                type: 'object',
+                properties: {
+                    command: { type: 'string', description: 'shell command line to run locally' },
+                    cwd: { type: 'string', description: 'optional working directory (defaults to home directory)' },
+                    timeout_ms: { type: 'number', description: 'timeout in ms (default 30000, max 120000)' },
+                    max_bytes: { type: 'number', description: 'max bytes per stdout/stderr stream (default 65536, max 262144)' },
+                },
+                required: ['command'],
+            },
+            async run(args, ctx) {
+                const signal = ctx && ctx.signal;
+                const command = String(args.command || '').trim();
+                if (!command) throw new Error('bash: command is required');
+                const res = await callWithSignal(() => invokeBash('agent_local_bash', {
+                    command,
+                    cwd: args.cwd ? String(args.cwd) : null,
+                    timeout_ms: args.timeout_ms !== undefined ? Math.min(Math.max(1000, Number(args.timeout_ms) || 30000), 120000) : null,
+                    max_bytes: args.max_bytes !== undefined ? Math.min(Math.max(1024, Number(args.max_bytes) || 65536), 262144) : null,
+                }), signal);
+                throwIfAborted(signal);
+                if (!res || res.error) throw new Error('bash: ' + ((res && res.error) || 'no result'));
+                return {
+                    exit_code: res.exit_code ?? null,
+                    stdout: String(res.stdout || ''),
+                    stderr: String(res.stderr || ''),
+                    timed_out: Boolean(res.timed_out),
+                    truncated: Boolean(res.truncated),
+                    duration_ms: Number(res.duration_ms) || 0,
+                    cwd: String(res.cwd || ''),
+                };
+            },
+        });
+    }
+
+    registry.register({
+        name: 'http_fetch',
+        description: 'Send an HTTP/HTTPS request from this machine (GET/POST/PUT/PATCH/DELETE/HEAD). Uses the native omtn HTTP stack (bypassing browser CORS and respecting configured proxy) when available, falling back to browser fetch. No stored API secrets are attached.',
+        risk: 'mutating',
+        timeout_ms: 65000,
+        input_schema: {
+            type: 'object',
+            properties: {
+                url: { type: 'string', description: 'http:// or https:// URL' },
+                method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], description: 'default GET' },
+                headers: { type: 'object', description: 'optional request headers map' },
+                body: { type: 'string', description: 'optional UTF-8 request body' },
+                extract_text: { type: 'boolean', description: 'strip HTML tags/scripts for readable web pages (default false)' },
+                max_bytes: { type: 'number', description: 'max response bytes to read (default 131072, max 524288)' },
+                timeout_ms: { type: 'number', description: 'request timeout ms (default 30000, max 60000)' },
+            },
+            required: ['url'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            const urlStr = String(args.url || '').trim();
+            let parsedUrl;
+            try {
+                parsedUrl = new URL(urlStr);
+            } catch (_) {
+                throw new Error('http_fetch: invalid URL');
+            }
+            if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+                throw new Error('http_fetch: only http:// and https:// URLs are allowed');
+            }
+            const method = String(args.method || 'GET').toUpperCase();
+            const maxBytes = Math.min(Math.max(1024, Number(args.max_bytes) || 131072), 524288);
+            const timeoutMs = Math.min(Math.max(1000, Number(args.timeout_ms) || 30000), 60000);
+            const reqHeaders = {};
+            if (args.headers && typeof args.headers === 'object' && !Array.isArray(args.headers)) {
+                for (const [k, v] of Object.entries(args.headers)) {
+                    if (typeof k === 'string' && v !== undefined && v !== null) reqHeaders[k] = String(v);
+                }
+            }
+            const bodyStr = args.body !== undefined && args.body !== null ? String(args.body) : null;
+
+            const invoke = app && app._hostInvoke;
+            const listen = (typeof window !== 'undefined' && typeof window.__omtListenEvent === 'function')
+                ? window.__omtListenEvent : null;
+            const caps = app && app._shellInfo && app._shellInfo.agent;
+
+            const formatOutput = (status, respHeaders, rawText, truncated, via) => {
+                const ct = String((respHeaders && (respHeaders['content-type'] || respHeaders['Content-Type'])) || '');
+                const outBody = args.extract_text && /html/i.test(ct || rawText.slice(0, 200))
+                    ? extractReadableHtmlText(rawText)
+                    : rawText;
+                return {
+                    url: urlStr,
+                    method,
+                    status,
+                    content_type: ct || null,
+                    headers: respHeaders || {},
+                    truncated: !!truncated,
+                    via,
+                    body: outBody,
+                };
+            };
+
+            if (typeof invoke === 'function' && typeof listen === 'function' && caps && caps.http) {
+                const rid = 'hf_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+                let bodyB64 = null;
+                if (bodyStr !== null && method !== 'GET' && method !== 'HEAD') {
+                    bodyB64 = base64FromBytes(new TextEncoder().encode(bodyStr));
+                }
+                const chunks = [];
+                let totalBytes = 0;
+                let truncated = false;
+                let respStatus = 0;
+                let respHeaders = {};
+                let doneResolve, doneReject;
+                const donePromise = new Promise((res, rej) => { doneResolve = res; doneReject = rej; });
+                const unsubs = [];
+                const cleanup = () => {
+                    while (unsubs.length) {
+                        const fn = unsubs.pop();
+                        try { if (typeof fn === 'function') fn(); } catch (_) { /* ignore */ }
+                    }
+                };
+                try {
+                    unsubs.push(await listen(`agent-http:${rid}:chunk`, (ev) => {
+                        const b64 = ev && ev.payload && ev.payload.data_b64;
+                        if (!b64 || truncated) return;
+                        const part = bytesFromBase64(b64);
+                        if (totalBytes + part.length > maxBytes) {
+                            const keep = Math.max(0, maxBytes - totalBytes);
+                            if (keep > 0) chunks.push(part.subarray(0, keep));
+                            totalBytes = maxBytes;
+                            truncated = true;
+                            try { void invoke('agent_http_cancel', { request_id: rid }); } catch (_) { /* ignore */ }
+                            return;
+                        }
+                        chunks.push(part);
+                        totalBytes += part.length;
+                    }));
+                    unsubs.push(await listen(`agent-http:${rid}:done`, (ev) => {
+                        const p = (ev && ev.payload) || {};
+                        respStatus = Number(p.status) || 0;
+                        if (Array.isArray(p.headers)) {
+                            for (const h of p.headers) {
+                                if (h && h.name) respHeaders[String(h.name).toLowerCase()] = String(h.value ?? '');
+                            }
+                        }
+                        doneResolve();
+                    }));
+                    unsubs.push(await listen(`agent-http:${rid}:error`, (ev) => {
+                        const msg = (ev && ev.payload && (ev.payload.message || ev.payload.error)) || 'agent_http_fetch failed';
+                        if (truncated && /cancel/i.test(String(msg))) {
+                            doneResolve();
+                        } else {
+                            doneReject(new Error(String(msg)));
+                        }
+                    }));
+                    const onAbort = () => {
+                        try { void invoke('agent_http_cancel', { request_id: rid }); } catch (_) { /* ignore */ }
+                        doneReject(abortError());
+                    };
+                    if (signal) {
+                        if (signal.aborted) { onAbort(); }
+                        else signal.addEventListener('abort', onAbort, { once: true });
+                    }
+                    let timer = setTimeout(() => {
+                        try { void invoke('agent_http_cancel', { request_id: rid }); } catch (_) { /* ignore */ }
+                        doneReject(new Error(`http_fetch timed out after ${timeoutMs}ms`));
+                    }, timeoutMs);
+                    try {
+                        await invoke('agent_http_fetch', {
+                            request_id: rid,
+                            url: urlStr,
+                            method,
+                            headers: reqHeaders,
+                            body_b64: bodyB64,
+                            secret_name: null,
+                            secret_scheme: null,
+                            headers_only: method === 'HEAD',
+                            public_fetch: true,
+                        });
+                        await donePromise;
+                    } finally {
+                        clearTimeout(timer);
+                        if (signal) signal.removeEventListener('abort', onAbort);
+                    }
+                    const joined = new Uint8Array(totalBytes);
+                    let off = 0;
+                    for (const part of chunks) { joined.set(part, off); off += part.length; }
+                    const text = new TextDecoder('utf-8', { fatal: false }).decode(joined);
+                    return formatOutput(respStatus, respHeaders, text, truncated, 'omtn');
+                } catch (nativeErr) {
+                    if (isAbortError(nativeErr)) throw nativeErr;
+                    const msg = String((nativeErr && nativeErr.message) || nativeErr);
+                    // Older omtn binary without public_fetch support: fall through to browser fetch below.
+                    if (!/requires secret_name/i.test(msg)) throw nativeErr;
+                } finally {
+                    cleanup();
+                }
+            }
+
+            if (typeof fetch !== 'function') {
+                throw new Error('http_fetch: neither native omtn HTTP nor browser fetch is available');
+            }
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(new Error(`http_fetch timed out after ${timeoutMs}ms`)), timeoutMs);
+            const onOuterAbort = () => ctrl.abort(abortError());
+            if (signal) {
+                if (signal.aborted) { clearTimeout(timer); throw abortError(); }
+                signal.addEventListener('abort', onOuterAbort, { once: true });
+            }
+            try {
+                const resp = await fetch(urlStr, {
+                    method,
+                    headers: reqHeaders,
+                    body: (bodyStr !== null && method !== 'GET' && method !== 'HEAD') ? bodyStr : undefined,
+                    credentials: 'omit',
+                    signal: ctrl.signal,
+                });
+                const hdrs = {};
+                if (resp.headers && typeof resp.headers.forEach === 'function') {
+                    resp.headers.forEach((v, k) => { hdrs[String(k).toLowerCase()] = String(v); });
+                }
+                let text = '';
+                let truncated = false;
+                if (method !== 'HEAD') {
+                    const buf = new Uint8Array(await resp.arrayBuffer());
+                    if (buf.length > maxBytes) {
+                        truncated = true;
+                        text = new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, maxBytes));
+                    } else {
+                        text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+                    }
+                }
+                return formatOutput(resp.status, hdrs, text, truncated, 'fetch');
+            } finally {
+                clearTimeout(timer);
+                if (signal) signal.removeEventListener('abort', onOuterAbort);
+            }
+        },
+    });
+
+    registry.register({
+        name: 'clipboard_read',
+        description: 'Read plain text from the local system clipboard.',
+        risk: 'mutating',
+        input_schema: { type: 'object', properties: {} },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sb = typeof window !== 'undefined' ? window.__omtShellBridge : null;
+            if (sb && typeof sb.readClipboardText === 'function') {
+                const text = await callWithSignal(() => sb.readClipboardText(), ctx && ctx.signal);
+                return { text: String(text || '') };
+            }
+            if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+                const text = await callWithSignal(() => navigator.clipboard.readText(), ctx && ctx.signal);
+                return { text: String(text || '') };
+            }
+            throw new Error('clipboard_read: clipboard access is unavailable in this environment');
+        },
+    });
+
+    registry.register({
+        name: 'clipboard_write',
+        description: 'Write plain text to the local system clipboard.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                text: { type: 'string', description: 'text to place on the clipboard' },
+            },
+            required: ['text'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const text = String(args.text ?? '');
+            const sb = typeof window !== 'undefined' ? window.__omtShellBridge : null;
+            if (sb && typeof sb.writeClipboardText === 'function') {
+                await callWithSignal(() => sb.writeClipboardText(text), ctx && ctx.signal);
+                return { written: true, length: text.length };
+            }
+            if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await callWithSignal(() => navigator.clipboard.writeText(text), ctx && ctx.signal);
+                return { written: true, length: text.length };
+            }
+            throw new Error('clipboard_write: clipboard access is unavailable in this environment');
+        },
+    });
+}
+
+// --- Embedded Page Session tools (Gemini Carbon / ChatGPT / Generic Web) ---
+function registerPageSessionTools(registry, { app, state }) {
+    function assertPageTarget(ctx, rawSid, toolName) {
+        const sid = String(rawSid || '').trim();
+        if (!sid) throw new Error(`${toolName}: session_id is required`);
+        assertSessionInScope(app, state, ctx, sid);
+        if (!app || typeof app._isPageSession !== 'function' || !app._isPageSession(sid)) {
+            throw new Error(`${toolName}: session "${sid}" is not an embedded Page Session.`);
+        }
+        return sid;
+    }
+
+    registry.register({
+        name: 'page_session_create',
+        description: 'Create and open an embedded Page Session (e.g. Gemini Carbon at https://gemini.google.com/app, ChatGPT at https://chatgpt.com, or any HTTPS URL) inside desktop omtn. Persists Google/site cookies in an isolated WebView store and participates in Split View. Newly created page sessions are automatically added to this Osan conversation scope.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                url: { type: 'string', description: 'Target URL (default "https://gemini.google.com/app").' },
+                name: { type: 'string', description: 'Optional display name (e.g. "Gemini Carbon").' },
+                preset: { type: 'string', enum: ['gemini', 'chatgpt', 'claude', 'custom'], description: 'Optional site adapter preset.' },
+                yolo: { type: 'boolean', description: 'Enable YOLO auto-approve for safe allowlisted Allow/Continue prompts (default false).' },
+                open_in_split: { type: 'boolean', description: 'If Split View is open, place directly into an available Split View cell (default true).' },
+            },
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            if (!app || typeof app.createPageSession !== 'function') {
+                throw new Error('page_session_create: Page Sessions are not available in this host');
+            }
+            const created = await callWithSignal(() => app.createPageSession({
+                url: args.url || 'https://gemini.google.com/app',
+                name: args.name || '',
+                preset: args.preset || '',
+                yolo: args.yolo === true,
+                open: true,
+                openInSplit: args.open_in_split !== false,
+            }), ctx && ctx.signal);
+            if (state && state.createdSessions && created && created.id) {
+                state.createdSessions.set(created.id, { deviceId: '', kind: 'page' });
+                if (state.scope && state.scope.mode === 'scoped' && Array.isArray(state.scope.sessionIds) && !state.scope.sessionIds.includes(created.id)) {
+                    state.scope.sessionIds.push(created.id);
+                }
+            }
+            return {
+                created: true,
+                session_id: created.id,
+                name: created.name,
+                url: created.url,
+                preset: created.preset,
+                yolo: !!created.yolo,
+                native_webview_supported: !!(app._pageSessionsSupported && app._pageSessionsSupported()),
+            };
+        },
+    });
+
+    registry.register({
+        name: 'page_session_close',
+        description: 'Close and delete an authorized embedded Page Session (tears down its native child WebView and removes it from Sidebar/Split View).',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id to close.' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_session_close');
+            await callWithSignal(() => app.deletePageSession(sid), ctx && ctx.signal);
+            if (state && state.createdSessions) state.createdSessions.delete(sid);
+            return { closed: true, session_id: sid };
+        },
+    });
+
+    registry.register({
+        name: 'page_session_read',
+        description: 'Read high-level state of an authorized Page Session: URL, title, adapter, state (idle|thinking|awaiting_approval|login_required), model_label, steps, YOLO flag, auto_approved_count, pending_approval, recent_audit_log, and recent conversation items.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                limit: { type: 'number', description: 'Max transcript items to return (1..60, default 20).' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_session_read');
+            return await callWithSignal(() => app._pageRunAction(sid, 'read_state', {
+                limit: args.limit,
+            }), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_dom_snapshot',
+        description: 'Read a structured DOM tree snapshot of an authorized Page Session (pierces open Shadow DOM, reports cross-origin iframes). Annotates interactive nodes, computes intervention_score (0..100) for human-intervention prompts, provides stable CSS selectors (data-testid > #id > aria-label > nth-of-type, with " >>> " across shadow roots), and supports incremental diff via `since: <snapshot_id>`.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                selector: { type: 'string', description: 'Optional CSS selector (supports " >>> " shadow piercing) to scope the snapshot.' },
+                full: { type: 'boolean', description: 'If true, include non-interactive/hidden nodes; default false returns visible + interactive pruned tree.' },
+                max_nodes: { type: 'number', description: 'Max nodes to include (20..2500, default 1200).' },
+                max_chars: { type: 'number', description: 'Max JSON char budget (2000..96000, default 48000).' },
+                since: { type: 'string', description: 'Optional previous snapshot_id to return an incremental diff (added/removed/changed).' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_dom_snapshot');
+            return await callWithSignal(() => app._pageRunAction(sid, 'dom_snapshot', {
+                selector: args.selector || '',
+                full: args.full === true,
+                max_nodes: args.max_nodes,
+                max_chars: args.max_chars,
+                since: args.since || '',
+            }, 20000), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_wait_for',
+        description: 'Wait on an authorized Page Session until a condition is met (selector_appear, selector_disappear, text_appear, idle, or intervention) without blind polling. Prefer watch_subscribe for long background waits.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                condition: {
+                    type: 'string',
+                    enum: ['selector_appear', 'selector_disappear', 'text_appear', 'idle', 'intervention'],
+                    description: 'Condition to wait for.',
+                },
+                selector: { type: 'string', description: 'CSS selector (for selector_appear / selector_disappear).' },
+                text: { type: 'string', description: 'Substring to wait for (for text_appear).' },
+                idle_ms: { type: 'number', description: 'Quiet window in ms for idle condition (default 1500).' },
+                min_score: { type: 'number', description: 'Min intervention_score for intervention condition (default 45).' },
+                timeout_ms: { type: 'number', description: 'Max wait in ms (500..110000, default 30000).' },
+            },
+            required: ['session_id', 'condition'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_wait_for');
+            const waitMs = Math.max(1000, Math.min(Number(args.timeout_ms) || 30000, 110000));
+            return await callWithSignal(() => app._pageRunAction(sid, 'wait_for', {
+                condition: args.condition,
+                selector: args.selector || '',
+                text: args.text || '',
+                idle_ms: args.idle_ms,
+                min_score: args.min_score,
+                timeout_ms: waitMs,
+            }, waitMs + 5000), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_click',
+        description: 'Click an element on an authorized Page Session (CSS selector first — supports " >>> " shadow piercing; falls back to visible button text or viewport (x,y) coordinates). Returns whether DOM or URL changed after the click.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                selector: { type: 'string', description: 'Preferred: stable CSS selector from page_dom_snapshot.' },
+                text: { type: 'string', description: 'Fallback: visible button/link text or aria-label.' },
+                x: { type: 'number', description: 'Fallback: viewport X coordinate in CSS pixels.' },
+                y: { type: 'number', description: 'Fallback: viewport Y coordinate in CSS pixels.' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_click');
+            return await callWithSignal(() => app._pageRunAction(sid, 'click', {
+                selector: args.selector || '',
+                text: args.text || '',
+                x: args.x,
+                y: args.y,
+            }), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_type',
+        description: 'Type text into an input, textarea, or contenteditable element on an authorized Page Session (selector-first, defaults to active element or detected composer). Returns whether DOM changed.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                text: { type: 'string', description: 'Text to insert.' },
+                selector: { type: 'string', description: 'Optional CSS selector for target input.' },
+                clear: { type: 'boolean', description: 'Clear existing content before typing (default false).' },
+                submit: { type: 'boolean', description: 'Press Enter after typing (default false).' },
+            },
+            required: ['session_id', 'text'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_type');
+            return await callWithSignal(() => app._pageRunAction(sid, 'type', {
+                selector: args.selector || '',
+                text: String(args.text ?? ''),
+                clear: args.clear === true,
+                submit: args.submit === true,
+            }), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_press',
+        description: 'Dispatch a keyboard key press (Enter, Escape, Tab, ArrowDown, etc., with optional modifiers) on an authorized Page Session. Returns whether DOM or URL changed.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                key: { type: 'string', description: 'Key name (e.g. "Enter", "Escape", "Tab", "Backspace", "ArrowDown").' },
+                selector: { type: 'string', description: 'Optional CSS selector to focus before pressing.' },
+                modifiers: {
+                    type: 'object',
+                    properties: {
+                        ctrl: { type: 'boolean' },
+                        meta: { type: 'boolean' },
+                        shift: { type: 'boolean' },
+                        alt: { type: 'boolean' },
+                    },
+                },
+            },
+            required: ['session_id', 'key'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_press');
+            return await callWithSignal(() => app._pageRunAction(sid, 'press', {
+                key: String(args.key || 'Enter'),
+                selector: args.selector || '',
+                modifiers: args.modifiers || {},
+            }), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_screenshot',
+        description: 'Supplementary visual capture for a Page Session (DOM snapshot is the primary channel). Attempts in-page <canvas> capture when selector points to a canvas, and transparently reports when native WebView raster capture is not wired on this host.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                selector: { type: 'string', description: 'Optional CSS selector of a <canvas> element to capture.' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_screenshot');
+            if (args.selector) {
+                const res = await callWithSignal(() => app._pageRunAction(sid, 'eval', {
+                    code: `const el = document.querySelector(${JSON.stringify(String(args.selector))});
+if (!el || el.tagName.toLowerCase() !== 'canvas') return { supported: false, reason: 'selector_not_canvas' };
+try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (e) { return { supported: false, reason: 'canvas_tainted', error: String(e) }; }`,
+                }), ctx && ctx.signal);
+                if (res && res.ok && res.result && res.result.supported && res.result.data_url) {
+                    const b64 = String(res.result.data_url).replace(/^data:image\/png;base64,/, '');
+                    return {
+                        __omt_tool_images: [{ mimeType: 'image/png', data: b64 }],
+                        summary: { session_id: sid, source: 'canvas', selector: args.selector },
+                    };
+                }
+            }
+            return {
+                supported: false,
+                session_id: sid,
+                reason: 'native_webview_raster_snapshot_not_yet_wired',
+                primary_channel: 'page_dom_snapshot',
+                guidance: 'Use page_dom_snapshot (structured DOM + Shadow DOM + interactive rects + intervention_score) as the primary inspection channel. Native WKWebView/WebView2 raster screenshot capture is not wired in this build.',
+            };
+        },
+    });
+
+    registry.register({
+        name: 'page_inject_script',
+        description: 'Inject a JS probe or monkeypatch script into an authorized Page Session (bound to its origin, max 64 KiB, SHA-256 audited). Injected scripts can push custom events onto Osan\'s event bus via `window.__omt.emit(name, payload)` (received by watch_subscribe `page_script_event`) and may return a cleanup function invoked on eject. Set `persist: true` to auto-reinstall across page navigations/reloads on the same origin.',
+        risk: 'dangerous',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                code: { type: 'string', description: 'JavaScript function body to execute inside the page (receives `omt` and `injectionId`; may return a cleanup function).' },
+                name: { type: 'string', description: 'Short human-readable probe name (for listing and audit logs).' },
+                world: { type: 'string', enum: ['isolated', 'main'], description: 'Execution scope: "isolated" (default, lexical strict scope shadowing bridge internals) or "main" (explicitly allows monkeypatching window.fetch/XHR/etc.).' },
+                persist: { type: 'boolean', description: 'Automatically re-inject after future full-page navigations/reloads matching the bound origin (default false).' },
+                origin: { type: 'string', description: 'Optional explicit origin lock (defaults to current page origin; cross-origin injection is blocked).' },
+            },
+            required: ['session_id', 'code'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_inject_script');
+            return await callWithSignal(() => app._pageInjectScript(sid, {
+                code: String(args.code || ''),
+                name: args.name ? String(args.name) : '',
+                world: args.world || 'isolated',
+                persist: args.persist === true,
+                origin: args.origin ? String(args.origin) : '',
+            }), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_eject_script',
+        description: 'Remove an injected script from an authorized Page Session (stops persist re-injection, invokes its returned cleanup function if any, and writes an audit record).',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                injection_id: { type: 'string', description: 'injection_id returned by page_inject_script.' },
+            },
+            required: ['session_id', 'injection_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_eject_script');
+            return await callWithSignal(() => app._pageEjectScript(sid, String(args.injection_id || '')), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_list_scripts',
+        description: 'List active injected scripts, script injection audit log, and built-in Human Intervention Probe metadata on an authorized Page Session.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_list_scripts');
+            return await callWithSignal(() => app._pageListScripts(sid), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_session_prompt',
+        description: 'Send a text prompt into an authorized Page Session (Gemini Carbon, ChatGPT, Claude, etc.). Optionally wait for turn completion or intervention; for long turns prefer wait: false + watch_subscribe(["page_intervention", "page_dom_idle"]).',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                text: { type: 'string', description: 'Prompt text to send.' },
+                selector: { type: 'string', description: 'Optional custom composer CSS selector.' },
+                wait: { type: 'boolean', description: 'Wait for turn_done / dom_idle / approval_needed before returning (default false).' },
+                timeout_ms: { type: 'number', description: 'Wait timeout in ms when wait=true (default 90000).' },
+            },
+            required: ['session_id', 'text'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_session_prompt');
+            const sent = await callWithSignal(() => app._pageRunAction(sid, 'send_prompt', {
+                text: String(args.text || ''),
+                selector: args.selector || '',
+            }), signal);
+            if (!sent || !sent.ok || !args.wait) return sent;
+            const ev = await app._waitForPageEvent(sid, ['turn_done', 'dom_idle', 'approval_needed'], args.timeout_ms || 90000, signal);
+            return { ...sent, waited_event: ev };
+        },
+    });
+
+    registry.register({
+        name: 'page_session_control',
+        description: 'Control an authorized Page Session: toggle YOLO mode (set_yolo), hot-update site adapter/YOLO rules (set_rules), approve/deny a pending prompt, stop generation, navigate/reload/back/forward, or read the YOLO auto-click audit_log.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                action: {
+                    type: 'string',
+                    enum: ['set_yolo', 'set_rules', 'approve', 'deny', 'stop', 'navigate', 'reload', 'back', 'forward', 'audit_log'],
+                },
+                value: { type: 'boolean', description: 'For set_yolo: true/false.' },
+                url: { type: 'string', description: 'For navigate: target http(s) URL.' },
+                rules: {
+                    type: 'object',
+                    description: 'For set_rules: custom adapter/YOLO rules ({ adapter?, approval_container_selectors?, approve_button_texts?, deny_button_texts?, keyword_patterns?, extra_deny_patterns?, allow_legal_accept?, allow_send_click?, composer_selectors?, send_button_selectors?, stop_button_selectors?, message_selectors?, idle_ms? }).',
+                },
+            },
+            required: ['session_id', 'action'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_session_control');
+            const act = String(args.action || '');
+            if (act === 'set_yolo') {
+                const enabled = await callWithSignal(() => app._pageSetYolo(sid, !!args.value), signal);
+                return { ok: true, session_id: sid, yolo: enabled };
+            }
+            if (act === 'set_rules') {
+                const rules = await callWithSignal(() => app._pageSetRules(sid, args.rules || {}), signal);
+                return { ok: true, session_id: sid, rules };
+            }
+            if (act === 'navigate') {
+                const url = await callWithSignal(() => app._pageNavigate(sid, String(args.url || '')), signal);
+                return { ok: true, session_id: sid, url };
+            }
+            if (act === 'reload') {
+                await callWithSignal(() => app._pageReload(sid), signal);
+                return { ok: true, session_id: sid, reloaded: true };
+            }
+            if (act === 'back' || act === 'forward') {
+                await callWithSignal(() => app._pageNavigateHistory(sid, act), signal);
+                return { ok: true, session_id: sid, direction: act };
+            }
+            return await callWithSignal(() => app._pageRunAction(sid, act, {}), signal);
         },
     });
 }

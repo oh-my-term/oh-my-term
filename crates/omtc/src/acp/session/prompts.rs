@@ -1,5 +1,96 @@
 use super::*;
 
+fn is_slash_command_prompt(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    let token = rest.split_whitespace().next().unwrap_or("");
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+}
+
+fn can_auto_merge_prompt(prompt: &QueuedPrompt, active_provider: &Option<String>) -> bool {
+    !prompt.delivery_unknown
+        && !prompt.continuation
+        && prompt.auto_retry_attempt == 0
+        && &prompt.provider_id == active_provider
+        && !is_slash_command_prompt(&prompt.text)
+}
+
+/// If two or more consecutive normal user prompts are waiting at the head of
+/// the queue under the active provider (none of them slash commands, retries,
+/// continuations, or uncertain-delivery entries, and their combined text fits
+/// `MAX_TEXT_FIELD_BYTES`), fold them into a single queued prompt so the agent
+/// receives them in one turn instead of running them one by one.
+fn merge_leading_waiting_prompts(
+    queue: &VecDeque<QueuedPrompt>,
+    active_provider: &Option<String>,
+    next_queue_id: &AtomicU64,
+) -> Option<VecDeque<QueuedPrompt>> {
+    let start = queue.iter().position(|prompt| !prompt.delivery_unknown)?;
+    let head = queue.get(start)?;
+    if !can_auto_merge_prompt(head, active_provider) {
+        return None;
+    }
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut combined_len: usize = 0;
+    let mut attachments: Vec<AcpPromptAttachment> = Vec::new();
+    let mut goal_rev = head.goal_rev;
+    let mut merge_count = 0usize;
+
+    for item in queue.iter().skip(start) {
+        if !can_auto_merge_prompt(item, active_provider) {
+            break;
+        }
+        let trimmed = item.text.trim();
+        let add_len = if trimmed.is_empty() {
+            0
+        } else if texts.is_empty() {
+            trimmed.len()
+        } else {
+            2 + trimmed.len() // "\n\n" separator
+        };
+        if merge_count > 0 && combined_len.saturating_add(add_len) > MAX_TEXT_FIELD_BYTES {
+            break;
+        }
+        if !trimmed.is_empty() {
+            texts.push(trimmed.to_string());
+            combined_len = combined_len.saturating_add(add_len);
+        }
+        attachments.extend(item.attachments.clone());
+        if item.goal_rev.is_some() {
+            goal_rev = item.goal_rev;
+        }
+        merge_count += 1;
+    }
+
+    if merge_count < 2 {
+        return None;
+    }
+
+    let mut combined = head.clone();
+    combined.queue_id = format!("q-{}", next_queue_id.fetch_add(1, Ordering::Relaxed));
+    combined.text = texts.join("\n\n");
+    combined.attachments = attachments;
+    combined.goal_rev = goal_rev;
+    combined.delivery_unknown = false;
+    combined.client_req_id = None;
+
+    let mut next_queue = VecDeque::with_capacity(queue.len() - merge_count + 1);
+    for (idx, item) in queue.iter().enumerate() {
+        if idx == start {
+            next_queue.push_back(combined.clone());
+        } else if idx < start || idx >= start + merge_count {
+            next_queue.push_back(item.clone());
+        }
+    }
+    Some(next_queue)
+}
+
 impl AcpSession {
     pub(in crate::acp) async fn submit_prompt(
         self: &Arc<Self>,
@@ -140,6 +231,56 @@ impl AcpSession {
     fn drain_next_queued_prompt_with_feedback(self: &Arc<Self>, emit_block_error: bool) {
         let (claim, block_reason) = {
             let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (merged_record, merged_queue) = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.sleeping {
+                    let wake = !st.mode_downgrade_blocked && st.next_waiting_prompt().is_some();
+                    drop(st);
+                    if wake {
+                        self.wake_if_needed();
+                    }
+                    return;
+                }
+                if st.next_waiting_prompt().is_none() {
+                    return;
+                }
+                // Check eligibility for draining before folding the queue so we
+                // don't mutate a blocked queue prematurely.
+                let probe_turn = String::new();
+                if st.prioritized.is_none()
+                    && st
+                        .plan_prompt_claim(&self.agent_id, &st.queued_prompts, probe_turn)
+                        .is_some()
+                    && let Some(next_queue) = merge_leading_waiting_prompts(
+                        &st.queued_prompts,
+                        &st.provider_id,
+                        &self.next_queue_id,
+                    )
+                {
+                    let record = self.store_dir.as_ref().map(|_| {
+                        st.snapshot_record(
+                            self.identity(),
+                            Some(&next_queue),
+                            self.next_persisted_ids(),
+                        )
+                    });
+                    (record, Some(next_queue))
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(next_queue) = merged_queue {
+                let persisted = match (self.store_dir.as_ref(), merged_record.as_ref()) {
+                    (Some(dir), Some(record)) => Self::write_record_to_disk(dir, &self.id, record),
+                    _ => Ok(()),
+                };
+                if persisted.is_ok() {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.replace_queue(next_queue);
+                } else if let Err(err) = persisted {
+                    tracing::warn!(sid = %self.id, %err, "could not persist auto-merged ACP queue; draining head only");
+                }
+            }
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.sleeping {
                 let wake = !st.mode_downgrade_blocked && st.next_waiting_prompt().is_some();
@@ -715,7 +856,15 @@ impl AcpSession {
         });
         match result {
             Ok(Some((Some(target), _))) => self.steer_or_queue(target),
-            Ok(Some((None, _))) => self.drain_next_queued_prompt_with_feedback(true),
+            Ok(Some((None, _))) => {
+                if !resend {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.turn_active {
+                        st.prioritized = Some(queue_id.to_owned());
+                    }
+                }
+                self.drain_next_queued_prompt_with_feedback(true);
+            }
             Ok(None) if !resend => {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.queued_prompts.iter().any(|prompt| prompt.queue_id == queue_id && prompt.delivery_unknown) {

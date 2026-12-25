@@ -6317,6 +6317,10 @@
     // second request here used to land on the now-`pending_close` row and
     // hard-delete it while the PTY was still exiting.
     async deleteSession(sessionId, options = {}) {
+        if (this._isPageSession?.(sessionId)) {
+            await this.deletePageSession(sessionId);
+            return;
+        }
         try {
             if (options.server !== false) {
                 await this.api('DELETE', '/api/v1/terminal/sessions/' + sessionId);
