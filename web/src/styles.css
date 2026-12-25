@@ -15653,7 +15653,7 @@ code.acp-dependency-hint { display: block; user-select: text; }
     transform: translateX(-50%);
     width: max-content;
     max-width: calc(100% - 28px);
-    bottom: 34px;
+    bottom: 6px;
     z-index: 4;
     border: 1px solid var(--omt-border-strong);
     background: var(--omt-surface-raised);
@@ -15663,6 +15663,9 @@ code.acp-dependency-hint { display: block; user-select: text; }
     font-size: 12px;
     cursor: pointer;
     box-shadow: var(--omt-shadow);
+}
+.acp-view:not(.is-reading) .acp-stream-stage:has(> .acp-working-slot:not(:empty)) > .acp-jump-bottom-btn {
+    bottom: 34px;
 }
 .acp-jump-bottom-btn.has-unread {
     border-color: var(--omt-accent);
