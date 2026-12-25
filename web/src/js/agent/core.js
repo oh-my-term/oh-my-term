@@ -33,7 +33,42 @@ export const ATTACHED_FILE_MAX_BYTES = 64 * 1024;
 // One attached image, as base64 characters (≈ 3.75 MB of image data).
 export const ATTACHED_IMAGE_MAX_B64 = 5 * 1024 * 1024;
 const ATTACHED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const RETRY_DELAYS_MS = [1000, 3000, 10000];
+const RETRY_DELAYS_MS = [2000, 5000, 10000, 20000, 40000];
+const RETRY_MAX_BACKOFF_MS = 60000;
+
+function formatElapsedShort(ms) {
+    const totalSec = Math.max(0, Math.round(Number(ms) || 0) / 1000);
+    if (totalSec < 60) return (totalSec < 10 ? totalSec.toFixed(1) : Math.round(totalSec)) + 's';
+    const mins = Math.floor(totalSec / 60);
+    const secs = Math.round(totalSec % 60);
+    if (mins < 60) return secs ? `${mins}m${secs}s` : `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins ? `${hrs}h${remMins}m` : `${hrs}h`;
+}
+
+function formatLocalIsoClock(ts) {
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, '0');
+    const offMin = -d.getTimezoneOffset();
+    const sign = offMin >= 0 ? '+' : '-';
+    const absOff = Math.abs(offMin);
+    const tz = `${sign}${pad(Math.floor(absOff / 60))}:${pad(absOff % 60)}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
+        + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${tz}`;
+}
+
+function normalizeMaxIterations(val) {
+    if (val === 0) return 0; // explicit unlimited
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) return Math.floor(n);
+    return MAX_ITERATIONS;
+}
+
+function normalizeOptionalLimit(val) {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
 
 // Text the harness itself puts into the user role. Each starts with
 // "[system] " so the transcript shows it as a system strip, not as something
@@ -487,8 +522,16 @@ export class AgentHarness {
         this.transportFor = transportFor;     // (profile) => transport
         this.profile = profile;
         this.ui = ui || {};
+        const normalizedMaxIter = normalizeMaxIterations(config.maxIterations);
         this.config = {
-            maxIterations: config.maxIterations || MAX_ITERATIONS,
+            // 0 = unlimited; positive integer = exact cap; undefined/null = MAX_ITERATIONS (200).
+            maxIterations: normalizedMaxIter,
+            // Hard wall-clock duration cap per run in ms (0 = unlimited).
+            maxDurationMs: normalizeOptionalLimit(config.maxDurationMs),
+            // Hard token cap (input + output) per run (0 = unlimited).
+            maxRunTokens: normalizeOptionalLimit(config.maxRunTokens),
+            // Inject ephemeral wall-clock / elapsed / round-duration awareness each round (default on).
+            injectClock: config.injectClock !== false,
             // Context budget: the SELECTED model's max_context wins (the
             // models list carries per-model limits), then the profile, then
             // a protocol-level default.
@@ -496,8 +539,9 @@ export class AgentHarness {
                 && window.__omtAgentStore
                 && window.__omtAgentStore.effectiveMaxContext(profile)) || 262144,
             toolOutputMaxBytes: config.toolOutputMaxBytes || 10000,
-            maxGoalRounds: config.maxGoalRounds || MAX_GOAL_ROUNDS,
-            maxGoalCalls: config.maxGoalCalls || MAX_GOAL_CALLS,
+            // Goal caps: null inherits from maxIterations (unlimited when maxIterations === 0).
+            maxGoalRounds: config.maxGoalRounds !== undefined ? normalizeOptionalLimit(config.maxGoalRounds) : null,
+            maxGoalCalls: config.maxGoalCalls !== undefined ? normalizeOptionalLimit(config.maxGoalCalls) : null,
             compactKeepRecentTokens: config.compactKeepRecentTokens || 16000,
             compactReserveTokens: config.compactReserveTokens || 4096,
             customPrompt: config.customPrompt || null,
@@ -989,6 +1033,20 @@ export class AgentHarness {
         this.state.running = true;
         this.state.stopRequested = false;
         this._emergencyCompacted = false; // one emergency compaction per run
+        this._runStartedAt = Date.now();
+        this._lastRoundMs = 0;
+        this._runTimeLimitHit = false;
+        this._runTokensStart = (this._usageTotals.input_tokens || 0) + (this._usageTotals.output_tokens || 0);
+        this._runDeadlineAt = this.config.maxDurationMs > 0
+            ? this._runStartedAt + this.config.maxDurationMs
+            : 0;
+        if (this._runDeadlineTimer) { clearTimeout(this._runDeadlineTimer); this._runDeadlineTimer = null; }
+        if (this.config.maxDurationMs > 0) {
+            this._runDeadlineTimer = setTimeout(() => {
+                this._runTimeLimitHit = true;
+                if (this._abort) this._abort.abort();
+            }, this.config.maxDurationMs);
+        }
         let outcome;
         try {
             // A manual compaction rewrites this.messages; a turn starts on
@@ -1002,9 +1060,42 @@ export class AgentHarness {
                     outcome = { status: 'stopped' };
                     break;
                 }
+                if (this._isTimeLimitReached()) {
+                    const elapsedMs = Date.now() - this._runStartedAt;
+                    this.goal.status = 'limit_reached';
+                    await this._persist('goal', this.goal);
+                    this._emitEvent('goal', { goal: this.goal });
+                    outcome = { status: 'time_limit', elapsed_ms: elapsedMs, limit_ms: this.config.maxDurationMs };
+                    break;
+                }
+                if (this._isRunTokenLimitReached()) {
+                    const used = this._runTokensUsed();
+                    this.goal.status = 'limit_reached';
+                    await this._persist('goal', this.goal);
+                    this._emitEvent('goal', { goal: this.goal });
+                    outcome = { status: 'token_limit', used_tokens: used, limit_tokens: this.config.maxRunTokens };
+                    break;
+                }
+                // If this chat subscribed to async session event watchers, yield
+                // cleanly into `waiting` state instead of burning tokens polling.
+                const activeWatches = this._activeWatchCount();
+                if (activeWatches > 0) {
+                    this.goal.status = 'waiting';
+                    await this._persist('goal', { ...this.goal });
+                    this._emitEvent('goal', { goal: this.goal });
+                    outcome = { status: 'waiting_event', watches: activeWatches };
+                    break;
+                }
                 const goal = this.goal;
-                if (goal.rounds >= (this.config.maxGoalRounds || MAX_GOAL_ROUNDS)
-                    || (goal.calls || 0) >= this.config.maxGoalCalls) {
+                const unlimitedIter = this.config.maxIterations === 0;
+                const maxGoalRounds = this.config.maxGoalRounds !== null
+                    ? this.config.maxGoalRounds
+                    : (unlimitedIter ? 0 : MAX_GOAL_ROUNDS);
+                const maxGoalCalls = this.config.maxGoalCalls !== null
+                    ? this.config.maxGoalCalls
+                    : (unlimitedIter ? 0 : Math.max(MAX_GOAL_CALLS, (this.config.maxIterations || MAX_ITERATIONS) * 3));
+                if ((maxGoalRounds > 0 && goal.rounds >= maxGoalRounds)
+                    || (maxGoalCalls > 0 && (goal.calls || 0) >= maxGoalCalls)) {
                     goal.status = 'limit_reached';
                     await this._persist('goal', goal);
                     this._emitEvent('goal', { goal: this.goal });
@@ -1029,6 +1120,9 @@ export class AgentHarness {
             outcome = { status: 'error', error: error?.message || String(error) };
             throw error;
         } finally {
+            if (this._runDeadlineTimer) { clearTimeout(this._runDeadlineTimer); this._runDeadlineTimer = null; }
+            this._runDeadlineAt = 0;
+            this._runTimeLimitHit = false;
             this.state.running = false;
             this._abort = null;
             if (this.sessionClaims) this.sessionClaims.releaseAll(this);
@@ -1039,13 +1133,31 @@ export class AgentHarness {
         }
     }
 
+    _activeWatchCount() {
+        if (!this.app || typeof this.app._agentListWatchers !== 'function' || !this.sessionId) return 0;
+        try { return this.app._agentListWatchers(this.sessionId).length; } catch (_) { return 0; }
+    }
+
+    _isTimeLimitReached() {
+        return !!(this._runTimeLimitHit || (this._runDeadlineAt > 0 && Date.now() >= this._runDeadlineAt));
+    }
+
+    _runTokensUsed() {
+        const cur = (this._usageTotals.input_tokens || 0) + (this._usageTotals.output_tokens || 0);
+        return Math.max(0, cur - (this._runTokensStart || 0));
+    }
+
+    _isRunTokenLimitReached() {
+        return this.config.maxRunTokens > 0 && this._runTokensUsed() >= this.config.maxRunTokens;
+    }
+
     _refreshNotes() {
         try { this._notes = this._recallNotes ? this._recallNotes(this.scope) : null; }
         catch (e) { this._notes = null; }   // unreadable notes: none, Settings says why
     }
 
     async setGoal(text) {
-        this.goal = { text: String(text || ''), status: 'active', rounds: 0, calls: 0 };
+        this.goal = { text: String(text || ''), status: 'active', rounds: 0, calls: 0, started_at: Date.now() };
         await this._persist('goal', this.goal);
         this._emitEvent('goal', { goal: this.goal });
     }
@@ -1060,14 +1172,14 @@ export class AgentHarness {
     }
 
     async pauseGoal() {
-        if (!this.goal || this.goal.status !== 'active') return;
+        if (!this.goal || !['active', 'waiting'].includes(this.goal.status)) return;
         this.goal.status = 'paused';
         await this._persist('goal', this.goal);
         this._emitEvent('goal', { goal: this.goal });
     }
 
     async resumeGoal() {
-        if (this.state.running || !['paused', 'limit_reached'].includes(this.goal?.status)) return false;
+        if (this.state.running || !['paused', 'limit_reached', 'waiting'].includes(this.goal?.status)) return false;
         this.goal.status = 'active';
         this.goal.rounds = 0;
         this.goal.calls = 0;
@@ -1104,13 +1216,39 @@ export class AgentHarness {
             let continuations = 0;
             let lastRound = null;
             let sameRounds = 0;
-            // A goal has its own budget over all its rounds.
-            const budget = this.goal && this.goal.status === 'active'
-                ? Math.max(1, Math.min(this.config.maxIterations, this.config.maxGoalCalls - (this.goal.calls || 0)))
-                : this.config.maxIterations;
+            // Effective per-turn step budget: 0 means unlimited (no iteration ceiling).
+            const cfgMaxIter = this.config.maxIterations;
+            let budget;
+            if (this.goal && this.goal.status === 'active') {
+                const maxGoalCalls = this.config.maxGoalCalls !== null
+                    ? this.config.maxGoalCalls
+                    : (cfgMaxIter === 0 ? 0 : Math.max(MAX_GOAL_CALLS, (cfgMaxIter || MAX_ITERATIONS) * 3));
+                if (cfgMaxIter === 0 && maxGoalCalls === 0) {
+                    budget = 0;
+                } else if (cfgMaxIter === 0) {
+                    budget = Math.max(1, maxGoalCalls - (this.goal.calls || 0));
+                } else if (maxGoalCalls === 0) {
+                    budget = cfgMaxIter;
+                } else {
+                    budget = Math.max(1, Math.min(cfgMaxIter, maxGoalCalls - (this.goal.calls || 0)));
+                }
+            } else {
+                budget = cfgMaxIter;
+            }
+            const unlimited = budget <= 0;
             this._turnBudget = budget;
-            for (let iter = 0; iter < budget; iter += 1) {
+            for (let iter = 0; unlimited || iter < budget; iter += 1) {
+                const roundT0 = Date.now();
+                this._currentIter = iter + 1;
                 if (this.state.stopRequested) throw abortError();
+                if (this._isTimeLimitReached()) {
+                    outcome = {
+                        status: 'time_limit',
+                        elapsed_ms: Date.now() - (this._runStartedAt || roundT0),
+                        limit_ms: this.config.maxDurationMs,
+                    };
+                    break;
+                }
                 while (this._steerQueue.length) {
                     const queued = this._steerQueue.shift();
                     if (queued && typeof queued === 'object') {
@@ -1135,6 +1273,14 @@ export class AgentHarness {
                     result = await this._streamWithRetry();
                     this._unansweredInputs = [];
                 } catch (e) {
+                    if (this._runTimeLimitHit && !this.state.stopRequested) {
+                        outcome = {
+                            status: 'time_limit',
+                            elapsed_ms: Date.now() - (this._runStartedAt || roundT0),
+                            limit_ms: this.config.maxDurationMs,
+                        };
+                        break;
+                    }
                     if (e && (e.name === 'AbortError' || this.state.stopRequested)) throw e;
                     const refusal = await this._imageRefusal(e);
                     if (refusal) {
@@ -1169,10 +1315,21 @@ export class AgentHarness {
                 this._emitEvent('assistant', { blocks: result.blocks, usage: result.usage });
                 this._emitEvent('usage', this.contextUsage());
                 if (this.state.stopRequested) throw abortError();
+                if (this._isRunTokenLimitReached()) {
+                    outcome = {
+                        status: 'token_limit',
+                        used_tokens: this._runTokensUsed(),
+                        limit_tokens: this.config.maxRunTokens,
+                    };
+                    break;
+                }
 
                 const calls = result.blocks.filter((b) => b.type === 'tool_use');
                 if (!calls.length) {
-                    if (this._steerQueue.length) continue;
+                    if (this._steerQueue.length) {
+                        this._lastRoundMs = Date.now() - roundT0;
+                        continue;
+                    }
                     // Cut at the output cap, not finished: the reply would
                     // otherwise end mid-sentence and pass for a complete one.
                     if (result.stop_reason === 'max_tokens' && continuations < MAX_OUTPUT_CONTINUATIONS) {
@@ -1182,8 +1339,10 @@ export class AgentHarness {
                         this.messages.push(nudge);
                         this._messageSeqs.push(await this._lastSeq());
                         this._emitEvent('outputContinued', { count: continuations });
+                        this._lastRoundMs = Date.now() - roundT0;
                         continue;
                     }
+                    this._lastRoundMs = Date.now() - roundT0;
                     outcome = { status: 'done' };
                     break;
                 }
@@ -1197,6 +1356,15 @@ export class AgentHarness {
                 this.messages.push(resultsMessage);
                 this._messageSeqs.push(await this._lastSeq());
                 this._emitEvent('toolResults', { results });
+                this._lastRoundMs = Date.now() - roundT0;
+                if (this._runTimeLimitHit && !this.state.stopRequested) {
+                    outcome = {
+                        status: 'time_limit',
+                        elapsed_ms: Date.now() - (this._runStartedAt || roundT0),
+                        limit_ms: this.config.maxDurationMs,
+                    };
+                    break;
+                }
                 if (this.state.stopRequested) throw abortError();
 
                 if (results.length && results.every((r) => r.block.is_error)) {
@@ -1227,11 +1395,13 @@ export class AgentHarness {
                     this._messageSeqs.push(await this._lastSeq());
                 }
             }
-            if (outcome.status === 'iteration_limit') {
+            if (outcome.status === 'iteration_limit'
+                || outcome.status === 'time_limit'
+                || outcome.status === 'token_limit') {
                 // The budget ran out mid-task. One more call, without tools,
                 // records where things stand — the transcript used to stop
                 // after a tool result with no word on what was left.
-                await this._forcedSummaryTurn('iteration_limit');
+                await this._forcedSummaryTurn(outcome.status);
                 if (this.state.stopRequested) throw abortError();
             }
         } catch (e) {
@@ -1258,7 +1428,8 @@ export class AgentHarness {
             }
         } finally {
             if (this.goal && this.goal.status === 'active' && outcome.status !== 'done') {
-                this.goal.status = outcome.status === 'iteration_limit' ? 'limit_reached' : 'paused';
+                this.goal.status = ['iteration_limit', 'time_limit', 'token_limit'].includes(outcome.status)
+                    ? 'limit_reached' : 'paused';
                 try { await this._persist('goal', this.goal); } catch (persistError) { /* surfaced through persist_error */ }
                 this._emitEvent('goal', { goal: this.goal });
             }
@@ -1291,6 +1462,8 @@ export class AgentHarness {
     // final no-tools call so the failure mode is recorded in history instead
     // of the transcript just stopping.
     async _forcedSummaryTurn(reason = 'tool_failure') {
+        const graceAbort = reason === 'time_limit' ? new AbortController() : null;
+        const graceTimer = graceAbort ? setTimeout(() => graceAbort.abort(), 15000) : null;
         try {
             const nudge = {
                 role: 'user',
@@ -1300,6 +1473,14 @@ export class AgentHarness {
                         ? '[system] This turn has used its step budget (' + (this._turnBudget || this.config.maxIterations)
                             + ' model calls). Do not call any more tools: report what is done, what is'
                             + ' still open, and the next step you would take, so the user can tell you to continue.'
+                        : reason === 'time_limit'
+                        ? '[system] This run reached its time limit (' + formatElapsedShort(this.config.maxDurationMs)
+                            + '). Do not call any more tools: report what is done, what is still open,'
+                            + ' and the exact next step so the user can continue.'
+                        : reason === 'token_limit'
+                        ? '[system] This run reached its token budget (' + this.config.maxRunTokens
+                            + ' tokens). Do not call any more tools: report what is done, what is still open,'
+                            + ' and the exact next step so the user can continue.'
                         : reason === 'loop'
                         ? '[system] The run was stopped because the same tool calls kept giving the same results.'
                             + ' Do not call any more tools: say what you were trying to do, what blocks it, and what would unblock it.'
@@ -1314,7 +1495,7 @@ export class AgentHarness {
                 system: this._systemPrompt(),
                 messages: this.messages.concat([nudge]),
                 tools: [],
-                signal: this._abort ? this._abort.signal : undefined,
+                signal: graceAbort ? graceAbort.signal : (this._abort ? this._abort.signal : undefined),
                 directApiKey: this._directApiKey,
                 sessionId: this.sessionId,
                 images: this._imagesAllowed(),
@@ -1334,7 +1515,52 @@ export class AgentHarness {
             this._emitEvent('assistant', { blocks, usage: result.usage });
         } catch (e) {
             // best-effort — the breaker outcome stands either way
+        } finally {
+            if (graceTimer) clearTimeout(graceTimer);
         }
+    }
+
+    // Ephemeral runtime clock injected into the trailing user message of each
+    // model request (never persisted to IndexedDB, never mutates the system
+    // prompt — keeps KV prompt cache intact while giving Osan time awareness).
+    _runtimeClockText() {
+        const now = Date.now();
+        const elapsedMs = this._runStartedAt ? Math.max(0, now - this._runStartedAt) : 0;
+        const roundIdx = this._currentIter || 1;
+        const budgetLabel = this._turnBudget > 0 ? String(this._turnBudget) : '∞';
+        const parts = [
+            `now=${formatLocalIsoClock(now)}`,
+            `run_elapsed=${formatElapsedShort(elapsedMs)}`,
+            `last_round=${formatElapsedShort(this._lastRoundMs || 0)}`,
+            `round=${roundIdx}/${budgetLabel}`,
+        ];
+        if (this._runDeadlineAt > 0) {
+            parts.push(`remaining=${formatElapsedShort(Math.max(0, this._runDeadlineAt - now))}`);
+        }
+        if (this.config.maxRunTokens > 0) {
+            parts.push(`run_tokens=${this._runTokensUsed()}/${this.config.maxRunTokens}`);
+        }
+        if (this.goal && this.goal.status === 'active') {
+            parts.push(`goal_round=${this.goal.rounds || 0}`);
+        }
+        const watches = this._activeWatchCount();
+        if (watches > 0) parts.push(`watches=${watches}`);
+        return `[runtime clock] ${parts.join(' | ')}`;
+    }
+
+    _messagesWithRuntimeClock() {
+        if (this.config.injectClock === false || !Array.isArray(this.messages) || !this.messages.length) {
+            return this.messages;
+        }
+        const clockBlock = { type: 'text', text: this._runtimeClockText() };
+        const copy = this.messages.slice();
+        const lastIdx = copy.length - 1;
+        const last = copy[lastIdx];
+        if (last && last.role === 'user' && Array.isArray(last.blocks)) {
+            copy[lastIdx] = { ...last, blocks: last.blocks.concat([clockBlock]) };
+            return copy;
+        }
+        return copy;
     }
 
     async _streamWithRetry() {
@@ -1348,7 +1574,7 @@ export class AgentHarness {
                     profile: this.profile,
                     transport: this.transportFor(this.profile),
                     system,
-                    messages: this.messages,
+                    messages: this._messagesWithRuntimeClock(),
                     tools: this.registry.defs(this.config.allowedTools || null),
                     signal: this._abort ? this._abort.signal : undefined,
                     directApiKey: this._directApiKey,
@@ -1364,16 +1590,27 @@ export class AgentHarness {
                 lastErr = e;
                 const provider = this.deps.provider;
                 const cls = provider.classifyProviderError(e);
-                // Rate limits, an overloaded provider and a dropped
-                // connection pass on their own; anything else will fail the
-                // same way again.
+                // Hard quota / billing / auth / invalid-request errors NEVER retry.
+                // Only transient rate limits, upstream overload/5xx, and transport
+                // drops retry with exponential backoff (aligned with omtc ACP).
                 const retriable = typeof provider.isRetriableProviderError === 'function'
                     ? provider.isRetriableProviderError(e) : cls === 'rate_limited';
                 if (!retriable || deltaEmitted || attempt === RETRY_DELAYS_MS.length) throw e;
+                const retryAfterMs = typeof provider.parseRetryAfterMs === 'function'
+                    ? provider.parseRetryAfterMs(e) : 0;
+                const delayMs = Math.min(RETRY_MAX_BACKOFF_MS, Math.max(RETRY_DELAYS_MS[attempt], retryAfterMs));
+                if (this._runDeadlineAt > 0 && Date.now() + delayMs >= this._runDeadlineAt) {
+                    this._runTimeLimitHit = true;
+                    throw abortError('time limit reached during retry backoff');
+                }
                 this._emitEvent('retryWait', {
-                    purpose: 'turn', attempt: attempt + 1, delay_ms: RETRY_DELAYS_MS[attempt], class: cls,
+                    purpose: 'turn',
+                    attempt: attempt + 1,
+                    max_attempts: RETRY_DELAYS_MS.length,
+                    delay_ms: delayMs,
+                    class: cls,
                 });
-                await sleep(RETRY_DELAYS_MS[attempt], this._abort && this._abort.signal);
+                await sleep(delayMs, this._abort && this._abort.signal);
             }
         }
         throw lastErr;

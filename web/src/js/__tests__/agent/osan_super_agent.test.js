@@ -232,7 +232,7 @@ describe('user attachments', () => {
             { kind: 'image', name: 'a.png', media_type: 'image/png', data: PNG },
         ] });
         expect(out.status).toBe('done');
-        expect(seen[0]).toEqual(['image', 'text']);
+        expect(seen[0].slice(0, 2)).toEqual(['image', 'text']);
         const userEvent = stored.find((e) => e.kind === 'message' && e.payload.role === 'user');
         expect(userEvent.payload.blocks[0].type).toBe('image');
         expect(events.find(([name]) => name === 'UserMessage')[1].blocks).toHaveLength(2);
@@ -267,7 +267,7 @@ describe('agent loop', () => {
                 return { blocks: [{ type: 'text', text: 'ok' }] };
             } });
             const turn = harness.sendUserMessage('go');
-            await vi.advanceTimersByTimeAsync(1500);
+            await vi.advanceTimersByTimeAsync(2500);
             expect((await turn).status).toBe('done');
             expect(calls).toBe(2);
             expect(events.find(([name]) => name === 'RetryWait')[1].class).toBe('overloaded');

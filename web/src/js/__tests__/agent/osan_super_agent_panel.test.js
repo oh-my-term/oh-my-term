@@ -713,15 +713,28 @@ describe('export and behaviour settings', () => {
 
     it('keeps the step budget and standing instructions, and applies them to the open chat', () => {
         const app = makeApp();
-        expect(app._agentBehavior()).toEqual({ maxIterations: 0, instructions: '', customPrompt: null });
+        expect(app._agentBehavior()).toEqual({
+            maxIterations: null,
+            maxDurationMin: 0,
+            maxRunTokensK: 0,
+            injectClock: true,
+            instructions: '',
+            customPrompt: null,
+        });
         const harness = openChat(app, fakeHarness({ config: { maxIterations: 48, customPrompt: null } }));
         expect(app._agentSaveBehavior({ steps: '80', instructions: '  answer in English  ' })).toBe(true);
         expect(app._agentBehavior().maxIterations).toBe(80);
         expect(app._agentBehavior().customPrompt).toContain('answer in English');
         expect(harness.config.maxIterations).toBe(80);
         expect(harness.config.customPrompt).toContain('Standing instructions from the user');
-        // Out of range falls back to the default; empty text clears the prompt.
-        app._agentSaveBehavior({ steps: '3', instructions: '' });
+        // No 1000 cap: large values and 0 (unlimited) are preserved; negative/blank reverts to default.
+        expect(app._agentSaveBehavior({ steps: '2500' })).toBe(true);
+        expect(app._agentBehavior().maxIterations).toBe(2500);
+        expect(harness.config.maxIterations).toBe(2500);
+        expect(app._agentSaveBehavior({ steps: '0' })).toBe(true);
+        expect(app._agentBehavior().maxIterations).toBe(0);
+        expect(harness.config.maxIterations).toBe(0);
+        app._agentSaveBehavior({ steps: '-1', instructions: '' });
         expect(localStorage.getItem('omt_agent_max_steps')).toBeNull();
         expect(localStorage.getItem('omt_agent_instructions')).toBeNull();
         expect(harness.config.maxIterations).toBe(coreMod.MAX_ITERATIONS);

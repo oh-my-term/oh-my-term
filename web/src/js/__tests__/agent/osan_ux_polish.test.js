@@ -560,4 +560,148 @@ describe('Osan UX polish (9 reported issues)', () => {
         expect(deniedRes.error).toContain('dev1~sess-denied');
         expect(deniedRes.error).not.toContain('[object Object]');
     });
+
+    it('16: supports unlimited/per-session limits, time & token hard stops, /goal watcher yield, toggleable runtime clock, and ACP-aligned retry classification', async () => {
+        const [{ AgentHarness }, providerMod, { ToolRegistry }] = await Promise.all([
+            import('../../agent/core.js'),
+            import('../../agent/provider.js'),
+            import('../../agent/tools.js'),
+        ]);
+
+        // 1. ACP-aligned retry classification: hard quota / billing / window limits NEVER retry.
+        for (const err of [
+            { status: 429, message: 'You exceeded your current quota, please check your plan and billing details.' },
+            { status: 429, message: "You've hit your 5-hour limit · resets 1:50pm" },
+            { status: 429, message: 'insufficient_quota' },
+            { status: 402, message: 'Payment required' },
+            { status: 429, message: '账户余额不足，请充值' },
+            { status: 401, message: 'invalid_api_key' },
+            { status: 400, message: 'model_not_found' },
+        ]) {
+            expect(providerMod.isRetriableProviderError(err)).toBe(false);
+        }
+        expect(providerMod.classifyProviderError({ status: 429, message: 'insufficient_quota' })).toBe('quota_exceeded');
+        expect(providerMod.classifyProviderError({ status: 429, message: "You've hit your 5-hour limit · resets 1:50pm" })).toBe('quota_exceeded');
+
+        // Transient rate-limit burst, 5xx/529 overload, and dropped connections DO retry.
+        for (const err of [
+            { status: 429, message: 'Rate limit exceeded, please retry after 3s' },
+            { status: 503, message: 'Service temporarily unavailable' },
+            { status: 529, message: 'Overloaded' },
+            { status: 408, message: 'Request timeout' },
+            { message: 'Load failed' },
+            { message: 'ECONNRESET' },
+        ]) {
+            expect(providerMod.isRetriableProviderError(err)).toBe(true);
+        }
+        expect(providerMod.parseRetryAfterMs({ retryAfter: '4' })).toBe(4000);
+        expect(providerMod.parseRetryAfterMs({ message: 'Please retry after 7 seconds' })).toBe(7000);
+
+        // 2. Runtime clock injection (default ON, ephemeral, toggleable OFF) + unlimited steps (0) + token hard stop.
+        const streamedMsgs = [];
+        let callCount = 0;
+        const reg = new ToolRegistry();
+        reg.register({
+            name: 'noop',
+            description: 'noop',
+            risk: 'readonly',
+            input_schema: { type: 'object', properties: {} },
+            async run() { return { ok: true, step: callCount }; },
+        });
+        const harness = new AgentHarness({
+            app: {},
+            registry: reg,
+            profile: { id: 'p1', protocol: 'openai', model: 'm1', base_url: 'https://api.example.com/v1' },
+            transportFor: () => ({ kind: 'direct' }),
+            config: { maxIterations: 0, maxRunTokens: 500, injectClock: true },
+            stream: async ({ messages, tools }) => {
+                streamedMsgs.push(messages);
+                callCount += 1;
+                if (!tools.length) {
+                    return { blocks: [{ type: 'text', text: 'summary at limit' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 10 } };
+                }
+                return {
+                    blocks: [{ type: 'tool_use', id: 'c' + callCount, name: 'noop', input: {} }],
+                    stop_reason: 'tool_use',
+                    usage: { input_tokens: 200, output_tokens: 100 },
+                };
+            },
+        });
+        const tokOut = await harness.sendUserMessage('run until token cap');
+        expect(tokOut.status).toBe('token_limit');
+        expect(callCount).toBe(3); // 2 tool calls (600 >= 500 tokens) + 1 forced summary
+        // Clock was injected into streamed messages, NOT persisted into harness.messages.
+        const firstStreamedLast = streamedMsgs[0][streamedMsgs[0].length - 1];
+        expect(firstStreamedLast.blocks.some((b) => b.type === 'text' && b.text.includes('[runtime clock]') && b.text.includes('round=1/∞'))).toBe(true);
+        expect(harness.messages[0].blocks.some((b) => b.type === 'text' && b.text.includes('[runtime clock]'))).toBe(false);
+
+        // Toggle injectClock = false -> no [runtime clock] injected.
+        streamedMsgs.length = 0;
+        harness.config.injectClock = false;
+        harness.config.maxRunTokens = 0;
+        const doneHarness = new AgentHarness({
+            app: {},
+            registry: reg,
+            profile: { id: 'p1', protocol: 'openai', model: 'm1', base_url: 'https://api.example.com/v1' },
+            transportFor: () => ({ kind: 'direct' }),
+            config: { maxIterations: 0, injectClock: false },
+            stream: async ({ messages }) => {
+                streamedMsgs.push(messages);
+                return { blocks: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn', usage: {} };
+            },
+        });
+        await doneHarness.sendUserMessage('no clock please');
+        expect(streamedMsgs[0][0].blocks.some((b) => b.text.includes('[runtime clock]'))).toBe(false);
+
+        // 3. Time limit hard stop.
+        const slowHarness = new AgentHarness({
+            app: {},
+            registry: reg,
+            profile: { id: 'p1', protocol: 'openai', model: 'm1', base_url: 'https://api.example.com/v1' },
+            transportFor: () => ({ kind: 'direct' }),
+            config: { maxIterations: 0, maxDurationMs: 40 },
+            stream: async ({ signal, tools }) => {
+                if (!tools.length) return { blocks: [{ type: 'text', text: 'time summary' }], stop_reason: 'end_turn', usage: {} };
+                await new Promise((resolve, reject) => {
+                    const t = setTimeout(resolve, 2000);
+                    signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('aborted', 'AbortError')); }, { once: true });
+                });
+                return { blocks: [{ type: 'text', text: 'late' }], stop_reason: 'end_turn', usage: {} };
+            },
+        });
+        const timeOut = await slowHarness.sendUserMessage('slow');
+        expect(timeOut.status).toBe('time_limit');
+
+        // 4. /goal yields cleanly to `waiting` when an active event watcher exists (no tight polling loop).
+        const watchApp = { _agentListWatchers: () => [{ watch_id: 'w-1' }] };
+        const goalHarness = new AgentHarness({
+            app: watchApp,
+            registry: reg,
+            profile: { id: 'p1', protocol: 'openai', model: 'm1', base_url: 'https://api.example.com/v1' },
+            transportFor: () => ({ kind: 'direct' }),
+            config: { sessionId: 'chat-g1', maxIterations: 0 },
+            stream: async () => ({ blocks: [{ type: 'text', text: 'Subscribed watcher; waiting.' }], stop_reason: 'end_turn', usage: {} }),
+        });
+        goalHarness.sessionId = 'chat-g1';
+        await goalHarness.setGoal('finish multi-session job');
+        const goalOut = await goalHarness.sendUserMessage('start');
+        expect(goalOut.status).toBe('waiting_event');
+        expect(goalHarness.goal.status).toBe('waiting');
+
+        // 5. Per-session limit overrides in Chat Info popover & Settings toggles.
+        const app = makeApp();
+        app.switchAgentView(true);
+        app._agentState.sessionId = 'chat-limits-1';
+        app._agentState.sessionMeta = { id: 'chat-limits-1', title: 'Limits Chat' };
+        app._agentState.harness = { sessionId: 'chat-limits-1', config: { maxIterations: 200, maxDurationMs: 0, maxRunTokens: 0, injectClock: true } };
+        app._agentUpdateMeta = vi.fn(async () => {});
+        document.getElementById('agentInfoBtn').click();
+        document.getElementById('agentSessionMaxSteps').value = '0';
+        document.getElementById('agentSessionMaxDuration').value = '45';
+        document.getElementById('agentSessionMaxTokens').value = '500';
+        document.getElementById('agentSessionLimitsApply').click();
+        expect(app._agentState.harness.config.maxIterations).toBe(0);
+        expect(app._agentState.harness.config.maxDurationMs).toBe(45 * 60000);
+        expect(app._agentState.harness.config.maxRunTokens).toBe(500000);
+    });
 });

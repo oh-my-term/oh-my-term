@@ -297,7 +297,7 @@ describe('execution and recovery boundaries', () => {
             },
         });
         expect((await harness.sendUserMessage('retry')).status).toBe('stopped');
-        expect(waits).toEqual([{ purpose: 'turn', attempt: 1, delay_ms: 1000, class: 'rate_limited' }]);
+        expect(waits).toEqual([{ purpose: 'turn', attempt: 1, max_attempts: 5, delay_ms: 2000, class: 'rate_limited' }]);
     });
     it('keeps write-before-read ordering in a tool batch', async () => {
         const { harness, effects } = setup();

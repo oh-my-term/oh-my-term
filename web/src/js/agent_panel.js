@@ -3489,6 +3489,10 @@
 
     // What to do about a provider error, in the user's words.
     _agentProviderAdvice(error) {
+        const provider = this._agentMods().provider;
+        const cls = provider && typeof provider.classifyProviderError === 'function'
+            ? provider.classifyProviderError(error) : '';
+        if (cls === 'quota_exceeded') return this._agentT('agent_advice_quota');
         const status = (error && error.status) || Number((/HTTP (\d{3})/.exec(String((error && error.message) || error)) || [])[1]);
         const key = status === 401 || status === 403 ? 'agent_advice_key'
             : status === 402 || status === 429 ? 'agent_advice_quota'
@@ -4650,6 +4654,8 @@
                 if (!current()) return;
                 const delayMs = Number(detail && detail.delay_ms) || 0;
                 this._agentSetActivity('agent_activity_retry', {
+                    attempt: Number(detail && detail.attempt) || 1,
+                    max: Number(detail && detail.max_attempts) || 5,
                     seconds: Math.max(1, Math.ceil(delayMs / 1000)),
                 });
             },
@@ -4732,7 +4738,13 @@
                 // Nobody to ask, and no run sets up further runs.
                 allowedTools: options.unattended ? registry.defs(null).map((d) => d.name)
                     .filter((name) => name !== 'ask_user' && !/^schedule_/.test(name)) : null,
-                maxIterations: options.maxIterations || this._agentBehavior().maxIterations,
+                maxIterations: options.maxIterations !== undefined
+                    ? options.maxIterations : this._agentEffectiveRunLimits(meta).maxIterations,
+                maxDurationMs: options.maxDurationMs !== undefined
+                    ? options.maxDurationMs : this._agentEffectiveRunLimits(meta).maxDurationMs,
+                maxRunTokens: options.maxRunTokens !== undefined
+                    ? options.maxRunTokens : this._agentEffectiveRunLimits(meta).maxRunTokens,
+                injectClock: this._agentBehavior().injectClock,
                 customPrompt: this._agentBehavior().customPrompt,
             },
             ui,
@@ -6332,8 +6344,14 @@
             this._agentOnRefused(outcome);
         } else if (outcome && outcome.status === 'iteration_limit') {
             this._agentAppendContinueNotice('agent_iteration_limit_notice');
+        } else if (outcome && outcome.status === 'time_limit') {
+            this._agentAppendContinueNotice('agent_time_limit_notice');
+        } else if (outcome && outcome.status === 'token_limit') {
+            this._agentAppendContinueNotice('agent_token_limit_notice');
         } else if (outcome && outcome.status === 'goal_limit_reached') {
             this._agentAppendContinueNotice('agent_goal_limit_notice');
+        } else if (outcome && outcome.status === 'waiting_event') {
+            // Goal yielded cleanly to an async event watcher — #agentGoal bar reflects waiting state.
         } else if (outcome && outcome.status === 'loop_break') {
             this._agentAppendNotice('⚠ ' + this._agentT('agent_loop_notice'));
         } else if (outcome && outcome.status === 'error') {
@@ -8000,19 +8018,61 @@
         }
         const labels = {
             active: '● ' + this._agentT('agent_goal_active'),
+            waiting: '⏳ ' + this._agentT('agent_goal_waiting'),
             paused: '⏸ ' + this._agentT('agent_goal_paused'),
             done: '✓ ' + this._agentT('agent_goal_done'),
             limit_reached: '⚠ ' + this._agentT('agent_goal_limit'),
         };
         let text = labels[goal.status] || goal.status;
-        if (goal.status === 'active') text += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
+        if (goal.status === 'active' || goal.status === 'waiting') {
+            text += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
+        }
         if (goal.status === 'done' && goal.summary) text += ' — ' + goal.summary;
         if (goal.status === 'limit_reached') text += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
-        el.textContent = text;
+        el.textContent = '';
+        const textSpan = document.createElement('span');
+        textSpan.className = 'agent-goal-text';
+        textSpan.textContent = text;
+        el.appendChild(textSpan);
+        const sendCmd = (cmd) => {
+            const input = document.getElementById('agentInput');
+            if (!input) return;
+            const prev = input.value;
+            input.value = cmd;
+            void this._agentSend().finally(() => {
+                if (!input.value) input.value = prev;
+            });
+        };
+        if (goal.status === 'active' || goal.status === 'waiting') {
+            const actions = document.createElement('span');
+            actions.className = 'agent-goal-actions';
+            const pauseBtn = document.createElement('button');
+            pauseBtn.type = 'button';
+            pauseBtn.className = 'agent-goal-btn';
+            pauseBtn.textContent = this._agentT('agent_goal_btn_pause');
+            pauseBtn.addEventListener('click', () => sendCmd('/goal pause'));
+            const stopBtn = document.createElement('button');
+            stopBtn.type = 'button';
+            stopBtn.className = 'agent-goal-btn is-danger';
+            stopBtn.textContent = this._agentT('agent_goal_btn_stop');
+            stopBtn.addEventListener('click', () => sendCmd('/goal stop'));
+            actions.append(pauseBtn, stopBtn);
+            el.appendChild(actions);
+        } else if (goal.status === 'paused' || goal.status === 'limit_reached') {
+            const actions = document.createElement('span');
+            actions.className = 'agent-goal-actions';
+            const resumeBtn = document.createElement('button');
+            resumeBtn.type = 'button';
+            resumeBtn.className = 'agent-goal-btn is-primary';
+            resumeBtn.textContent = this._agentT('agent_goal_btn_resume');
+            resumeBtn.addEventListener('click', () => sendCmd('/goal resume'));
+            actions.append(resumeBtn);
+            el.appendChild(actions);
+        }
         el.title = goal.text || '';
-        el.classList.toggle('agent-goal-active', goal.status === 'active');
+        el.classList.toggle('agent-goal-active', goal.status === 'active' || goal.status === 'waiting');
         el.classList.toggle('agent-goal-done', goal.status === 'done');
-        el.style.display = (goal.status !== 'done' || forceShow) ? 'block' : 'none';
+        el.style.display = (goal.status !== 'done' || forceShow) ? 'flex' : 'none';
     }
 
     _agentScrollTranscript(force = false) {
@@ -9081,6 +9141,51 @@
                 addRow('agent_chat_info_created', this._agentFmtTs(meta.created_at), { mono: true });
             }
 
+            // Per-session run limits (override global or set 0 = unlimited).
+            const limitsBox = document.createElement('div');
+            limitsBox.className = 'agent-info-limits';
+            const limitsHead = document.createElement('div');
+            limitsHead.className = 'agent-info-key';
+            limitsHead.textContent = this._agentT('agent_chat_limits_title');
+            limitsBox.appendChild(limitsHead);
+            const limitsGrid = document.createElement('div');
+            limitsGrid.className = 'agent-info-limits-grid';
+            const makeLimitInput = (id, labelKey, val) => {
+                const wrap = document.createElement('label');
+                wrap.className = 'agent-info-limit-field';
+                const lbl = document.createElement('span');
+                lbl.textContent = this._agentT(labelKey);
+                const inp = document.createElement('input');
+                inp.type = 'number';
+                inp.id = id;
+                inp.min = '0';
+                inp.step = '1';
+                inp.placeholder = this._agentT('agent_chat_limits_inherit');
+                inp.value = val !== undefined && val !== null && val !== '' ? String(val) : '';
+                wrap.append(lbl, inp);
+                return { wrap, inp };
+            };
+            const stepsInp = makeLimitInput('agentSessionMaxSteps', 'agent_chat_limits_steps', meta && meta.max_iterations);
+            const durInp = makeLimitInput('agentSessionMaxDuration', 'agent_chat_limits_duration', meta && meta.max_duration_min);
+            const tokInp = makeLimitInput('agentSessionMaxTokens', 'agent_chat_limits_tokens', meta && meta.max_run_tokens_k);
+            limitsGrid.append(stepsInp.wrap, durInp.wrap, tokInp.wrap);
+            limitsBox.appendChild(limitsGrid);
+            const applyLimitsBtn = document.createElement('button');
+            applyLimitsBtn.type = 'button';
+            applyLimitsBtn.id = 'agentSessionLimitsApply';
+            applyLimitsBtn.className = 'modal-btn';
+            applyLimitsBtn.textContent = this._agentT('agent_chat_limits_apply');
+            applyLimitsBtn.addEventListener('click', () => {
+                void this._agentSaveSessionLimits({
+                    maxIterations: stepsInp.inp.value,
+                    maxDurationMin: durInp.inp.value,
+                    maxRunTokensK: tokInp.inp.value,
+                });
+                this._agentClosePopover();
+            });
+            limitsBox.appendChild(applyLimitsBtn);
+            pop.appendChild(limitsBox);
+
             const actions = document.createElement('div');
             actions.className = 'agent-info-actions';
             const exportBtn = document.createElement('button');
@@ -9363,15 +9468,35 @@
 
     // --- behaviour settings (Settings → Osan → Behaviour) ----------------------------
 
+    _agentParseOptionalNonNegInt(raw) {
+        if (raw === null || raw === undefined) return null;
+        const trimmed = String(raw).trim();
+        if (!trimmed) return null;
+        const n = Number(trimmed);
+        if (!Number.isFinite(n) || n < 0) return null;
+        return Math.floor(n);
+    }
+
     _agentBehavior() {
-        let steps = 0;
+        let maxIterations = null;
+        let maxDurationMin = 0;
+        let maxRunTokensK = 0;
+        let injectClock = true;
         let instructions = '';
         try {
-            steps = Number(localStorage.getItem('omt_agent_max_steps')) || 0;
+            const rawSteps = localStorage.getItem('omt_agent_max_steps');
+            maxIterations = this._agentParseOptionalNonNegInt(rawSteps);
+            maxDurationMin = this._agentParseOptionalNonNegInt(localStorage.getItem('omt_agent_max_duration_min')) || 0;
+            maxRunTokensK = this._agentParseOptionalNonNegInt(localStorage.getItem('omt_agent_max_run_tokens_k')) || 0;
+            injectClock = localStorage.getItem('omt_agent_inject_clock') !== '0';
             instructions = String(localStorage.getItem('omt_agent_instructions') || '').trim().slice(0, 4000);
         } catch (e) { /* defaults */ }
         return {
-            maxIterations: steps >= 8 && steps <= 1000 ? Math.floor(steps) : 0,
+            // null = inherit core.MAX_ITERATIONS (200); 0 = unlimited; >= 1 = exact cap (no 1000 ceiling).
+            maxIterations,
+            maxDurationMin,
+            maxRunTokensK,
+            injectClock,
             instructions,
             customPrompt: instructions
                 ? 'Standing instructions from the user (Settings → Osan; they apply to every chat):\n' + instructions
@@ -9379,23 +9504,91 @@
         };
     }
 
-    _agentSaveBehavior({ steps, instructions }) {
+    _agentEffectiveRunLimits(meta) {
+        const behavior = this._agentBehavior();
+        const core = this._agentMods().core || {};
+        const defaultIter = core.MAX_ITERATIONS || 200;
+        const sessSteps = meta ? this._agentParseOptionalNonNegInt(meta.max_iterations) : null;
+        const sessDurMin = meta ? this._agentParseOptionalNonNegInt(meta.max_duration_min) : null;
+        const sessTokK = meta ? this._agentParseOptionalNonNegInt(meta.max_run_tokens_k) : null;
+        const maxIterations = sessSteps !== null
+            ? sessSteps
+            : (behavior.maxIterations !== null ? behavior.maxIterations : defaultIter);
+        const effDurMin = sessDurMin !== null ? sessDurMin : behavior.maxDurationMin;
+        const effTokK = sessTokK !== null ? sessTokK : behavior.maxRunTokensK;
+        return {
+            maxIterations,
+            maxDurationMs: effDurMin > 0 ? effDurMin * 60000 : 0,
+            maxRunTokens: effTokK > 0 ? effTokK * 1000 : 0,
+        };
+    }
+
+    async _agentSaveSessionLimits({ maxIterations, maxDurationMin, maxRunTokensK }) {
+        const state = this._agentState;
+        const harness = state && state.harness;
+        if (!state || !harness) return false;
+        const patch = {
+            max_iterations: this._agentParseOptionalNonNegInt(maxIterations),
+            max_duration_min: this._agentParseOptionalNonNegInt(maxDurationMin),
+            max_run_tokens_k: this._agentParseOptionalNonNegInt(maxRunTokensK),
+        };
+        if (state.sessionMeta) Object.assign(state.sessionMeta, patch);
+        if (state.draftMeta && state.draftMeta.id === state.sessionId) {
+            Object.assign(state.draftMeta, patch);
+        }
+        const eff = this._agentEffectiveRunLimits(state.sessionMeta || state.draftMeta);
+        if (harness.config) {
+            harness.config.maxIterations = eff.maxIterations;
+            harness.config.maxDurationMs = eff.maxDurationMs;
+            harness.config.maxRunTokens = eff.maxRunTokens;
+        }
+        if (!(state.draftMeta && state.draftMeta.id === state.sessionId) && state.sessionId) {
+            await this._agentUpdateMeta(state.sessionId, patch);
+        }
+        return true;
+    }
+
+    _agentSaveBehavior({ steps, durationMin, tokensK, injectClock, instructions }) {
         try {
-            const n = Number(steps);
-            if (n >= 8 && n <= 1000) localStorage.setItem('omt_agent_max_steps', String(Math.floor(n)));
-            else localStorage.removeItem('omt_agent_max_steps');
-            const text = String(instructions || '').trim().slice(0, 4000);
-            if (text) localStorage.setItem('omt_agent_instructions', text);
-            else localStorage.removeItem('omt_agent_instructions');
+            if (steps !== undefined) {
+                const parsed = this._agentParseOptionalNonNegInt(steps);
+                if (parsed !== null) localStorage.setItem('omt_agent_max_steps', String(parsed));
+                else localStorage.removeItem('omt_agent_max_steps');
+            }
+            if (durationMin !== undefined) {
+                const parsed = this._agentParseOptionalNonNegInt(durationMin);
+                if (parsed !== null && parsed > 0) localStorage.setItem('omt_agent_max_duration_min', String(parsed));
+                else localStorage.removeItem('omt_agent_max_duration_min');
+            }
+            if (tokensK !== undefined) {
+                const parsed = this._agentParseOptionalNonNegInt(tokensK);
+                if (parsed !== null && parsed > 0) localStorage.setItem('omt_agent_max_run_tokens_k', String(parsed));
+                else localStorage.removeItem('omt_agent_max_run_tokens_k');
+            }
+            if (injectClock !== undefined) {
+                if (injectClock) localStorage.removeItem('omt_agent_inject_clock');
+                else localStorage.setItem('omt_agent_inject_clock', '0');
+            }
+            if (instructions !== undefined) {
+                const text = String(instructions || '').trim().slice(0, 4000);
+                if (text) localStorage.setItem('omt_agent_instructions', text);
+                else localStorage.removeItem('omt_agent_instructions');
+            }
         } catch (e) {
             return false;
         }
-        // Chats already open follow without being reopened.
+        // Chats already open follow without being reopened (preserving per-session overrides).
+        const behavior = this._agentBehavior();
         for (const harness of this._agentLiveHarnesses()) {
             if (!harness.config) continue;
-            const behavior = this._agentBehavior();
-            const core = this._agentMods().core || {};
-            harness.config.maxIterations = behavior.maxIterations || core.MAX_ITERATIONS || harness.config.maxIterations;
+            const meta = (this._agentState && this._agentState.sessionId === harness.sessionId)
+                ? (this._agentState.sessionMeta || this._agentState.draftMeta)
+                : (this._agentRunMap().get(harness.sessionId)?.meta || null);
+            const eff = this._agentEffectiveRunLimits(meta);
+            harness.config.maxIterations = eff.maxIterations;
+            harness.config.maxDurationMs = eff.maxDurationMs;
+            harness.config.maxRunTokens = eff.maxRunTokens;
+            harness.config.injectClock = behavior.injectClock;
             harness.config.customPrompt = behavior.customPrompt;
         }
         return true;
@@ -10023,17 +10216,69 @@
         const steps = document.createElement('input');
         steps.type = 'number';
         steps.id = 'agentMaxSteps';
-        steps.min = '8';
-        steps.max = '1000';
+        steps.min = '0';
         steps.step = '1';
         steps.placeholder = String(core.MAX_ITERATIONS || 200);
-        steps.value = behavior.maxIterations ? String(behavior.maxIterations) : '';
+        steps.value = behavior.maxIterations !== null ? String(behavior.maxIterations) : '';
         stepsField.appendChild(steps);
         section.appendChild(stepsField);
         const stepsHint = document.createElement('p');
         stepsHint.className = 'agent-settings-section-description';
         stepsHint.textContent = this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 200 });
         section.appendChild(stepsHint);
+
+        const durationField = document.createElement('label');
+        durationField.className = 'agent-field agent-behavior-field';
+        const durationLabel = document.createElement('span');
+        durationLabel.textContent = this._agentT('agent_behavior_duration');
+        durationField.appendChild(durationLabel);
+        const durationInput = document.createElement('input');
+        durationInput.type = 'number';
+        durationInput.id = 'agentMaxDurationMin';
+        durationInput.min = '0';
+        durationInput.step = '1';
+        durationInput.placeholder = '0';
+        durationInput.value = behavior.maxDurationMin ? String(behavior.maxDurationMin) : '';
+        durationField.appendChild(durationInput);
+        section.appendChild(durationField);
+        const durationHint = document.createElement('p');
+        durationHint.className = 'agent-settings-section-description';
+        durationHint.textContent = this._agentT('agent_behavior_duration_hint');
+        section.appendChild(durationHint);
+
+        const tokensField = document.createElement('label');
+        tokensField.className = 'agent-field agent-behavior-field';
+        const tokensLabel = document.createElement('span');
+        tokensLabel.textContent = this._agentT('agent_behavior_tokens');
+        tokensField.appendChild(tokensLabel);
+        const tokensInput = document.createElement('input');
+        tokensInput.type = 'number';
+        tokensInput.id = 'agentMaxRunTokensK';
+        tokensInput.min = '0';
+        tokensInput.step = '10';
+        tokensInput.placeholder = '0';
+        tokensInput.value = behavior.maxRunTokensK ? String(behavior.maxRunTokensK) : '';
+        tokensField.appendChild(tokensInput);
+        section.appendChild(tokensField);
+        const tokensHint = document.createElement('p');
+        tokensHint.className = 'agent-settings-section-description';
+        tokensHint.textContent = this._agentT('agent_behavior_tokens_hint');
+        section.appendChild(tokensHint);
+
+        const clockField = document.createElement('label');
+        clockField.className = 'agent-enable-toggle agent-behavior-field';
+        const clockToggle = document.createElement('input');
+        clockToggle.type = 'checkbox';
+        clockToggle.id = 'agentInjectClock';
+        clockToggle.checked = behavior.injectClock !== false;
+        const clockCopy = document.createElement('span');
+        clockCopy.textContent = this._agentT('agent_behavior_clock');
+        clockField.append(clockToggle, clockCopy);
+        section.appendChild(clockField);
+        const clockHint = document.createElement('p');
+        clockHint.className = 'agent-settings-section-description';
+        clockHint.textContent = this._agentT('agent_behavior_clock_hint');
+        section.appendChild(clockHint);
 
         const parallelField = document.createElement('label');
         parallelField.className = 'agent-field agent-behavior-field';
@@ -10102,10 +10347,19 @@
         // Applied when a field is left — like the switches above, these are
         // not part of the provider form's unsaved draft.
         const save = () => {
-            const ok = this._agentSaveBehavior({ steps: steps.value, instructions: instructions.value });
+            const ok = this._agentSaveBehavior({
+                steps: steps.value,
+                durationMin: durationInput.value,
+                tokensK: tokensInput.value,
+                injectClock: clockToggle.checked,
+                instructions: instructions.value,
+            });
             status.textContent = this._agentT(ok ? 'agent_behavior_saved' : 'agent_storage_error');
         };
         steps.addEventListener('change', save);
+        durationInput.addEventListener('change', save);
+        tokensInput.addEventListener('change', save);
+        clockToggle.addEventListener('change', save);
         instructions.addEventListener('change', save);
         el.appendChild(section);
     }
@@ -10382,6 +10636,17 @@
 
         const deliver = (harness) => {
             if (!harness) return false;
+            // If /goal yielded while waiting for this event, reactivate it so
+            // goal progression resumes automatically on wakeup.
+            if (harness.goal && harness.goal.status === 'waiting') {
+                harness.goal.status = 'active';
+                if (typeof harness._persist === 'function') {
+                    void harness._persist('goal', { ...harness.goal }).catch(() => {});
+                }
+                if (this._agentState && this._agentState.sessionId === chatId) {
+                    this._agentRenderGoal(harness.goal);
+                }
+            }
             if (harness.state && harness.state.running) {
                 harness.steer(promptText);
                 if (this._agentState && this._agentState.sessionId === chatId) {

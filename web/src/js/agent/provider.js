@@ -512,6 +512,9 @@ export function createDirectTransport(fetchImpl = (typeof fetch !== 'undefined' 
                 try { detail = (await resp.text()).slice(0, 500); } catch (e) { /* ignore */ }
                 const err = new Error('provider HTTP ' + resp.status + (detail ? ': ' + detail : ''));
                 err.status = resp.status;
+                const ra = resp.headers && typeof resp.headers.get === 'function'
+                    ? resp.headers.get('retry-after') : '';
+                if (ra) err.retryAfter = ra;
                 throw err;
             }
             if (!resp.body || typeof resp.body.getReader !== 'function') {
@@ -720,21 +723,124 @@ export function b64decode(b64) {
 
 // --- Stream entry point -------------------------------------------------------------
 
-// Classify provider errors for loop control flow (docs/contracts/
-// agent-harness.md §4: error classes drive control flow).
+// Classify provider errors for loop control flow (aligned with omtc ACP
+// retry.rs: hard quota / billing / auth / invalid-request errors NEVER retry;
+// only transient rate-limit bursts, upstream 5xx/overloaded, and dropped
+// transport connections retry with exponential backoff).
+const QUOTA_HARD_STOP_PHRASES = [
+    'insufficient_quota',
+    'quota_exceeded',
+    'quota exceeded',
+    'quota exhausted',
+    'exceeded your current quota',
+    'out of quota',
+    'no remaining quota',
+    'quota limit',
+    'daily quota',
+    'hourly quota',
+    'weekly quota',
+    'monthly quota',
+    'model quota',
+    'free tier quota',
+    'quota will reset',
+    'exhausted your capacity',
+    'capacity exhausted',
+    '5-hour limit',
+    '5 hour limit',
+    'daily limit',
+    'weekly limit',
+    'monthly limit',
+    'session limit',
+    'spending limit',
+    'subscription limit',
+    'usage cap',
+    'out of extra usage',
+    'out of credits',
+    'insufficient credits',
+    'credits exhausted',
+    'credit limit',
+    'credit balance',
+    'insufficient balance',
+    'account balance',
+    'budget exceeded',
+    'billing',
+    'plan limit',
+    'usage limit',
+    '额度已用完',
+    '配额已用完',
+    '额度不足',
+    '余额不足',
+    '达到限额',
+    '超出限额',
+    '超出配额',
+    '已达上限',
+];
+
 export function classifyProviderError(err) {
     const status = err && err.status;
     const msg = String((err && err.message) || '');
-    if (status === 429 || /rate.?limit/i.test(msg)) return 'rate_limited';
-    if (status === 401 || status === 403 || /unauthorized|invalid.*api.?key/i.test(msg)) return 'unauthorized';
+    const lower = msg.toLowerCase();
+
+    // Hard billing / account / window quota limits must NEVER be treated as
+    // transient rate limits even when returned with HTTP 429.
+    if (status === 402
+        || QUOTA_HARD_STOP_PHRASES.some((p) => lower.includes(p))
+        || ((lower.includes('hit your') || lower.includes('reached your')) && lower.includes('limit'))
+        || ((lower.includes('resets ') || lower.includes('resets at') || lower.includes('reset in '))
+            && (lower.includes('limit') || lower.includes('quota') || lower.includes('capacity')))) {
+        return 'quota_exceeded';
+    }
+    if (status === 401 || status === 403
+        || /unauthorized|unauthenticated|forbidden|invalid.?api.?key|authentication.?failed|failed to authenticate|authentication_error|oauth.*expired|re-authenticate|login required|not signed in/i.test(msg)) {
+        return 'unauthorized';
+    }
+    if ((status === 400 || status === 413 || !status)
+        && /context_length_exceeded|context window exceeded|maximum.*context.*length|prompt is too long|request too large|payload too large/i.test(msg)) {
+        return 'context_window_exceeded';
+    }
     if (status === 400 && /context|token|maximum.*length/i.test(msg)) return 'context_window_exceeded';
-    // The provider is up but cannot take the request right now: 5xx, 529
-    // (Anthropic), and the mid-stream "overloaded" error event.
-    if ((status >= 500 && status <= 599) || /overloaded|temporarily unavailable|service unavailable|bad gateway/i.test(msg)) {
+    if (status === 400 || status === 404 || status === 422
+        || /model_not_found|invalid_model|invalid_argument|invalid certificate|certificate verify failed/i.test(msg)) {
+        return 'api_error';
+    }
+    if (status === 429 || /rate.?limit|too many requests|resource_exhausted/i.test(msg)) {
+        return 'rate_limited';
+    }
+    // The provider is up but cannot take the request right now: 5xx, 520-524,
+    // 529 (Anthropic), and mid-stream overloaded / gateway errors.
+    if ((status >= 500 && status <= 599)
+        || /overloaded|temporarily unavailable|service unavailable|bad gateway|gateway timeout|deadline_exceeded|server_error|internal_error|upstream connect error/i.test(msg)) {
         return 'overloaded';
     }
-    if (/Failed to fetch|NetworkError|CORS|omtn http|timeout/i.test(msg)) return 'transport';
+    if (status === 408
+        || /Failed to fetch|Load failed|NetworkError|network error|fetch failed|CORS|omtn http|timeout|timed out|connection reset|connection closed|broken pipe|unexpected eof|econnreset|econnrefused|etimedout|epipe|eai_again|enotfound/i.test(msg)) {
+        return 'transport';
+    }
     return 'api_error';
+}
+
+export function parseRetryAfterMs(err) {
+    const rawHeader = err && (err.retryAfter || (err.headers && typeof err.headers.get === 'function' && err.headers.get('retry-after')));
+    if (rawHeader) {
+        const secs = Number(String(rawHeader).trim());
+        if (Number.isFinite(secs) && secs > 0) {
+            return Math.max(500, Math.min(60000, Math.round(secs * 1000)));
+        }
+        const dateMs = Date.parse(String(rawHeader));
+        if (Number.isFinite(dateMs)) {
+            const delta = dateMs - Date.now();
+            if (delta > 0) return Math.max(500, Math.min(60000, delta));
+        }
+    }
+    const msg = String((err && err.message) || '');
+    const m = /retry[\s-]?after[:\s]+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?/i.exec(msg);
+    if (m) {
+        const secs = Number(m[1]);
+        if (Number.isFinite(secs) && secs > 0) {
+            return Math.max(500, Math.min(60000, Math.round(secs * 1000)));
+        }
+    }
+    return 0;
 }
 
 // Was a request that carried images turned down because of them?

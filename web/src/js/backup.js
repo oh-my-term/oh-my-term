@@ -64,7 +64,7 @@
                 id: 'agent',
                 keys: ['omt_agent_enabled', 'omt_agent_active_profile', 'omt_acp_enter_mode',
                     'omt_acp_install_npmmirror', 'omt_acp_install_npm_registry',
-                    'omt_agent_dock', 'omt_agent_placement', 'omt_agent_dock_width', 'omt_agent_max_steps', 'omt_agent_max_parallel', 'omt_agent_memory_off'],
+                    'omt_agent_dock', 'omt_agent_placement', 'omt_agent_dock_width', 'omt_agent_max_steps', 'omt_agent_max_duration_min', 'omt_agent_max_run_tokens_k', 'omt_agent_inject_clock', 'omt_agent_max_parallel', 'omt_agent_memory_off'],
             },
             {
                 // Device-keyed documents (`terminalDeviceUi`, the paste-off
