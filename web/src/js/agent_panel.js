@@ -7600,6 +7600,7 @@
                 const lbl = document.createElement('span');
                 lbl.className = 'osan-scope-check-label';
                 lbl.textContent = item.name;
+                lbl.title = item.name;
                 top.appendChild(lbl);
                 if (requestedSet.has(item.id)) {
                     const badge = document.createElement('span');
@@ -7607,14 +7608,17 @@
                     badge.textContent = this._agentT('osan_scope_requested_badge');
                     top.appendChild(badge);
                 }
+                const sub = document.createElement('div');
+                sub.className = 'osan-scope-check-sub';
+                sub.appendChild(this._agentCreateIdChip(item.id));
                 if (item.meta) {
                     const meta = document.createElement('span');
                     meta.className = 'osan-scope-check-meta';
                     meta.textContent = item.meta;
-                    top.appendChild(meta);
+                    meta.title = item.meta;
+                    sub.appendChild(meta);
                 }
-                info.appendChild(top);
-                info.appendChild(this._agentCreateIdChip(item.id));
+                info.append(top, sub);
                 row.append(cb, info);
                 container.appendChild(row);
             }

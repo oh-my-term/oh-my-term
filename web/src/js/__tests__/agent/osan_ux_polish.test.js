@@ -314,6 +314,11 @@ describe('Osan UX polish (9 reported issues)', () => {
         const sessPanel = pickBody.querySelector('[data-panel="sessions"]');
         const checked = Array.from(sessPanel.querySelectorAll('input[type="checkbox"]')).filter((c) => c.checked);
         expect(checked).toHaveLength(2);
+        const firstRow = sessPanel.querySelector('.osan-scope-check-row');
+        // Row 1 holds session name + requested badge (not squeezed by long host/kind meta); Row 2 pairs ID chip with meta.
+        expect(firstRow.querySelector('.osan-scope-check-top .osan-scope-check-meta')).toBeNull();
+        expect(firstRow.querySelector('.osan-scope-check-sub .osan-scope-id-chip')).toBeTruthy();
+        expect(firstRow.querySelector('.osan-scope-check-sub .osan-scope-check-meta')).toBeTruthy();
         const idChip = sessPanel.querySelector('.osan-scope-id-chip');
         expect(idChip.textContent).toBe('a1b2c3d4…77778888');
         idChip.click();
