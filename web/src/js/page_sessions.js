@@ -75,6 +75,11 @@
                             yolo: item.yolo === true,
                             rules: (item.rules && typeof item.rules === 'object') ? item.rules : {},
                             group_name: String(item.group_name || 'Web Pages'),
+                            tags: Array.isArray(item.tags) ? item.tags.map(String).slice(0, 12) : [],
+                            partition: String(item.partition || 'default'),
+                            viewport: (item.viewport && typeof item.viewport === 'object') ? item.viewport : { width: 1280, height: 800 },
+                            background: item.background === true,
+                            close_policy: String(item.close_policy || 'manual'),
                             created_at: item.created_at || new Date().toISOString(),
                             updated_at: item.updated_at || item.created_at || new Date().toISOString(),
                             last_title: String(item.last_title || ''),
@@ -82,6 +87,7 @@
                             model_label: String(item.model_label || ''),
                             steps: '',
                             auto_approved_count: 0,
+                            downloads_count: 0,
                         });
                     }
                 }
@@ -101,6 +107,11 @@
                 yolo: !!p.yolo,
                 rules: p.rules || {},
                 group_name: p.group_name || 'Web Pages',
+                tags: Array.isArray(p.tags) ? p.tags : [],
+                partition: p.partition || 'default',
+                viewport: p.viewport || { width: 1280, height: 800 },
+                background: !!p.background,
+                close_policy: p.close_policy || 'manual',
                 created_at: p.created_at,
                 updated_at: p.updated_at,
                 last_title: p.last_title || '',
@@ -119,6 +130,11 @@
             status: 'running',
             device_id: '',
             group_name: rec.group_name || 'Web Pages',
+            tags: Array.isArray(rec.tags) ? rec.tags : [],
+            partition: rec.partition || 'default',
+            viewport: rec.viewport || { width: 1280, height: 800 },
+            visible: !rec.background,
+            close_policy: rec.close_policy || 'manual',
             url: rec.url,
             preset: rec.preset || 'custom',
             yolo: !!rec.yolo,
@@ -128,6 +144,7 @@
             steps: rec.steps || '',
             last_title: rec.last_title || '',
             auto_approved_count: rec.auto_approved_count || 0,
+            downloads_count: rec.downloads_count || 0,
             cmd: rec.url,
             created_at: rec.created_at,
             updated_at: rec.updated_at,
@@ -245,6 +262,12 @@
             rec.pending_approval = null;
             if (payload.last_reply) rec.last_reply = String(payload.last_reply);
             changed = true;
+            if (rec.close_policy === 'auto_on_complete' || rec.close_policy === 'auto_on_idle') {
+                setTimeout(() => { void this.deletePageSession(pageId); }, 1500);
+            }
+        } else if (kind === 'download_finished') {
+            rec.downloads_count = (rec.downloads_count || 0) + 1;
+            changed = true;
         } else if (kind === 'page_error') {
             try { console.warn('[omt-page-error]', JSON.stringify({ page_id: pageId, ...payload })); } catch (_) {}
         }
@@ -290,6 +313,13 @@
         yolo = false,
         rules = {},
         group_name = 'Web Pages',
+        group = '',
+        tags = [],
+        partition = 'default',
+        viewport = null,
+        visible = true,
+        timeout_ms = 0,
+        close_policy = 'manual',
         open = true,
         openInSplit = false,
     } = {}) {
@@ -312,6 +342,13 @@
         );
         const id = 'page_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
         const now = new Date().toISOString();
+        const vp = (viewport && typeof viewport === 'object')
+            ? {
+                width: Math.max(320, Math.min(Number(viewport.width) || 1280, 3840)),
+                height: Math.max(200, Math.min(Number(viewport.height) || 800, 2160)),
+            }
+            : { width: 1280, height: 800 };
+        const isBackground = visible === false;
         const rec = {
             id,
             name: defaultName,
@@ -319,7 +356,12 @@
             preset: detectedPreset,
             yolo: !!yolo,
             rules: (rules && typeof rules === 'object') ? rules : {},
-            group_name: group_name || 'Web Pages',
+            group_name: String(group || group_name || 'Web Pages').trim() || 'Web Pages',
+            tags: Array.isArray(tags) ? tags.map(t => String(t).trim()).filter(Boolean).slice(0, 12) : [],
+            partition: String(partition || 'default').trim() || 'default',
+            viewport: vp,
+            background: isBackground,
+            close_policy: ['manual', 'auto_on_complete', 'auto_on_idle'].includes(close_policy) ? close_policy : 'manual',
             created_at: now,
             updated_at: now,
             last_title: defaultName,
@@ -327,13 +369,30 @@
             model_label: '',
             steps: '',
             auto_approved_count: 0,
+            downloads_count: 0,
         };
         this._pageSessionsById.set(id, rec);
         this._saveLocalPageSessions();
         const row = this._syncPageRowInSessions(rec);
         this.renderSessionList?.();
 
-        if (open) {
+        if (Number(timeout_ms) > 0) {
+            const ms = Math.max(5000, Math.min(Number(timeout_ms), 86400000));
+            this._pageTimeoutTimers ||= new Map();
+            const t = setTimeout(() => {
+                this._pageTimeoutTimers?.delete(id);
+                void this.deletePageSession(id);
+            }, ms);
+            this._pageTimeoutTimers.set(id, t);
+        }
+
+        if (isBackground) {
+            if (this._pageSessionsSupported()) {
+                await this._ensureNativePageOpen(id, {
+                    x: 0, y: 0, width: vp.width, height: vp.height, visible: false,
+                });
+            }
+        } else if (open) {
             if (openInSplit && this._splitView) {
                 const slot = this._splitFirstSlot?.(1, 1);
                 if (slot) this._splitAddPane?.(id, slot);
@@ -350,6 +409,8 @@
 
     async deletePageSession(sessionId) {
         if (!sessionId) return;
+        const timer = this._pageTimeoutTimers?.get(sessionId);
+        if (timer) { clearTimeout(timer); this._pageTimeoutTimers.delete(sessionId); }
         await this._closeNativePageSession(sessionId);
         this._pageSessionsById?.delete(sessionId);
         this._saveLocalPageSessions();
@@ -394,13 +455,15 @@
             return this._pageOpeningPromises.get(sessionId);
         }
         this._pageOpeningPromises ||= new Map();
-        const safeBounds = bounds || { x: 0, y: 0, width: 100, height: 100, visible: false };
+        const vp = rec.viewport || { width: 1280, height: 800 };
+        const safeBounds = bounds || { x: 0, y: 0, width: vp.width || 1280, height: vp.height || 800, visible: false };
         const p = this._pageInvoke('page_session_open', {
             pageId: sessionId,
             url: rec.url,
             bounds: safeBounds,
             yolo: !!rec.yolo,
             rules: rec.rules || {},
+            partition: rec.partition || 'default',
         }).then(() => {
             this._pageNativeOpen.add(sessionId);
             this._pageLastBounds.set(sessionId, safeBounds);
@@ -831,6 +894,29 @@
             await new Promise(r => setTimeout(r, 400));
         }
         return this._pageInvoke('page_session_list_scripts', { pageId: sessionId });
+    }
+
+    async _pageListDownloads(sessionId) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageSessionsSupported()) {
+            throw new Error('Embedded Page Session downloads require desktop native shell (omtn-desktop)');
+        }
+        if (!this._pageNativeOpen?.has(sessionId)) return [];
+        return this._pageInvoke('page_session_downloads', { pageId: sessionId });
+    }
+
+    async _pageReadDownload(sessionId, downloadId, maxBytes = 2 * 1024 * 1024) {
+        const rec = this._pageSessionsById?.get(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageSessionsSupported()) {
+            throw new Error('Embedded Page Session downloads require desktop native shell (omtn-desktop)');
+        }
+        return this._pageInvoke('page_session_read_download', {
+            pageId: sessionId,
+            downloadId: String(downloadId || ''),
+            maxBytes,
+        });
     }
 
     _waitForPageEvent(sessionId, wantedKinds, timeoutMs = 120000, signal = null) {

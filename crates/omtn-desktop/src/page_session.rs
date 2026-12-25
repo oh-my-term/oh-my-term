@@ -13,6 +13,7 @@ const MAX_PAGES_PER_WINDOW: usize = 12;
 const MAX_REPORT_PAYLOAD_BYTES: usize = 512 * 1024;
 const MAX_INJECT_SCRIPT_BYTES: usize = 64 * 1024;
 const MAX_INJECTED_SCRIPTS_PER_PAGE: usize = 24;
+const MAX_DOWNLOAD_READ_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_ACTION_TIMEOUT_MS: u64 = 15_000;
 const MAX_ACTION_TIMEOUT_MS: u64 = 120_000;
 
@@ -38,9 +39,22 @@ pub struct PageSessionSummary {
     pub url: String,
     pub title: String,
     pub yolo: bool,
+    pub partition: String,
     pub state: String,
     pub auto_approved_count: u64,
+    pub downloads_count: usize,
     pub visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageDownloadRecord {
+    pub id: String,
+    pub filename: String,
+    pub path: String,
+    pub url: String,
+    pub size_bytes: u64,
+    pub success: bool,
+    pub completed_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,12 +95,16 @@ struct PageEntry {
     url: String,
     title: String,
     yolo: bool,
+    partition: String,
+    ephemeral_dir: Option<std::path::PathBuf>,
     rules: serde_json::Value,
     state: String,
     auto_approved_count: u64,
     visible: bool,
     scripts: HashMap<String, StoredScript>,
     script_audit: Vec<ScriptAuditEntry>,
+    downloads: Vec<PageDownloadRecord>,
+    pending_download_dest: HashMap<String, std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -221,9 +239,64 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+pub fn sanitize_partition(raw: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.unwrap_or("default").trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        return Ok("default".to_string());
+    }
+    if trimmed == "ephemeral" || trimmed == "incognito" {
+        return Ok("ephemeral".to_string());
+    }
+    if trimmed.len() > 48
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("partition must be 1..=48 ASCII letters, digits, '_' or '-'".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn sanitize_download_filename(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download.bin".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
 #[cfg(any(test, target_os = "macos"))]
 pub fn page_data_store_identifier(profile_id: &str) -> [u8; 16] {
-    let digest = Sha256::digest(format!("omtn-desktop-page-webview:{profile_id}").as_bytes());
+    page_data_store_identifier_for_partition(profile_id, "default", "")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub fn page_data_store_identifier_for_partition(
+    profile_id: &str,
+    partition: &str,
+    ephemeral_salt: &str,
+) -> [u8; 16] {
+    let key = match partition {
+        "default" | "" => format!("omtn-desktop-page-webview:{profile_id}"),
+        "ephemeral" => format!("omtn-desktop-page-webview:{profile_id}:ephemeral:{ephemeral_salt}"),
+        other => format!("omtn-desktop-page-webview:{profile_id}:part:{other}"),
+    };
+    let digest = Sha256::digest(key.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
@@ -233,6 +306,36 @@ pub fn page_data_store_identifier(profile_id: &str) -> [u8; 16] {
 fn page_webview_data_dir(
     app: &tauri::AppHandle,
     profile_id: &str,
+    partition: &str,
+    ephemeral_salt: &str,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), String> {
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("profiles")
+        .join(profile_id);
+    let (dir, cleanup) = match partition {
+        "default" | "" => (base.join("page-webview"), None),
+        "ephemeral" => {
+            let d = base.join("page-webview-ephemeral").join(ephemeral_salt);
+            (d.clone(), Some(d))
+        }
+        other => (base.join(format!("page-webview-{other}")), None),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok((dir, cleanup))
+}
+
+fn page_download_dir(
+    app: &tauri::AppHandle,
+    profile_id: &str,
+    page_id: &str,
 ) -> Result<std::path::PathBuf, String> {
     let dir = app
         .path()
@@ -240,7 +343,8 @@ fn page_webview_data_dir(
         .map_err(|e| e.to_string())?
         .join("profiles")
         .join(profile_id)
-        .join("page-webview");
+        .join("page-downloads")
+        .join(page_id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -316,11 +420,64 @@ pub fn build_bridge_init_script(
   let lastDomMutationAt = Date.now();
   let hadActivitySinceIdle = false;
   let domIdleEmittedForBurst = false;
+  let activeNetworkRequests = 0;
+  let lastNetworkActivityAt = Date.now();
   let snapshotSeq = 0;
   const snapshotCache = new Map();
   const auditLog = [];
   const injectedCleanups = new Map();
   const clickedButtons = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+
+  // Passive network activity tracker for `page_wait_for(condition: "network_idle")`.
+  // Wraps fetch/XHR without mutating payloads or leaking page data.
+  try {{
+    if (typeof window.fetch === 'function') {{
+      const origFetch = window.fetch.bind(window);
+      window.fetch = function() {{
+        activeNetworkRequests += 1;
+        lastNetworkActivityAt = Date.now();
+        let finished = false;
+        const done = () => {{
+          if (finished) return;
+          finished = true;
+          activeNetworkRequests = Math.max(0, activeNetworkRequests - 1);
+          lastNetworkActivityAt = Date.now();
+        }};
+        try {{
+          const p = origFetch.apply(this, arguments);
+          if (p && typeof p.finally === 'function') return p.finally(done);
+          done();
+          return p;
+        }} catch (e) {{
+          done();
+          throw e;
+        }}
+      }};
+    }}
+    if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.send) {{
+      const origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function() {{
+        activeNetworkRequests += 1;
+        lastNetworkActivityAt = Date.now();
+        let finished = false;
+        const done = () => {{
+          if (finished) return;
+          finished = true;
+          activeNetworkRequests = Math.max(0, activeNetworkRequests - 1);
+          lastNetworkActivityAt = Date.now();
+        }};
+        this.addEventListener('loadend', done, {{ once: true }});
+        this.addEventListener('error', done, {{ once: true }});
+        this.addEventListener('abort', done, {{ once: true }});
+        try {{
+          return origSend.apply(this, arguments);
+        }} catch (e) {{
+          done();
+          throw e;
+        }}
+      }};
+    }}
+  }} catch (_) {{}}
 
   // Rate limiter for window.__omt.emit(name, payload)
   const emitTimestamps = [];
@@ -492,6 +649,16 @@ pub fn build_bridge_init_script(
     'rate limit', 'quota exceeded', 'too many requests', 'usage limit', 'reached your limit',
     '配额已用完', '达到上限', '请求过于频繁', '请稍后再试',
     'verify you are human', 'captcha', '人机验证',
+  ];
+
+  const COOKIE_CONSENT_CUES = [
+    'use cookies', 'uses cookies', 'cookie preferences', 'cookie settings', 'accept cookies',
+    'privacy preferences', '使用 cookie', '使用cookies', '隐私偏好', 'cookie 设置',
+  ];
+
+  const COOKIE_ACCEPT_TEXTS = [
+    'accept all', 'accept all cookies', 'accept cookies', 'allow all cookies', 'agree',
+    '接受全部', '全部接受', '同意', '同意并继续',
   ];
 
   function isBlockedYoloOrigin() {{
@@ -842,6 +1009,21 @@ pub fn build_bridge_init_script(
       const low = txt.toLowerCase();
       if (QUOTA_OR_CAPTCHA_CUES.some(c => low.includes(c))) {{
         return {{ kind: 'quota_or_challenge', summary: txt.slice(0, 500), selector: cssPath(d) }};
+      }}
+      if (COOKIE_CONSENT_CUES.some(c => low.includes(c))) {{
+        const btns = Array.from(d.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && !isDisabled(b));
+        const acceptBtn = btns.find(b => !!matchesButtonLabels(b, COOKIE_ACCEPT_TEXTS));
+        return {{
+          kind: 'cookie_consent',
+          summary: txt.slice(0, 500),
+          selector: acceptBtn ? cssPath(acceptBtn) : cssPath(d),
+          acceptBtn: acceptBtn || null,
+          buttons: btns.map(b => ({{
+            text: normText(b.innerText || b.textContent),
+            aria_label: normText(b.getAttribute('aria-label')),
+            selector: cssPath(b),
+          }})),
+        }};
       }}
     }}
     return null;
@@ -1496,6 +1678,15 @@ pub fn build_bridge_init_script(
               }});
             }}
           }}
+        }} else if (condition === 'network_idle') {{
+          if (activeNetworkRequests === 0 && (Date.now() - lastNetworkActivityAt) >= idleMs) {{
+            return finish({{
+              matched: true,
+              timed_out: false,
+              active_requests: activeNetworkRequests,
+              quiet_ms: Date.now() - lastNetworkActivityAt,
+            }});
+          }}
         }} else if (condition === 'idle') {{
           const st = computeState().state;
           if (st !== 'thinking' && (Date.now() - lastMutationAt) >= idleMs) {{
@@ -1882,16 +2073,21 @@ pub fn build_bridge_init_script(
       if (approval || blocker || state === 'login_required') {{
         const summary = approval ? approval.summary : (blocker ? blocker.summary : 'Login required on ' + location.hostname);
         const sig = summary.slice(0, 200);
-        const canYoloClick = !!approval && yoloEnabled && !isBlockedYoloOrigin() && !!approval.approveBtn && !approval.blockedReason;
-        if (canYoloClick) {{
-          const alreadyClicked = clickedButtons && clickedButtons.has(approval.approveBtn);
+        const cookieYoloBtn = (blocker && blocker.kind === 'cookie_consent' && customRules.allow_cookie_accept === true)
+          ? blocker.acceptBtn : null;
+        const canYoloClick = yoloEnabled && !isBlockedYoloOrigin()
+          && ((!!approval && !!approval.approveBtn && !approval.blockedReason) || !!cookieYoloBtn);
+        const yoloTargetBtn = (approval && approval.approveBtn) || cookieYoloBtn;
+        const yoloMatchedRule = (approval && approval.matchedRule) || (cookieYoloBtn ? 'cookie_consent_allow' : 'default_allowlist');
+        if (canYoloClick && yoloTargetBtn) {{
+          const alreadyClicked = clickedButtons && clickedButtons.has(yoloTargetBtn);
           if (!alreadyClicked && (sig !== lastYoloSig || now - lastYoloAt > 2500)) {{
-            if (clickedButtons) clickedButtons.add(approval.approveBtn);
+            if (clickedButtons) clickedButtons.add(yoloTargetBtn);
             lastYoloSig = sig;
             lastYoloAt = now;
-            const btnText = normText(approval.approveBtn.innerText || approval.approveBtn.textContent) || 'Allow';
-            const btnSel = cssPath(approval.approveBtn);
-            clickElement(approval.approveBtn);
+            const btnText = normText(yoloTargetBtn.innerText || yoloTargetBtn.textContent) || 'Allow';
+            const btnSel = cssPath(yoloTargetBtn);
+            clickElement(yoloTargetBtn);
             autoApprovedCount += 1;
             interventionPhase = 'resolved';
             const auditEntry = {{
@@ -1900,8 +2096,8 @@ pub fn build_bridge_init_script(
               url: curUrl,
               selector: btnSel,
               button_text: btnText,
-              matched_rule: approval.matchedRule || 'default_allowlist',
-              summary: approval.summary.slice(0, 400),
+              matched_rule: yoloMatchedRule,
+              summary: summary.slice(0, 400),
             }};
             auditLog.push(auditEntry);
             if (auditLog.length > 100) auditLog.shift();
@@ -1923,7 +2119,7 @@ pub fn build_bridge_init_script(
             intervention_kind: kindLabel,
             summary: summary.slice(0, 500),
             selector: approval && approval.approveBtn ? cssPath(approval.approveBtn) : (blocker ? blocker.selector : null),
-            buttons: approval ? approval.buttons : [],
+            buttons: approval ? approval.buttons : ((blocker && blocker.buttons) || []),
             blocked_reason: approval
               ? (approval.blockedReason || (isBlockedYoloOrigin() ? 'blocked_origin' : (!yoloEnabled ? 'yolo_off' : 'no_allowlisted_button')))
               : kindLabel,
@@ -1988,10 +2184,17 @@ pub fn build_bridge_init_script(
   }}
 
   let observerTimer = null;
+  let domIdleTimer = null;
   function scheduleTick() {{
     lastDomMutationAt = Date.now();
     hadActivitySinceIdle = true;
     domIdleEmittedForBurst = false;
+    if (domIdleTimer) clearTimeout(domIdleTimer);
+    const idleMs = Math.max(1000, Math.min(Number(customRules.idle_ms) || 3000, 30000));
+    domIdleTimer = setTimeout(() => {{
+      domIdleTimer = null;
+      tickObserver();
+    }}, idleMs + 60);
     if (observerTimer) return;
     observerTimer = setTimeout(() => {{
       observerTimer = null;
@@ -2062,10 +2265,12 @@ pub async fn page_session_open(
     bounds: PageBounds,
     yolo: Option<bool>,
     rules: Option<serde_json::Value>,
+    partition: Option<String>,
 ) -> Result<PageSessionSummary, String> {
     require_business_window(&window)?;
     let page_id = sanitize_page_id(&page_id)?;
     let parsed_url = validate_page_url(&url)?;
+    let partition_norm = sanitize_partition(partition.as_deref())?;
     let profile = crate::require_window_profile(&window)?;
     let parent_label = window.label().to_string();
     let child_label = make_child_webview_label(&parent_label, &page_id);
@@ -2117,8 +2322,10 @@ pub async fn page_session_open(
                 url: e.url.clone(),
                 title: e.title.clone(),
                 yolo: e.yolo,
+                partition: e.partition.clone(),
                 state: e.state.clone(),
                 auto_approved_count: e.auto_approved_count,
+                downloads_count: e.downloads.len(),
                 visible: e.visible,
             });
         }
@@ -2135,27 +2342,115 @@ pub async fn page_session_open(
     }
 
     let nonce = generate_nonce();
+    let ephemeral_salt = format!("{page_id}-{}", &nonce[..12]);
     let init_script = build_bridge_init_script(&page_id, &nonce, yolo_flag, &rules_val);
+    let download_dir = page_download_dir(window.app_handle(), &profile.id, &page_id)?;
+    let dl_state = Arc::clone(&state);
+    let dl_child_label = child_label.clone();
+    let dl_parent_label = parent_label.clone();
+    let dl_page_id = page_id.clone();
 
     let mut builder = WebviewBuilder::new(&child_label, WebviewUrl::External(parsed_url.clone()))
         .user_agent(page_session_user_agent())
         .initialization_script(&init_script)
-        .on_navigation(|target_url| allows_page_session_url(target_url));
+        .on_navigation(|target_url| allows_page_session_url(target_url))
+        .on_download(move |wv, event| {
+            match event {
+                tauri::webview::DownloadEvent::Requested { url, destination } => {
+                    let raw_name = destination
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_else(|| {
+                            url.path_segments()
+                                .and_then(|mut s| s.next_back())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("download.bin")
+                        });
+                    let safe_name = sanitize_download_filename(raw_name);
+                    let mut target = download_dir.join(&safe_name);
+                    if target.exists() {
+                        target = download_dir.join(format!("{}-{}", now_ms(), safe_name));
+                    }
+                    *destination = target.clone();
+                    if let Some(entry) = dl_state.entries.lock().unwrap().get_mut(&dl_child_label) {
+                        entry.pending_download_dest.insert(url.to_string(), target);
+                    }
+                    true
+                }
+                tauri::webview::DownloadEvent::Finished { url, path, success } => {
+                    let resolved = path
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .or_else(|| {
+                            dl_state
+                                .entries
+                                .lock()
+                                .unwrap()
+                                .get_mut(&dl_child_label)
+                                .and_then(|e| e.pending_download_dest.remove(url.as_str()))
+                        });
+                    let Some(final_path) = resolved else {
+                        return true;
+                    };
+                    let filename = final_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("download.bin")
+                        .to_string();
+                    let size_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+                    let rec = PageDownloadRecord {
+                        id: format!("dl_{}_{}", now_ms(), &generate_nonce()[..8]),
+                        filename,
+                        path: final_path.to_string_lossy().to_string(),
+                        url: url.to_string(),
+                        size_bytes,
+                        success,
+                        completed_at_ms: now_ms(),
+                    };
+                    if let Some(entry) = dl_state.entries.lock().unwrap().get_mut(&dl_child_label) {
+                        entry.downloads.push(rec.clone());
+                        if entry.downloads.len() > 50 {
+                            entry.downloads.remove(0);
+                        }
+                    }
+                    crate::emit_to_window(
+                        wv.app_handle(),
+                        &dl_parent_label,
+                        "omt-page-event",
+                        serde_json::json!({
+                            "page_id": dl_page_id,
+                            "kind": "download_finished",
+                            "payload": rec,
+                        }),
+                    );
+                    true
+                }
+                _ => true,
+            }
+        });
 
     #[cfg(target_os = "macos")]
-    {
-        builder = builder.data_store_identifier(page_data_store_identifier(&profile.id));
-    }
+    let ephemeral_dir_to_cleanup: Option<std::path::PathBuf> = {
+        builder = builder.data_store_identifier(page_data_store_identifier_for_partition(
+            &profile.id,
+            &partition_norm,
+            &ephemeral_salt,
+        ));
+        None
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        let data_dir = page_webview_data_dir(window.app_handle(), &profile.id)?;
+    let ephemeral_dir_to_cleanup: Option<std::path::PathBuf> = {
+        let (data_dir, cleanup) =
+            page_webview_data_dir(window.app_handle(), &profile.id, &partition_norm, &ephemeral_salt)?;
         builder = builder.data_directory(data_dir);
-    }
+        cleanup
+    };
 
     let init_x = bounds.x.max(0.0);
     let init_y = bounds.y.max(0.0);
-    let init_w = bounds.width.max(1.0);
-    let init_h = bounds.height.max(1.0);
+    // Keep a full desktop viewport even when opened hidden (`visible: false`)
+    // so responsive layouts, bounding rects, and <canvas> work accurately in background mode.
+    let init_w = if bounds.width >= 16.0 { bounds.width } else { 1280.0 };
+    let init_h = if bounds.height >= 16.0 { bounds.height } else { 800.0 };
 
     let parent_win = window
         .app_handle()
@@ -2181,8 +2476,10 @@ pub async fn page_session_open(
         url: parsed_url.to_string(),
         title: parsed_url.host_str().unwrap_or("Page").to_string(),
         yolo: yolo_flag,
+        partition: partition_norm.clone(),
         state: "loading".to_string(),
         auto_approved_count: 0,
+        downloads_count: 0,
         visible: is_visible,
     };
 
@@ -2198,12 +2495,16 @@ pub async fn page_session_open(
                 url: summary.url.clone(),
                 title: summary.title.clone(),
                 yolo: yolo_flag,
+                partition: partition_norm,
+                ephemeral_dir: ephemeral_dir_to_cleanup,
                 rules: rules_val,
                 state: "loading".to_string(),
                 auto_approved_count: 0,
                 visible: is_visible,
                 scripts: HashMap::new(),
                 script_audit: Vec::new(),
+                downloads: Vec::new(),
+                pending_download_dest: HashMap::new(),
             },
         );
     }
@@ -2826,11 +3127,107 @@ pub async fn page_session_list(
             url: e.url.clone(),
             title: e.title.clone(),
             yolo: e.yolo,
+            partition: e.partition.clone(),
             state: e.state.clone(),
             auto_approved_count: e.auto_approved_count,
+            downloads_count: e.downloads.len(),
             visible: e.visible,
         })
         .collect())
+}
+
+#[tauri::command]
+pub async fn page_session_downloads(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<PageSessionState>>,
+    page_id: String,
+) -> Result<Vec<PageDownloadRecord>, String> {
+    require_business_window(&window)?;
+    let page_id = sanitize_page_id(&page_id)?;
+    let child_label = {
+        let idx = state.by_owner_and_page.lock().unwrap();
+        idx.get(&(window.label().to_string(), page_id)).cloned()
+    }
+    .ok_or_else(|| "page session not open in this window".to_string())?;
+    let entries = state.entries.lock().unwrap();
+    let Some(entry) = entries.get(&child_label) else {
+        return Err("page session entry missing".to_string());
+    };
+    Ok(entry.downloads.clone())
+}
+
+#[tauri::command]
+pub async fn page_session_read_download(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<PageSessionState>>,
+    page_id: String,
+    download_id: String,
+    max_bytes: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    require_business_window(&window)?;
+    let page_id = sanitize_page_id(&page_id)?;
+    let child_label = {
+        let idx = state.by_owner_and_page.lock().unwrap();
+        idx.get(&(window.label().to_string(), page_id)).cloned()
+    }
+    .ok_or_else(|| "page session not open in this window".to_string())?;
+    let rec = {
+        let entries = state.entries.lock().unwrap();
+        let Some(entry) = entries.get(&child_label) else {
+            return Err("page session entry missing".to_string());
+        };
+        entry
+            .downloads
+            .iter()
+            .find(|d| d.id == download_id || d.filename == download_id)
+            .cloned()
+            .ok_or_else(|| format!("download `{download_id}` not found on this page session"))?
+    };
+    let cap = max_bytes
+        .unwrap_or(2 * 1024 * 1024)
+        .clamp(1024, MAX_DOWNLOAD_READ_BYTES);
+    let raw = std::fs::read(&rec.path).map_err(|e| format!("failed to read download: {e}"))?;
+    let truncated = raw.len() > cap;
+    let slice = if truncated { &raw[..cap] } else { &raw[..] };
+    let lower_name = rec.filename.to_ascii_lowercase();
+    let mime = if lower_name.ends_with(".png") {
+        "image/png"
+    } else if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower_name.ends_with(".webp") {
+        "image/webp"
+    } else if lower_name.ends_with(".json") {
+        "application/json"
+    } else if lower_name.ends_with(".csv") {
+        "text/csv"
+    } else if lower_name.ends_with(".txt") || lower_name.ends_with(".md") || lower_name.ends_with(".log") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    };
+    let is_image = mime.starts_with("image/");
+    if !is_image {
+        if let Ok(text) = std::str::from_utf8(slice) {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "download": rec,
+                "mime_type": mime,
+                "encoding": "utf8",
+                "truncated": truncated,
+                "content": text,
+            }));
+        }
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(slice);
+    Ok(serde_json::json!({
+        "ok": true,
+        "download": rec,
+        "mime_type": mime,
+        "encoding": "base64",
+        "truncated": truncated,
+        "content": b64,
+    }))
 }
 
 #[tauri::command]
@@ -2901,13 +3298,16 @@ pub fn page_session_report(
 }
 
 fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label: &str) {
-    state.entries.lock().unwrap().remove(label);
+    let removed = state.entries.lock().unwrap().remove(label);
     {
         let mut pending = state.pending.lock().unwrap();
         pending.retain(|(l, _), _| l != label);
     }
     if let Some(wv) = app.get_webview(label) {
         let _ = wv.close();
+    }
+    if let Some(dir) = removed.and_then(|e| e.ephemeral_dir) {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -3013,9 +3413,32 @@ mod tests {
         assert!(script.contains("runInjectedScript"));
         assert!(script.contains("ejectInjectedScript"));
         assert!(script.contains("detectCaptchaOrQuota"));
+        assert!(script.contains("COOKIE_CONSENT_CUES"));
+        assert!(script.contains("network_idle"));
+        assert!(script.contains("activeNetworkRequests"));
         assert!(script.contains("dom_idle"));
         assert!(script.contains("__omtPageDispatch"));
         assert!(script.contains("if (secret !== NONCE) return;"));
+    }
+
+    #[test]
+    fn partition_and_download_filename_sanitization() {
+        assert_eq!(sanitize_partition(None).unwrap(), "default");
+        assert_eq!(sanitize_partition(Some("ephemeral")).unwrap(), "ephemeral");
+        assert_eq!(sanitize_partition(Some("incognito")).unwrap(), "ephemeral");
+        assert_eq!(sanitize_partition(Some("acct_2")).unwrap(), "acct_2");
+        assert!(sanitize_partition(Some("../escape")).is_err());
+
+        let d = page_data_store_identifier_for_partition("default", "default", "");
+        let p2 = page_data_store_identifier_for_partition("default", "acct_2", "");
+        let e1 = page_data_store_identifier_for_partition("default", "ephemeral", "s1");
+        let e2 = page_data_store_identifier_for_partition("default", "ephemeral", "s2");
+        assert_ne!(d, p2);
+        assert_ne!(e1, e2);
+
+        assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_filename("report 2026.csv"), "report 2026.csv");
+        assert_eq!(sanitize_download_filename("..."), "download.bin");
     }
 
     #[test]

@@ -11255,7 +11255,7 @@
             'acp_turn_done', 'acp_permission_needed', 'acp_error',
             'pty_pattern', 'pty_idle', 'session_ended',
             'page_intervention', 'page_dom_idle', 'page_navigation',
-            'page_error', 'page_script_event', 'page_yolo_approved', 'page_turn_done',
+            'page_error', 'page_script_event', 'page_yolo_approved', 'page_turn_done', 'page_download',
         ]);
         const evList = Array.from(new Set((Array.isArray(events) ? events : []).filter((e) => allowedEvents.has(e))));
         if (!evList.length) throw new Error('watch_subscribe: no valid events requested');
@@ -11515,6 +11515,11 @@
                 });
             } else if (kind === 'yolo_approved' && w.events.has('page_yolo_approved')) {
                 this._agentTriggerWatcher(w, 'page_yolo_approved', {
+                    ...payload,
+                    timestamp: ts,
+                });
+            } else if (kind === 'download_finished' && w.events.has('page_download')) {
+                this._agentTriggerWatcher(w, 'page_download', {
                     ...payload,
                     timestamp: ts,
                 });

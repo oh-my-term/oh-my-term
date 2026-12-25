@@ -308,6 +308,8 @@ commands.allow = [
     "page_session_action",
     "page_session_close",
     "page_session_list",
+    "page_session_downloads",
+    "page_session_read_download",
 ]
 
 [[permission]]

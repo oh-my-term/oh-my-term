@@ -9664,6 +9664,8 @@ fn main() {
             page_session::page_session_action,
             page_session::page_session_close,
             page_session::page_session_list,
+            page_session::page_session_downloads,
+            page_session::page_session_read_download,
             page_session::page_session_report,
         ]))
         .setup(move |app| {

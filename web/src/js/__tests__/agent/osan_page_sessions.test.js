@@ -27,11 +27,17 @@ function makeMockApp() {
         _pageSessionsSupported: () => true,
         _isPageSession: (sid) => pages.has(sid) || app.sessions.some((s) => s.id === sid && s.session_kind === 'page'),
         _ensureNativePageOpen: vi.fn(async (sid) => { app._pageNativeOpen.add(sid); return true; }),
-        createPageSession: vi.fn(async ({ url, name, preset, yolo }) => {
+        createPageSession: vi.fn(async ({ url, name, group, tags, preset, yolo, visible, viewport, partition, close_policy }) => {
             const id = 'page_test_1';
             const row = {
                 id,
                 name: name || 'Gemini (Carbon)',
+                group_name: group || 'Web Pages',
+                tags: tags || [],
+                partition: partition || 'default',
+                visible: visible !== false,
+                viewport: viewport || { width: 1280, height: 800 },
+                close_policy: close_policy || 'manual',
                 session_kind: 'page',
                 is_local_page: true,
                 status: 'running',
@@ -40,6 +46,7 @@ function makeMockApp() {
                 yolo: !!yolo,
                 page_state: 'idle',
                 auto_approved_count: 0,
+                downloads_count: 1,
             };
             pages.set(id, row);
             app.sessions.push(row);
@@ -101,8 +108,22 @@ function makeMockApp() {
             if (action === 'read_state') {
                 return { ok: true, page_id: sid, url: 'https://gemini.google.com/app', state: 'idle', yolo: true, items: [] };
             }
+            if (action === 'eval') {
+                return { ok: true, result: { answer: 42, items: ['a', 'b'] } };
+            }
             return { ok: true, sent: true };
         }),
+        _pageListDownloads: vi.fn(async () => ([
+            { id: 'dl_1', filename: 'report.json', path: '/tmp/report.json', size_bytes: 18, success: true },
+        ])),
+        _pageReadDownload: vi.fn(async (_sid, dlId) => ({
+            ok: true,
+            download: { id: dlId, filename: 'report.json', path: '/tmp/report.json' },
+            mime_type: 'application/json',
+            encoding: 'utf8',
+            truncated: false,
+            content: '{"total":2}',
+        })),
         _pageInjectScript: vi.fn(async (sid, opts) => {
             const id = 'inj_test123';
             scripts.set(id, { injection_id: id, ...opts });
@@ -131,13 +152,14 @@ function makeMockApp() {
 }
 
 describe('Osan Page Session tools & event bus', () => {
-    it('registers the page_sessions tool group and all 14 tools', () => {
+    it('registers the page_sessions tool group and all 16 tools', () => {
         const group = TOOL_GROUPS.find((g) => g.id === 'page_sessions');
         expect(group).toBeTruthy();
         expect(group.tools).toEqual([
             'page_session_create', 'page_session_close', 'page_session_read',
             'page_dom_snapshot', 'page_wait_for',
             'page_click', 'page_type', 'page_press', 'page_screenshot',
+            'page_eval', 'page_downloads',
             'page_inject_script', 'page_eject_script', 'page_list_scripts',
             'page_session_prompt', 'page_session_control',
         ]);
@@ -170,10 +192,20 @@ describe('Osan Page Session tools & event bus', () => {
         const created = await runTool('page_session_create', {
             url: 'https://gemini.google.com/app',
             name: 'Gemini Carbon',
+            group: 'Workers',
+            tags: ['batch', 'gemini'],
+            partition: 'ephemeral',
+            visible: false,
+            viewport: { width: 1440, height: 900 },
+            close_policy: 'manual',
             yolo: true,
         });
         expect(created.created).toBe(true);
         expect(created.session_id).toBe('page_test_1');
+        expect(created.group).toBe('Workers');
+        expect(created.tags).toEqual(['batch', 'gemini']);
+        expect(created.partition).toBe('ephemeral');
+        expect(created.visible).toBe(false);
 
         // session_list includes the local page session
         const listed = await runTool('session_list', {});
@@ -192,9 +224,21 @@ describe('Osan Page Session tools & event bus', () => {
         const diff = await runTool('page_dom_snapshot', { session_id: 'page_test_1', since: 'snap_1_abc' });
         expect(diff.mode).toBe('diff');
 
-        // wait_for, click, type, press
+        // wait_for (intervention + network_idle), click, type, press, eval, downloads
         const waited = await runTool('page_wait_for', { session_id: 'page_test_1', condition: 'intervention' });
         expect(waited.matched).toBe(true);
+        const netWaited = await runTool('page_wait_for', { session_id: 'page_test_1', condition: 'network_idle', idle_ms: 500 });
+        expect(netWaited.matched).toBe(true);
+
+        const evalRes = await runTool('page_eval', { session_id: 'page_test_1', code: 'return { answer: 42 };' });
+        expect(evalRes.ok).toBe(true);
+        expect(evalRes.result.answer).toBe(42);
+
+        const dlList = await runTool('page_downloads', { session_id: 'page_test_1' });
+        expect(dlList.count).toBe(1);
+        const dlRead = await runTool('page_downloads', { session_id: 'page_test_1', download_id: 'dl_1' });
+        expect(dlRead.ok).toBe(true);
+        expect(dlRead.content).toBe('{"total":2}');
 
         const clicked = await runTool('page_click', { session_id: 'page_test_1', selector: 'button[aria-label="允许"]' });
         expect(clicked.dom_changed).toBe(true);

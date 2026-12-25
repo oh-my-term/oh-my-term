@@ -38,6 +38,7 @@ export const TOOL_GROUPS = [
             'page_session_create', 'page_session_close', 'page_session_read',
             'page_dom_snapshot', 'page_wait_for',
             'page_click', 'page_type', 'page_press', 'page_screenshot',
+            'page_eval', 'page_downloads',
             'page_inject_script', 'page_eject_script', 'page_list_scripts',
             'page_session_prompt', 'page_session_control',
         ],
@@ -1664,10 +1665,15 @@ export function createBuiltinTools({ app, state }) {
                         item.session_kind = 'page';
                         item.url = s.url || local.url || undefined;
                         item.preset = s.preset || local.preset || undefined;
+                        item.tags = (Array.isArray(s.tags) && s.tags.length) ? s.tags : ((Array.isArray(local.tags) && local.tags.length) ? local.tags : undefined);
+                        item.partition = s.partition || local.partition || 'default';
+                        item.visible = (s.visible ?? local.visible) !== false;
+                        item.close_policy = s.close_policy || local.close_policy || 'manual';
                         item.yolo = !!(s.yolo ?? local.yolo);
                         item.page_state = s.page_state || local.page_state || 'idle';
                         item.model_label = s.model_label || local.model_label || undefined;
                         item.auto_approved_count = Number(s.auto_approved_count ?? local.auto_approved_count ?? 0);
+                        item.downloads_count = Number(s.downloads_count ?? local.downloads_count ?? 0);
                     }
                     return item;
                 }),
@@ -1812,9 +1818,10 @@ export function createBuiltinTools({ app, state }) {
                             'page_script_event',
                             'page_yolo_approved',
                             'page_turn_done',
+                            'page_download',
                         ],
                     },
-                    description: 'Events to listen for (ACP: acp_turn_done/acp_permission_needed/acp_error; PTY: pty_pattern/pty_idle/session_ended; Page: page_intervention/page_dom_idle/page_navigation/page_error/page_script_event/page_yolo_approved/page_turn_done).',
+                    description: 'Events to listen for (ACP: acp_turn_done/acp_permission_needed/acp_error; PTY: pty_pattern/pty_idle/session_ended; Page: page_intervention/page_dom_idle/page_navigation/page_error/page_script_event/page_yolo_approved/page_turn_done/page_download).',
                 },
                 pattern: { type: 'string', description: 'Regex or substring pattern for pty_pattern.' },
                 idle_ms: { type: 'number', description: 'Quiet window in ms before pty_idle triggers (default 5000, range 500..300000).' },
@@ -4916,16 +4923,29 @@ function registerPageSessionTools(registry, { app, state }) {
 
     registry.register({
         name: 'page_session_create',
-        description: 'Create and open an embedded Page Session (e.g. Gemini Carbon at https://gemini.google.com/app, ChatGPT at https://chatgpt.com, or any HTTPS URL) inside desktop omtn. Persists Google/site cookies in an isolated WebView store and participates in Split View. Newly created page sessions are automatically added to this Osan conversation scope.',
+        description: 'Create and open a general-purpose embedded Page Session for ANY http(s) URL (web apps, SaaS, online tools, Gemini, ChatGPT, etc.) inside desktop omtn. Supports visible Split View cells OR background (`visible: false`) headless worker mode, custom viewport, group/tags, isolated cookie partitions (`"default"` shared per-profile, `"ephemeral"` clean per-session, or a named partition), auto-close timeout/policy, and optional YOLO auto-approve. Automatically added to this Osan conversation scope.',
         risk: 'mutating',
         input_schema: {
             type: 'object',
             properties: {
-                url: { type: 'string', description: 'Target URL (default "https://gemini.google.com/app").' },
-                name: { type: 'string', description: 'Optional display name (e.g. "Gemini Carbon").' },
+                url: { type: 'string', description: 'Target http(s) URL (default "https://gemini.google.com/app").' },
+                name: { type: 'string', description: 'Optional display name (e.g. "report-scraper-1" or "Gemini Carbon").' },
+                group: { type: 'string', description: 'Optional sidebar group name (default "Web Pages").' },
+                tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags for organizing/filtering batch workers.' },
                 preset: { type: 'string', enum: ['gemini', 'chatgpt', 'claude', 'custom'], description: 'Optional site adapter preset.' },
                 yolo: { type: 'boolean', description: 'Enable YOLO auto-approve for safe allowlisted Allow/Continue prompts (default false).' },
-                open_in_split: { type: 'boolean', description: 'If Split View is open, place directly into an available Split View cell (default true).' },
+                visible: { type: 'boolean', description: 'If false, run as a hidden background worker page at `viewport` size without taking a Split View cell (default true).' },
+                open_in_split: { type: 'boolean', description: 'When visible=true and Split View is open, place directly into an available Split View cell (default true).' },
+                viewport: {
+                    type: 'object',
+                    properties: {
+                        width: { type: 'number', description: 'Viewport width in CSS px (320..3840, default 1280).' },
+                        height: { type: 'number', description: 'Viewport height in CSS px (200..2160, default 800).' },
+                    },
+                },
+                partition: { type: 'string', description: 'Cookie/storage partition: "default" (shared per OMT profile, persisted), "ephemeral" (clean temporary store deleted on close), or any custom ASCII name for multi-account isolation.' },
+                timeout_ms: { type: 'number', description: 'Optional hard lifetime in ms after which the page session auto-closes (5000..86400000).' },
+                close_policy: { type: 'string', enum: ['manual', 'auto_on_complete', 'auto_on_idle'], description: 'Lifecycle close policy (default "manual").' },
             },
         },
         async run(args, ctx) {
@@ -4936,9 +4956,16 @@ function registerPageSessionTools(registry, { app, state }) {
             const created = await callWithSignal(() => app.createPageSession({
                 url: args.url || 'https://gemini.google.com/app',
                 name: args.name || '',
+                group: args.group || '',
+                tags: Array.isArray(args.tags) ? args.tags : [],
                 preset: args.preset || '',
                 yolo: args.yolo === true,
-                open: true,
+                visible: args.visible !== false,
+                viewport: args.viewport || null,
+                partition: args.partition || 'default',
+                timeout_ms: args.timeout_ms || 0,
+                close_policy: args.close_policy || 'manual',
+                open: args.visible !== false,
                 openInSplit: args.open_in_split !== false,
             }), ctx && ctx.signal);
             if (state && state.createdSessions && created && created.id) {
@@ -4951,8 +4978,14 @@ function registerPageSessionTools(registry, { app, state }) {
                 created: true,
                 session_id: created.id,
                 name: created.name,
+                group: created.group_name,
+                tags: created.tags || [],
                 url: created.url,
                 preset: created.preset,
+                partition: created.partition || 'default',
+                visible: created.visible !== false,
+                viewport: created.viewport,
+                close_policy: created.close_policy || 'manual',
                 yolo: !!created.yolo,
                 native_webview_supported: !!(app._pageSessionsSupported && app._pageSessionsSupported()),
             };
@@ -5031,7 +5064,7 @@ function registerPageSessionTools(registry, { app, state }) {
 
     registry.register({
         name: 'page_wait_for',
-        description: 'Wait on an authorized Page Session until a condition is met (selector_appear, selector_disappear, text_appear, idle, or intervention) without blind polling. Prefer watch_subscribe for long background waits.',
+        description: 'Wait on an authorized Page Session until a condition is met (selector_appear, selector_disappear, text_appear, idle, network_idle, or intervention) without blind polling. Prefer watch_subscribe for long background waits.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
@@ -5039,12 +5072,12 @@ function registerPageSessionTools(registry, { app, state }) {
                 session_id: { type: 'string', description: 'Authorized Page Session id.' },
                 condition: {
                     type: 'string',
-                    enum: ['selector_appear', 'selector_disappear', 'text_appear', 'idle', 'intervention'],
+                    enum: ['selector_appear', 'selector_disappear', 'text_appear', 'idle', 'network_idle', 'intervention'],
                     description: 'Condition to wait for.',
                 },
                 selector: { type: 'string', description: 'CSS selector (for selector_appear / selector_disappear).' },
                 text: { type: 'string', description: 'Substring to wait for (for text_appear).' },
-                idle_ms: { type: 'number', description: 'Quiet window in ms for idle condition (default 1500).' },
+                idle_ms: { type: 'number', description: 'Quiet window in ms for idle / network_idle condition (default 1500).' },
                 min_score: { type: 'number', description: 'Min intervention_score for intervention condition (default 45).' },
                 timeout_ms: { type: 'number', description: 'Max wait in ms (500..110000, default 30000).' },
             },
@@ -5176,8 +5209,12 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
                 if (res && res.ok && res.result && res.result.supported && res.result.data_url) {
                     const b64 = String(res.result.data_url).replace(/^data:image\/png;base64,/, '');
                     return {
-                        __omt_tool_images: [{ mimeType: 'image/png', data: b64 }],
-                        summary: { session_id: sid, source: 'canvas', selector: args.selector },
+                        ok: true,
+                        source: 'canvas',
+                        session_id: sid,
+                        selector: args.selector,
+                        mime_type: 'image/png',
+                        _tool_images: [{ media_type: 'image/png', data: b64, name: 'page-canvas.png' }],
                     };
                 }
             }
@@ -5188,6 +5225,69 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
                 primary_channel: 'page_dom_snapshot',
                 guidance: 'Use page_dom_snapshot (structured DOM + Shadow DOM + interactive rects + intervention_score) as the primary inspection channel. Native WKWebView/WebView2 raster screenshot capture is not wired in this build.',
             };
+        },
+    });
+
+    registry.register({
+        name: 'page_eval',
+        description: 'Evaluate an async JavaScript snippet inside an authorized Page Session (REPL-style) and return its JSON-serializable result directly. Distinct from page_inject_script (which registers persistent probes). Use `return ...` in the snippet to return structured data.',
+        risk: 'dangerous',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                code: { type: 'string', description: 'Async JavaScript function body to evaluate (receives `omt`; use `return <json>` to return data).' },
+                timeout_ms: { type: 'number', description: 'Optional evaluation timeout in ms (1000..60000, default 15000).' },
+            },
+            required: ['session_id', 'code'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_eval');
+            const waitMs = Math.max(1000, Math.min(Number(args.timeout_ms) || 15000, 60000));
+            return await callWithSignal(() => app._pageRunAction(sid, 'eval', {
+                code: String(args.code || ''),
+            }, waitMs), ctx && ctx.signal);
+        },
+    });
+
+    registry.register({
+        name: 'page_downloads',
+        description: 'List files downloaded by an authorized Page Session (captured automatically via native on_download into a per-page directory), optionally read a downloaded file (UTF-8 text, base64, or multimodal image block for PNG/JPEG/WebP), and optionally save UTF-8 output into an authorized local workspace path.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                download_id: { type: 'string', description: 'Optional download id or filename to read (omit to list all downloads).' },
+                read: { type: 'boolean', description: 'When download_id is given, read its contents (default true when download_id is set).' },
+                max_bytes: { type: 'number', description: 'Max bytes to read (1024..8388608, default 2097152).' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_downloads');
+            if (!args.download_id) {
+                const downloads = await callWithSignal(() => app._pageListDownloads(sid), ctx && ctx.signal);
+                return { ok: true, session_id: sid, count: (downloads || []).length, downloads: downloads || [] };
+            }
+            const res = await callWithSignal(() => app._pageReadDownload(sid, String(args.download_id), args.max_bytes), ctx && ctx.signal);
+            if (res && res.ok && res.encoding === 'base64' && String(res.mime_type || '').startsWith('image/')) {
+                return {
+                    ok: true,
+                    session_id: sid,
+                    download: res.download,
+                    mime_type: res.mime_type,
+                    truncated: !!res.truncated,
+                    _tool_images: [{
+                        media_type: res.mime_type,
+                        data: res.content,
+                        name: (res.download && res.download.filename) || 'download.png',
+                    }],
+                };
+            }
+            return res;
         },
     });
 

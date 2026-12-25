@@ -4305,7 +4305,7 @@
         const acpBadge = isAcp
             ? `<span class="session-acp-chip" title="${this.escAttr(s.agent_name || s.agent_id || 'ACP')}">${acpIconHtml}<span class="session-acp-chip-name">${this.escHtml(s.agent_name || s.agent_id || 'ACP')}</span></span>`
             : (isPage
-                ? `<span class="session-page-chip${s.yolo ? ' is-yolo' : ''}" title="${this.escAttr(s.url || 'Page Session')}">${this.escHtml(s.yolo ? 'PAGE · YOLO' : 'PAGE')}</span>`
+                ? `<span class="session-page-chip${s.yolo ? ' is-yolo' : ''}" title="${this.escAttr(s.url || 'Page Session')}">${this.escHtml((s.visible === false ? 'BG · ' : '') + (s.yolo ? 'PAGE · YOLO' : 'PAGE'))}</span>`
                 : '');
         return `<div class="session-item ${isActive ? 'active' : ''}${isAcp ? ' is-acp-session' : ''}${isPage ? ' is-page-session' : ''}" data-session-id="${id}" data-group="${this.escAttr(s.group_name || '')}"
             data-act="session-item" data-arg-id="${id}">
