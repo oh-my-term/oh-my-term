@@ -20,6 +20,7 @@ pub mod paths;
 pub mod proto;
 pub mod proxy_tunnels;
 pub mod reconcile;
+pub mod reconnect;
 pub mod release_host;
 pub mod release_key;
 pub mod rename_intent;

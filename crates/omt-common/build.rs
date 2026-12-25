@@ -9,6 +9,7 @@ fn main() {
             "use stable Rust without --cfg nightly for x86_64 (RUSTSEC-2026-0620)"
         );
     }
+    println!("cargo:rerun-if-env-changed=OMT_CLIENT_VERSION");
     println!("cargo:rerun-if-changed=../../proto/omt_v3.proto");
     prost_build::Config::new()
         .compile_protos(&["../../proto/omt_v3.proto"], &["../../proto/"])

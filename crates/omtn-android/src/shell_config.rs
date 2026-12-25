@@ -111,6 +111,10 @@ pub struct ShellInfo {
     /// pattern, no OMTN_CONTRACT bump (a bump would block older shells
     /// from OTA-ing an omta that merely falls back without the probe).
     pub omta_channel_validate: bool,
+    /// Built-in official HTTPS mirrors (GitHub / Gitee / gh-proxy) can be
+    /// probed and switched silently without a native confirmation dialog when
+    /// the pinned signing key and HTTPS-only policy are unchanged.
+    pub official_mirror_auto: bool,
     /// Files tab save bridge (oh-my-term#30) — the `save_file_*` commands
     /// are registered and DownloadsSink placement is available. True on
     /// Android builds only: iOS has no placement yet, so its bit reads false
@@ -125,6 +129,10 @@ pub struct ShellInfo {
     /// the bit stays false until the Android/iOS service ships.
     pub peer_transfer: bool,
     pub peer_local: bool,
+    /// Built-in ephemeral local shell + SSH client (`ephemeral_shell_*`):
+    /// pure-Rust sandboxed shell running inside the mobile app process (exits
+    /// immediately when the app closes). True on mobile; false on desktop.
+    pub ephemeral_shell: bool,
     pub agent: AgentCaps,
 }
 
@@ -313,6 +321,26 @@ async fn probe_web_base_url(normalized: &str) -> Result<String, String> {
     Ok(normalized.to_string())
 }
 
+/// The omtn build version reported to omta and self-update checks. Pre-release
+/// builds (e.g. `5.11.2-beta.1`) pass `OMT_OMTN_VERSION` at compile time so
+/// the shell identifies itself honestly without mutating `PROJECT` on main.
+pub fn omtn_build_version() -> &'static str {
+    match option_env!("OMT_OMTN_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => omt_common::version::PROJECT,
+    }
+}
+
+/// The omta bundle version shipped inside this mobile build. Pre-release builds
+/// can pass `OMT_BUNDLED_OMTA_VERSION` (e.g. `5.11.5-beta.16`) so upgrading
+/// over an existing stable install refreshes `web/active/` automatically.
+pub fn bundled_omta_version() -> &'static str {
+    match option_env!("OMT_BUNDLED_OMTA_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => omt_common::version::WEB_ASSETS,
+    }
+}
+
 pub fn mobile_shell_info() -> ShellInfo {
     // One mobile crate, two platforms with different input stories:
     //
@@ -331,7 +359,7 @@ pub fn mobile_shell_info() -> ShellInfo {
     let (platform, native_shortcut_bridge) = ("android", true);
     ShellInfo {
         contract_version: omt_common::version::OMTN_CONTRACT,
-        omtn_version: omt_common::version::PROJECT.to_string(),
+        omtn_version: omtn_build_version().to_string(),
         platform: platform.to_string(),
         mobile_shell: true,
         desktop_shell: false,
@@ -361,6 +389,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         omtn_store_update_check: cfg!(target_os = "ios")
             || cfg!(all(target_os = "android", not(feature = "apk-installer"))),
         omta_channel_validate: true,
+        official_mirror_auto: true,
         files_save: cfg!(target_os = "android"),
         files_save_as: false,
         // gitea #19 Phase 3: direct peer transfer on mobile. Store builds
@@ -369,6 +398,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         // unlocked, same as desktop.
         peer_transfer: true,
         peer_local: true,
+        ephemeral_shell: true,
         // The agent harness is desktop-only for now (feature `agent`, off in
         // every mobile build): with the feature off no agent command exists
         // and every bit reads false, which is what keeps omta's agent
@@ -607,7 +637,7 @@ mod tests {
     fn mobile_shell_info_advertises_versioned_mobile_capabilities() {
         let info = mobile_shell_info();
         assert_eq!(info.contract_version, omt_common::version::OMTN_CONTRACT);
-        assert_eq!(info.omtn_version, omt_common::version::PROJECT);
+        assert_eq!(info.omtn_version, omtn_build_version());
         assert_eq!(info.platform, "android");
         assert!(info.mobile_shell);
         assert!(!info.desktop_shell);
@@ -636,8 +666,10 @@ mod tests {
         // The custom-mirror validate probe rides the 4.2.35+ mobile shells
         // unconditionally (no feature gate).
         assert!(info.omta_channel_validate);
+        assert!(info.official_mirror_auto);
         // gitea#27: the shell's own update-check policy commands exist here.
         assert!(info.omtn_update_check);
+        assert!(info.ephemeral_shell);
         assert_eq!(
             info.omtn_store_update_check,
             cfg!(target_os = "ios")

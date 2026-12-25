@@ -103,6 +103,7 @@ export function readShellInfo(win = globalThis.window) {
         mobile_workspace_accounts: raw.mobile_workspace_accounts === true,
         remote_debug_direct: raw.remote_debug_direct === true,
         local_omtc_setup: raw.local_omtc_setup === true,
+        ephemeral_shell: raw.ephemeral_shell === true,
         admin_profile_picker: raw.admin_profile_picker === true,
         proxy_restart_reporting: raw.proxy_restart_reporting === true,
         profile: raw.profile && typeof raw.profile === 'object' ? {
@@ -127,6 +128,7 @@ export function readShellInfo(win = globalThis.window) {
         // the shell bit + the gate without this line, so the entry never
         // rendered on real devices.
         omta_channel_validate: raw.omta_channel_validate === true,
+        official_mirror_auto: raw.official_mirror_auto === true,
         // Files tab save bridge (save_file_begin/write/commit/abort/open/
         // reveal, oh-my-term#30) — the shell places already-fetched download
         // bytes natively (Android: MediaStore Downloads; desktop: the user's
@@ -158,18 +160,91 @@ export function readShellInfo(win = globalThis.window) {
 
 const OMTA_POLICY_CONTRACT = 4;
 const OMTA_AUTO_CHECK_KEY = 'omt_omta_auto_check_enabled';
+const OMTA_AUTO_CHECK_LAST_DAY_KEY = 'omt_omta_auto_check_last_day';
 const OMTA_AUTO_CHECK_SESSION_KEY = 'omt_omta_auto_check_ran';
 const OMTN_STARTUP_SESSION_KEY = 'omt_omtn_startup_check_ran';
+const DEFAULT_MIRROR_KEY = 'omt_default_mirror';
+const AUTO_MIRROR_RESOLVED_KEY = 'omt_auto_mirror_resolved';
+
+const OFFICIAL_OMTA_MIRRORS = [
+    {
+        id: 'builtin:github',
+        url: 'https://github.com/oh-my-term/release-omta/releases/latest/download/omta-update.json',
+    },
+    {
+        id: 'builtin:gitee',
+        url: 'https://gitee.com/oh-my-term/release-omta/releases/download/latest/omta-update.json',
+    },
+    {
+        id: 'builtin:ghproxy',
+        url: 'https://gh-proxy.com/https://github.com/oh-my-term/release-omta/releases/latest/download/omta-update.json',
+    },
+];
+
+function localCalendarDay(now = new Date()) {
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+async function resolveAutoMirrorForStartup(win, info, invoke) {
+    if (info.official_mirror_auto !== true) return;
+    let selected = '';
+    try { selected = win.localStorage?.getItem(DEFAULT_MIRROR_KEY) || ''; } catch (_) {}
+    if (selected && selected !== 'builtin:auto') return;
+
+    const raceOne = (mirror) => new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) { settled = true; reject(new Error('probe timeout')); }
+        }, 4500);
+        Promise.resolve(invoke('omta_update_channel_validate', {
+            manifestUrl: mirror.url,
+            pubkeyB64: null,
+            allowHttp: false,
+        })).then(() => {
+            clearTimeout(timer);
+            if (!settled) { settled = true; resolve(mirror); }
+        }, (err) => {
+            clearTimeout(timer);
+            if (!settled) { settled = true; reject(err); }
+        });
+    });
+
+    let winner = null;
+    try {
+        winner = await Promise.any(OFFICIAL_OMTA_MIRRORS.map(raceOne));
+    } catch (_) {
+        return;
+    }
+    if (!winner) return;
+    try { win.localStorage?.setItem(AUTO_MIRROR_RESOLVED_KEY, winner.id); } catch (_) {}
+    try {
+        const cfg = await invoke('omta_update_get_config');
+        const currentUrl = String(cfg?.manifest_url || '').trim();
+        const isOfficial = !currentUrl || OFFICIAL_OMTA_MIRRORS.some((m) => m.url === currentUrl);
+        if (isOfficial && cfg?.allow_http !== true && currentUrl !== winner.url) {
+            await invoke('omta_update_set_config', {
+                config: {
+                    update_enabled: true,
+                    manifest_url: winner.url,
+                    allow_http: false,
+                    pinned_pubkey_b64: null,
+                },
+            });
+        }
+    } catch (_) {}
+}
 
 /**
- * Apply omta's startup update policy through omtn's generic check command.
- * Contract 4 removed native startup scheduling, so omta owns whether a check
- * happens. gitea#12 shipped the check ON by default; gitea#27 (user call
- * 2026-09-19, "保守起见，能用就不更新") reverts that to a conservative
- * opt-IN — only an explicit '1' enables the startup check, an absent
- * preference means no check. The session marker is written only after a
- * successful check so a transient failure does not burn the session's one
- * automatic attempt; users can always check from the UI.
+ * Apply omta's startup update policy through omtn's side-effect-free probe
+ * command. Enabled by default (opt-out via '0') and gated to once per local
+ * calendar day so opening omtn triggers at most one background check per day.
+ * When the update source is Auto on a shell with `official_mirror_auto`, races
+ * the built-in official HTTPS mirrors silently before probing. The day marker
+ * is written only after a successful check so an offline launch does not burn
+ * today's automatic check.
  */
 export async function runOmtaStartupUpdatePolicy(win = globalThis.window) {
     const info = readShellInfo(win);
@@ -182,10 +257,31 @@ export async function runOmtaStartupUpdatePolicy(win = globalThis.window) {
         return null;
     }
     try {
-        if (win.localStorage?.getItem(OMTA_AUTO_CHECK_KEY) !== '1') return null;
+        if (win.localStorage?.getItem(OMTA_AUTO_CHECK_KEY) === '0') return null;
         if (win.sessionStorage?.getItem(OMTA_AUTO_CHECK_SESSION_KEY) === '1') return null;
-        const status = await invoke('omta_update_check');
+        const today = localCalendarDay();
+        if (win.localStorage?.getItem(OMTA_AUTO_CHECK_LAST_DAY_KEY) === today) return null;
+
+        await resolveAutoMirrorForStartup(win, info, invoke);
+
+        let status = null;
+        try {
+            status = await invoke('omta_update_probe');
+        } catch (err) {
+            const msg = String(err?.message || err || '');
+            // Older omtn without omta_update_probe falls back to omta_update_check.
+            if (/not found|unknown command|not allowed/i.test(msg)) {
+                status = await invoke('omta_update_check');
+            } else {
+                throw err;
+            }
+        }
+        const state = String(status?.state || '');
+        if (!['available', 'update_ready', 'up_to_date', 'quarantined'].includes(state)) {
+            return null;
+        }
         win.sessionStorage?.setItem(OMTA_AUTO_CHECK_SESSION_KEY, '1');
+        try { win.localStorage?.setItem(OMTA_AUTO_CHECK_LAST_DAY_KEY, today); } catch (_) {}
         return status;
     } catch (_) {
         return null;

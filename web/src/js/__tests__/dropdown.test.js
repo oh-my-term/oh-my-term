@@ -134,27 +134,33 @@ describe('omt styled dropdown', () => {
         expect(doc.activeElement).toBe(btn);
     });
 
-    it('scrolling outside the menu closes it; scrolling inside the menu does not', () => {
+    it('closes when an ancestor container scrolls, but ignores unrelated sibling panes and inner menu scrolls', () => {
         const window = makeDom();
         const doc = window.document;
-        doc.getElementById('host').innerHTML = `
+        const host = doc.getElementById('host');
+        host.innerHTML = `
             <select id="pick" class="omt-dd">
                 <option value="a">Alpha</option>
                 <option value="b">Beta</option>
             </select>`;
-        window.__omtDropdowns.mountOmtDropdownsIn(doc.getElementById('host'));
+        window.__omtDropdowns.mountOmtDropdownsIn(host);
         const btn = doc.getElementById('pick').nextElementSibling;
         btn.click();
-        expect(doc.querySelector('.omt-dd-menu')).toBeTruthy();
-        const elsewhere = doc.createElement('div');
-        doc.body.appendChild(elsewhere);
-        elsewhere.dispatchEvent(new window.Event('scroll', { bubbles: true }));
-        expect(doc.querySelector('.omt-dd-menu')).toBeFalsy();
-        // Arrow-key navigation scrolls the menu's own overflow box — that
-        // scroll must not close the menu out from under the keyboard user.
-        btn.click();
         const menu = doc.querySelector('.omt-dd-menu');
-        menu.dispatchEvent(new window.Event('scroll', { bubbles: true }));
+        expect(menu).toBeTruthy();
+
+        // Sibling pane (e.g. split-view session output) scrolling must NOT close the menu.
+        const siblingPane = doc.createElement('div');
+        doc.body.appendChild(siblingPane);
+        siblingPane.dispatchEvent(new window.Event('scroll', { bubbles: false }));
         expect(doc.querySelector('.omt-dd-menu')).toBe(menu);
+
+        // Arrow-key navigation scrolls the menu's own overflow box — must stay open.
+        menu.dispatchEvent(new window.Event('scroll', { bubbles: false }));
+        expect(doc.querySelector('.omt-dd-menu')).toBe(menu);
+
+        // Scrolling the ancestor containing the trigger button MUST close the menu.
+        host.dispatchEvent(new window.Event('scroll', { bubbles: false }));
+        expect(doc.querySelector('.omt-dd-menu')).toBeFalsy();
     });
 });

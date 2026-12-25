@@ -783,3 +783,262 @@ export class AcpHistoryCache {
         });
     }
 }
+
+const ACP_DRAFT_DB_NAME = 'omt_acp_drafts_v1';
+const ACP_DRAFT_DB_VERSION = 1;
+const ACP_DRAFT_MAX_KEYS = 32;
+const ACP_DRAFT_MAX_ITEM_BYTES = 24 * 1024 * 1024;
+const ACP_DRAFT_MAX_TOTAL_BYTES = 48 * 1024 * 1024;
+
+function acpDraftEstimateBytes(items) {
+    let total = 0;
+    for (const item of items || []) {
+        total += Number(item?.size) || 0;
+        if (typeof item?.data_b64 === 'string') total += item.data_b64.length;
+        if (typeof item?.previewUrl === 'string') total += item.previewUrl.length;
+    }
+    return total;
+}
+
+function acpDraftRehydrateFile(record) {
+    const raw = record?.file || record?.blob || null;
+    const name = String(record?.name || 'file');
+    const type = String(record?.mime_type || raw?.type || 'application/octet-stream');
+    if (raw && typeof File === 'function') {
+        if (raw instanceof File) return raw;
+        if (raw instanceof Blob) {
+            try { return new File([raw], name, { type }); } catch (_) { return raw; }
+        }
+    }
+    if (raw instanceof Blob) return raw;
+    if (record?.bytes instanceof ArrayBuffer || ArrayBuffer.isView(record?.bytes)) {
+        const view = record.bytes instanceof ArrayBuffer ? new Uint8Array(record.bytes) : record.bytes;
+        if (typeof File === 'function') {
+            try { return new File([view], name, { type }); } catch (_) {}
+        }
+        if (typeof Blob === 'function') {
+            try { return new Blob([view], { type }); } catch (_) {}
+        }
+    }
+    return null;
+}
+
+export class AcpDraftAttachmentStore {
+    constructor(idbFactory = null, options = {}) {
+        this._idb = idbFactory ?? globalThis.indexedDB;
+        this._maxKeys = Number.isSafeInteger(options.maxKeys) && options.maxKeys > 0
+            ? options.maxKeys : ACP_DRAFT_MAX_KEYS;
+        this._maxItemBytes = Number.isSafeInteger(options.maxItemBytes) && options.maxItemBytes > 0
+            ? options.maxItemBytes : ACP_DRAFT_MAX_ITEM_BYTES;
+        this._maxTotalBytes = Number.isSafeInteger(options.maxTotalBytes) && options.maxTotalBytes > 0
+            ? options.maxTotalBytes : ACP_DRAFT_MAX_TOTAL_BYTES;
+        this._dbPromise = null;
+        this._db = null;
+        this._memory = new Map();
+    }
+
+    _open() {
+        if (!this._idb) return Promise.resolve(null);
+        if (this._dbPromise) return this._dbPromise;
+        this._dbPromise = new Promise((resolve) => {
+            try {
+                const req = this._idb.open(ACP_DRAFT_DB_NAME, ACP_DRAFT_DB_VERSION);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (!db.objectStoreNames.contains('drafts')) {
+                        const store = db.createObjectStore('drafts', { keyPath: 'key' });
+                        store.createIndex('updatedAt', 'updatedAt');
+                    }
+                };
+                let blocked = false;
+                req.onerror = req.onblocked = () => {
+                    blocked = true;
+                    this._dbPromise = null;
+                    resolve(null);
+                };
+                req.onsuccess = () => {
+                    const db = req.result;
+                    if (blocked) return db.close();
+                    this._db = db;
+                    db.onversionchange = () => {
+                        db.close();
+                        if (this._db === db) {
+                            this._db = null;
+                            this._dbPromise = null;
+                        }
+                    };
+                    resolve(db);
+                };
+            } catch (_) {
+                this._dbPromise = null;
+                resolve(null);
+            }
+        });
+        return this._dbPromise;
+    }
+
+    async _serializeItems(items, asArrayBuffer = false) {
+        const out = [];
+        let total = 0;
+        for (const att of items || []) {
+            if (!att) continue;
+            const size = Number(att.size || att.file?.size) || 0;
+            const hasBinary = Boolean(att.file || att.path || att.data_b64);
+            if (!hasBinary) continue;
+            if (size > this._maxItemBytes) continue;
+            const entry = {
+                id: String(att.id || ('att-' + Math.random().toString(36).slice(2, 9))),
+                kind: att.kind === 'image' ? 'image' : 'file',
+                name: String(att.name || 'file'),
+                mime_type: String(att.mime_type || att.file?.type || 'application/octet-stream'),
+                size,
+                path: att.path || null,
+                data_b64: att.data_b64 || null,
+                previewUrl: att.previewUrl || null,
+                file: null,
+                bytes: null,
+            };
+            if (att.file) {
+                if (asArrayBuffer && typeof att.file.arrayBuffer === 'function') {
+                    try {
+                        entry.bytes = await att.file.arrayBuffer();
+                    } catch (_) {
+                        continue;
+                    }
+                } else {
+                    entry.file = att.file;
+                }
+            }
+            const est = Math.max(size, (entry.data_b64?.length || 0) + (entry.previewUrl?.length || 0));
+            if (total + est > this._maxItemBytes && out.length > 0) break;
+            total += est;
+            out.push(entry);
+        }
+        return out;
+    }
+
+    async load(key) {
+        if (!key) return [];
+        const db = await this._open();
+        let record = null;
+        if (db) {
+            try {
+                const tx = db.transaction(['drafts'], 'readonly');
+                record = await acpHistoryRequest(tx.objectStore('drafts').get(key));
+            } catch (_) {
+                record = null;
+            }
+        } else {
+            record = this._memory.get(key) || null;
+        }
+        if (!record || !Array.isArray(record.items)) return [];
+        const restored = [];
+        for (const item of record.items) {
+            if (!item || typeof item !== 'object') continue;
+            const file = acpDraftRehydrateFile(item);
+            if (!file && !item.path && !item.data_b64) continue;
+            restored.push({
+                id: String(item.id || ('att-' + Math.random().toString(36).slice(2, 9))),
+                kind: item.kind === 'image' ? 'image' : 'file',
+                name: String(item.name || file?.name || 'file'),
+                mime_type: String(item.mime_type || file?.type || 'application/octet-stream'),
+                size: Number(item.size || file?.size) || 0,
+                file,
+                path: item.path || null,
+                data_b64: item.data_b64 || null,
+                previewUrl: item.previewUrl || null,
+                reading: false,
+                uploading: false,
+            });
+        }
+        return restored;
+    }
+
+    async save(key, items) {
+        if (!key) return false;
+        const list = Array.isArray(items) ? items : [];
+        if (!list.length) return this.remove(key);
+        const serialized = await this._serializeItems(list, false);
+        if (!serialized.length) return this.remove(key);
+        const record = {
+            key,
+            updatedAt: Date.now(),
+            bytes: acpDraftEstimateBytes(serialized),
+            items: serialized,
+        };
+        const db = await this._open();
+        if (!db) {
+            this._memory.set(key, record);
+            return true;
+        }
+        const writeRecord = async (rec) => {
+            const tx = db.transaction(['drafts'], 'readwrite');
+            const store = tx.objectStore('drafts');
+            store.put(rec);
+            const all = await acpHistoryRequest(store.getAll());
+            if (Array.isArray(all) && all.length > 1) {
+                all.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+                let keptBytes = 0;
+                for (let i = 0; i < all.length; i++) {
+                    const row = all[i];
+                    const rowBytes = Number(row?.bytes) || 0;
+                    if (i >= this._maxKeys || (i > 0 && keptBytes + rowBytes > this._maxTotalBytes)) {
+                        store.delete(row.key);
+                    } else {
+                        keptBytes += rowBytes;
+                    }
+                }
+            }
+            await new Promise((resolve, reject) => {
+                tx.oncomplete = () => resolve(true);
+                tx.onerror = tx.onabort = () => reject(tx.error || new Error('draft write failed'));
+            });
+            return true;
+        };
+        try {
+            return await writeRecord(record);
+        } catch (_) {
+            try {
+                const fallbackItems = await this._serializeItems(list, true);
+                if (!fallbackItems.length) return false;
+                return await writeRecord({
+                    key,
+                    updatedAt: Date.now(),
+                    bytes: acpDraftEstimateBytes(fallbackItems),
+                    items: fallbackItems,
+                });
+            } catch (_) {
+                return false;
+            }
+        }
+    }
+
+    async remove(key) {
+        if (!key) return false;
+        this._memory.delete(key);
+        const db = await this._open();
+        if (!db) return true;
+        try {
+            const tx = db.transaction(['drafts'], 'readwrite');
+            tx.objectStore('drafts').delete(key);
+            await new Promise((resolve, reject) => {
+                tx.oncomplete = () => resolve(true);
+                tx.onerror = tx.onabort = () => reject(tx.error || new Error('draft remove failed'));
+            });
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+}
+
+let _sharedAcpDraftStore = null;
+export function getAcpDraftStore() {
+    if (!_sharedAcpDraftStore) _sharedAcpDraftStore = new AcpDraftAttachmentStore();
+    return _sharedAcpDraftStore;
+}
+
+export function removeAcpDraftAttachments(key) {
+    if (!key) return Promise.resolve(false);
+    return getAcpDraftStore().remove(key);
+}

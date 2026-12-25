@@ -838,7 +838,7 @@
             const addTip = g
                 ? this._deviceT('devices_group_add_account', { name: displayName })
                 : this._deviceT('devices_group_add_direct');
-            html += `<div class="group-header" data-group="${this.escAttr(g)}"
+            html += `<div class="group-header" role="button" tabindex="0" aria-expanded="${!collapsed}" data-group="${this.escAttr(g)}"
                 title="${this.escAttr(displayName)}"
                 data-act="device-group-header" data-arg-name="${this.escAttr(displayName)}" data-arg-group="${this.escAttr(g)}">
                 <span class="group-chevron">${chevron}</span>
@@ -886,6 +886,7 @@
             this._setupDeviceTouchDragDrop();
         }
         this._setupDeviceTooltipPositioning();
+        this._setupDeviceKeyboardAccess?.(list);
         this._syncOnlineOnlyButton();
         // Polling rebuilds the list under a reading pointer: re-pin the
         // detail tooltip on the new nodes (same device, same coordinates),
@@ -897,6 +898,25 @@
             else this._pinnedDeviceTooltipId = null;
         }
         this._syncOpenDeviceInfoModal?.();
+    }
+
+    _setupDeviceKeyboardAccess(list) {
+        if (!list || this._deviceKeyboardAccessList === list) return;
+        this._deviceKeyboardAccessList = list;
+        list.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            const header = event.target.closest('.group-header');
+            if (header && !this._deviceDragging && !event.target.closest('button')) {
+                event.preventDefault();
+                header.click();
+                return;
+            }
+            const row = event.target.closest('.device-item');
+            if (row && !this._deviceDragging && event.target.matches('.device-status-dot, .device-item')) {
+                event.preventDefault();
+                row.click();
+            }
+        });
     }
 
     // Online-only eye (field feedback 2026-09-23): the sessions-tab
@@ -1632,10 +1652,14 @@
         this._deviceCtxMenuFadeTimer = null;
         menu.classList.remove('ctx-menu-closing');
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
-        const devIcons = document.getElementById('deviceContextIcons')?.content;
-        for (const row of menu.children) {
-            const icon = devIcons?.querySelector(`[data-icon="${row.dataset.act}"]`);
-            if (icon) row.prepend(icon.cloneNode(true));
+        if (typeof this._hydrateContextMenuIcons === 'function') {
+            this._hydrateContextMenuIcons(menu, ['deviceContextIcons', 'commonContextIcons']);
+        } else {
+            const devIcons = document.getElementById('deviceContextIcons')?.content;
+            for (const row of menu.children) {
+                const icon = devIcons?.querySelector(`[data-icon="${row.dataset.act}"]`);
+                if (icon) row.prepend(icon.cloneNode(true));
+            }
         }
         this._showSnapshotMenuState?.(menu, deviceId);
         this._bindContextMenuHoverSubmenus?.(menu, 'device');
@@ -1717,6 +1741,7 @@
         }
         html += `<div class="ctx-item ctx-divider" data-act="device-move-to-new-group">+ ${this.escHtml(this._deviceT('group_new_title'))}</div>`;
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         const trigger = ctxMenu.querySelector('[data-act="ctx-device-move-to-group"]');
         trigger?.setAttribute('aria-expanded', 'true');
         const triggerRect = trigger?.getBoundingClientRect();
@@ -1772,6 +1797,7 @@
         this.hideDeviceContextMenu();
         this._deviceContextGroupName = groupName;
         const menu = document.getElementById('deviceGroupContextMenu');
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         menu.style.display = 'block';
         menu.style.left = x + 'px';
         menu.style.top = y + 'px';
@@ -1838,15 +1864,16 @@
         if (groupName === undefined) return;
         const rect = ctxMenu.getBoundingClientRect();
         const display = (g) => g || this._deviceT('default_group');
-        let html = `<div class="ctx-item" data-act="device-group-move-pos" data-arg-pos="top">${this.escHtml(this._deviceT('group_move_top'))}</div>`
-            + `<div class="ctx-item" data-act="device-group-move-pos" data-arg-pos="bottom">${this.escHtml(this._deviceT('group_move_bottom'))}</div>`;
+        let html = `<div class="ctx-item" data-act="device-group-move-pos" data-icon-key="move-pos-top" data-arg-pos="top">${this.escHtml(this._deviceT('group_move_top'))}</div>`
+            + `<div class="ctx-item" data-act="device-group-move-pos" data-icon-key="move-pos-bottom" data-arg-pos="bottom">${this.escHtml(this._deviceT('group_move_bottom'))}</div>`;
         const others = this._deviceGroupFullOrder().filter(g => g !== groupName);
         if (others.length) html += '<div class="ctx-divider"></div>';
         for (const g of others) {
             const label = this._deviceT('group_move_after', { name: display(g) });
-            html += `<div class="ctx-item" data-act="device-group-move-pos" data-arg-pos="${this.escAttr('after:' + g)}">${this.escHtml(label)}</div>`;
+            html += `<div class="ctx-item" data-act="device-group-move-pos" data-icon-key="move-pos-after" data-arg-pos="${this.escAttr('after:' + g)}">${this.escHtml(label)}</div>`;
         }
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         this._positionSubmenu?.(menu, rect);
     }
 

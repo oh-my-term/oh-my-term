@@ -389,3 +389,55 @@ test("autonomous background turn emits start/end and canUseTool closes post-noti
     assert.equal(events[0][1]._meta.omtBackground, started.turn_id);
     assert.deepEqual(events[1][1]._meta.omtBackgroundTurn, { turn_id: started.turn_id, state: "completed" });
 });
+
+test("TaskStop and TaskOutput terminal tool results clear activeTasks and stopTask reconciles gone tasks", async () => {
+    const agent = new Agent();
+    await agent.createSession({});
+    agent.sessions.s.query.stopTask = async id => {
+        if (id === "zombie1") throw new Error("Task zombie1 not found");
+        throw new Error("network timeout");
+    };
+    agent.sdk.push({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c1" }] },
+        tool_use_result: { backgroundTaskId: "b9c2bea" } });
+    agent.sdk.push({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c2" }] },
+        tool_use_result: { backgroundTaskId: "b9d4719" } });
+    agent.sdk.push({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c3" }] },
+        tool_use_result: { backgroundTaskId: "zombie1" } });
+    agent.sdk.push({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c4" }] },
+        tool_use_result: { backgroundTaskId: "real-err" } });
+    await setImmediate();
+    assert.equal(agent.sessions.s.activeTasks.size, 4);
+
+    // Claude's own TaskStop result must clear activeTasks without waiting for system.task_notification.
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: {
+            message: "Successfully stopped task: b9c2bea (sleep 999)",
+            task_id: "b9c2bea",
+            task_type: "local_bash",
+        },
+    });
+    // TaskOutput observing a killed/completed task must clear activeTasks too.
+    agent.sdk.push({
+        type: "user",
+        tool_use_result: {
+            retrieval_status: "success",
+            task: { task_id: "b9d4719", status: "killed" },
+        },
+    });
+    await setImmediate();
+    assert.equal(agent.sessions.s.activeTasks.has("b9c2bea"), false);
+    assert.equal(agent.sessions.s.activeTasks.has("b9d4719"), false);
+
+    // Stopping an already-gone task reconciles it as stopped instead of failing forever.
+    await agent.extMethod("_omt/stop_task", { sessionId: "s", taskId: "zombie1" });
+    assert.equal(agent.sessions.s.activeTasks.has("zombie1"), false);
+    assert.deepEqual(agent.background.at(-1)._meta.omtBackgroundTask, { task_id: "zombie1", state: "stopped" });
+
+    // Non-gone errors still surface so genuine failures are not masked.
+    await assert.rejects(
+        agent.extMethod("_omt/stop_task", { sessionId: "s", taskId: "real-err" }),
+        /network timeout/,
+    );
+    assert.equal(agent.sessions.s.activeTasks.has("real-err"), true);
+});

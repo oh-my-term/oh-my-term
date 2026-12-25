@@ -232,6 +232,26 @@ impl AcpSession {
                         if frame.json_complete() && let Some(event) = user_message.take() {
                             // Keep the journal armed until the adapter confirms injection.
                             if req["method"] != "_session/steering" {
+                                if prompt.auto_retry_attempt == 0
+                                    && supports_fork_edit_agent(&self.agent_id)
+                                {
+                                    let prev_mode = st.edit_last_message_mode();
+                                    if st.fork_edit_user_turns == 0 {
+                                        st.fork_edit_prev_point = Some(ForkEditPoint::FreshSession);
+                                    } else {
+                                        st.fork_edit_prev_point = st
+                                            .fork_edit_last_completed_msg_id
+                                            .clone()
+                                            .map(ForkEditPoint::AtMessage);
+                                    }
+                                    st.fork_edit_current_turn_msg_id = None;
+                                    st.fork_edit_user_turns =
+                                        st.fork_edit_user_turns.saturating_add(1);
+                                    if st.edit_last_message_mode() != prev_mode {
+                                        let cap_ev = st.edit_capability_event();
+                                        st.emit_event(cap_ev);
+                                    }
+                                }
                                 st.commit_prompt(prompt, event);
                             }
                         }
@@ -529,9 +549,17 @@ impl AcpSession {
                     }) && !st.sleeping && !st.prompt_permission_blocked(&session.agent_id)
                         && st.child_settings.pending_write.is_none()
                         && st.check_prompt_model(&session.agent_id).is_ok());
+                let prev_edit_mode = st.edit_last_message_mode();
+                if supports_fork_edit_agent(&session.agent_id) && st.child_gen == ctx.child_gen {
+                    st.fork_edit_last_completed_msg_id = st.fork_edit_current_turn_msg_id.take();
+                }
                 let leftover = st.complete_turn(
                     ctx.child_gen, &ctx.turn_id, completed_at_ms, duration_ms, res, auth_issue.is_some(),
                 ).unwrap_or_default();
+                if st.edit_last_message_mode() != prev_edit_mode {
+                    let cap_ev = st.edit_capability_event();
+                    st.emit_event(cap_ev);
+                }
                 let mut auto_retry_plan = None;
                 if let Some(err_text) = transient_err
                     && auth_issue.is_none()
@@ -762,6 +790,7 @@ impl AcpSession {
         raw_text: String,
         attachments: Vec<AcpPromptAttachment>,
         client_req_id: Option<String>,
+        confirm_fork: bool,
     ) {
         let text = raw_text.trim().to_string();
         if text.is_empty() && attachments.is_empty() {
@@ -775,6 +804,12 @@ impl AcpSession {
             },
             SlashUndo {
                 cmd: &'static str,
+            },
+            ForkRewind {
+                acp_sid: String,
+                cwd: String,
+                child_gen: u64,
+                point: ForkEditPoint,
             },
         }
         let strategy = {
@@ -805,6 +840,17 @@ impl AcpSession {
                 Some(EditStrategy::SlashUndo { cmd: "/undo" })
             } else if st.has_command("rewind") {
                 Some(EditStrategy::SlashUndo { cmd: "/rewind" })
+            } else if supports_fork_edit_agent(&self.agent_id)
+                && st.can_fork_edit_last_message()
+                && let (Some(acp_sid), Some(point)) =
+                    (st.acp_session_id.clone(), st.fork_edit_prev_point.clone())
+            {
+                Some(EditStrategy::ForkRewind {
+                    acp_sid,
+                    cwd: st.current_cwd(),
+                    child_gen: st.child_gen,
+                    point,
+                })
             } else {
                 None
             }
@@ -847,20 +893,17 @@ impl AcpSession {
                             }));
                             return;
                         }
-                        let (rewound_turn_id, can_still_edit) = {
+                        let (rewound_turn_id, cap_ev) = {
                             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.last_rewind_cursor_id = None;
                             let tid = st.truncate_last_user_turn();
-                            (tid, st.can_edit_last_message())
+                            (tid, st.edit_capability_event())
                         };
                         self.emit_event(json!({
                             "type": "turn_rewound",
                             "turn_id": rewound_turn_id,
                         }));
-                        self.emit_event(json!({
-                            "type": "edit_capability_update",
-                            "can_edit_last_message": can_still_edit,
-                        }));
+                        self.emit_event(cap_ev);
                         let _ = self.persist_to_disk();
                         self.submit_prompt(text, attachments, None, client_req_id)
                             .await;
@@ -870,6 +913,206 @@ impl AcpSession {
                             "type": "turn_error",
                             "client_req_id": client_req_id,
                             "message": format!("Failed to rewind last message: {err}"),
+                        }));
+                    }
+                }
+            }
+            EditStrategy::ForkRewind {
+                acp_sid,
+                cwd,
+                child_gen,
+                point,
+            } => {
+                if !confirm_fork {
+                    self.emit_event(json!({
+                        "type": "turn_error",
+                        "client_req_id": client_req_id,
+                        "message": "Confirm branching into a new session before editing the previous message.",
+                    }));
+                    return;
+                }
+                let _mode_guard = self.mode_lock.lock().await;
+                let _resume_guard = self.resume_lock.lock().await;
+                let still_valid = {
+                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.running
+                        && !st.sleeping
+                        && !st.turn_active
+                        && !st.provider_switching
+                        && st.child_gen == child_gen
+                        && st.acp_session_id.as_deref() == Some(acp_sid.as_str())
+                        && st.can_fork_edit_last_message()
+                        && st.fork_edit_prev_point.as_ref() == Some(&point)
+                };
+                if !still_valid {
+                    self.emit_event(json!({
+                        "type": "turn_error",
+                        "client_req_id": client_req_id,
+                        "message": "Session changed before branching; try editing the last message again.",
+                    }));
+                    return;
+                }
+                let (method, params, loaded_existing) = match &point {
+                    ForkEditPoint::FreshSession => {
+                        let mut p = json!({
+                            "cwd": cwd,
+                            "mcpServers": [],
+                        });
+                        if let Some(meta) = self.build_claude_session_meta_from_state() {
+                            p["_meta"] = meta;
+                        }
+                        ("session/new", p, false)
+                    }
+                    ForkEditPoint::AtMessage(target_msg_id) => {
+                        let mut p = json!({
+                            "sessionId": acp_sid,
+                            "cwd": cwd,
+                            "mcpServers": [],
+                        });
+                        if is_antigravity(&self.agent_id) {
+                            p["_meta"] = json!({
+                                "jetbrains": {
+                                    "air": {
+                                        "fork": {
+                                            "messageId": target_msg_id,
+                                        }
+                                    }
+                                }
+                            });
+                        } else if self.is_claude_agent() {
+                            let mut meta = self
+                                .build_claude_session_meta_from_state()
+                                .unwrap_or_else(|| json!({}));
+                            if !meta.is_object() {
+                                meta = json!({});
+                            }
+                            let cc = meta
+                                .as_object_mut()
+                                .unwrap()
+                                .entry("claudeCode")
+                                .or_insert_with(|| json!({}));
+                            if !cc.is_object() {
+                                *cc = json!({});
+                            }
+                            let opts = cc
+                                .as_object_mut()
+                                .unwrap()
+                                .entry("options")
+                                .or_insert_with(|| json!({}));
+                            if !opts.is_object() {
+                                *opts = json!({});
+                            }
+                            opts.as_object_mut()
+                                .unwrap()
+                                .insert("resumeSessionAt".into(), Value::String(target_msg_id.clone()));
+                            p["_meta"] = meta;
+                        }
+                        ("session/fork", p, true)
+                    }
+                };
+                match self
+                    .send_rpc_request_checked(
+                        method,
+                        params,
+                        Some(Duration::from_secs(45)),
+                        child_gen,
+                        |_| Ok(()),
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        let Some(new_sid) = reply
+                            .get("sessionId")
+                            .or_else(|| reply.get("session_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                        else {
+                            self.emit_event(json!({
+                                "type": "turn_error",
+                                "client_req_id": client_req_id,
+                                "message": "Agent did not return a session ID for the branched session.",
+                            }));
+                            return;
+                        };
+                        if let Err(err) = self
+                            .sync_opened_session_settings(&new_sid, child_gen, &reply, loaded_existing)
+                            .await
+                        {
+                            self.close_acp_session_best_effort(&new_sid, child_gen).await;
+                            self.emit_event(json!({
+                                "type": "turn_error",
+                                "client_req_id": client_req_id,
+                                "message": format!("Branched session failed permission/model verification: {err}"),
+                            }));
+                            return;
+                        }
+                        if acp_sid != new_sid {
+                            self.close_acp_session_best_effort(&acp_sid, child_gen).await;
+                        }
+                        let (rewound_turn_id, cap_ev) = {
+                            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.acp_session_id = Some(new_sid.clone());
+                            if let Some(modes_obj) = reply.get("modes")
+                                && let Some(cm) = modes_obj
+                                    .get("currentModeId")
+                                    .or_else(|| modes_obj.get("current_mode_id"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                st.latest_mode = Some(cm.to_string());
+                            }
+                            if let Some(cfg_opts) = reply
+                                .get("configOptions")
+                                .or_else(|| reply.get("config_options"))
+                                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                            {
+                                st.latest_config_options = Some(cfg_opts.clone());
+                            }
+                            if let Some(models_obj) = reply.get("models") {
+                                st.latest_models = Some(models_obj.clone());
+                            }
+                            let latest_models_snapshot = st.latest_models.clone();
+                            let latest_config_snapshot = st.latest_config_options.clone();
+                            if let Some(Value::Object(ref mut map)) = st.ready_event {
+                                map.insert("acp_session_id".into(), Value::String(new_sid.clone()));
+                                if let Some(m) = latest_models_snapshot {
+                                    map.insert("models".into(), m);
+                                }
+                                if let Some(c) = latest_config_snapshot {
+                                    map.insert("config_options".into(), c);
+                                }
+                            }
+                            st.fork_edit_prev_point = None;
+                            st.fork_edit_current_turn_msg_id = None;
+                            st.fork_edit_last_completed_msg_id = match point {
+                                ForkEditPoint::AtMessage(id) => Some(id),
+                                ForkEditPoint::FreshSession => None,
+                            };
+                            st.fork_edit_user_turns = st.fork_edit_user_turns.saturating_sub(1);
+                            let tid = st.truncate_last_user_turn();
+                            (tid, st.edit_capability_event())
+                        };
+                        self.emit_event(json!({
+                            "type": "turn_rewound",
+                            "turn_id": rewound_turn_id,
+                            "acp_session_id": new_sid,
+                            "forked": true,
+                        }));
+                        self.emit_event(cap_ev);
+                        let _ = self.persist_to_disk();
+                        self.notify_catalog();
+                        drop(_resume_guard);
+                        drop(_mode_guard);
+                        self.submit_prompt(text, attachments, None, client_req_id)
+                            .await;
+                    }
+                    Err(err) => {
+                        self.emit_event(json!({
+                            "type": "turn_error",
+                            "client_req_id": client_req_id,
+                            "message": format!("Failed to branch session for editing: {err}"),
                         }));
                     }
                 }

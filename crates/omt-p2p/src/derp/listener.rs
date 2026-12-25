@@ -219,9 +219,10 @@ pub(super) fn spawn_single_derp_listener(
                     );
                 }
             }
+            let sleep_dur = omt_common::reconnect::jitter_backoff(backoff);
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(backoff) => {}
+                _ = tokio::time::sleep(sleep_dur) => {}
             }
             backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
         }

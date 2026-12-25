@@ -1,6 +1,6 @@
 use super::*;
 use rusqlite::{Connection, OpenFlags};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 impl AcpSession {
     pub(super) async fn list_subagents(
@@ -253,6 +253,213 @@ fn parse_event_ts_ms(event: &Value) -> Option<u64> {
         .and_then(crate::acp_history_replay::parse_rfc3339_ms)
 }
 
+const MAX_SUBAGENT_LOG_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SUBAGENT_HEAD_SCAN_BYTES: u64 = 128 * 1024;
+const MAX_SUBAGENT_MESSAGES: usize = 200;
+
+fn push_subagent_msg(
+    messages: &mut VecDeque<Value>,
+    first_user: &mut Option<Value>,
+    first_user_evicted: &mut bool,
+    msg: Value,
+    is_user_text: bool,
+) {
+    if is_user_text && first_user.is_none() {
+        *first_user = Some(msg.clone());
+    }
+    messages.push_back(msg);
+    if messages.len() > MAX_SUBAGENT_MESSAGES {
+        if let Some(dropped) = messages.pop_front()
+            && first_user.as_ref() == Some(&dropped)
+        {
+            *first_user_evicted = true;
+        }
+    }
+}
+
+fn append_project_child_event(
+    line: &[u8],
+    parent: &str,
+    id: &str,
+    first_user: &mut Option<Value>,
+    first_user_evicted: &mut bool,
+    messages: &mut VecDeque<Value>,
+) {
+    let Ok(event) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    if event["sessionId"] != parent || event["agentId"] != id || event["isMeta"] == true {
+        return;
+    }
+    let Some(role @ ("user" | "assistant")) = event["type"].as_str() else {
+        return;
+    };
+    let ts_ms = parse_event_ts_ms(&event);
+    let content = &event["message"]["content"];
+    if let Some(text) = content.as_str() {
+        let mut msg = json!({"role":role,"text":truncate_str(text,4096)});
+        if let Some(ts) = ts_ms {
+            msg["ts"] = json!(ts);
+        }
+        push_subagent_msg(messages, first_user, first_user_evicted, msg, role == "user");
+    }
+    for block in content.as_array().into_iter().flatten() {
+        if block["type"] == "text"
+            && let Some(text) = block["text"].as_str()
+        {
+            let mut msg = json!({"role":role,"text":truncate_str(text,4096)});
+            if let Some(ts) = ts_ms {
+                msg["ts"] = json!(ts);
+            }
+            push_subagent_msg(messages, first_user, first_user_evicted, msg, role == "user");
+        } else if block["type"] == "tool_use"
+            && let Some(tool) = block["name"].as_str()
+        {
+            let mut msg = json!({
+                "role": "tool",
+                "text": truncate_str(tool, 128),
+                "title": subagent_tool_title(tool, block.get("input")),
+                "kind": infer_subagent_tool_kind(tool),
+                "status": "in_progress",
+            });
+            if let Some(tid) = block
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                msg["tool_call_id"] = json!(truncate_str(tid, 128));
+            }
+            if let Some(input) = block.get("input").filter(|v| !v.is_null()) {
+                msg["raw_input"] = truncate_json_value(Some(input));
+            }
+            if let Some(ts) = ts_ms {
+                msg["ts"] = json!(ts);
+            }
+            push_subagent_msg(messages, first_user, first_user_evicted, msg, false);
+        } else if block["type"] == "tool_result"
+            && let Some(tid) = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            && let Some(existing) = messages
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"] == "tool" && m["tool_call_id"].as_str() == Some(tid))
+        {
+            let is_err = block
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            existing["status"] = json!(if is_err { "failed" } else { "completed" });
+            if let Some(out) = block.get("content").and_then(extract_tool_result_text) {
+                existing["raw_output"] = json!(out);
+            }
+        }
+    }
+}
+
+fn read_project_child_messages(
+    dir: &Path,
+    relative: &Path,
+    parent: &str,
+    id: &str,
+) -> Option<Vec<Value>> {
+    let path = dir.join(relative);
+    if path.canonicalize().ok()? != dir.canonicalize().ok()?.join(relative) {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let mut first_user: Option<Value> = None;
+    let mut first_user_evicted = false;
+    let mut messages: VecDeque<Value> = VecDeque::new();
+    let mut line_buf = Vec::new();
+
+    if file_len > MAX_SUBAGENT_LOG_SCAN_BYTES {
+        // File exceeds scan cap: read the head first so the initial task prompt
+        // is preserved, then scan the tail window for recent activity.
+        let mut head_reader = BufReader::new(f.try_clone().ok()?.take(MAX_SUBAGENT_HEAD_SCAN_BYTES));
+        while first_user.is_none() {
+            line_buf.clear();
+            let Ok(n) = head_reader.read_until(b'\n', &mut line_buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let mut head_dummy = VecDeque::new();
+            let mut head_evicted = false;
+            append_project_child_event(
+                &line_buf,
+                parent,
+                id,
+                &mut first_user,
+                &mut head_evicted,
+                &mut head_dummy,
+            );
+        }
+        first_user_evicted = first_user.is_some();
+        let start = file_len.saturating_sub(MAX_SUBAGENT_LOG_SCAN_BYTES);
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut tail_reader = BufReader::new(f.take(MAX_SUBAGENT_LOG_SCAN_BYTES));
+        // Skip the partial first line after seeking into the middle of the file.
+        line_buf.clear();
+        let _ = tail_reader.read_until(b'\n', &mut line_buf);
+        loop {
+            line_buf.clear();
+            let Ok(n) = tail_reader.read_until(b'\n', &mut line_buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let mut ignored_first = first_user.clone();
+            append_project_child_event(
+                &line_buf,
+                parent,
+                id,
+                &mut ignored_first,
+                &mut first_user_evicted,
+                &mut messages,
+            );
+        }
+    } else {
+        let mut reader = BufReader::new(f);
+        loop {
+            line_buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            append_project_child_event(
+                &line_buf,
+                parent,
+                id,
+                &mut first_user,
+                &mut first_user_evicted,
+                &mut messages,
+            );
+        }
+    }
+
+    if first_user_evicted
+        && let Some(prompt) = first_user
+        && messages.front() != Some(&prompt)
+    {
+        if messages.len() >= MAX_SUBAGENT_MESSAGES {
+            messages.pop_front();
+        }
+        messages.push_front(prompt);
+    }
+    Some(messages.into_iter().collect())
+}
+
 // Claude and Qoder both store agents under <project>/<session>/subagents.
 fn project_children(projects: &Path, parent: &str, child: Option<&str>) -> Option<Vec<Value>> {
     let Some(log) = session_list::find_claude_session_jsonl(&projects, parent) else {
@@ -308,83 +515,13 @@ fn project_children(projects: &Path, parent: &str, child: Option<&str>) -> Optio
             row["teammate"] = json!(name);
         }
         if child == Some(id)
-            && let Some(data) = read_tail(
+            && let Some(messages) = read_project_child_messages(
                 &projects,
                 &dir.join(format!("agent-{id}.jsonl")),
-                1024 * 1024,
+                parent,
+                id,
             )
         {
-            let mut messages: VecDeque<Value> = VecDeque::new();
-            let push_msg = |messages: &mut VecDeque<Value>, msg: Value| {
-                messages.push_back(msg);
-                if messages.len() > 80 {
-                    messages.pop_front();
-                }
-            };
-            for line in data.split(|b| *b == b'\n') {
-                let Ok(event) = serde_json::from_slice::<Value>(line) else {
-                    continue;
-                };
-                if event["sessionId"] != parent || event["agentId"] != id || event["isMeta"] == true
-                {
-                    continue;
-                }
-                let Some(role @ ("user" | "assistant")) = event["type"].as_str() else {
-                    continue;
-                };
-                let ts_ms = parse_event_ts_ms(&event);
-                let content = &event["message"]["content"];
-                if let Some(text) = content.as_str() {
-                    let mut msg = json!({"role":role,"text":truncate_str(text,4096)});
-                    if let Some(ts) = ts_ms {
-                        msg["ts"] = json!(ts);
-                    }
-                    push_msg(&mut messages, msg);
-                }
-                for block in content.as_array().into_iter().flatten() {
-                    if block["type"] == "text"
-                        && let Some(text) = block["text"].as_str()
-                    {
-                        let mut msg = json!({"role":role,"text":truncate_str(text,4096)});
-                        if let Some(ts) = ts_ms {
-                            msg["ts"] = json!(ts);
-                        }
-                        push_msg(&mut messages, msg);
-                    } else if block["type"] == "tool_use"
-                        && let Some(tool) = block["name"].as_str()
-                    {
-                        let mut msg = json!({
-                            "role": "tool",
-                            "text": truncate_str(tool, 128),
-                            "title": subagent_tool_title(tool, block.get("input")),
-                            "kind": infer_subagent_tool_kind(tool),
-                            "status": "in_progress",
-                        });
-                        if let Some(tid) = block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                            msg["tool_call_id"] = json!(truncate_str(tid, 128));
-                        }
-                        if let Some(input) = block.get("input").filter(|v| !v.is_null()) {
-                            msg["raw_input"] = truncate_json_value(Some(input));
-                        }
-                        if let Some(ts) = ts_ms {
-                            msg["ts"] = json!(ts);
-                        }
-                        push_msg(&mut messages, msg);
-                    } else if block["type"] == "tool_result"
-                        && let Some(tid) = block.get("tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty())
-                        && let Some(existing) = messages
-                            .iter_mut()
-                            .rev()
-                            .find(|m| m["role"] == "tool" && m["tool_call_id"].as_str() == Some(tid))
-                    {
-                        let is_err = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                        existing["status"] = json!(if is_err { "failed" } else { "completed" });
-                        if let Some(out) = block.get("content").and_then(extract_tool_result_text) {
-                            existing["raw_output"] = json!(out);
-                        }
-                    }
-                }
-            }
             row["messages"] = json!(messages);
         }
         rows.push(row);
@@ -690,6 +827,58 @@ mod tests {
         assert_eq!(msgs[0]["raw_output"], "all 10 passed");
         assert_eq!(msgs[1]["status"], "failed");
         assert_eq!(msgs[1]["raw_output"], "exit 1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn project_child_preserves_initial_prompt_past_one_mib_and_message_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "omt-project-large-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let logs = dir.join("repo/root/subagents");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(dir.join("repo/root.jsonl"), "").unwrap();
+        std::fs::write(logs.join("agent-big.meta.json"), r#"{"description":"big"}"#).unwrap();
+
+        let mut content = String::new();
+        // Line 0: initial user task prompt.
+        content.push_str(
+            r#"{"sessionId":"root","agentId":"big","type":"user","timestamp":"2026-12-24T17:52:52.000Z","message":{"content":"Initial subagent task prompt"}}"#,
+        );
+        content.push('\n');
+        // >1.2 MiB of non-chat api-request-blob lines (the exact bloat Claude Code writes).
+        let pad = "x".repeat(64 * 1024);
+        for _ in 0..20 {
+            content.push_str(&format!(
+                r#"{{"sessionId":"root","agentId":"big","type":"api-request-blob","blob":"{pad}"}}"#
+            ));
+            content.push('\n');
+        }
+        // >200 tool calls to verify ring buffer keeps both initial prompt and latest tools.
+        for i in 0..210 {
+            content.push_str(&format!(
+                r#"{{"sessionId":"root","agentId":"big","type":"assistant","message":{{"content":[{{"type":"tool_use","id":"tu-{i}","name":"Bash","input":{{"command":"echo {i}","description":"Step {i}"}}}}]}}}}"#
+            ));
+            content.push('\n');
+            content.push_str(&format!(
+                r#"{{"sessionId":"root","agentId":"big","type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"tu-{i}","is_error":false,"content":"ok {i}"}}]}}}}"#
+            ));
+            content.push('\n');
+        }
+        std::fs::write(logs.join("agent-big.jsonl"), content).unwrap();
+
+        let rows = project_children(&dir, "root", Some("big")).unwrap();
+        let msgs = rows[0]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), MAX_SUBAGENT_MESSAGES);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["text"], "Initial subagent task prompt");
+        let last = msgs.last().unwrap();
+        assert_eq!(last["role"], "tool");
+        assert_eq!(last["title"], "Step 209");
+        assert_eq!(last["status"], "completed");
+        assert_eq!(last["raw_output"], "ok 209");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

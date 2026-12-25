@@ -217,7 +217,9 @@
         const overlaySession = el => paneSession(el) || this.currentSessionId;
         const menuThen = (fn) => (el, ev) => { fn(el, ev); this.closeMenu(); };
         const navThen = (fn) => (el) => {
-            fn(el, this._navSessionId || this.currentSessionId);
+            const sid = this._navSessionId || this.currentSessionId;
+            const isSubTerm = Boolean(this._navSubTerm);
+            fn(el, sid, isSubTerm);
             this.closeNavDropdown();
         };
         return {
@@ -250,7 +252,11 @@
                 'toggle-freeze': () => this.toggleFreeze(),
                 'toggle-menu': () => this.toggleMenu(),
                 // Lives in the nav dropdown (#235) — close that, not the gear menu.
-                'paste-file': navThen((_, sid) => {
+                'paste-file': navThen((_, sid, isSubTerm) => {
+                    if (isSubTerm) {
+                        this.pasteFileFromMenu(sid, { subTerm: true });
+                        return;
+                    }
                     this._activateNavTarget(sid);
                     this.pasteFileFromMenu();
                 }),
@@ -279,6 +285,7 @@
                 'start-remote-debug': menuThen(() => this.startRemoteDebug()),
                 'open-version-modal': menuThen(() => this.openVersionModal()),
                 'open-help': menuThen(() => this.openHelp()),
+                'open-ephemeral-shell': menuThen(() => this.openEphemeralShell()),
                 'open-debug-console': menuThen(() => window.__omtDebug?.toggle()),
                 'logout': menuThen(() => this.doLogout()),
                 'switch-tab': (el) => this.switchTab(el.getAttribute('data-arg-tab')),
@@ -298,6 +305,7 @@
                 'peer-unpair': (el) => this.peerUnpair(el.getAttribute('data-arg-pubkey')),
                 'peer-copy-addr': (el) => this.peerCopyAddr(el.getAttribute('data-arg-addr')),
                 'peer-retry-start': () => this.peerRetryStart(),
+                'peer-go-online': () => this.peerToggleOnline(true),
                 'peer-toggle-local': () => this.peerToggleLocal(),
                 'peer-toggle-paired': () => this.peerTogglePaired(),
                 'peer-open-connect': () => this.peerOpenConnectModal(),
@@ -320,13 +328,31 @@
                 'peer-copy-fp': (el) => this.peerCopyFingerprint(el.getAttribute('data-arg-fp')),
                 'peer-copy-msg': (el) => this.peerCopyMessage(el.getAttribute('data-arg-id'), el.getAttribute('data-arg-msg')),
                 'peer-clear-messages': (el) => this.peerClearMessages(el.getAttribute('data-arg-id')),
-                'nav-scroll': navThen((el, sid) => this.scrollTerminal(el.getAttribute('data-arg-where'), sid)),
-                'nav-refit': navThen((_, sid) => this.refitTerminal(sid)),
-                'nav-refresh-snapshot': navThen((_, sid) => this.refreshTerminalSnapshot(sid)),
-                'nav-clear-screen': navThen((_, sid) => this.sendCtrlL(sid)),
-                'nav-freeze': navThen((_, sid) => this._navSessionId ? this._splitToggleFreeze(sid) : this.toggleFreeze()),
+                'nav-scroll': navThen((el, sid, isSubTerm) => isSubTerm
+                    ? this.scrollSubTerm(el.getAttribute('data-arg-where'), sid)
+                    : this.scrollTerminal(el.getAttribute('data-arg-where'), sid)),
+                'nav-refit': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.reassertSubTermSize(sid)
+                    : this.refitTerminal(sid)),
+                'nav-refresh-snapshot': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.refreshSubTermSnapshot(sid)
+                    : this.refreshTerminalSnapshot(sid)),
+                'nav-clear-screen': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.sendSubTermCtrlL(sid)
+                    : this.sendCtrlL(sid)),
+                'nav-freeze': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.toggleSubTermFreeze(sid)
+                    : (this._navSessionId ? this._splitToggleFreeze(sid) : this.toggleFreeze())),
                 'nav-export-acp-history': navThen((_, sid) => this.exportAcpHistory(sid)),
-                'toggle-inputbox': () => this.toggleInputbox(this._navSessionId || this.currentSessionId),
+                'toggle-inputbox': () => {
+                    if (this._navSubTerm) {
+                        const sid = this._navSessionId || this.currentSessionId;
+                        this.closeNavDropdown();
+                        this.toggleSubTermInputbox(sid);
+                        return;
+                    }
+                    this.toggleInputbox(this._navSessionId || this.currentSessionId);
+                },
                 'files-mkdir': (el) => this.fileMkdir(el.closest('.files-panel')),
                 'files-new-file': (el) => this.fileNewFile(el.closest('.files-panel')),
                 'files-upload-pick': () => this._filesElement('fileUploadInput')?.click(),
@@ -901,8 +927,9 @@
         // surface). Anything but the stored '0' keeps the default: auto-show.
         let autoShow = true;
         try { autoShow = localStorage.getItem('omt_soft_kb_auto') !== '0'; } catch (_) {}
-        const activeIsAcp = !this._splitView && !!(this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp);
-        const show = this.isMobile && autoShow && softKeyboardCapable && terminalVisible && !settingsOpen && !loginShown && !activeIsAcp;
+        const ephemeralOpen = Boolean(this._ephemeralShell?.isOpen?.());
+        const activeIsAcp = !ephemeralOpen && !this._splitView && !!(this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp) && !this._subTermPanelOpen;
+        const show = this.isMobile && autoShow && softKeyboardCapable && (ephemeralOpen || (terminalVisible && !settingsOpen && !loginShown && !activeIsAcp));
         const wasShown = softKb.style.display === 'block';
         softKb.style.display = show ? 'block' : 'none';
         // 整板隐藏(切 view/登录/设置)时按键 touch 流一并被吞 — 清掉 hold,
@@ -956,9 +983,16 @@
         const navBtn = document.getElementById('desktopNavBtn');
         if (navBtn) navBtn.disabled = !hasSession;
         const terminalTab = document.getElementById('viewTabTerminal');
+        const subTermTab = document.getElementById('viewTabSubTerm');
         const filesTab = document.getElementById('viewTabFiles');
         const pageFilesOpen = document.getElementById('filesView')?.style.display === 'flex';
         const narrow = this.isNarrowViewport();
+        if (subTermTab) {
+            const subOpen = Boolean(this._subTermPanelOpen && this._activeSubTermSessionId === this.currentSessionId);
+            subTermTab.hidden = !isAcp || (narrow && pageFilesOpen);
+            subTermTab.setAttribute('aria-pressed', String(subOpen));
+            subTermTab.classList.toggle('active', subOpen);
+        }
         if (terminalTab) {
             terminalTab.hidden = !pageFilesOpen && (narrow || !!this._filesPanelAvailable?.());
             const termIcon = terminalTab.querySelector('.view-tab-icon-term');
@@ -2245,6 +2279,10 @@
                     const top = this._popupEscapeTopLive && this._popupEscapeTopLive();
                     if (top) {
                         if (top.onEscape) top.onEscape();
+                        return true;
+                    }
+                    if (this._ephemeralShell?.isOpen?.()) {
+                        this._ephemeralShell.minimize();
                         return true;
                     }
                     const back = document.getElementById('serverUrlBack');
@@ -5279,7 +5317,7 @@
                     : null;
                 // Same missing-entry degradation as _errorCodeLine: a t() that
                 // returns the key must never replace the server's own message.
-                let loginError = data.error || 'Login failed';
+                let loginError = data.error || this.t('login_failed');
                 if (data.error === 'account disabled') loginError = this.t('oauth_account_disabled');
                 // issue #16 W1-03: the per-network ATTEMPT limit (Retry-After
                 // 300) carries a stable reason so this page shows its own
@@ -5299,7 +5337,7 @@
             }
         } catch (e) {
             if ((this._loginFlowSeq || 0) === flow) {
-                this._showLoginError('Network error: ' + e.message);
+                this._showLoginError(this.t('login_network_error', { message: e.message }));
             }
         } finally {
             btn.disabled = false;
@@ -5367,7 +5405,7 @@
                 // Launch BEFORE _showLoginError clears the stored password:
                 // the refresh must capture it while the flow is still alive.
                 if (resp.status !== 429) void this._refreshLoginTicket();
-                this._showLoginError(data.error || 'Verification failed');
+                this._showLoginError(data.error || this.t('login_verification_failed'));
             }
         } catch (e) {
             // Network error: the request may or may not have reached the
@@ -5378,7 +5416,7 @@
             // (codex r2 P1) — guard the whole display.
             if ((this._loginFlowSeq || 0) === flow) {
                 this._loginTicket = null;
-                this._showLoginError('Network error: ' + e.message);
+                this._showLoginError(this.t('login_network_error', { message: e.message }));
             }
         } finally {
             // Only the flow that owns the lock also restores the button:
@@ -5504,7 +5542,7 @@
             // cleared, staying on the TOTP step wedges the next submit on
             // the no-password bounce (codex r4 P2).
             this.showLoginStep();
-            this._showLoginError('Login failed: ' + (e && e.message ? e.message : e));
+            this._showLoginError(this.t('login_failed_detail', { message: e && e.message ? e.message : e }));
             return 'failed';
         }
         const genAtCompletion = this._loginFlowSeq || 0;
@@ -5518,7 +5556,7 @@
             if ((this._loginFlowSeq || 0) > genAtCompletion + 1) return 'stale';
             this._loginTicket = null;
             this._pendingPassword = null;
-            this._showLoginError('Login failed: ' + (e && e.message ? e.message : e));
+            this._showLoginError(this.t('login_failed_detail', { message: e && e.message ? e.message : e }));
             return 'failed';
         }
         return 'loggedin';
@@ -5603,11 +5641,11 @@
                 document.getElementById('loginPassword').value = password;
                 await this.handleLogin();
             } else {
-                this._showLoginError(data.error || 'Registration failed');
+                this._showLoginError(data.error || this.t('registration_failed'));
             }
         } catch (e) {
             if (this._loginFlowSeq === flow && button.isConnected) {
-                this._showLoginError('Network error: ' + e.message);
+                this._showLoginError(this.t('login_network_error', { message: e.message }));
             }
         } finally {
             button.disabled = false;
@@ -5804,6 +5842,8 @@
         }
         const profilesEntry = document.getElementById('addProfileMenuItem');
         if (profilesEntry) profilesEntry.hidden = !this._shellInfo?.workspace_first && !this.canSwitchServerProfile?.();
+        const ephemeralShellEntry = document.getElementById('ephemeralShellMenuItem');
+        if (ephemeralShellEntry) ephemeralShellEntry.hidden = this._shellInfo?.ephemeral_shell !== true;
 
         // Load omts version details and surface the first-run trust-boundary
         // dialog. Both are best-effort UX — failures here MUST NOT
@@ -6633,7 +6673,8 @@
     // the bottom toast when the area is absent (settings/profile views).
     // Purely informational: never intercepts taps.
     showTermToast(text, ms) {
-        const area = document.getElementById('terminalArea');
+        const host = arguments[2] || null;
+        const area = (host && host.isConnected) ? host : document.getElementById('terminalArea');
         if (!area) {
             this.showToast(text, ms);
             return;
@@ -6646,6 +6687,18 @@
             + 'pointer-events:none';
         area.appendChild(el);
         setTimeout(() => { el.remove(); }, ms);
+    }
+
+    openEphemeralShell() {
+        if (!this._ephemeralShell) {
+            const Ctor = window.__omtEphemeralShell?.EphemeralShellController;
+            if (typeof Ctor !== 'function') {
+                this.showToast(this.t('ephemeral_shell_unavailable'));
+                return;
+            }
+            this._ephemeralShell = new Ctor(window, this);
+        }
+        void this._ephemeralShell.open();
     }
 
     async showMixedScriptModal(tokens) {

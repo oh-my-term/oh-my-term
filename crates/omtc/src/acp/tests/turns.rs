@@ -643,6 +643,7 @@ for raw in sys.stdin:
                 text: "Corrected message".into(),
                 attachments: Vec::new(),
                 client_req_id: Some("edit-req-1".into()),
+                confirm_fork: false,
             },
             &tx,
         )
@@ -1271,4 +1272,352 @@ fn speed_config_restore_target_reapplies_enabled_codex_fast_mode_on_wake() {
         speed_config_restore_target(Some(&prev), Some(&resumed_already_on)),
         None
     );
+}
+
+#[tokio::test]
+async fn antigravity_and_claude_edit_last_message_requires_confirm_and_forks_at_previous_turn() {
+    for (agent_id, expected_meta_key) in [("antigravity", "air-fork:msg-1"), ("claude", "claude-fork:uuid-1")] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(format!("fake_{agent_id}_fork_edit.py"));
+        let log_path = dir.path().join(format!("fake_{agent_id}_fork_edit.log"));
+        let body = r#"
+import json, sys
+log_path = sys.argv[1]
+agent = sys.argv[2]
+turn_n = 0
+fork_n = 0
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params", {})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"sessionCapabilities": {"load": {}, "fork": {}}}
+        }})
+    elif method == "session/new":
+        fork_n += 1
+        sid = f"s-{agent}-{fork_n}"
+        with open(log_path, "a") as fh:
+            fh.write(f"new:{sid}\n")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif method == "session/fork":
+        fork_n += 1
+        sid = f"s-{agent}-fork-{fork_n}"
+        meta = params.get("_meta", {})
+        air_mid = meta.get("jetbrains", {}).get("air", {}).get("fork", {}).get("messageId")
+        cc_mid = meta.get("claudeCode", {}).get("options", {}).get("resumeSessionAt")
+        with open(log_path, "a") as fh:
+            if air_mid:
+                fh.write(f"air-fork:{air_mid}\n")
+            if cc_mid:
+                fh.write(f"claude-fork:{cc_mid}\n")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        turn_n += 1
+        sid = params.get("sessionId", "")
+        text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        with open(log_path, "a") as fh:
+            fh.write(f"prompt:{sid}:{turn_n}:{text}\n")
+        if agent == "antigravity":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "messageId": f"msg-{turn_n}", "content": {"type": "text", "text": f"reply:{text}"}}
+            }})
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "session_info_update", "_meta": {"omtAssistantUuid": f"uuid-{turn_n}"}}
+            }})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"reply:{text}"}}
+            }})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut desc = python_agent(agent_id, agent_id, &script);
+        desc.args.push(log_path.to_string_lossy().into());
+        desc.args.push(agent_id.into());
+        let mgr = Arc::new(AcpManager::new(None));
+        let cwd_str = dir.path().to_string_lossy().to_string();
+        let (sess, tx, _rx) = spawn_test_acp_ready(&mgr, &format!("{agent_id}-fork-edit"), &cwd_str, desc).await;
+        wait_test_acp_idle(&sess).await;
+
+        // Turn 1
+        sess.handle_viewer_command(
+            ViewerCommand::Prompt {
+                text: "First question".into(),
+                attachments: Vec::new(),
+                delivery: None,
+                client_req_id: Some("r1".into()),
+            },
+            &tx,
+        )
+        .await;
+        for _ in 0..80 {
+            let done = {
+                let st = sess.state.lock().unwrap();
+                st.agent_state == "idle" && st.fork_edit_last_completed_msg_id.is_some()
+            };
+            if done { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sess.state.lock().unwrap().edit_last_message_mode(), Some("fork"));
+        assert_eq!(sess.state.lock().unwrap().fork_edit_prev_point, Some(ForkEditPoint::FreshSession));
+
+        // Turn 2
+        sess.handle_viewer_command(
+            ViewerCommand::Prompt {
+                text: "Second question with typo".into(),
+                attachments: Vec::new(),
+                delivery: None,
+                client_req_id: Some("r2".into()),
+            },
+            &tx,
+        )
+        .await;
+        for _ in 0..80 {
+            let done = {
+                let st = sess.state.lock().unwrap();
+                st.agent_state == "idle" && st.fork_edit_user_turns == 2 && st.history.iter().any(|(ev, _)| {
+                    ev.event["type"] == "agent_message_chunk"
+                        && ev.event["text"].as_str().unwrap_or("").contains("reply:Second question with typo")
+                })
+            };
+            if done { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sess.state.lock().unwrap().edit_last_message_mode(), Some("fork"));
+
+        // Unconfirmed fork edit MUST be rejected without calling session/fork.
+        sess.handle_viewer_command(
+            ViewerCommand::EditLastMessage {
+                text: "Should not fork".into(),
+                attachments: Vec::new(),
+                client_req_id: Some("r2-unconfirmed".into()),
+                confirm_fork: false,
+            },
+            &tx,
+        )
+        .await;
+        assert!(
+            sess.state.lock().unwrap().history.iter().any(|(ev, _)| {
+                ev.event["type"] == "turn_error"
+                    && ev.event["client_req_id"] == "r2-unconfirmed"
+                    && ev.event["message"].as_str().unwrap_or("").contains("Confirm branching")
+            }),
+            "unconfirmed fork edit must emit turn_error"
+        );
+        let log_before = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log_before.contains(expected_meta_key), "must not fork before confirm: {log_before}");
+
+        // Confirmed fork edit forks at Turn 1's messageId/UUID, emits turn_rewound with new sid, and sends corrected prompt.
+        sess.handle_viewer_command(
+            ViewerCommand::EditLastMessage {
+                text: "Second question fixed".into(),
+                attachments: Vec::new(),
+                client_req_id: Some("r2-confirmed".into()),
+                confirm_fork: true,
+            },
+            &tx,
+        )
+        .await;
+        for _ in 0..80 {
+            let done = sess.state.lock().unwrap().history.iter().any(|(ev, _)| {
+                ev.event["type"] == "agent_message_chunk"
+                    && ev.event["text"].as_str().unwrap_or("").contains("reply:Second question fixed")
+            });
+            if done { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(logged.contains(expected_meta_key), "expected {expected_meta_key} in log: {logged}");
+        assert!(logged.contains(&format!("prompt:s-{agent_id}-fork-2:3:Second question fixed")), "log: {logged}");
+        let st = sess.state.lock().unwrap();
+        assert_eq!(st.acp_session_id.as_deref(), Some(format!("s-{agent_id}-fork-2").as_str()));
+        assert!(
+            st.history.iter().any(|(ev, _)| {
+                ev.event["type"] == "turn_rewound"
+                    && ev.event["forked"] == true
+                    && ev.event["acp_session_id"] == format!("s-{agent_id}-fork-2")
+            }),
+            "must emit turn_rewound with forked=true and new acp_session_id"
+        );
+        drop(st);
+        sess.kill().await;
+    }
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_companion_sub_term_lifecycle_reuse_and_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("subterm_agent.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req: continue
+    m = req.get("method", "")
+    if m == "initialize":
+        res = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif m == "session/new":
+        res = {"sessionId": "subterm-acp-1"}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let cwd_str = dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+    let mgr = Arc::new(AcpManager::new(None));
+    let desc = python_agent("claude", "Claude Code", &script);
+    let (sess, tx, mut rx) = spawn_test_acp_ready(&mgr, "acp-subterm-1", &cwd_str, desc).await;
+    wait_test_acp_idle(&sess).await;
+
+    // 1. Open companion PTY on the existing Agent session transport.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermOpen {
+            cols: 90,
+            rows: 26,
+            cwd: None,
+            restart: false,
+            sender_id: "win-a".into(),
+        },
+        &tx,
+    )
+    .await;
+    let ready_events = recv_through(&mut rx, "sub_term_ready").await;
+    let ready = ready_events.last().unwrap();
+    assert_eq!(ready["event"]["type"], "sub_term_ready");
+    assert_eq!(ready["seq"], 0, "companion terminal events must stay ephemeral (seq=0)");
+    assert_eq!(ready["event"]["reused"], false);
+    assert_eq!(ready["event"]["cols"], 90);
+    assert_eq!(ready["event"]["rows"], 26);
+
+    // 2. Send input and verify output arrives over the same Agent channel.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermInput {
+            data: "echo OMT_SUBTERM_MARKER_42\n".into(),
+            data_b64: String::new(),
+        },
+        &tx,
+    )
+    .await;
+    let mut collected = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !collected.contains("OMT_SUBTERM_MARKER_42") {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            let v = decode_event(&msg);
+            if v["event"]["type"] == "sub_term_output"
+                && let Some(b64) = v["event"]["data_b64"].as_str()
+                && let Ok(bytes) = BASE64.decode(b64.as_bytes())
+            {
+                collected.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+    assert!(
+        collected.contains("OMT_SUBTERM_MARKER_42"),
+        "expected marker in companion terminal output, got: {collected:?}"
+    );
+
+    // 3. Reopening without restart reuses the running PTY, replays a VT100 snapshot,
+    //    and broadcasts sub_term_resized when dimensions change.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermOpen {
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            restart: false,
+            sender_id: "win-b".into(),
+        },
+        &tx,
+    )
+    .await;
+    let reused_events = recv_through(&mut rx, "sub_term_ready").await;
+    let reused = reused_events.last().unwrap();
+    assert_eq!(reused["event"]["reused"], true);
+    assert_eq!(reused["event"]["snapshot"], true);
+    assert_eq!(reused["event"]["cols"], 100);
+    assert_eq!(reused["event"]["rows"], 30);
+    let replay_b64 = reused["event"]["replay_b64"].as_str().unwrap_or("");
+    let replay_text = String::from_utf8_lossy(&BASE64.decode(replay_b64.as_bytes()).unwrap_or_default()).into_owned();
+    assert!(
+        replay_text.contains("OMT_SUBTERM_MARKER_42"),
+        "reused companion terminal must replay VT100 snapshot: {replay_text:?}"
+    );
+    let open_resized = recv_through(&mut rx, "sub_term_resized").await;
+    assert_eq!(open_resized.last().unwrap()["event"]["cols"], 100);
+    assert_eq!(open_resized.last().unwrap()["event"]["rows"], 30);
+    assert_eq!(open_resized.last().unwrap()["event"]["sender_id"], "win-b");
+
+    // 3b. Resizing from win-b broadcasts sub_term_resized to all subscribers.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermResize {
+            cols: 72,
+            rows: 20,
+            sender_id: "win-b".into(),
+        },
+        &tx,
+    )
+    .await;
+    let resized_events = recv_through(&mut rx, "sub_term_resized").await;
+    let resized = resized_events.last().unwrap();
+    assert_eq!(resized["event"]["cols"], 72);
+    assert_eq!(resized["event"]["rows"], 20);
+    assert_eq!(resized["event"]["sender_id"], "win-b");
+
+    // 4. Child-process check: launching a background sleep makes non-forced close
+    //    return sub_term_close_confirm instead of killing the shell.
+    sess.handle_viewer_command(
+        ViewerCommand::SubTermInput {
+            data: "sleep 30 &\n".into(),
+            data_b64: String::new(),
+        },
+        &tx,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    sess.handle_viewer_command(ViewerCommand::SubTermClose { force: false }, &tx)
+        .await;
+    let confirm_events = recv_through(&mut rx, "sub_term_close_confirm").await;
+    let confirm = confirm_events.last().unwrap();
+    let children: Vec<&str> = confirm["event"]["children"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        children.iter().any(|c| c.contains("sleep")),
+        "expected running child 'sleep' in close confirm, got: {children:?}"
+    );
+    assert!(
+        sess.sub_term.lock().unwrap().is_some(),
+        "non-forced close with running child must keep companion PTY alive"
+    );
+
+    // 5. Forced close terminates the companion PTY and broadcasts sub_term_closed.
+    sess.handle_viewer_command(ViewerCommand::SubTermClose { force: true }, &tx)
+        .await;
+    let closed_events = recv_through(&mut rx, "sub_term_closed").await;
+    assert_eq!(closed_events.last().unwrap()["event"]["type"], "sub_term_closed");
+    assert!(sess.sub_term.lock().unwrap().is_none());
+
+    // 5. Companion terminal output must NEVER pollute the Agent conversation history.
+    assert!(
+        !sess.state.lock().unwrap().history.iter().any(|(ev, _)| {
+            ev.event["type"].as_str().is_some_and(|t| t.starts_with("sub_term_"))
+        }),
+        "sub_term events must never be stored in ACP transcript history"
+    );
+
+    sess.kill().await;
 }

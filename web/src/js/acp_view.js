@@ -1,5 +1,5 @@
-import { AcpHistoryCache, ACP_HISTORY_PAGE_SIZE, acpHistoryMissing } from './acp_history_cache.js';
-export { AcpHistoryCache, ACP_HISTORY_PAGE_SIZE, acpHistorySummary } from './acp_history_cache.js';
+import { AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDraftAttachments, ACP_HISTORY_PAGE_SIZE, acpHistoryMissing } from './acp_history_cache.js';
+export { AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDraftAttachments, ACP_HISTORY_PAGE_SIZE, acpHistorySummary } from './acp_history_cache.js';
 import { AcpHistoryReader, isContiguousPage } from './acp_history.js';
 import { AcpTranscript } from './acp_transcript.js';
 import { makeAgentLogoSvg, resolveBuiltinAcpAgent } from './acp_agents.js';
@@ -763,6 +763,7 @@ export function renderSafeMarkdown(text, options = {}) {
     const openExternalUrl = options.openExternalUrl || null;
     const openFilePath = options.openFilePath || null;
     const copyText = options.copyText || null;
+    const sendToTerminal = typeof options.sendToTerminal === 'function' ? options.sendToTerminal : null;
     const t = options.t || ((k, fb) => fb || k);
     const frag = doc.createDocumentFragment();
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
@@ -925,6 +926,8 @@ export function renderSafeMarkdown(text, options = {}) {
         return m ? { marker: m[1], lang: m[2] || '', indent: measureIndent(line) } : null;
     };
 
+    const SHELL_CODE_LANG_RE = /^(?:sh|bash|zsh|shell|console|fish|ksh|dash|ash|powershell|pwsh|ps1|cmd|bat|dos)$/i;
+
     const buildCodeBlock = (lang, codeContent) => {
         const wrap = doc.createElement('div');
         wrap.className = 'acp-code-block';
@@ -933,6 +936,19 @@ export function renderSafeMarkdown(text, options = {}) {
         const langEl = doc.createElement('span');
         langEl.className = 'acp-code-lang';
         langEl.textContent = lang || 'code';
+        const actions = doc.createElement('div');
+        actions.className = 'acp-code-actions';
+        if (sendToTerminal && SHELL_CODE_LANG_RE.test(String(lang || '').trim()) && String(codeContent || '').trim()) {
+            const sendBtn = doc.createElement('button');
+            sendBtn.type = 'button';
+            sendBtn.className = 'acp-code-send-btn';
+            sendBtn.title = t('sub_term_send', 'Send to Terminal');
+            sendBtn.textContent = '>_ ' + t('sub_term_send', 'Send to Terminal');
+            sendBtn.addEventListener('click', (ev) => {
+                sendToTerminal(codeContent, ev.currentTarget);
+            });
+            actions.appendChild(sendBtn);
+        }
         const copyBtn = doc.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'acp-code-copy-btn';
@@ -948,8 +964,9 @@ export function renderSafeMarkdown(text, options = {}) {
                 navigator.clipboard.writeText(codeContent).then(done).catch(() => {});
             }
         });
+        actions.appendChild(copyBtn);
         bar.appendChild(langEl);
-        bar.appendChild(copyBtn);
+        bar.appendChild(actions);
         const pre = doc.createElement('pre');
         const code = doc.createElement('code');
         code.textContent = codeContent;
@@ -1932,6 +1949,9 @@ export class AcpSessionView {
         this._loginStorageKey = 'omt:login:' + this.sessionId;
         this.session = options.session || {};
         this._draftKey = options.draftKey;
+        this._draftStore = options.draftStore === undefined ? getAcpDraftStore() : options.draftStore;
+        this._draftAttachRev = 0;
+        this._savedDraftAttachSig = '';
         this._onLiveState = options.onLiveState;
         this._savedDraft = '';
         this.keepAlive = Boolean(options.session?.keep_alive);
@@ -1941,7 +1961,9 @@ export class AcpSessionView {
         this.autoRetryStatus = null;
         this._retryCountdownTimer = null;
         this.canEditLastMessage = false;
+        this.editLastMessageMode = '';
         this.editingLastMessage = null;
+        this._editForkConfirmOpen = false;
         this.stateReason = '';
         this.sendCommand = options.sendCommand || (() => false);
         this.isFrozen = options.isFrozen || (() => false);
@@ -1963,6 +1985,8 @@ export class AcpSessionView {
         this.showToast = typeof options.showToast === 'function' ? options.showToast : null;
         this.onSelectionContextMenu = options.onSelectionContextMenu || null;
         this.onImageContextMenu = options.onImageContextMenu || null;
+        this.onSubTermEvent = typeof options.onSubTermEvent === 'function' ? options.onSubTermEvent : null;
+        this.onSendToSubTerm = typeof options.onSendToSubTerm === 'function' ? options.onSendToSubTerm : null;
         this.onAgentSelectionChange = typeof options.onAgentSelectionChange === 'function' ? options.onAgentSelectionChange : null;
         this.onSyncStalled = typeof options.onSyncStalled === 'function' ? options.onSyncStalled : null;
         this.registerPopupEscape = typeof options.registerPopupEscape === 'function' ? options.registerPopupEscape : null;
@@ -2472,6 +2496,7 @@ export class AcpSessionView {
             openExternalUrl: this.openExternalUrl,
             openFilePath: this.openFilePath,
             copyText: this.copyText,
+            sendToTerminal: this.onSendToSubTerm,
             t: (k, fb) => this._tr(k, fb),
         });
         const raw = () => item.showSource ?? (item.kind === 'user');
@@ -2575,7 +2600,7 @@ export class AcpSessionView {
     _extractCleanRichHtml(containerEl) {
         if (!containerEl) return '';
         const clone = containerEl.cloneNode(true);
-        for (const el of clone.querySelectorAll('.acp-code-copy-btn, .acp-copy-btn, .acp-bubble-copy-actions')) {
+        for (const el of clone.querySelectorAll('.acp-code-copy-btn, .acp-code-send-btn, .acp-copy-btn, .acp-bubble-copy-actions')) {
             el.remove();
         }
         return clone.innerHTML;
@@ -2741,10 +2766,20 @@ export class AcpSessionView {
         this.headerLeft.append(this.agentWrap, this.versionEl, this.cwdWrap, this.providerBadge);
 
         this.headerRight = this._node('div', 'acp-header-right');
+        this.newSessionWrap = this._node('div', 'acp-new-session-wrap');
         this.newSessionBtn = this._node('button', 'acp-new-session-btn', '+');
         this.newSessionBtn.type = 'button';
-        this.newSessionBtn.addEventListener('click', () => {
-            if (!this._canStartNewSession()) return;
+        this.newSessionPopover = this._node('div', 'acp-new-session-popover acp-popup');
+        this.newSessionPopover.hidden = true;
+        this.newSessionPopover.setAttribute('role', 'dialog');
+        this.newSessionBtn.addEventListener('click', (ev) => {
+            if (this._newSessionRequest) return;
+            if (!this._canStartNewSession()) {
+                ev.stopPropagation();
+                this._toggleNewSessionBlockedPopover();
+                return;
+            }
+            this._closePopup();
             const pending = setTimeout(() => this._finishNewSessionRequest(pending), 15000);
             this._newSessionRequest = pending;
             this.newSessionBtn.disabled = true;
@@ -2753,6 +2788,7 @@ export class AcpSessionView {
                 if (ok === false) this._finishNewSessionRequest(pending);
             });
         });
+        this.newSessionWrap.append(this.newSessionBtn, this.newSessionPopover);
         this.historyWrap = this._node('div', 'acp-history-wrap');
         this.historyBtn = this._node('button', 'acp-history-btn');
         this.historyPopover = this._node('div', 'acp-history-popover');
@@ -2874,7 +2910,7 @@ export class AcpSessionView {
             { d: 'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6' },
         ], 18));
         read.onclick = () => this._setReading(true);
-        this.headerRight.append(this.newSessionBtn, this.historyWrap, this.permPicker, this.keepAliveBtn, this.statusPill, read);
+        this.headerRight.append(this.newSessionWrap, this.historyWrap, this.permPicker, this.keepAliveBtn, this.statusPill, read);
         this.header.append(this.headerLeft, this.headerRight);
 
         // Non-blocking Reconnect Banner
@@ -3054,7 +3090,8 @@ export class AcpSessionView {
             { d: 'M3 9h6V3M15 3v6h6M21 15h-6v6M9 21v-6H3' },
         ], 18));
         this.restoreControls.onclick = () => this._setReading(false);
-        this.streamStage.append(this.streamWrap, this.jumpBtn, this.restoreControls);
+        this.workingSlot = this._node('div', 'acp-working-slot');
+        this.streamStage.append(this.streamWrap, this.jumpBtn, this.restoreControls, this.workingSlot);
 
         // Sticky pending permission alert bar
         this.permTray = this._node('div', 'acp-perm-tray');
@@ -3139,6 +3176,7 @@ export class AcpSessionView {
                 this._savedDraft = localStorage.getItem(this._draftKey) || '';
                 this.textarea.value = this._savedDraft;
             } catch (_) { /* Storage may be disabled. */ }
+            void this._restoreDraftAttachments();
         }
         this._setComposerAgent(this.agentId);
         this.textarea.addEventListener('compositionstart', () => {
@@ -3319,8 +3357,39 @@ export class AcpSessionView {
     _autoResizeTextarea() {
         const input = this.textarea;
         if (!input) return;
+        const prevScrollTop = input.scrollTop;
+        const atBottom = input.scrollHeight - input.clientHeight - prevScrollTop <= 4;
+        const caretAtEnd = typeof input.selectionEnd === 'number' && input.selectionEnd >= input.value.length;
         input.style.height = 'auto';
         if (!this.composerFullscreen) input.style.height = input.scrollHeight + 'px';
+        if (atBottom && caretAtEnd) {
+            input.scrollTop = input.scrollHeight;
+        } else if (prevScrollTop > 0 && input.scrollTop !== prevScrollTop) {
+            input.scrollTop = prevScrollTop;
+        }
+    }
+
+    _scrollTextareaCaretIntoView(ta) {
+        if (!ta) return;
+        const caret = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : ta.value.length;
+        if (caret >= ta.value.length) {
+            ta.scrollTop = ta.scrollHeight;
+            return;
+        }
+        const cs = typeof window !== 'undefined' && window.getComputedStyle ? window.getComputedStyle(ta) : null;
+        const lineHeight = parseFloat(cs?.lineHeight) || (parseFloat(cs?.fontSize) * 1.45) || 20;
+        const padTop = parseFloat(cs?.paddingTop) || 0;
+        const padBottom = parseFloat(cs?.paddingBottom) || 0;
+        const beforeLines = ta.value.slice(0, caret).split('\n').length;
+        const totalLines = Math.max(1, ta.value.split('\n').length);
+        const contentH = Math.max(ta.scrollHeight - padTop - padBottom, totalLines * lineHeight);
+        const approxBottom = padTop + (beforeLines / totalLines) * contentH;
+        const approxTop = Math.max(0, approxBottom - lineHeight);
+        if (approxBottom > ta.scrollTop + ta.clientHeight) {
+            ta.scrollTop = Math.max(0, approxBottom - ta.clientHeight + padBottom);
+        } else if (approxTop < ta.scrollTop) {
+            ta.scrollTop = approxTop;
+        }
     }
 
     _isRunningTurn() {
@@ -3495,6 +3564,7 @@ export class AcpSessionView {
         });
         this._renderAttachmentPreview();
         this._syncActionButton();
+        this._persistDraftAttachments();
 
         for (const { file, isImg, item } of entries) {
             if (!item.reading) continue;
@@ -3523,7 +3593,57 @@ export class AcpSessionView {
                 if (!this._destroyed) {
                     this._renderAttachmentPreview();
                     this._syncActionButton();
+                    this._persistDraftAttachments();
                 }
+            }
+        }
+    }
+
+    _draftAttachmentsSignature() {
+        return this.pendingAttachments
+            .map((a) => `${a.id}|${a.kind}|${a.name}|${a.size}|${a.path || ''}|${a.previewUrl ? 1 : 0}|${a.data_b64 ? 1 : 0}|${a.file ? 1 : 0}`)
+            .join(';');
+    }
+
+    _persistDraftAttachments() {
+        this._draftAttachRev += 1;
+        if (!this._draftKey || !this._draftStore || this._destroyed || this._cacheDisabled) return;
+        const sig = this._draftAttachmentsSignature();
+        if (sig === this._savedDraftAttachSig) return;
+        this._savedDraftAttachSig = sig;
+        const snapshot = this.pendingAttachments.map((a) => ({ ...a }));
+        if (!snapshot.length) {
+            void this._draftStore.remove(this._draftKey);
+        } else {
+            void this._draftStore.save(this._draftKey, snapshot);
+        }
+    }
+
+    async _restoreDraftAttachments() {
+        if (!this._draftKey || !this._draftStore || this._destroyed || this._cacheDisabled) return;
+        const rev = this._draftAttachRev;
+        let restored = [];
+        try {
+            restored = await this._draftStore.load(this._draftKey);
+        } catch (_) {
+            return;
+        }
+        if (this._destroyed || this._cacheDisabled || rev !== this._draftAttachRev || this.pendingAttachments.length > 0) return;
+        if (!restored.length) return;
+        this.pendingAttachments.push(...restored);
+        this._savedDraftAttachSig = this._draftAttachmentsSignature();
+        this._renderAttachmentPreview();
+        this._syncActionButton();
+        for (const item of restored) {
+            if (item.kind === 'image' && !item.previewUrl && item.file && item.size <= 16 * 1024 * 1024) {
+                try {
+                    const thumb = await this._createImageThumbnailDataUrl(item.file);
+                    if (thumb && !this._destroyed && this.pendingAttachments.some(a => a.id === item.id)) {
+                        item.previewUrl = thumb;
+                        this._renderAttachmentPreview();
+                        this._persistDraftAttachments();
+                    }
+                } catch (_) {}
             }
         }
     }
@@ -3728,6 +3848,7 @@ export class AcpSessionView {
                 this.pendingAttachments = this.pendingAttachments.filter(a => a.id !== att.id);
                 this._renderAttachmentPreview();
                 this._syncActionButton();
+                this._persistDraftAttachments();
             });
             chip.append(openBtn, rm);
             this.attachPreview.appendChild(chip);
@@ -4057,11 +4178,23 @@ export class AcpSessionView {
         if (!ta) return;
         const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
         const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : start;
-        ta.value = ta.value.slice(0, start) + '\n' + ta.value.slice(end);
-        try {
-            ta.selectionStart = ta.selectionEnd = start + 1;
-        } catch (_) {}
+        const before = ta.value;
+        let inserted = false;
+        if (typeof document !== 'undefined' && document.activeElement === ta && typeof document.execCommand === 'function') {
+            try {
+                inserted = document.execCommand('insertText', false, '\n') && ta.value !== before;
+            } catch (_) {
+                inserted = false;
+            }
+        }
+        if (!inserted) {
+            ta.value = before.slice(0, start) + '\n' + before.slice(end);
+            try {
+                ta.selectionStart = ta.selectionEnd = start + 1;
+            } catch (_) {}
+        }
         this._autoResizeTextarea();
+        this._scrollTextareaCaretIntoView(ta);
         this._syncActionButton();
     }
 
@@ -4458,6 +4591,7 @@ export class AcpSessionView {
     _closeSidePanel() {
         clearTimeout(this._sideTimer);
         this._sideRequest = null;
+        this._editForkConfirmOpen = false;
         this.sidePanel.hidden = true;
         this.sidePanel.onkeydown = null;
         this.sidePanel.replaceChildren();
@@ -4564,7 +4698,49 @@ export class AcpSessionView {
         return false;
     }
 
-    _submitPrompt(overrideText = null, deliveryOverride = null) {
+    _confirmForkEditLastMessage() {
+        if (!this.editingLastMessage || this._isRunningTurn() || this.isFrozen()) return false;
+        const panel = this.sidePanel;
+        const title = this._node('strong', '', this._tr('acp_edit_fork_confirm_title', 'Branch to edit previous message'));
+        const close = this._node('button', 'acp-popover-btn', '×');
+        close.type = 'button';
+        close.setAttribute('aria-label', this._tr('close', 'Close'));
+        close.onclick = () => {
+            this._closeSidePanel();
+            this.textarea.focus();
+        };
+        panel.onkeydown = e => {
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                this._closeSidePanel();
+                this.textarea.focus();
+            }
+        };
+        const body = this._node('div', 'acp-side-body acp-assistant-body', this._tr(
+            'acp_edit_fork_confirm_body',
+            'Editing the previous message will branch into a new session from before that turn. The original session remains in History, and local file edits will not be reverted automatically.'
+        ));
+        const cancelBtn = this._node('button', 'acp-popover-btn', this._tr('cancel', 'Cancel'));
+        cancelBtn.type = 'button';
+        cancelBtn.onclick = () => {
+            this._closeSidePanel();
+            this.textarea.focus();
+        };
+        const confirmBtn = this._node('button', 'acp-popover-btn primary acp-edit-fork-confirm-btn', this._tr('acp_edit_fork_confirm_btn', 'Branch & Send'));
+        confirmBtn.type = 'button';
+        confirmBtn.onclick = () => {
+            this._closeSidePanel();
+            void this._submitPrompt(null, null, true);
+        };
+        panel.replaceChildren(title, close, body, cancelBtn, confirmBtn);
+        panel.hidden = false;
+        this._editForkConfirmOpen = true;
+        this.slashPopup.hidden = true;
+        confirmBtn.focus();
+        return false;
+    }
+
+    _submitPrompt(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         if (overrideText === null && (this._uploadingBatch || this.pendingAttachments.some(a => a.uploading || a.reading))) {
@@ -4591,13 +4767,18 @@ export class AcpSessionView {
             this.showError(this._tr('acp_queue_unsupported_hint', 'Upgrade omtc on this device to queue messages while running'));
             return false;
         }
+        if (overrideText === null && Boolean(this.editingLastMessage) && !this._isRunningTurn()
+            && this.editLastMessageMode === 'fork' && !confirmFork
+            && (text || this.pendingAttachments.length > 0)) {
+            return this._confirmForkEditLastMessage();
+        }
         if (overrideText === null && this.pendingAttachments.length > 0) {
             const needUpload = this.pendingAttachments.filter(a => !a.path && a.file);
             if (needUpload.length > 0) {
                 if (typeof this.uploadAttachment === 'function') {
                     return this._uploadPendingAttachmentsBeforeSend(needUpload).then((ok) => {
                         if (!ok) return false;
-                        return this._submitPromptAfterUploads(overrideText, deliveryOverride);
+                        return this._submitPromptAfterUploads(overrideText, deliveryOverride, confirmFork);
                     });
                 }
                 const unsupported = needUpload.find(a => !a.data_b64);
@@ -4607,10 +4788,10 @@ export class AcpSessionView {
                 }
             }
         }
-        return this._submitPromptAfterUploads(overrideText, deliveryOverride);
+        return this._submitPromptAfterUploads(overrideText, deliveryOverride, confirmFork);
     }
 
-    _submitPromptAfterUploads(overrideText = null, deliveryOverride = null) {
+    _submitPromptAfterUploads(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         const selectedAttachments = overrideText !== null
@@ -4658,9 +4839,17 @@ export class AcpSessionView {
             ? rewriteCodexSlashSkills(text, this.commands)
             : text;
         const isEditingLast = overrideText === null && Boolean(this.editingLastMessage) && !this._isRunningTurn();
+        if (isEditingLast && this.editLastMessageMode === 'fork' && !confirmFork) {
+            return this._confirmForkEditLastMessage();
+        }
         const uiReqId = 'ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
         const payload = isEditingLast
-            ? { op: 'edit_last_message', text: finalText, client_req_id: uiReqId }
+            ? {
+                op: 'edit_last_message',
+                text: finalText,
+                client_req_id: uiReqId,
+                ...(this.editLastMessageMode === 'fork' ? { confirm_fork: true } : {}),
+            }
             : { op: 'prompt', text: finalText, client_req_id: uiReqId };
         if (readyAttachments.length) {
             if (this.omtcCapabilities?.attachments) {
@@ -4735,6 +4924,7 @@ export class AcpSessionView {
                     this.pendingAttachments = this.pendingAttachments.filter(a => !sentAttachmentIds.has(a.id));
                 }
                 this._renderAttachmentPreview();
+                this._persistDraftAttachments();
                 this._slashMatchRange = null;
                 this.slashPopup.hidden = true;
                 this._hideAtPopup();
@@ -5680,6 +5870,13 @@ export class AcpSessionView {
             if (!seq && !fromCache) this._loginEvent(ev);
             return;
         }
+        if (ev.type === 'sub_term_ready' || ev.type === 'sub_term_output'
+            || ev.type === 'sub_term_resized' || ev.type === 'sub_term_close_confirm'
+            || ev.type === 'sub_term_exited' || ev.type === 'sub_term_closed'
+            || ev.type === 'sub_term_error') {
+            if (!seq && !fromCache) this.onSubTermEvent?.(ev);
+            return;
+        }
         if (ev.type === 'history_page' || ev.type === 'history_detail') {
             if (!seq) this._history.receive(ev);
             return;
@@ -5780,6 +5977,7 @@ export class AcpSessionView {
                     attachments: Boolean(ev.capabilities.attachments),
                     queue: Boolean(ev.capabilities.queue),
                     subagents: ev.capabilities.subagents === true,
+                    subTerm: ev.capabilities.sub_term === true,
                     newSession: ev.capabilities.new_session === true,
                 };
                 this._omtcCapabilitiesKnown = true;
@@ -5874,6 +6072,7 @@ export class AcpSessionView {
             }
             this._snapshotCache = null;
             this._unconfirmedHistory = false;
+            if (!fromCache) this.onSubTermEvent?.({ type: 'sub_term_transport_ready' });
             if (snapshot && this.historyEpoch) {
                 clearTimeout(this._cacheFlushTimer);
                 this._cacheFlushTimer = null;
@@ -6057,6 +6256,7 @@ export class AcpSessionView {
                         attachments: Boolean(ev.capabilities.attachments),
                         queue: Boolean(ev.capabilities.queue),
                         subagents: ev.capabilities.subagents === true,
+                        subTerm: ev.capabilities.sub_term ?? this.omtcCapabilities.subTerm,
                         newSession: ev.capabilities.new_session ?? this.omtcCapabilities.newSession,
                     };
                     this._omtcCapabilitiesKnown = true;
@@ -6142,8 +6342,21 @@ export class AcpSessionView {
                 this._renderRetryBar();
                 return;
 
+            case 'turn_rewound':
+                if (typeof ev.acp_session_id === 'string' && ev.acp_session_id) {
+                    this.acpSessionId = ev.acp_session_id;
+                }
+                break;
+
             case 'edit_capability_update':
                 this.canEditLastMessage = Boolean(ev.can_edit_last_message);
+                this.editLastMessageMode = typeof ev.edit_mode === 'string'
+                    ? ev.edit_mode
+                    : (this.canEditLastMessage ? 'rewind' : '');
+                if (!this.canEditLastMessage && this._editForkConfirmOpen) {
+                    this._closeSidePanel();
+                }
+                this._renderEditLastBar();
                 this._renderStream();
                 return;
 
@@ -6180,6 +6393,7 @@ export class AcpSessionView {
                     return n === 'undo' || n === 'rewind';
                 })) {
                     this.canEditLastMessage = true;
+                    if (!this.editLastMessageMode) this.editLastMessageMode = 'slash_undo';
                 }
                 break;
 
@@ -6507,7 +6721,7 @@ export class AcpSessionView {
     }
 
     _updateTaskClock() {
-        const clock = this.stream.querySelector('.acp-task-clock');
+        const clock = (this.workingSlot || this.stream).querySelector('.acp-task-clock');
         if (!clock) {
             clearInterval(this._taskClock);
             this._taskClock = null;
@@ -6566,10 +6780,19 @@ export class AcpSessionView {
         this.cwdEl.hidden = !this.cwd;
         if (!this.cwdPopover.hidden) this._renderCwdPopover();
         if (this.historyBtn) {
+            this.newSessionWrap.hidden = !this.omtcCapabilities.newSession;
             this.newSessionBtn.hidden = !this.omtcCapabilities.newSession;
-            this.newSessionBtn.disabled = !this._canStartNewSession();
-            this.newSessionBtn.title = this._tr('acp_new_session', 'New agent conversation');
-            this.newSessionBtn.setAttribute('aria-label', this.newSessionBtn.title);
+            const blocker = this._newSessionBlocker();
+            this.newSessionBtn.disabled = Boolean(this._newSessionRequest);
+            this.newSessionBtn.classList.toggle('is-blocked', Boolean(blocker && !this._newSessionRequest));
+            if (blocker) this.newSessionBtn.setAttribute('aria-disabled', 'true');
+            else this.newSessionBtn.removeAttribute('aria-disabled');
+            const baseLabel = this._tr('acp_new_session', 'New agent conversation');
+            this.newSessionBtn.title = blocker ? blocker.reason : baseLabel;
+            this.newSessionBtn.setAttribute('aria-label', baseLabel);
+            if (!blocker && this.newSessionPopover && !this.newSessionPopover.hidden) {
+                this._closePopup();
+            }
             const histLabel = this._tr('acp_history_btn', 'History');
             const icon = makeHistoryClockIconSvg(this.doc, 14);
             icon.classList.add('acp-history-btn-icon');
@@ -7016,6 +7239,7 @@ export class AcpSessionView {
 
         const drafts = new Map();
         const childExpandedGroups = new Set();
+        const childCollapsedGroups = new Set();
         const childExpandedTools = new Set();
         let selected = '', requestId, timer, confirmId, pending, unavailable;
         let children = [];
@@ -7133,8 +7357,10 @@ export class AcpSessionView {
             dismiss();
             this._triggerLoadExternalSession(selected,this.cwd,false);
         };
-        const renderChildFoldGroup = (groupKey, mode, toolItems) => {
-            const expanded = childExpandedGroups.has(groupKey);
+        const renderChildFoldGroup = (groupKey, mode, toolItems, defaultExpanded = false) => {
+            const expanded = defaultExpanded
+                ? !childCollapsedGroups.has(groupKey)
+                : childExpandedGroups.has(groupKey);
             const wrap = this._node('div', `acp-fold-group mode-${mode}${expanded ? ' expanded' : ''}`);
             const hasRunning = toolItems.some(it => it.status === 'in_progress' || it.status === 'pending');
             const hasFailed = toolItems.some(it => it.status === 'failed');
@@ -7155,8 +7381,13 @@ export class AcpSessionView {
                 hasFailed ? '✕' : hasRunning ? '⋯' : '✓');
             headerBtn.append(caret, lead, detail, statusDot);
             headerBtn.onclick = () => {
-                if (expanded) childExpandedGroups.delete(groupKey);
-                else childExpandedGroups.add(groupKey);
+                if (defaultExpanded) {
+                    if (expanded) childCollapsedGroups.add(groupKey);
+                    else childCollapsedGroups.delete(groupKey);
+                } else {
+                    if (expanded) childExpandedGroups.delete(groupKey);
+                    else childExpandedGroups.add(groupKey);
+                }
                 render();
             };
             wrap.appendChild(headerBtn);
@@ -7252,6 +7483,7 @@ export class AcpSessionView {
             if (task.messages === null || !normalized.length) {
                 stream.appendChild(this._node('p', 'ar-empty-state', task.messages === null ? t('childMissing') : task.description || t('childMissing')));
             } else {
+                const hasAssistantText = normalized.some(m => m.kind === 'assistant' && String(m.text || '').trim());
                 let idx = 0;
                 while (idx < normalized.length) {
                     const cur = normalized[idx];
@@ -7260,10 +7492,16 @@ export class AcpSessionView {
                         while (idx < normalized.length && normalized[idx].kind === 'tool') idx++;
                         const group = normalized.slice(start, idx);
                         const followedByAssistant = normalized[idx]?.kind === 'assistant';
+                        const isLastGroup = idx >= normalized.length;
                         if (followedByAssistant) {
-                            stream.appendChild(renderChildFoldGroup(`${task.id}:fold:${start}`, 'turn_summary', group));
+                            stream.appendChild(renderChildFoldGroup(`${task.id}:fold:${start}`, 'turn_summary', group, false));
                         } else if (group.length >= 2) {
-                            stream.appendChild(renderChildFoldGroup(`${task.id}:chain:${start}`, 'tool_chain', group));
+                            stream.appendChild(renderChildFoldGroup(
+                                `${task.id}:chain:${start}`,
+                                'tool_chain',
+                                group,
+                                isLastGroup && !hasAssistantText,
+                            ));
                         } else {
                             const single = group[0];
                             stream.appendChild(this._renderSubagentToolCard(single, () => {
@@ -7552,6 +7790,92 @@ export class AcpSessionView {
         clearTimeout(pending);
         this._newSessionRequest = null;
         this._scheduleRender();
+    }
+
+    _newSessionBlocker() {
+        if (this._canStartNewSession()) return null;
+        if (this._newSessionRequest) {
+            return {
+                kind: 'pending',
+                reason: this._tr('acp_state_new_session', 'Starting new conversation…'),
+            };
+        }
+        const activeBg = this.backgroundTasks.filter(task => ['started', 'running'].includes(task.state)).length;
+        if (activeBg > 0) {
+            return {
+                kind: 'background_tasks',
+                reason: this._tr(
+                    'acp_new_session_blocked_bg',
+                    '{count} background task(s) still running — open the background tasks badge to stop them first.',
+                    { count: activeBg },
+                ),
+                actionLabel: this._tr('acp_new_session_action_bg', 'View / stop background tasks'),
+                onAction: () => {
+                    this._closePopup();
+                    this._openTasks(true);
+                },
+            };
+        }
+        if (this.queuedPrompts.length > 0) {
+            return {
+                kind: 'queue',
+                reason: this._tr('acp_new_session_blocked_queue', 'Wait for queued prompts to finish or clear them first.'),
+                actionLabel: this._tr('acp_new_session_action_queue', 'View queued messages'),
+                onAction: () => {
+                    this._closePopup();
+                    this.queueBar?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+                },
+            };
+        }
+        if (!['idle', 'sleeping'].includes(this.agentState)) {
+            return {
+                kind: 'busy',
+                reason: this._tr('acp_new_session_blocked_busy', 'Wait for the current turn to finish or stop it first.'),
+                actionLabel: this._isRunningTurn() ? this._tr('acp_new_session_action_stop', 'Stop current turn') : '',
+                onAction: this._isRunningTurn() ? () => {
+                    this._closePopup();
+                    this.sendCommand({ op: 'cancel' });
+                } : null,
+            };
+        }
+        if (this.inSnapshot || this._historyRecovering || this._syncingFromCachePreview) {
+            return {
+                kind: 'syncing',
+                reason: this._tr('acp_new_session_blocked_syncing', 'Waiting for the session to finish syncing.'),
+            };
+        }
+        return {
+            kind: 'unavailable',
+            reason: this._tr('acp_new_session_blocked_generic', 'Cannot start a new conversation right now.'),
+        };
+    }
+
+    _toggleNewSessionBlockedPopover() {
+        const pop = this.newSessionPopover;
+        if (!pop) return;
+        const wasOpen = !pop.hidden;
+        this._closePopup();
+        if (wasOpen) return;
+        const blocker = this._newSessionBlocker();
+        if (!blocker) return;
+        pop.textContent = '';
+        const title = this._node('div', 'acp-new-session-pop-title', this._tr('acp_new_session_blocked_title', 'Cannot start new conversation'));
+        const body = this._node('div', 'acp-new-session-pop-body', blocker.reason);
+        pop.append(title, body);
+        if (blocker.actionLabel && typeof blocker.onAction === 'function') {
+            const actions = this._node('div', 'acp-new-session-pop-actions');
+            const cta = this._node('button', 'acp-popover-btn acp-new-session-pop-cta', blocker.actionLabel);
+            cta.type = 'button';
+            cta.addEventListener('click', () => blocker.onAction());
+            actions.appendChild(cta);
+            pop.appendChild(actions);
+        }
+        this._popup = { panel: pop, triggers: [this.newSessionBtn], trigger: this.newSessionBtn };
+        pop.hidden = false;
+        this.newSessionBtn.setAttribute('aria-expanded', 'true');
+        for (const type of ['click', 'focusin', 'keydown']) {
+            this.doc.addEventListener(type, this._handlePopupEvent, true);
+        }
     }
 
     _canStartNewSession() {
@@ -8387,6 +8711,7 @@ export class AcpSessionView {
         if (!this.editingLastMessage) return;
         const restore = this.editingLastMessage.savedDraft || '';
         this.editingLastMessage = null;
+        if (this._editForkConfirmOpen) this._closeSidePanel();
         this.textarea.value = restore;
         this._renderEditLastBar();
         this._autoResizeTextarea();
@@ -8403,7 +8728,10 @@ export class AcpSessionView {
         }
         this.editLastBar.hidden = false;
         this.editLastBar.textContent = '';
-        const txt = this._node('span', 'acp-edit-last-text', this._tr('acp_editing_last_banner', 'Editing previous message'));
+        const bannerText = this.editLastMessageMode === 'fork'
+            ? this._tr('acp_editing_last_fork_banner', 'Editing previous message (will branch into a new session)')
+            : this._tr('acp_editing_last_banner', 'Editing previous message');
+        const txt = this._node('span', 'acp-edit-last-text', bannerText);
         const cancelBtn = this._node('button', 'acp-edit-last-cancel-btn', this._tr('cancel', 'Cancel'));
         cancelBtn.type = 'button';
         cancelBtn.addEventListener('click', () => this._cancelEditLastMessage());
@@ -8515,6 +8843,7 @@ export class AcpSessionView {
         if (recalledAttachments.length) {
             this.pendingAttachments.push(...recalledAttachments);
             this._renderAttachmentPreview();
+            this._persistDraftAttachments();
         }
         this._autoResizeTextarea();
         this._syncActionButton();
@@ -8544,6 +8873,7 @@ export class AcpSessionView {
         if (restoredAttachments.length) {
             this.pendingAttachments.push(...restoredAttachments);
             this._renderAttachmentPreview();
+            this._persistDraftAttachments();
         }
         if (draft.editingLast && !this.editingLastMessage && !this._isRunningTurn()) {
             this.editingLastMessage = { ...draft.editingLast };
@@ -10188,11 +10518,39 @@ export class AcpSessionView {
         return nodes;
     }
 
+    _renderWorkingSlot() {
+        if (!this.workingSlot) return;
+        if (this._isRunningTurn() && this.pendingPerms.size === 0) {
+            const typing = this._node('button', 'acp-working-indicator');
+            typing.type = 'button';
+            typing.onclick = () => this._openTasks(true);
+            const [first] = this._activeTools || [];
+            const label = this.agentState === 'resuming'
+                ? this._stateLabel('resuming')
+                : this.agentState === 'running_tool'
+                    ? this._tr('acp_working_tool', 'Executing tool…')
+                    : this._tr('acp_working_thinking', 'Agent is thinking…');
+            const description = first ? this._toolLabel(first) : label;
+            const extra = this._activeTools?.length > 1 ? ' +' + (this._activeTools.length - 1) : '';
+            typing.append(this._node('span', 'acp-pulse-dot'), this._node('span', 'acp-working-label', description + extra));
+            typing.title = this.statusPill.title || (description + extra);
+            if (first?.ts) {
+                const clock = this._node('time', 'acp-task-clock');
+                clock.dataset.start = first.ts;
+                typing.appendChild(clock);
+            }
+            this.workingSlot.replaceChildren(typing);
+        } else {
+            this.workingSlot.replaceChildren();
+        }
+    }
+
     _renderStream() {
         const focused = this.doc.activeElement;
         const focusKey = this.stream.contains(focused) && focused.dataset?.detailKey;
         if (!this.items.length) {
             this._renderEmptyState();
+            this._renderWorkingSlot();
             return;
         }
         let cursor = this.stream.firstChild;
@@ -10217,27 +10575,7 @@ export class AcpSessionView {
             if (el && anchorKey && el.dataset) el.dataset.anchorKey = anchorKey;
             place(el);
         }
-        if (this._isRunningTurn() && this.pendingPerms.size === 0) {
-            const typing = this._node('button', 'acp-working-indicator');
-            typing.type = 'button';
-            typing.onclick = () => this._openTasks(true);
-            const [first] = this._activeTools || [];
-            const label = this.agentState === 'resuming'
-                ? this._stateLabel('resuming')
-                : this.agentState === 'running_tool'
-                    ? this._tr('acp_working_tool', 'Executing tool…')
-                    : this._tr('acp_working_thinking', 'Agent is thinking…');
-            const description = first ? this._toolLabel(first) : label;
-            const extra = this._activeTools?.length > 1 ? ' +' + (this._activeTools.length - 1) : '';
-            typing.append(this._node('span', 'acp-pulse-dot'), this._node('span', 'acp-working-label', description + extra));
-            typing.title = this.statusPill.title;
-            if (first?.ts) {
-                const clock = this._node('time', 'acp-task-clock');
-                clock.dataset.start = first.ts;
-                typing.appendChild(clock);
-            }
-            place(typing);
-        }
+        this._renderWorkingSlot();
         while (cursor) {
             const next = cursor.nextSibling;
             cursor.remove();
@@ -10452,11 +10790,14 @@ export class AcpSessionView {
         if (item.inlineLogin) el.dataset.inlineLogin = '1';
         const name = this.session?.agent_name || this.agentName || this.agentId;
         const keychainConflict = item.authIssue === 'claude_macos_keychain_conflict';
+        const keychainLocked = item.authIssue === 'claude_macos_keychain_locked';
         const hint = keychainConflict
             ? this._tr('acp_auth_claude_keychain_conflict', 'A stale Claude login entry in macOS Keychain is overriding ~/.claude/.credentials.json (common after signing in over SSH). Clear the stale Keychain entry to resume without signing in again.')
-            : item.authIssue === 'qoder_login_with_provider'
-                ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
-                : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
+            : keychainLocked
+                ? this._tr('acp_auth_claude_keychain_locked', 'macOS Keychain is locked, so Claude Code cannot read your saved login credentials (you are still signed in). Unlock Keychain here with your Mac login password to resume automatically without opening a terminal.')
+                : item.authIssue === 'qoder_login_with_provider'
+                    ? this._tr('acp_auth_qoder_with_provider', 'Qoder requires sign-in even when using a custom provider.')
+                    : this._tr('acp_auth_required', 'Sign in to {name} to continue.', { name });
         el.appendChild(this._node('div', 'acp-dependency-hint', hint));
         const supportsInlineLogin = item.inlineLogin
             || ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'qoder'].includes(this.agentId);
@@ -10465,7 +10806,31 @@ export class AcpSessionView {
                 this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.')));
             return;
         }
-        if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
+        if (keychainLocked && !item.loginResolved && !this.isFrozen()) {
+            const unlockBtn = this._node('button', 'acp-restart-btn primary acp-unlock-keychain-btn',
+                this._tr('acp_login_unlock_keychain', 'Unlock Keychain & retry'));
+            unlockBtn.type = 'button';
+            unlockBtn.disabled = !!this.reconnectState;
+            unlockBtn.onclick = () => this._openKeychainUnlockPrompt();
+            el.appendChild(unlockBtn);
+            const retryBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_unlocked_external', 'Already unlocked · Retry'));
+            retryBtn.type = 'button';
+            retryBtn.disabled = !!this.reconnectState;
+            retryBtn.onclick = () => {
+                if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                this._loginActive = true;
+                this._loginEvent({ state: 'restarting' });
+                this._loginCommand('retry');
+            };
+            el.appendChild(retryBtn);
+            const reloginBtn = this._node('button', 'acp-restart-btn',
+                this._tr('acp_login_relogin', 'Sign in again'));
+            reloginBtn.type = 'button';
+            reloginBtn.disabled = !!this.reconnectState;
+            reloginBtn.addEventListener('click', () => this._beginLogin());
+            el.appendChild(reloginBtn);
+        } else if (keychainConflict && !item.loginResolved && !this.isFrozen()) {
             const clearBtn = this._node('button', 'acp-restart-btn primary',
                 this._tr('acp_login_clear_keychain', 'Clear stale Keychain & retry'));
             clearBtn.type = 'button';
@@ -10503,6 +10868,47 @@ export class AcpSessionView {
             }
         }
         if (item.loginResolved && item.inlineLogin) el.hidden = true;
+    }
+
+    _openKeychainUnlockPrompt() {
+        if (this.reconnectState || this._destroyed || this.isFrozen() || this._loginActive || this._isRunningTurn()) return;
+        const panel = this.loginPanel;
+        panel.replaceChildren();
+        panel.hidden = false;
+        panel.appendChild(this._node('span', '',
+            this._tr('acp_login_unlock_keychain_title', 'Enter your Mac login password to unlock Keychain and resume Claude Code. The password is sent directly over the encrypted channel and is never stored.')));
+        const input = this._node('input', 'acp-keychain-password-input');
+        input.type = 'password';
+        input.autocomplete = 'off';
+        input.placeholder = this._tr('acp_login_unlock_keychain_placeholder', 'Mac login password');
+        input.setAttribute('aria-label', input.placeholder);
+        const submit = () => {
+            const pw = input.value;
+            if (!pw || this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+            input.value = '';
+            this._loginActive = true;
+            this._loginEvent({ state: 'restarting' });
+            this._loginCommand('unlock_keychain', pw);
+        };
+        const submitBtn = this._node('button', 'acp-restart-btn primary acp-keychain-unlock-submit',
+            this._tr('acp_login_unlock_keychain_submit', 'Unlock & Resume'));
+        submitBtn.type = 'button';
+        submitBtn.disabled = true;
+        submitBtn.addEventListener('click', submit);
+        input.addEventListener('input', () => { submitBtn.disabled = !input.value; });
+        input.addEventListener('keydown', e => {
+            e.stopPropagation();
+            if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); }
+            if (e.key === 'Escape') { e.preventDefault(); input.value = ''; panel.hidden = true; }
+        });
+        const cancelBtn = this._node('button', 'acp-restart-btn', this._tr('cancel', 'Cancel'));
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', () => {
+            input.value = '';
+            panel.hidden = true;
+        });
+        panel.append(input, submitBtn, cancelBtn);
+        input.focus();
     }
 
     _beginLogin() {
@@ -10800,11 +11206,24 @@ export class AcpSessionView {
                 busy: this._tr('acp_login_busy', 'Sign-in already started.'),
                 keychain_locked: this._tr('acp_login_keychain_locked', 'macOS Keychain is locked, so the stale entry could not be cleared automatically. Unlock the Mac screen and retry, or sign in again.'),
                 keychain_failed: this._tr('acp_login_keychain_failed', 'Could not clear the stale macOS Keychain entry automatically. Run `security delete-generic-password -s "Claude Code-credentials"` on the device, or sign in again.'),
+                keychain_wrong_password: this._tr('acp_login_keychain_wrong_password', 'Incorrect macOS Keychain password. Please try again.'),
+                keychain_unlock_failed: this._tr('acp_login_keychain_unlock_failed', 'Could not unlock macOS Keychain automatically. Unlock the Mac screen or run `security unlock-keychain` in a terminal, then retry.'),
                 unavailable: expired ? this._tr('acp_login_timeout', 'Sign-in timed out. Try again.') : this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
             panel.appendChild(this._node('span', '', reason || message));
             if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
             if (['keychain_locked', 'keychain_failed'].includes(state)) button(this._tr('acp_login_relogin', 'Sign in again'), () => this._beginLogin());
+            if (['keychain_locked', 'keychain_wrong_password', 'keychain_unlock_failed'].includes(state)) {
+                button(this._tr('acp_login_unlock_keychain', 'Unlock Keychain & retry'), () => this._openKeychainUnlockPrompt());
+            }
+            if (state === 'keychain_unlock_failed') {
+                button(this._tr('acp_login_unlocked_external', 'Already unlocked · Retry'), () => {
+                    if (this.reconnectState || this._loginActive || this._destroyed || this.isFrozen() || this._isRunningTurn()) return;
+                    this._loginActive = true;
+                    this._loginEvent({ state: 'restarting' });
+                    this._loginCommand('retry');
+                });
+            }
             if (!this._loginActive) button(this._tr('close', 'Close'), () => { panel.hidden = true; });
             return;
         }

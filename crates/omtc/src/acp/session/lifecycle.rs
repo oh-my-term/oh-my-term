@@ -699,6 +699,7 @@ impl AcpSession {
                         "queue": true,
                         "login_resume": true,
                         "subagents": true,
+                        "sub_term": true,
                         "new_session": true,
                         "load_session": supports_load,
                         "list_sessions": supports_list,
@@ -935,11 +936,13 @@ impl AcpSession {
             st.clear_background_tasks();
         }
         let _guard = self.resume_lock.lock().await;
+        self.close_sub_term();
         self.terminate_child_process(None).await;
         self.finalize_exited(-1);
     }
 
     pub(in crate::acp) async fn hibernate_for_shutdown(&self) {
+        self.close_sub_term();
         let (revoked_lease, pending_ids) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.turn_cancelled = true;

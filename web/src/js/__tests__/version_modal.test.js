@@ -357,7 +357,7 @@ describe('version menu and popup', () => {
         expect(card.querySelector('.download-modal-badge').classList.contains('available')).toBe(true);
     });
 
-    it('bridge path: an up-to-date shell still renders the card, badged current', async () => {
+    it('bridge path: an up-to-date shell hides the bottom download block', async () => {
         vi.stubGlobal('fetch', vi.fn());
         const app = makeBridgeApp({
             state: 'up_to_date',
@@ -372,8 +372,8 @@ describe('version menu and popup', () => {
         const modal = document.querySelector('[data-version-modal]');
         expect(modal.querySelector('[data-version-omtn-status]').textContent)
             .toContain('version_update_up_to_date');
-        const badge = modal.querySelector('[data-download-card="windows"] .download-modal-badge');
-        expect(badge.classList.contains('current')).toBe(true);
+        expect(modal.querySelector('[data-version-downloads]').hidden).toBe(true);
+        expect(modal.querySelector('[data-download-card="windows"]')).toBeNull();
     });
 
     it('bridge path: a failed check surfaces on both the status line and the downloads note', async () => {
@@ -716,10 +716,9 @@ describe('version popup copy affordances', () => {
         await flush();
 
         const modal = document.querySelector('[data-version-modal]');
-        const badge = modal.querySelector('[data-download-card="macos"] .download-modal-badge');
-        expect(badge).not.toBeNull();
-        expect(badge.classList.contains('older')).toBe(true);
-        expect(badge.classList.contains('current')).toBe(false);
+        expect(modal.querySelector('[data-version-omtn-status]').textContent).toContain('version_update_up_to_date');
+        expect(modal.querySelector('[data-version-downloads]').hidden).toBe(true);
+        expect(modal.querySelector('[data-download-card="macos"]')).toBeNull();
         expect(app._isVersionText('5.11.1-beta.2')).toBe(true);
         expect(app._compareVersions('5.11.1', '5.11.1-beta.2')).toBeGreaterThan(0);
         expect(app._compareVersions('5.11.1-beta.2', '5.11.1-beta.1')).toBeGreaterThan(0);
@@ -773,6 +772,9 @@ describe('version popup copy affordances', () => {
         await flush();
 
         const modal = document.querySelector('[data-version-modal]');
+        const disclosure = modal.querySelector('.omta-target-disclosure');
+        expect(disclosure).not.toBeNull();
+        expect(disclosure.open).toBe(false);
         const input = modal.querySelector('[data-omtn-version]');
         const btn = modal.querySelector('[data-omtn-fetch]');
         expect(input).not.toBeNull();
@@ -783,9 +785,78 @@ describe('version popup copy affordances', () => {
         await flush();
 
         expect(invoke).toHaveBeenCalledWith('omtn_update_check_now', { version: '5.11.1-beta.2' });
+        expect(modal.querySelector('[data-version-downloads]').hidden).toBe(false);
         const card = modal.querySelector('[data-download-card="macos"]');
         expect(card.textContent).toContain('omtn-desktop-macos-arm64-v5.11.1-beta.2.app.tar.gz');
         expect(card.querySelector('.download-modal-badge').classList.contains('target')).toBe(true);
         expect(modal.querySelector('[data-omtn-target-status]').textContent).toContain('target_omtn_ready');
+    });
+
+    it('omits China ICP filing on iOS and provides a quick shortcut to Settings -> Sources & Updates', async () => {
+        const openOmtSourceSettings = vi.fn();
+        const app = makeApp({
+            shellInfo: {
+                contract_version: 7,
+                mobile_shell: true,
+                local_assets: true,
+                platform: 'ios',
+                omtn_version: '5.11.4',
+            },
+        });
+        app.openOmtSourceSettings = openOmtSourceSettings;
+
+        await app.openVersionModal();
+        const modal = document.querySelector('[data-version-modal]');
+        expect(modal).not.toBeNull();
+        expect(modal.querySelector('[data-app-filing-link]')).toBeNull();
+        expect(modal.textContent).not.toContain('ICP');
+
+        const jumpBtn = modal.querySelector('[data-version-source-settings]');
+        expect(jumpBtn).not.toBeNull();
+        jumpBtn.click();
+        expect(document.querySelector('[data-version-modal]')).toBeNull();
+        expect(openOmtSourceSettings).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows red dot on gear and Version menu item when an update is found, clearing gear dot on menu open', () => {
+        const sidebarSource = readSource('js/sidebar.js');
+        document.body.innerHTML = `
+            <div>
+                <button class="menu-btn" data-act="toggle-menu"></button>
+                <div id="headerMenu">
+                    <button type="button" id="versionMenuItem" class="menu-item" data-act="open-version-modal"></button>
+                </div>
+            </div>
+        `;
+        const app = new Function(`return new (class SidebarHost {
+            constructor() {
+                this._syncRemoteDebugIndicators = () => {};
+                this._syncPasteFileMenuItem = () => {};
+                this._syncPlanTabVisibility = () => {};
+            }
+            ${sidebarSource}
+        })();`)();
+
+        const gear = document.querySelector('.menu-btn');
+        const versionItem = document.getElementById('versionMenuItem');
+
+        app.setOmtaUpdateAvailable({ state: 'available', latest_version: '5.12.0' });
+        expect(gear.classList.contains('has-update-badge')).toBe(true);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(true);
+
+        // Opening the gear menu clears the gear dot immediately while keeping the item dot.
+        app.toggleMenu();
+        expect(gear.classList.contains('has-update-badge')).toBe(false);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(true);
+
+        // Closing the menu does not bring back the dismissed gear dot; item dot stays until updated.
+        app.closeMenu();
+        expect(gear.classList.contains('has-update-badge')).toBe(false);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(true);
+
+        // Clearing availability (up_to_date) removes both badges.
+        app.setOmtaUpdateAvailable(null);
+        expect(gear.classList.contains('has-update-badge')).toBe(false);
+        expect(versionItem.classList.contains('has-update-badge')).toBe(false);
     });
 });

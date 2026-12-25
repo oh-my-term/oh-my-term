@@ -137,6 +137,9 @@ pub struct ShellInfo {
     /// pattern, no OMTN_CONTRACT bump.
     pub peer_transfer: bool,
     pub peer_local: bool,
+    /// Built-in ephemeral local shell + SSH client — mobile only (desktop users
+    /// have native OS terminals / local omtc). Mirrors omtn-android's field.
+    pub ephemeral_shell: bool,
     /// `omtn_update_check_settings` / `omtn_update_check_set` /
     /// `omtn_update_check_now` — the shell's own update-check policy storage
     /// and signed-catalog probe behind the Sources & Updates omtn block
@@ -146,6 +149,10 @@ pub struct ShellInfo {
     pub omtn_update_check: bool,
     pub omtn_store_update_check: bool,
     pub app_store_managed: bool,
+    /// Built-in official HTTPS mirrors (GitHub / Gitee / gh-proxy) can be
+    /// probed and switched silently without a native confirmation dialog when
+    /// the pinned signing key and HTTPS-only policy are unchanged.
+    pub official_mirror_auto: bool,
     /// Issue #18: the shell can host multiple isolated omts profiles. omta
     /// shows the Server/Profile entry only when this is true; older pages
     /// ignore the field.
@@ -420,9 +427,11 @@ pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
         files_save_as: true,
         peer_transfer: true,
         peer_local: true,
+        ephemeral_shell: false,
         omtn_update_check: !cfg!(feature = "app-store"),
         omtn_store_update_check: cfg!(feature = "app-store"),
         app_store_managed: cfg!(feature = "app-store"),
+        official_mirror_auto: true,
         agent: AgentCaps {
             secrets: true,
             http: true,
@@ -645,6 +654,7 @@ mod tests {
         assert_eq!(info.omtn_update_check, !cfg!(feature = "app-store"));
         assert_eq!(info.omtn_store_update_check, cfg!(feature = "app-store"));
         assert_eq!(info.app_store_managed, cfg!(feature = "app-store"));
+        assert!(info.official_mirror_auto);
         assert!(info.agent.secrets);
         assert!(info.agent.http);
         assert!(info.agent.http_cancel);

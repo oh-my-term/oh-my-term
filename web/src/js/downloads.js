@@ -96,13 +96,6 @@
         return ['windows', 'macos', 'android'].includes(platform) ? platform : '';
     }
 
-    // omtn-ios: no omtd artifact applies (App Store distribution only), so
-    // the version/update row follows the store instead of the catalog.
-    _isIosShell() {
-        return this._shellInfo?.mobile_shell === true
-            && String(this._shellInfo?.platform || '').toLowerCase() === 'ios';
-    }
-
     // Default download platform: inside omtn the shell reports its OS directly;
     // in a plain browser fall back to the user agent, defaulting to Windows.
     // Returns null inside omtn on an OS the catalog has no artifact for
@@ -232,9 +225,18 @@
         }
     }
 
+    _hideVersionDownloads(overlay) {
+        const host = overlay.querySelector('[data-version-downloads]');
+        if (!host) return;
+        host.hidden = true;
+        host.textContent = '';
+    }
+
     _renderVersionDownloadsNote(overlay, html) {
         const host = overlay.querySelector('[data-version-downloads]');
-        if (host) host.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="version-downloads-note">${html}</div>`);
+        if (!host) return;
+        host.hidden = false;
+        host.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<div class="version-downloads-note">${html}</div>`);
     }
 
     // Shared card renderer for both data sources (the bridge check inside
@@ -245,6 +247,7 @@
     _renderVersionDownloadCard(overlay, card, updateState) {
         const host = overlay.querySelector('[data-version-downloads]');
         if (!host) return;
+        host.hidden = false;
         const url = card.available && window.__omtShellBridge?.validateExternalUrl?.(card.url);
         const generatedAtLabel = card.generatedAtLabel || this._formatDownloadGeneratedAt(card.generatedAt);
         const badgeMeta = updateState === 'update_available'
@@ -562,16 +565,28 @@
         const canCheckOmtn = showOmtn
             && String(this._shellInfo?.omtn_version || '').trim() !== ''
             && (this._shellPlatform() !== '' || storeKind !== '');
+        const hasSourceBar = (canUpdateOmta || canCheckOmtn) && typeof this._allMirrors === 'function';
+        const hasSourceSettings = typeof this.openOmtSourceSettings === 'function';
+        const iconSource = '<svg class="version-action-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M2.5 8h11M8 2.2c1.7 1.8 1.7 9.8 0 11.6M8 2.2c-1.7 1.8-1.7 9.8 0 11.6"/></svg>';
+        const iconSettings = '<svg class="version-action-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3v10m5-10v10m5-10v10M1.5 6h3m2 4h3m2-5h3"/></svg>';
+        const iconCopy = '<svg class="version-action-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.2"/><path d="M3.5 10.5H3A1.2 1.2 0 0 1 1.8 9.3V3A1.2 1.2 0 0 1 3 1.8h6.3A1.2 1.2 0 0 1 10.5 3v.5"/></svg>';
+        const iconClose = '<svg class="version-action-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>';
         overlay.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <div class="modal-content version-modal" role="dialog" aria-modal="true" aria-labelledby="versionModalTitle">
                 <div class="version-modal-header">
                     <h3 id="versionModalTitle">${this.tHtml('version_title')}</h3>
                     <div class="version-modal-actions">
-                        <button type="button" class="modal-btn" data-version-copy-all
-                            title="${this.tHtml('version_copy_all_title')}">${this.tHtml('copy')}</button>
-                        <button type="button" class="modal-btn" data-version-close>${this.tHtml('close')}</button>
+                        ${hasSourceBar ? `<button type="button" class="modal-btn version-action-btn" data-version-source-toggle aria-expanded="false"
+                            title="${this.tHtml('version_source_label')}" aria-label="${this.tHtml('version_source_label')}">${iconSource}<span class="version-action-label">${this.tHtml('version_source_label')}</span></button>` : ''}
+                        ${hasSourceSettings ? `<button type="button" class="modal-btn version-action-btn" data-version-source-settings
+                            title="${this.tHtml('version_source_manage')}" aria-label="${this.tHtml('version_source_manage')}">${iconSettings}<span class="version-action-label">${this.tHtml('settings')}</span></button>` : ''}
+                        <button type="button" class="modal-btn version-action-btn" data-version-copy-all
+                            title="${this.tHtml('version_copy_all_title')}" aria-label="${this.tHtml('version_copy_all_title')}">${iconCopy}<span class="version-action-label">${this.tHtml('copy')}</span></button>
+                        <button type="button" class="modal-btn version-action-btn" data-version-close
+                            title="${this.tHtml('close')}" aria-label="${this.tHtml('close')}">${iconClose}<span class="version-action-label">${this.tHtml('close')}</span></button>
                     </div>
                 </div>
+                ${hasSourceBar ? this._renderVersionSourceBar() : ''}
                 <dl class="version-modal-list">
                     <div class="version-modal-row">
                         <dt class="version-modal-label">
@@ -624,25 +639,18 @@
                             ${canCheckOmtn && !storeKind ? this._omtnVersionPicker?.() || '' : ''}
                         </dd>
                     </div>` : ''}
-                    ${this._isIosShell() ? `
-                    <div class="version-modal-row">
-                        <dt class="version-modal-label">${this.tHtml('version_app_filing_label')}</dt>
-                        <dd class="version-modal-value">
-                            <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer" data-app-filing-link>京ICP备2026087473号-1A</a>
-                        </dd>
-                    </div>` : ''}
                 </dl>
-                <div class="version-downloads" data-version-downloads>
-                    <div class="version-downloads-note">${this.tHtml('loading')}</div>
+                <div class="version-downloads" data-version-downloads${showOmtn ? ' hidden' : ''}>
+                    ${showOmtn ? '' : `<div class="version-downloads-note">${this.tHtml('loading')}</div>`}
                 </div>
             </div>`);
         document.body.appendChild(overlay);
-
-        overlay.querySelector('[data-app-filing-link]')?.addEventListener('click', (event) => {
-            const bridge = window.__omtShellBridge;
-            if (!bridge?.openExternalUrl) return;
-            event.preventDefault();
-            void bridge.openExternalUrl(window, this._shellInfo, { url: event.currentTarget.href });
+        this._bindVersionSourceBar(overlay, { canUpdateOmta, canCheckOmtn });
+        overlay.querySelectorAll('[data-version-source-settings]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this._closeVersionModal();
+                this.openOmtSourceSettings?.();
+            });
         });
 
         const closeHelpPopovers = () => {
@@ -765,7 +773,9 @@
         // the catalog there; release assets are CORS-blocked in WebKit).
         // Everywhere else the section loads its own catalog copy.
         if (storeKind) {
-            this._renderVersionStoreDownloadsNote(overlay, storeKind);
+            this._hideVersionDownloads(overlay);
+        } else if (!showOmtn) {
+            void this._loadVersionDownloads(overlay);
         } else if (!this._omtnUpdateBridge?.()) {
             void this._loadVersionDownloads(overlay);
         }
@@ -932,12 +942,15 @@
             && this._shellPlatform() === 'android'
             && !!this._shellDownloadInvoke?.();
         if (!hasDesktopBridge && !hasAndroidDirect) return '';
-        return `<div class="omta-target">
-            <label>${this.tHtml('target_omtn_version')}<input data-omtn-version maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="5.11.1-beta.2"></label>
-            <button class="modal-btn" type="button" data-omtn-fetch>${this.tHtml('target_omtn_fetch')}</button>
-            <small>${this.tHtml('target_omtn_hint')}</small>
-            <span role="status" data-omtn-target-status></span>
-        </div>`;
+        return `<details class="omta-target-disclosure">
+            <summary class="omta-target-summary">${this.tHtml('target_omtn_version')}</summary>
+            <div class="omta-target">
+                <input data-omtn-version maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="5.11.1-beta.2" aria-label="${this.escAttr(this.t('target_omtn_version'))}">
+                <button class="modal-btn" type="button" data-omtn-fetch>${this.tHtml('target_omtn_fetch')}</button>
+                <small>${this.tHtml('target_omtn_hint')}</small>
+                <span role="status" data-omtn-target-status></span>
+            </div>
+        </details>`;
     }
 
     _omtnTargetCatalogUrlForAndroid(version) {
@@ -1077,10 +1090,77 @@
         }
     }
 
+    _formatUpdateError(raw) {
+        const text = String(raw || '').trim();
+        if (!text) return this.t('version_update_err_network');
+        const httpMatch = text.match(/\bHTTP\s+([45]\d{2})\b/i);
+        if (httpMatch) {
+            return this.t('version_update_err_http', { status: httpMatch[1] });
+        }
+        if (/signature|pubkey|public key|verify|ed25519|digest|sha256|mismatch/i.test(text)) {
+            return this.t('version_update_err_signature');
+        }
+        if (/error sending request|http request failed|timed?\s*out|dns|connect|network|fetch|offline|refused|reset|eof|tls|ssl|OMT-U101/i.test(text)) {
+            return this.t('version_update_err_network');
+        }
+        // Strip raw URLs and redundant error-code wrappers so the notice stays concise.
+        const cleaned = text
+            .replace(/\(https?:\/\/[^)]+\)/g, '')
+            .replace(/https?:\/\/\S+/g, '')
+            .replace(/\s*\(OMT-[A-Z0-9]+\s*[—-][^)]*\)/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        return cleaned.length > 120 ? cleaned.slice(0, 117) + '…' : (cleaned || this.t('version_update_err_network'));
+    }
+
+    _renderVersionSourceBar() {
+        const mirrors = this._allMirrors?.() || [];
+        if (!mirrors.length) return '';
+        const current = this._readDefaultMirrorId?.() || 'builtin:auto';
+        const options = mirrors.map((m) => {
+            const label = this._mirrorDisplayName ? this._mirrorDisplayName(m) : (m.label || m.id);
+            return `<option value="${this.escAttr(m.id)}"${m.id === current ? ' selected' : ''}>${this.escHtml(label)}</option>`;
+        }).join('');
+        return `<div class="version-source-bar" data-version-source-bar hidden>
+            <div class="version-source-controls">
+                <select id="versionMirrorSelect" class="omt-dd version-source-select" data-version-source-select aria-label="${this.escAttr(this.t('version_source_label'))}">${options}</select>
+                <button type="button" class="modal-btn" data-version-source-apply>${this.tHtml('version_source_retry')}</button>
+            </div>
+            <div class="version-source-status" data-version-source-status role="status"></div>
+        </div>`;
+    }
+
+    _bindVersionSourceBar(overlay, { canUpdateOmta, canCheckOmtn }) {
+        const bar = overlay.querySelector('[data-version-source-bar]');
+        if (!bar) return;
+        window.__omtDropdowns?.mountOmtDropdownsIn?.(bar);
+        const toggleBtn = overlay.querySelector('[data-version-source-toggle]');
+        if (toggleBtn) {
+            toggleBtn.addEventListener('click', () => {
+                bar.hidden = !bar.hidden;
+                toggleBtn.setAttribute('aria-expanded', String(!bar.hidden));
+                toggleBtn.classList.toggle('is-active', !bar.hidden);
+            });
+        }
+        const select = bar.querySelector('[data-version-source-select]');
+        const applyBtn = bar.querySelector('[data-version-source-apply]');
+        const statusEl = bar.querySelector('[data-version-source-status]');
+        if (applyBtn && select) {
+            applyBtn.addEventListener('click', async () => {
+                const picked = select.value;
+                if (!picked || typeof this._applyDefaultMirror !== 'function') return;
+                const ok = await this._applyDefaultMirror(picked, applyBtn, statusEl);
+                if (!ok || !overlay.isConnected) return;
+                bar.classList.remove('is-attention');
+                if (canUpdateOmta) void this._omtaAutoCheck(overlay);
+                if (canCheckOmtn) void this._omtnAutoCheck(overlay);
+            });
+        }
+    }
+
     // Fill a version-row status line: text below the version number, plus an
-    // optional inline action button (更新 / 下载). Empty text collapses the
-    // line (CSS :empty); errors render in the error color.
-    _setVersionStatus(status, { text, error, actionLabel, onAction } = {}) {
+    // optional inline action button (更新 / 下载 / 切换源) and guidance note.
+    _setVersionStatus(status, { text, detail, hint, error, actionLabel, onAction } = {}) {
         if (!status || !status.isConnected) return;
         status.textContent = '';
         status.classList.toggle('error', !!error);
@@ -1088,9 +1168,16 @@
             const label = document.createElement('span');
             label.className = 'version-status-text';
             label.textContent = text;
+            if (detail) label.title = detail;
             status.appendChild(label);
         }
-        if (!error && actionLabel && typeof onAction === 'function') {
+        if (hint) {
+            const note = document.createElement('span');
+            note.className = 'version-status-hint';
+            note.textContent = hint;
+            status.appendChild(note);
+        }
+        if (actionLabel && typeof onAction === 'function') {
             const action = document.createElement('button');
             action.type = 'button';
             action.className = 'modal-btn version-status-action';
@@ -1102,17 +1189,19 @@
     }
 
     // Auto-check on popup open: probe the omta OTA channel (side-effect-free —
-    // no download, no dialogs). 'available'/'update_ready' surface the new
-    // version with an 更新 action that runs the full confirm → download →
-    // hot-swap flow; 'quarantined' surfaces the failure. Any other outcome is
-    // a real failure (bad URL, unreachable host, rejected signature) and is
-    // shown as a diagnostic instead of a blank line — a channel that reports
-    // nothing looks identical to "no update" otherwise.
+    // no download, no dialogs). When the current source fails, present a clean
+    // concise error + guidance to switch mirrors, and automatically probe
+    // official mirrors to offer a one-click fastest-mirror retry.
     async _omtaAutoCheck(overlay) {
         const status = overlay.querySelector('[data-version-omta-status]');
         const invoke = this._omtaUpdateBridge();
         if (!status || !invoke) return;
         this._setVersionStatus(status, { text: this.t('version_update_checking') });
+        if (this._readDefaultMirrorId?.() === 'builtin:auto'
+            && this._shellInfo?.official_mirror_auto === true
+            && typeof this._ensureAutoMirrorReady === 'function') {
+            await this._ensureAutoMirrorReady().catch(() => {});
+        }
         let probe = null;
         let probeError = null;
         try {
@@ -1122,16 +1211,64 @@
         }
         const state = String(probe && probe.state || '');
         if (!['available', 'update_ready', 'up_to_date', 'quarantined'].includes(state)) {
-            const message = probeError
+            const rawMessage = probeError
                 ? (probeError && probeError.message ? probeError.message : String(probeError))
                 : this._omtaResultMessage(probe);
+            const friendly = this._formatUpdateError(rawMessage);
+            const sourceBar = overlay.querySelector('[data-version-source-bar]');
+            if (sourceBar) {
+                sourceBar.hidden = false;
+                sourceBar.classList.add('is-attention');
+                const toggleBtn = overlay.querySelector('[data-version-source-toggle]');
+                if (toggleBtn) {
+                    toggleBtn.setAttribute('aria-expanded', 'true');
+                    toggleBtn.classList.add('is-active');
+                }
+            }
+            const hasMirrorPicker = Boolean(sourceBar);
             this._setVersionStatus(status, {
-                text: this.t('version_omta_check_failed', { message: message || '' }),
+                text: this.t('version_omta_check_failed', { message: friendly }),
+                detail: rawMessage || '',
+                hint: hasMirrorPicker ? this.t('version_update_err_guide') : '',
                 error: true,
             });
+            // Side-effect-free probe to suggest the fastest reachable official
+            // mirror (only on shells that support silent official-mirror probe).
+            if (hasMirrorPicker
+                && this._shellInfo?.official_mirror_auto === true
+                && typeof this._detectFastestMirror === 'function'
+                && this._omtaValidateBridge?.()) {
+                const fastest = await this._detectFastestMirror();
+                if (fastest && overlay.isConnected && status.classList.contains('error')) {
+                    const name = this._mirrorDisplayName?.(fastest.mirror) || fastest.mirror?.label || fastest.id;
+                    const select = sourceBar.querySelector('[data-version-source-select]');
+                    if (select && Array.from(select.options).some((o) => o.value === fastest.id)) {
+                        select.value = fastest.id;
+                    }
+                    this._setVersionStatus(status, {
+                        text: this.t('version_omta_check_failed', { message: friendly }),
+                        detail: rawMessage || '',
+                        hint: this.t('version_update_err_guide'),
+                        error: true,
+                        actionLabel: this.t('version_source_fastest_cta', { name }),
+                        onAction: async () => {
+                            const statusEl = sourceBar.querySelector('[data-version-source-status]');
+                            const ok = await this._applyDefaultMirror?.(fastest.id, null, statusEl);
+                            if (ok && overlay.isConnected) {
+                                sourceBar.classList.remove('is-attention');
+                                void this._omtaAutoCheck(overlay);
+                                if (overlay.querySelector('[data-version-omtn-status]')) {
+                                    void this._omtnAutoCheck(overlay);
+                                }
+                            }
+                        },
+                    });
+                }
+            }
             return;
         }
         if (state === 'available' || state === 'update_ready') {
+            this.setOmtaUpdateAvailable?.(probe, { silentGear: true });
             this._setVersionStatus(status, {
                 text: this.t('version_update_available', { version: probe.latest_version || probe.current_version || '' }),
                 actionLabel: this.t('version_omta_update_apply'),
@@ -1140,6 +1277,9 @@
                 }),
             });
             return;
+        }
+        if (state === 'up_to_date') {
+            this.setOmtaUpdateAvailable?.(null);
         }
         this._setVersionStatus(status, {
             text: state === 'quarantined'
@@ -1247,12 +1387,15 @@
                 }
                 const cmp = this._compareVersions(meta.project_version, current);
                 const newer = cmp > 0;
-                const cardState = newer ? 'update_available' : (cmp < 0 ? 'older' : 'current');
-                this._renderVersionDownloadCard(overlay, {
-                    platform: 'android', titleKey: 'download_platform_android', available: true,
-                    binaryKey: key, version: meta.project_version, url: this._downloadBinaryUrl(key),
-                    catalogUrl,
-                }, cardState);
+                if (newer) {
+                    this._renderVersionDownloadCard(overlay, {
+                        platform: 'android', titleKey: 'download_platform_android', available: true,
+                        binaryKey: key, version: meta.project_version, url: this._downloadBinaryUrl(key),
+                        catalogUrl,
+                    }, 'update_available');
+                } else {
+                    this._hideVersionDownloads(overlay);
+                }
                 this._setVersionStatus(status, newer ? {
                     text: this.t('version_update_available', { version: meta.project_version }),
                     actionLabel: this.t('version_omtn_update_download'),
@@ -1261,7 +1404,7 @@
             } catch (error) {
                 const message = error?.message || String(error);
                 this._setVersionStatus(status, { text: this.t('version_omtn_check_failed', { message }), error: true });
-                this._renderVersionDownloadsNote(overlay, this.tHtml('download_load_failed', { message }));
+                this._hideVersionDownloads(overlay);
             }
             return;
         }
@@ -1362,33 +1505,26 @@
         if (state === 'update_available') {
             this._setVersionStatus(status, {
                 text: this.t('version_update_available', { version: (check && check.latest_version) || '' }),
-                // No card to focus without the artifact: a "download" button
-                // that spins waiting for a link that never renders is worse
-                // than no button.
                 actionLabel: hasCard ? this.t('version_omtn_update_download') : '',
                 onAction: hasCard ? () => this._focusVersionDownloadCard(overlay) : null,
             });
+            if (hasCard) {
+                this._renderVersionDownloadCard(overlay, {
+                    platform: cardPlatform,
+                    titleKey: this._downloadTitleKey(cardPlatform),
+                    available: true,
+                    binaryKey: artifact.key || '',
+                    version: artifact.version || (check && check.latest_version) || '',
+                    generatedAt: artifact.generated_at || '',
+                    generatedAtLabel: this._formatDownloadGeneratedAt(artifact.generated_at || ''),
+                    url: artifact.url,
+                    catalogUrl: (check && check.catalog_url) || '',
+                }, 'update_available');
+                return;
+            }
         } else {
             this._setVersionStatus(status, { text: this.t('version_update_up_to_date') });
-        }
-        if (hasCard) {
-            const current = String((check && check.current_version)
-                || (this._shellInfo && this._shellInfo.omtn_version) || '').trim();
-            const catalogVer = String((check && check.latest_version) || artifact.version || '').trim();
-            const cardState = state === 'update_available'
-                ? 'update_available'
-                : (current && catalogVer && this._compareVersions(catalogVer, current) < 0 ? 'older' : 'current');
-            this._renderVersionDownloadCard(overlay, {
-                platform: cardPlatform,
-                titleKey: this._downloadTitleKey(cardPlatform),
-                available: true,
-                binaryKey: artifact.key || '',
-                version: artifact.version || (check && check.latest_version) || '',
-                generatedAt: artifact.generated_at || '',
-                generatedAtLabel: this._formatDownloadGeneratedAt(artifact.generated_at || ''),
-                url: artifact.url,
-                catalogUrl: (check && check.catalog_url) || '',
-            }, cardState);
+            this._hideVersionDownloads(overlay);
             return;
         }
         // A missing platform_artifact means two different things and only

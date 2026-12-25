@@ -241,6 +241,23 @@ impl AcpSession {
             }
             return;
         }
+        if self.agent_id == "claude"
+            && let Some(uuid) = update.pointer("/_meta/omtAssistantUuid").and_then(Value::as_str)
+        {
+            let uuid = uuid.trim();
+            if !uuid.is_empty() && uuid.len() <= 128 {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.child_gen == my_gen
+                    && st.turn_active
+                    && !st.replaying_history
+                    && !st.suppress_replay_updates
+                    && session_update_matches_locked(&params, &st)
+                {
+                    st.fork_edit_current_turn_msg_id = Some(uuid.to_string());
+                }
+            }
+            return;
+        }
 
         // Internal task lifecycle from the Claude preload, carried on a legal
         // ACP sessionUpdate type plus `_meta`. Intercept before history
@@ -281,7 +298,7 @@ impl AcpSession {
                     task.get("state").and_then(Value::as_str),
                 )
             {
-                let orphaned = {
+                let (orphaned, edit_cap_event) = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.child_gen == my_gen
                         && st.running
@@ -292,11 +309,18 @@ impl AcpSession {
                         && !st.replaying_history
                         && session_update_matches_locked(&params, &st)
                     {
-                        st.update_claude_task(my_gen, task, task_id, state)
+                        let prev_mode = st.edit_last_message_mode();
+                        let perms = st.update_claude_task(my_gen, task, task_id, state);
+                        let cap_ev = (st.edit_last_message_mode() != prev_mode)
+                            .then(|| st.edit_capability_event());
+                        (perms, cap_ev)
                     } else {
-                        Vec::new()
+                        (Vec::new(), None)
                     }
                 };
+                if let Some(ev) = edit_cap_event {
+                    self.emit_event(ev);
+                }
                 for perm in orphaned {
                     let _ = perm.tx.send(PermissionDecision::Cancelled);
                 }
@@ -326,21 +350,18 @@ impl AcpSession {
                 && has_rewind
                 && !cid.starts_with("after:")
             {
-                let emit_cap = {
+                let cap_ev = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.child_gen == my_gen && st.running {
-                        let prev = st.can_edit_last_message();
+                        let prev = st.edit_last_message_mode();
                         st.last_rewind_cursor_id = Some(cid.to_string());
-                        !prev
+                        (st.edit_last_message_mode() != prev).then(|| st.edit_capability_event())
                     } else {
-                        false
+                        None
                     }
                 };
-                if emit_cap {
-                    self.emit_event(json!({
-                        "type": "edit_capability_update",
-                        "can_edit_last_message": true,
-                    }));
+                if let Some(ev) = cap_ev {
+                    self.emit_event(ev);
                 }
             }
             return;
@@ -451,6 +472,17 @@ impl AcpSession {
             };
             match kind {
                 "agent_message_chunk" | "agent_thought_chunk" => {
+                    if is_antigravity(&self.agent_id)
+                        && st.turn_active
+                        && let Some(mid) = update
+                            .get("messageId")
+                            .or_else(|| update.get("message_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && s.len() <= 256)
+                    {
+                        st.fork_edit_current_turn_msg_id = Some(mid.to_string());
+                    }
                     let kind = if kind == "agent_message_chunk" {
                         "agent_message_chunk"
                     } else {

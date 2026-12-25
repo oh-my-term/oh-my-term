@@ -290,13 +290,21 @@
         closeAll();
         if (open._omtDdBtn) open._omtDdBtn.focus();
     }, true);
-    // A fixed menu must not float away from its button: any scroll OUTSIDE
-    // the menu itself closes it (arrow-key navigation scrolls the menu's own
-    // overflow box — that one must keep it open).
+    // A fixed menu must not float away from its button: close it ONLY when
+    // an ancestor scroll container of its trigger button (or the document
+    // itself) scrolls. Unrelated scrollables — e.g. a sibling split-view
+    // terminal/ACP pane auto-scrolling on new output — cannot move the trigger
+    // button and must never collapse the open menu.
     document.addEventListener('scroll', (event) => {
         const open = document.querySelector('.omt-dd-menu[data-open="1"]');
         if (!open) return;
-        if (open.contains(event.target)) return;
+        const target = event.target;
+        if (open.contains(target)) return;
+        const anchor = open._omtDdBtn;
+        if (anchor && target && target !== document && target !== window
+            && typeof target.contains === 'function' && !target.contains(anchor)) {
+            return;
+        }
         closeAll();
     }, true);
     window.addEventListener('resize', () => closeAll());

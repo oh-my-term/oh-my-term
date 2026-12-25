@@ -101,10 +101,9 @@ describe('four-block structure (gitea#27, source level)', () => {
         expect(panel).not.toContain('omtc init --release-host');
     });
 
-    it('omta startup auto-check default is opt-in (absent preference = unchecked)', () => {
+    it('omta startup auto-check default is ON (absent preference = checked, explicit 0 = unchecked)', () => {
         const body = extractMethod(settingsSource, '_applyOmtaUpdateConfig');
-        expect(body).toContain("getItem('omt_omta_auto_check_enabled') === '1'");
-        expect(body).not.toContain("!== '0'");
+        expect(body).toContain("getItem('omt_omta_auto_check_enabled') !== '0'");
     });
 });
 

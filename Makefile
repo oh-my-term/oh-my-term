@@ -89,6 +89,10 @@ assemble: proto-js
 		printf '\ninstallDebugConsole(typeof window !== "undefined" ? window : null);\n'; \
 		printf '})();\n</script>\n'; \
 		printf '\n<script>\n(function(){\n'; \
+		sed 's/^export //' $(JS_DIR)/ephemeral_shell.js; \
+		printf '\nwindow.__omtEphemeralShell = { EphemeralShellController, buildQuickSshCommand };\n'; \
+		printf '})();\n</script>\n'; \
+		printf '\n<script>\n(function(){\n'; \
 		sed 's/^export //' $(JS_DIR)/ime_debug.js; \
 		printf '\ninstallImeDebug(typeof window !== "undefined" ? window : null);\n'; \
 		printf '})();\n</script>\n'; \
@@ -321,7 +325,7 @@ assemble: proto-js
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/acp_agents.js $(JS_DIR)/acp_history_cache.js $(JS_DIR)/acp_history.js $(JS_DIR)/acp_transcript.js; \
 	sed '/^import /d; /^export {/d; s/^export //' $(JS_DIR)/acp_view.js; \
-	printf '\nwindow.__omtAcpView = { AcpSessionView, AcpHistoryCache, ACP_HISTORY_PAGE_SIZE, renderSafeMarkdown, computeUnifiedDiff, isSafeExternalUrl, parseSafeFileUrl, extractAcpSelectionContext, extractAcpPathsFromText, extractAcpPointContext, BUILTIN_ACP_AGENTS, resolveBuiltinAcpAgent, makeAgentLogoSvg, renderAgentLogoHtml };\n})();\n</script>\n'; \
+	printf '\nwindow.__omtAcpView = { AcpSessionView, AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDraftAttachments, ACP_HISTORY_PAGE_SIZE, renderSafeMarkdown, computeUnifiedDiff, isSafeExternalUrl, parseSafeFileUrl, extractAcpSelectionContext, extractAcpPathsFromText, extractAcpPointContext, BUILTIN_ACP_AGENTS, resolveBuiltinAcpAgent, makeAgentLogoSvg, renderAgentLogoHtml };\n})();\n</script>\n'; \
 	printf '\n<script>\nclass TerminalApp {\n'; \
 		cat $(JS_DIR)/app.js; \
 		cat $(JS_DIR)/proto.js; \
@@ -342,6 +346,7 @@ assemble: proto-js
 		cat $(JS_DIR)/peers.js; \
 		cat $(JS_DIR)/files.js; \
 		cat $(JS_DIR)/files_panel.js; \
+		cat $(JS_DIR)/sub_term_panel.js; \
 		cat $(JS_DIR)/agent_panel.js; \
 		cat $(JS_DIR)/downloads.js; \
 		cat $(JS_DIR)/help.js; \

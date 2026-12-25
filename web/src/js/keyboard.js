@@ -50,10 +50,31 @@
         return {
             isMobile: () => this.isMobile,
             t: this.t?.bind(this),
-            canSend: () => !!(this.ws && this.ws.readyState === WebSocket.OPEN)
-                && !this.terminals[this.currentSessionId]?.isAcp,
-            send: (seq) => this._sendInput(this.currentSessionId, seq),
+            canSend: () => {
+                if (this._ephemeralShell?.isOpen?.()) return this._ephemeralShell.isActive();
+                const subSid = this._activeSubTermInputSessionId?.();
+                if (subSid) {
+                    const entry = this.terminals?.[subSid];
+                    const inst = entry?._subTerm;
+                    return !!(entry?.ws && entry.ws.readyState === WebSocket.OPEN && inst?.ready && !inst.exited);
+                }
+                return !!(this.ws && this.ws.readyState === WebSocket.OPEN)
+                    && !this.terminals[this.currentSessionId]?.isAcp;
+            },
+            send: (seq) => {
+                if (this._ephemeralShell?.isOpen?.()) return this._ephemeralShell.sendInput(seq);
+                const subSid = this._activeSubTermInputSessionId?.();
+                if (subSid) return this._sendSubTermInput?.(subSid, seq);
+                return this._sendInput(this.currentSessionId, seq);
+            },
             clipboardPasteTarget: () => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    return text => Boolean(this._ephemeralShell?.pasteText?.(text));
+                }
+                const subSid = this._activeSubTermInputSessionId?.();
+                if (subSid) {
+                    return text => Boolean(this._pasteToSubTerm?.(subSid, text));
+                }
                 const sid = this.currentSessionId;
                 const entry = this.terminals[sid];
                 const ws = entry?.ws;
@@ -76,15 +97,28 @@
             confirmClearClipboard: () => this.showConfirm(
                 this.t('kb_clipboard_clear_title'), this.t('kb_clipboard_clear_body'), this.t('clear')),
             requestFit: (reason) => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    this._ephemeralShell._scheduleFit?.();
+                    return;
+                }
+                const subSid = this._activeSubTermInputSessionId?.();
+                if (subSid) {
+                    if (this._floatingKeyboard && reason === 'soft-keyboard') this._positionFloatingKeyboard();
+                    else this._scheduleSubTermFit?.(subSid);
+                    return;
+                }
                 if (this._floatingKeyboard && reason === 'soft-keyboard') this._positionFloatingKeyboard();
                 else this._requestTerminalFit(this.currentSessionId, reason);
             },
             syncGeometry: () => this._syncTerminalAreaGeometry?.(),
             syncNativeViewport: () => this._syncNativeKeyboardViewport(),
             inputSuppressed: () => {
+                if (this._ephemeralShell?.isOpen?.()) return false;
                 // Reason, not boolean: 'freeze' may collapse an open IME,
                 // 'selection' must not (see soft_keyboard.js _syncInputMode).
-                if (this._frozen || this.terminals[this.currentSessionId]?.splitFrozen) return 'freeze';
+                const subSid = this._activeSubTermInputSessionId?.();
+                if (subSid && this.terminals?.[subSid]?._subTerm?.frozen) return 'freeze';
+                if (!subSid && (this._frozen || this.terminals[this.currentSessionId]?.splitFrozen)) return 'freeze';
                 if (this._longPressSelecting === true
                     || document.getElementById('terminalSelectionMenu')
                     // The menu's X hides the menu but keeps the selection
@@ -95,18 +129,42 @@
                 return false;
             },
             forEachTextarea: (fn) => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    const ephTa = this._ephemeralShell.getTextarea?.();
+                    if (ephTa) fn(ephTa);
+                    return;
+                }
                 Object.entries(this.terminals).forEach(([sid, entry]) => {
-                    if (entry?.isAcp) return;
+                    if (entry?.isAcp) {
+                        const subTa = entry._subTerm?.termInner?.querySelector?.('textarea');
+                        if (subTa) fn(subTa);
+                        return;
+                    }
                     if (this._splitView && sid !== this.currentSessionId) return;
                     const ta = entry.el && entry.el.querySelector('textarea');
                     if (ta) fn(ta);
                 });
             },
-            focusTerminal: () => { if (this.term) this.term.focus(); },
+            focusTerminal: () => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    this._ephemeralShell.term?.focus?.();
+                    return;
+                }
+                const subSid = this._activeSubTermInputSessionId?.();
+                if (subSid) {
+                    this.terminals?.[subSid]?._subTerm?.term?.focus?.();
+                    return;
+                }
+                if (this.term) this.term.focus();
+            },
             // scrub 量化单位:真实 cell 像素宽(与 long_press_helpers 同源
             // 的 dimensions 链,逐级回退;全失败 → undefined,组件回退 22px)
             cursorCellWidth: () => {
-                const d = this.term?._core?._renderService?.dimensions;
+                const subSid = this._activeSubTermInputSessionId?.();
+                const targetTerm = this._ephemeralShell?.isOpen?.()
+                    ? this._ephemeralShell.term
+                    : (subSid ? this.terminals?.[subSid]?._subTerm?.term : this.term);
+                const d = targetTerm?._core?._renderService?.dimensions;
                 const w = d?.css?.cell?.width ?? d?.actualCellWidth ?? d?.cellWidth;
                 return (typeof w === 'number' && w > 0) ? w : undefined;
             },
@@ -401,20 +459,17 @@
         // Remove inputmode block and focus textarea to trigger Android KB.
         // readOnly must go too: a leftover readOnly=true from soft-input
         // suppression keeps the IME closed even with inputmode cleared.
-        if (this.term) {
-            const entry = this.terminals[this.currentSessionId];
-            if (entry) {
-                const ta = entry.el.querySelector('textarea');
-                if (ta) {
-                    if (ta.readOnly) ta.readOnly = false;
-                    ta.setAttribute('inputmode', '');
-                    // preventScroll (xterm's own term.focus() does this too):
-                    // a bare focus() can make WKWebView scroll the input into
-                    // view on its own — a second, unsynchronized layout actor
-                    // during keyboard shows (gitea #10).
-                    ta.focus({ preventScroll: true });
-                }
-            }
+        const ta = this._ephemeralShell?.isOpen?.()
+            ? this._ephemeralShell.getTextarea?.()
+            : (this.term && this.terminals[this.currentSessionId]?.el?.querySelector('textarea'));
+        if (ta) {
+            if (ta.readOnly) ta.readOnly = false;
+            ta.setAttribute('inputmode', '');
+            // preventScroll (xterm's own term.focus() does this too):
+            // a bare focus() can make WKWebView scroll the input into
+            // view on its own — a second, unsynchronized layout actor
+            // during keyboard shows (gitea #10).
+            ta.focus({ preventScroll: true });
         }
     }
 

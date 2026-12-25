@@ -186,6 +186,10 @@
         view.filePanels.delete(els.sid);
         view.filePanels.set(els.sid, els);
         let order = 1;
+        for (const item of (view.subTermPanels?.values() || [])) {
+            item.panel.style.zIndex = String(order++);
+            item.panel.classList.remove('files-panel-front');
+        }
         for (const item of view.filePanels.values()) {
             item.panel.style.zIndex = String(order++);
             item.panel.classList.toggle('files-panel-front', item === els);

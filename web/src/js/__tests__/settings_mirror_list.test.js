@@ -129,9 +129,9 @@ describe('builtin mirror table', () => {
 });
 
 describe('default mirror id + retired-key fallback', () => {
-    it('falls back to builtin:github with no keys at all', () => {
+    it('falls back to builtin:auto with no keys at all', () => {
         const app = makeApp();
-        expect(app._readDefaultMirrorId()).toBe('builtin:github');
+        expect(app._readDefaultMirrorId()).toBe('builtin:auto');
     });
 
     it('explains the retired omt_channel_preset at read time', () => {
@@ -142,12 +142,12 @@ describe('default mirror id + retired-key fallback', () => {
         expect(app._readDefaultMirrorId()).toBe('builtin:github');
     });
 
-    it('a stored id wins; a dead id (custom mirror removed) falls back', () => {
+    it('a stored id wins; a dead id (custom mirror removed) falls back to auto', () => {
         const app = makeApp();
         localStorage.setItem('omt_default_mirror', 'builtin:gitee');
         expect(app._readDefaultMirrorId()).toBe('builtin:gitee');
         localStorage.setItem('omt_default_mirror', 'cdeadbeef');
-        expect(app._readDefaultMirrorId()).toBe('builtin:github');
+        expect(app._readDefaultMirrorId()).toBe('builtin:auto');
     });
 });
 
@@ -217,11 +217,11 @@ describe('custom mirrors: storage + normalization + resolution', () => {
         expect(app._allMirrors().some((mirror) => mirror.id === 'old')).toBe(false);
     });
 
-    it('lists builtins first, customs in add order', () => {
+    it('lists auto + builtins first, customs in add order', () => {
         const app = makeApp();
         app._writeCustomMirrors([{ id: 'cz', base: 'https://z.example' }, { id: 'ca', base: 'https://a.example' }]);
         expect(app._allMirrors().map((m) => m.id)).toEqual([
-            'builtin:github', 'builtin:gitee', 'builtin:ghproxy', 'cz', 'ca',
+            'builtin:auto', 'builtin:github', 'builtin:gitee', 'builtin:ghproxy', 'cz', 'ca',
         ]);
     });
 
@@ -285,8 +285,8 @@ describe('mirror panel + one-tap apply', () => {
         mountPanel(app);
         const ids = Array.from(document.querySelectorAll('[data-mirror-id]'))
             .map((r) => r.getAttribute('data-mirror-id'));
-        expect(ids).toEqual(['builtin:github', 'builtin:gitee', 'builtin:ghproxy']);
-        expect(document.querySelector('[data-mirror-id="builtin:github"]').checked).toBe(true);
+        expect(ids).toEqual(['builtin:auto', 'builtin:github', 'builtin:gitee', 'builtin:ghproxy']);
+        expect(document.querySelector('[data-mirror-id="builtin:auto"]').checked).toBe(true);
         // radio selection alone writes nothing — the write is Apply's job
         document.querySelector('[data-mirror-id="builtin:gitee"]').checked = true;
         expect(localStorage.getItem('omt_default_mirror')).toBeNull();
@@ -632,7 +632,7 @@ describe('+Device mirror picker & first-run choice dialog', () => {
         fill.call(app);
         const select = document.getElementById('setupMirror');
         expect(Array.from(select.options).map((o) => o.value)).toEqual([
-            'builtin:github', 'builtin:gitee', 'builtin:ghproxy',
+            'builtin:auto', 'builtin:github', 'builtin:gitee', 'builtin:ghproxy',
         ]);
         expect(select.value).toBe('builtin:gitee');
         expect(base.call(app)).toBe(GITEE_LATEST('release-omtc'));
@@ -644,7 +644,7 @@ describe('+Device mirror picker & first-run choice dialog', () => {
         localStorage.setItem('omt_omtc_source', 'https://hand.entered.example/dist');
         fill.call(app);
         expect(Array.from(select.options).map((o) => o.value)).toEqual([
-            'builtin:github', 'builtin:gitee', 'builtin:ghproxy', 'custom:stored',
+            'builtin:auto', 'builtin:github', 'builtin:gitee', 'builtin:ghproxy', 'custom:stored',
         ]);
         expect(select.value).toBe('custom:stored');
         expect(base.call(app)).toBe('https://hand.entered.example/dist');

@@ -227,7 +227,7 @@ pub(crate) fn current_client_version() -> String {
             }
         }
     }
-    omt_common::version::CLIENT.to_string()
+    omt_common::version::CLIENT_BUILD.to_string()
 }
 
 async fn async_main(mut args: Vec<String>) {

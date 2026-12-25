@@ -4095,7 +4095,12 @@
             this._closeSetupAccountPicker();
         };
         const onScroll = (event) => {
-            if (menu.contains(event.target)) return;
+            const target = event.target;
+            if (menu.contains(target)) return;
+            if (target && target !== document && target !== window
+                && typeof target.contains === 'function' && !target.contains(btn)) {
+                return;
+            }
             this._closeSetupAccountPicker();
         };
         const onResize = () => {
@@ -6318,6 +6323,7 @@
             }
             const draftKey = this._acpDraftKey?.(sessionId);
             try { if (draftKey) localStorage.removeItem(draftKey); } catch (_) {}
+            try { if (draftKey) void window.__omtAcpView?.removeAcpDraftAttachments?.(draftKey); } catch (_) {}
             // A deleted session must not keep a spawnable local intent around.
             this._forgetLocalCreate?.(sessionId);
             this._clearSessionBootstrapInput?.(sessionId);

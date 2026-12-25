@@ -17,6 +17,12 @@
             if (split?.sessionsWindow && !split.sessionsWindow.hidden) this._splitSetSessionsOpen(split, false);
             menu.classList.add('open');
             if (split) this._splitGearEscape = this._registerPopupEscape(menu, () => this.closeMenu());
+            // Opening the gear menu clears the gear-button dot immediately
+            // while keeping the dot on Version / Update inside the menu.
+            if (this._omtaUpdateAvailable && !this._omtaUpdateGearDismissed) {
+                this._omtaUpdateGearDismissed = true;
+            }
+            this._syncUpdateBadges?.();
             this._syncRemoteDebugIndicators();
             this._syncPasteFileMenuItem();
             // Billing shells must show the Plan shortcut on the FIRST open
@@ -54,6 +60,7 @@
         if (this._splitView?.geometry?.compact) this._splitView.cancelRename?.();
         this._splitGearEscape?.();
         this._splitGearEscape = null;
+        this._syncUpdateBadges?.();
         this._syncRemoteDebugIndicators();
         this._syncPasteFileMenuItem();
         if (this._menuClickAwayTimer) {
@@ -64,6 +71,35 @@
             window.removeEventListener('pointerdown', this._menuClickAway, true);
             this._menuClickAway = null;
         }
+    }
+
+    setOmtaUpdateAvailable(status, { silentGear = false } = {}) {
+        const state = String(status?.state || '');
+        if (status && (state === 'available' || state === 'update_ready')) {
+            const nextVersion = String(status.latest_version || status.current_version || '');
+            const prevVersion = this._omtaUpdateAvailable?.version || '';
+            if (!silentGear && (!this._omtaUpdateAvailable || (nextVersion && nextVersion !== prevVersion))) {
+                this._omtaUpdateGearDismissed = false;
+            } else if (silentGear && !this._omtaUpdateAvailable) {
+                this._omtaUpdateGearDismissed = true;
+            }
+            this._omtaUpdateAvailable = { version: nextVersion, state };
+        } else {
+            this._omtaUpdateAvailable = null;
+            this._omtaUpdateGearDismissed = false;
+        }
+        this._syncUpdateBadges();
+    }
+
+    _syncUpdateBadges() {
+        const hasUpdate = Boolean(this._omtaUpdateAvailable);
+        const showGearDot = hasUpdate && !this._omtaUpdateGearDismissed;
+        const menu = document.getElementById('headerMenu');
+        const menuBtn = menu?.parentElement?.querySelector('.menu-btn') || document.querySelector('.menu-btn');
+        if (menuBtn) menuBtn.classList.toggle('has-update-badge', showGearDot);
+        const versionItem = document.getElementById('versionMenuItem')
+            || document.querySelector('#headerMenu [data-act="open-version-modal"]');
+        if (versionItem) versionItem.classList.toggle('has-update-badge', hasUpdate);
     }
 
     // "Paste File" is visually disabled while no terminal session is
@@ -365,6 +401,7 @@
         // The paths are fixed local artwork; no external data enters this markup.
         if (icon) icon.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">' + (iconMap[pref] || iconMap.system) + '</svg>');
         this._syncThemeSettings?.();
+        this._ephemeralShell?.syncTheme?.();
         if (this._helpActive) this._updateHelpTopbarControls?.();
     }
 
@@ -1198,7 +1235,7 @@
 
     // Keep the fixed dropdown outside the translated terminal area so an
     // Android IME pan cannot move or clip it a second time.
-    toggleNavDropdown(anchorBtn, sessionId = null, focus = false) {
+    toggleNavDropdown(anchorBtn, sessionId = null, focus = false, { subTerm = false } = {}) {
         const dropdown = document.getElementById('navDropdown');
         if (!dropdown) return;
         const anchor = anchorBtn || document.getElementById('desktopNavBtn');
@@ -1207,6 +1244,7 @@
         if (wasOpen || !anchor) return;
         this._navAnchor = anchor;
         this._navSessionId = sessionId;
+        this._navSubTerm = Boolean(subTerm);
         anchor.setAttribute('aria-expanded', 'true');
         document.body.appendChild(dropdown);
         dropdown.style.display = 'flex';
@@ -1242,7 +1280,8 @@
         const dropdown = document.getElementById('navDropdown');
         if (dropdown?.style.display !== 'flex') return;
         const sid = this._navSessionId || this.currentSessionId;
-        const isAcp = !!this._isAcpSession?.(sid);
+        const isSubTerm = Boolean(this._navSubTerm);
+        const isAcp = !isSubTerm && !!this._isAcpSession?.(sid);
         const setHidden = (selector, hidden) => {
             const node = dropdown.querySelector(selector);
             if (node) node.hidden = hidden;
@@ -1269,7 +1308,7 @@
         const navActions = dropdown.querySelector('#navSessionActions');
         const navActionsSep = dropdown.querySelector('#navSessionActionsSep');
         if (navActions) {
-            const count = sid && typeof this._renderNavSessionActions === 'function'
+            const count = !isSubTerm && sid && typeof this._renderNavSessionActions === 'function'
                 ? this._renderNavSessionActions(navActions, sid, { includeColors: false })
                 : 0;
             navActions.hidden = count === 0;
@@ -1281,6 +1320,17 @@
             return;
         }
         this._syncSessionFontControl(dropdown.querySelector('.session-font-actions'), sid);
+        if (isSubTerm) {
+            const subFrozen = Boolean(this.terminals?.[sid]?._subTerm?.frozen);
+            this._syncFreezeButton(document.getElementById('navDropdownFreezeItem'), subFrozen, true);
+            this._syncPasteFileMenuItem();
+            const inputbox = document.getElementById('navInputboxItem');
+            if (inputbox) {
+                const wsOpen = this.terminals?.[sid]?.ws?.readyState === WebSocket.OPEN;
+                inputbox.style.display = wsOpen ? '' : 'none';
+            }
+            return;
+        }
         const frozen = this._navSessionId ? this.terminals[sid]?.splitFrozen : this._frozen;
         this._syncFreezeButton(document.getElementById('navDropdownFreezeItem'), !!frozen, true);
         this._syncPasteFileMenuItem();
@@ -1298,6 +1348,7 @@
         this._navAnchor?.setAttribute('aria-expanded', 'false');
         this._navAnchor = null;
         this._navSessionId = null;
+        this._navSubTerm = false;
         this._navEscape?.();
         this._navEscape = null;
     }
@@ -1356,6 +1407,7 @@
             const button = document.createElement('button');
             button.className = buttonClass;
             button.type = 'button';
+            button.dataset.tab = tab;
             button.dataset.i18nTitle = tab;
             button.setAttribute('data-i18n-aria-label', tab);
             button.title = this.t(tab);
@@ -1396,6 +1448,7 @@
             button.setAttribute('aria-expanded', String(!this.sidebarCollapsed && this._activeTab === tab));
             if (tab === 'peers') button.hidden = this._shellInfo?.peer_transfer !== true;
         }
+        this._syncPeerUnreadBadges?.();
     }
 
     // --- Tab switching ---
@@ -1553,6 +1606,7 @@
         this._emitCdpEvent('tab_switched', { tab });
         if (tab === 'devices') this.fetchAllDevices();
         if (tab === 'peers') this.openPeersTab();
+        this._syncPeerUnreadBadges?.();
     }
 
     // --- Sidebar resize ---

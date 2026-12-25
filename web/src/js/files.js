@@ -787,7 +787,7 @@
     // state (fileManagerPath / breadcrumb / CWD broadcast). Resolves the
     // chosen directory path, or null on cancel. Pinned to sessionId so a
     // Files panel open on another session is never consulted.
-    pickDirectory(startDir, sessionId) {
+    pickDirectory(startDir, sessionId, _ws, dialogHost = null) {
         sessionId = sessionId || this.currentSessionId;
         // The `ws` referenced by the listing calls below was never defined
         // — a classic (non-module) script throws ReferenceError on the read,
@@ -812,7 +812,7 @@
                 + '</div>'
                 + '</div>');
             if (this._mountSessionPopup) {
-                if (!this._mountSessionPopup(overlay, sessionId, this._fileDialogHost(sessionId))) return resolve(null);
+                if (!this._mountSessionPopup(overlay, sessionId, dialogHost || this._fileDialogHost(sessionId))) return resolve(null);
             } else document.body.appendChild(overlay);
             let cwd = String(startDir || '/').trim() || '/';
             let loadedOk = false;
@@ -1638,8 +1638,9 @@
             .sort((a, b) => a.localeCompare(b));
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(normalized.map(drive => {
             const label = this._fileWindowsParts(drive)?.drive || drive;
-            return `<div class="ctx-item" data-drive-root="${this.escAttr(drive)}">${this.escHtml(label)}</div>`;
+            return `<div class="ctx-item" data-icon-key="file-drive" data-drive-root="${this.escAttr(drive)}">${this.escHtml(label)}</div>`;
         }).join(''));
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         menu.querySelectorAll('[data-drive-root]').forEach(item => {
             item.addEventListener('click', () => {
                 this._hideFileDriveMenu();
@@ -3814,6 +3815,7 @@
                 sessionId,
                 totalBytes,
                 onCancel,
+                dialogHost: opts.dialogHost,
             });
         this._uploadCancelled = false;
 
@@ -5610,6 +5612,13 @@
                 'files-panel-collapse': () => this.toggleFilesPanelCollapse(),
                 'files-panel-maximize': () => this.toggleFilesPanelMaximize(),
                 'files-panel-close': () => this.closeFilesPanel(),
+                'toggle-sub-term': (el) => this.toggleSubTermPanel(this.currentSessionId, el),
+                'sub-term-freeze': (el) => this.toggleSubTermFreeze(this._subTermSessionFromEl(el)),
+                'sub-term-nav': (el) => this.openSubTermNavDropdown(el),
+                'sub-term-restart': (el) => this.restartSubTerm(this._subTermSessionFromEl(el)),
+                'sub-term-kill': (el) => this.stopSubTerm(this._subTermSessionFromEl(el)),
+                'sub-term-maximize': () => this.toggleSubTermPanelMaximize(),
+                'sub-term-close': (el) => this.closeSubTermPanel(this._subTermSessionFromEl(el)),
                 'files-filter-toggle': (el) => this.toggleFilesFilterBar(el),
                 'files-switch-drive': (el, ev) => this.fileSwitchWindowsDrive(el, ev),
                 'files-edit-path': () => this._editFilesPath(),

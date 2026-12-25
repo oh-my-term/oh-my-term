@@ -653,8 +653,9 @@ impl AcpSession {
                 text,
                 attachments,
                 client_req_id,
+                confirm_fork,
             } => {
-                self.handle_edit_last_message(text, attachments, client_req_id)
+                self.handle_edit_last_message(text, attachments, client_req_id, confirm_fork)
                     .await;
             }
             ViewerCommand::RefreshQuota { force } => {
@@ -662,6 +663,29 @@ impl AcpSession {
             }
             ViewerCommand::ConsumeBankedReset { reset_id } => {
                 self.spawn_consume_banked_reset(reset_id);
+            }
+            ViewerCommand::SubTermOpen {
+                cols,
+                rows,
+                cwd,
+                restart,
+                sender_id,
+            } => {
+                self.handle_sub_term_open(viewer_tx, cols, rows, cwd, restart, sender_id)
+                    .await;
+            }
+            ViewerCommand::SubTermInput { data, data_b64 } => {
+                self.handle_sub_term_input(data, data_b64);
+            }
+            ViewerCommand::SubTermResize {
+                cols,
+                rows,
+                sender_id,
+            } => {
+                self.handle_sub_term_resize(cols, rows, sender_id);
+            }
+            ViewerCommand::SubTermClose { force } => {
+                self.handle_sub_term_close(viewer_tx, force).await;
             }
         }
     }

@@ -493,14 +493,24 @@
         const entries = sessionId ? [[sessionId, this.terminals?.[sessionId]]]
             : Object.entries(this.terminals || {});
         for (const [sid, entry] of entries) {
-            if (!entry || !entry.term) continue;
-            try {
-                const theme = this._activeTerminalTheme(sid);
-                entry.term.options.theme = theme;
-                entry.el?.style.setProperty('--term-instance-background', theme.background);
-            } catch (e) {}
-            try { entry.term.options.minimumContrastRatio = ratio; } catch (e) {}
+            if (!entry) continue;
+            const theme = (entry.term || entry._subTerm?.term) ? this._activeTerminalTheme(sid) : null;
+            if (entry.term && theme) {
+                try {
+                    entry.term.options.theme = theme;
+                    entry.el?.style.setProperty('--term-instance-background', theme.background);
+                } catch (e) {}
+                try { entry.term.options.minimumContrastRatio = ratio; } catch (e) {}
+            }
+            if (entry._subTerm?.term && theme) {
+                try {
+                    entry._subTerm.term.options.theme = theme;
+                    entry._subTerm.termWrap?.style.setProperty('--term-instance-background', theme.background);
+                } catch (e) {}
+                try { entry._subTerm.term.options.minimumContrastRatio = ratio; } catch (e) {}
+            }
         }
+        if (!sessionId) this._ephemeralShell?.syncTheme?.();
     }
 
     // Read persisted font settings from localStorage, clamped/defaulted.
@@ -677,12 +687,22 @@
         } catch (e) {}
         for (const sid of onlySessionId ? [onlySessionId] : Object.keys(this.terminals || {})) {
             const entry = this.terminals[sid];
-            if (!entry || !entry.term) continue;
-            try {
-                entry.term.options.fontFamily = fontFamily;
-                entry.term.options.fontSize = this._readSessionFontSize?.(sid, fontSize) ?? fontSize;
-                if (fitReason) this._requestTerminalFit(sid, fitReason);
-            } catch (e) {}
+            if (!entry) continue;
+            const resolvedSize = this._readSessionFontSize?.(sid, fontSize) ?? fontSize;
+            if (entry.term) {
+                try {
+                    entry.term.options.fontFamily = fontFamily;
+                    entry.term.options.fontSize = resolvedSize;
+                    if (fitReason) this._requestTerminalFit(sid, fitReason);
+                } catch (e) {}
+            }
+            if (entry._subTerm?.term) {
+                try {
+                    entry._subTerm.term.options.fontFamily = fontFamily;
+                    entry._subTerm.term.options.fontSize = resolvedSize;
+                    if (fitReason) this._scheduleSubTermFit?.(sid);
+                } catch (e) {}
+            }
         }
     }
 
@@ -2571,10 +2591,14 @@
             };
             menu.querySelector('#terminalSelectionCopy').after(manualUnwrap);
         }
-        const icons = document.getElementById('terminalSelectionIcons')?.content;
-        for (const item of menu.querySelectorAll('.ctx-item')) {
-            const icon = icons?.querySelector(`[data-icon="${item.id}"]`);
-            if (icon) item.prepend(icon.cloneNode(true));
+        if (typeof this._hydrateContextMenuIcons === 'function') {
+            this._hydrateContextMenuIcons(menu, ['terminalSelectionIcons', 'commonContextIcons']);
+        } else {
+            const icons = document.getElementById('terminalSelectionIcons')?.content;
+            for (const item of menu.querySelectorAll('.ctx-item')) {
+                const icon = icons?.querySelector(`[data-icon="${item.id}"]`);
+                if (icon) item.prepend(icon.cloneNode(true));
+            }
         }
         document.body.appendChild(menu);
         const menuW = menu.offsetWidth;
@@ -3369,6 +3393,9 @@
         if (v2?.v2Confirmed && v2.state !== 'idle') {
             this._snapshotV2TryRequest?.(v2.sessionId, entry, 'manual-refresh');
         }
+        if (entry.isSubTerm) {
+            this._flushSubTermFrozenBuffer?.(entry.sessionId);
+        }
         if (entry.renderBuffer && entry.renderBuffer.length > 0 && !entry.renderFlushPending) {
             entry.renderFlushPending = true;
             const renderFlushMs = this._readTerminalAdvancedSettings().renderFlushMs;
@@ -3384,6 +3411,8 @@
         if (!this.terminals) return;
         for (const entry of Object.values(this.terminals)) {
             if (entry && entry.selectionFrozen) this._setTerminalSelectionFrozen(entry, false);
+            const subSel = entry?._subTerm?._selectionEntry;
+            if (subSel && subSel.selectionFrozen) this._setTerminalSelectionFrozen(subSel, false);
         }
     }
 
@@ -3456,6 +3485,17 @@
                         if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(entry.term);
                         else { try { entry.term.clearSelection(); } catch {} }
                     }
+                    const subSel = entry._subTerm?._selectionEntry;
+                    if (subSel) {
+                        subSel._pendingSelectionText = null;
+                        subSel._longPressTouchedUrl = null;
+                        subSel._longPressTouchedRange = null;
+                        subSel._selectionRange = null;
+                        if (clear && entry._subTerm?.term) {
+                            if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(entry._subTerm.term);
+                            else { try { entry._subTerm.term.clearSelection(); } catch {} }
+                        }
+                    }
                 }
             }
         } else if (clear && this.terminals) {
@@ -3465,19 +3505,22 @@
             // selection and any stale DOM highlight must both go.
             for (const entry of Object.values(this.terminals)) {
                 if (!entry) continue;
-                const has = !!(entry.term
-                    && typeof entry.term.hasSelection === 'function'
-                    && entry.term.hasSelection());
-                const hasStalePaint = !!(entry.term && this._hasStaleTerminalSelectionPaint?.(entry.term));
-                if (!has && !hasStalePaint && !entry._selectionRange
-                    && !entry._pendingSelectionText) continue;
-                entry._pendingSelectionText = null;
-                entry._longPressTouchedUrl = null;
-                entry._longPressTouchedRange = null;
-                entry._selectionRange = null;
-                if (has || hasStalePaint) {
-                    if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(entry.term);
-                    else if (has) { try { entry.term.clearSelection(); } catch {} }
+                const targets = [entry, entry._subTerm?._selectionEntry].filter(Boolean);
+                for (const target of targets) {
+                    const has = !!(target.term
+                        && typeof target.term.hasSelection === 'function'
+                        && target.term.hasSelection());
+                    const hasStalePaint = !!(target.term && this._hasStaleTerminalSelectionPaint?.(target.term));
+                    if (!has && !hasStalePaint && !target._selectionRange
+                        && !target._pendingSelectionText) continue;
+                    target._pendingSelectionText = null;
+                    target._longPressTouchedUrl = null;
+                    target._longPressTouchedRange = null;
+                    target._selectionRange = null;
+                    if (has || hasStalePaint) {
+                        if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(target.term);
+                        else if (has) { try { target.term.clearSelection(); } catch {} }
+                    }
                 }
             }
         }
@@ -3614,7 +3657,7 @@
     // paste); see attachCustomKeyEventHandler in _afterTerminalRuntimeOpen.
     _pasteDirsBySession = null;
 
-    _handleTerminalPasteFiles(sessionId, entry, clipboardData) {
+    _handleTerminalPasteFiles(sessionId, entry, clipboardData, opts = {}) {
         const pi = window.__omtPasteFile;
         if (!pi || typeof pi.pickClipboardFiles !== 'function') return false;
         const picked = pi.pickClipboardFiles(clipboardData);
@@ -3627,24 +3670,27 @@
         // read as "off": this.allDevices only fills when the Devices tab is
         // opened, so kick a load and re-enter once it lands (paste handlers
         // cannot await).
+        const forward = () => (opts?.subTerm
+            ? this._pasteClipboardFiles(entry, picked, opts)
+            : this._pasteClipboardFiles(entry, picked));
         if (!this._pasteFileEnabledForSession(sessionId)) {
             if (!Array.isArray(this.allDevices) && sessionId) {
                 this._ensurePasteDevicesLoaded().then(() => {
                     if (this._pasteFileEnabledForSession(sessionId)) {
-                        this._pasteClipboardFiles(entry, picked);
+                        forward();
                     }
                 }).catch(() => {
                     // Device list unloadable — fall through to the paste
                     // flow anyway so _confirmAndPasteFiles surfaces the
                     // dedicated "device list unavailable" message instead of
                     // the paste silently doing nothing.
-                    this._pasteClipboardFiles(entry, picked);
+                    forward();
                 });
                 return true;
             }
             return false;
         }
-        this._pasteClipboardFiles(entry, picked);
+        forward();
         return true;
     }
 
@@ -3695,8 +3741,10 @@
         // Register the session as paste-active: file-op responses for it must
         // dispatch even when the user switches to another session mid-flow.
         if (!this._pasteActiveBySession) this._pasteActiveBySession = new Set();
+        const toastHost = opts.subTerm ? this._subTermDialogHost?.(entry.sessionId) : null;
+        const toast = (msg, ms) => (toastHost ? this.showTermToast(msg, ms, toastHost) : this.showTermToast(msg, ms));
         if (this._pasteActiveBySession.has(entry.sessionId)) {
-            this.showTermToast(this._fileT('files_transfer_busy'), 4000);
+            toast(this._fileT('files_transfer_busy'), 4000);
             return;
         }
         this._pasteActiveBySession.add(entry.sessionId);
@@ -3704,7 +3752,7 @@
             .catch((e) => {
                 if (e && e.omtCancelled) return; // user closed the dialog / declined mkdir
                 console.warn('clipboard file paste failed:', e);
-                this.showTermToast(
+                toast(
                     this._terminalT('paste_file_failed', { message: e && e.message ? e.message : String(e) }),
                     6000,
                 );
@@ -3758,7 +3806,8 @@
                     this._terminalT('retry'), undefined, entry.sessionId)) return;
             }
         }
-        const plan = await this._showPasteFileDialog(entry, files, defaultDir, osKind);
+        const dialogHost = opts.subTerm ? this._subTermDialogHost?.(entry.sessionId) : null;
+        const plan = await this._showPasteFileDialog(entry, files, defaultDir, osKind, dialogHost);
         if (!plan) {
             const cancelled = new Error('file paste cancelled');
             cancelled.omtCancelled = true;
@@ -3773,39 +3822,48 @@
             let uploaded;
             do {
                 if (!await this._waitForPasteConnection(entry)) return;
-                uploaded = await this._uploadPasteFile(entry, plan.dir, item.name, item.file);
+                uploaded = await this._uploadPasteFile(
+                    entry, plan.dir, item.name, item.file,
+                    dialogHost ? { dialogHost } : undefined,
+                );
             } while (uploaded === 'connection_lost');
             if (uploaded === false) return;
             paths.push(pi.joinPastePath(plan.dir, item.name, osKind));
         }
         ws = await this._waitForPasteConnection(entry);
         if (!ws) return;
-        const bracketed = !!entry.term?.modes?.bracketedPasteMode;
+        const targetTerm = opts.subTerm ? entry._subTerm?.term : entry.term;
+        const bracketed = !!targetTerm?.modes?.bracketedPasteMode;
         // Same refusal rule as insertFilePath (files.js): without bracketed
         // paste, the injected path lands as raw keystrokes — into an
         // alt-screen app (vim/less) those run as commands. Ask first
         // (2026-09-18 audit A3: the paste-file path only looked at
         // bracketedPaste and missed the alt-screen half).
-        const altScreen = !!(entry.term && entry.term.buffer
-            && entry.term.buffer.active === entry.term.buffer.alternate);
+        const altScreen = !!(targetTerm && targetTerm.buffer
+            && targetTerm.buffer.active === targetTerm.buffer.alternate);
         if (!bracketed && altScreen) {
             if (!(await this._confirmRawKeystrokeInsert(paths.join(' '), entry.sessionId))) return;
         }
         const injected = entry.ws === ws && await new Promise(resolve => {
             const data = pi.buildPasteInjection(paths, osKind, bracketed);
+            if (opts.subTerm) {
+                resolve(this._sendSubTermInput?.(entry.sessionId, data) !== false);
+                return;
+            }
             if (this._sendInput(entry.sessionId, data, ws, resolve) === false) resolve(false);
         });
+        const doneToast = (msg, ms) => (dialogHost ? this.showTermToast(msg, ms, dialogHost) : this.showTermToast(msg, ms));
         if (!injected) {
-            this.showTermToast(this._terminalT('paste_file_paths_ready', { paths: paths.join(' ') }), 6000);
+            doneToast(this._terminalT('paste_file_paths_ready', { paths: paths.join(' ') }), 6000);
             return;
         }
         // The upload dialog held the focus for a while — hand it back so
         // the next keystroke lands in the shell (field report 2026-11-12:
         // paste-file finishes, typing goes nowhere).
-        if (this.currentSessionId === entry.sessionId) {
-            try { entry.term && entry.term.focus(); } catch {}
+        if (opts.subTerm || this.currentSessionId === entry.sessionId) {
+            try { targetTerm && targetTerm.focus(); } catch {}
         }
-        this.showTermToast(this._terminalT('paste_file_uploaded', { paths: paths.join(' ') }), 6000);
+        doneToast(this._terminalT('paste_file_uploaded', { paths: paths.join(' ') }), 6000);
     }
 
     async _waitForPasteConnection(entry, active = () => true, ask = true) {
@@ -3895,7 +3953,7 @@
     // omtc-side sweep only cleans the default drop directory.
     // All device messages are pinned to
     // sessionId — the Files panel may be looking at a different session.
-    _showPasteFileDialog(entry, pickedFiles, defaultDir, osKind) {
+    _showPasteFileDialog(entry, pickedFiles, defaultDir, osKind, dialogHost = null) {
         const pi = window.__omtPasteFile;
         const sessionId = entry.sessionId;
         return new Promise((resolve) => {
@@ -3928,7 +3986,7 @@
                 + '</div>'
                 + '</div>');
             if (this._mountSessionPopup) {
-                if (!this._mountSessionPopup(overlay, sessionId)) return resolve(null);
+                if (!this._mountSessionPopup(overlay, sessionId, dialogHost)) return resolve(null);
             } else document.body.appendChild(overlay);
             const dirInput = overlay.querySelector('#pasteFileDirInput');
             const hint = overlay.querySelector('[data-pf-hint]');
@@ -3957,7 +4015,7 @@
                     setDirError(this._terminalT('paste_file_retry_connection'));
                     return;
                 }
-                const dir = await this.pickDirectory(start, sessionId, ws);
+                const dir = await this.pickDirectory(start, sessionId, ws, dialogHost);
                 if (dir) {
                     dirInput.value = dir;
                     syncHint();
@@ -4025,7 +4083,7 @@
                     const ok = await this.showConfirm(
                         this._terminalT('paste_file_mkdir_title'),
                         this._terminalT('paste_file_mkdir_desc', { dir, message: msg.error }),
-                        undefined, undefined, sessionId,
+                        undefined, undefined, sessionId, undefined, dialogHost,
                     );
                     if (!ok || !active()) return;
                     const mkdir = await this._pasteFileDialogRequest(entry,
@@ -4052,11 +4110,13 @@
     // with the file_paste_dir op. The system file picker is also the ONLY
     // reliable file source on omtn-android / omtn-ios, whose WebViews cannot
     // hand clipboard files to web content at all.
-    async pasteFileFromMenu() {
-        const sessionId = this.currentSessionId;
+    async pasteFileFromMenu(targetSessionId = null, opts = {}) {
+        const sessionId = targetSessionId || this.currentSessionId;
         const entry = sessionId && this.terminals && this.terminals[sessionId];
+        const toastHost = opts.subTerm ? this._subTermDialogHost?.(sessionId) : null;
+        const toast = (msg, ms) => (toastHost ? this.showTermToast(msg, ms, toastHost) : this.showTermToast(msg, ms));
         if (!entry || entry.ended || entry.userDetached || entry.paywallDetached) {
-            this.showTermToast(this._terminalT('paste_file_not_connected'), 4000);
+            toast(this._terminalT('paste_file_not_connected'), 4000);
             return;
         }
         // The file picker MUST open inside the user gesture: WebKit (omtn
@@ -4071,7 +4131,7 @@
             const session = (this.sessions || []).find((s) => s && s.id === sessionId);
             const device = session && this.allDevices && this.allDevices.find((d) => d && d.id === session.device_id);
             if (device && typeof this._deviceSupportsPasteImage === 'function' && !this._deviceSupportsPasteImage(device)) {
-                this.showTermToast(
+                toast(
                     this._terminalT('paste_file_unsupported', {
                         version: String(device.client_version || '').trim() || this._terminalT('device_settings_paste_version_unknown'),
                     }),
@@ -4095,7 +4155,8 @@
             if (!files.length) return;
             await devicesReady;
             if (supportToast()) return;
-            this._pasteClipboardFiles(entry, files, { gated: false });
+            const pasteOpts = opts?.subTerm ? { gated: false, subTerm: true } : { gated: false };
+            this._pasteClipboardFiles(entry, files, pasteOpts);
         });
         // A cancelled picker fires no change — drop the hidden input then.
         input.addEventListener('cancel', () => input.remove());
@@ -4109,7 +4170,7 @@
     // image-only ones go through the confirm+upload bridge. Only IMAGES can
     // come back from this path (omtn's native reader is clipboard_read_image)
     // — non-image files reach the device via the header-menu entry instead.
-    async _pasteFilesFromHostClipboard(entry) {
+    async _pasteFilesFromHostClipboard(entry, opts = {}) {
         let text = '';
         try {
             if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
@@ -4120,7 +4181,11 @@
         if (!this._pasteFileEnabledForSession(entry.sessionId)) return; // per-device gate
         const file = await this._readClipboardImageFile();
         if (!file) return;
-        this._pasteClipboardFiles(entry, [{ file, mime: file.type || 'image/png' }]);
+        if (opts?.subTerm) {
+            this._pasteClipboardFiles(entry, [{ file, mime: file.type || 'image/png' }], opts);
+        } else {
+            this._pasteClipboardFiles(entry, [{ file, mime: file.type || 'image/png' }]);
+        }
     }
 
     // Clipboard image readers, best-effort: the standard async clipboard API
@@ -4212,6 +4277,7 @@
                 ws: entry.ws,
                 retryOnDisconnect: true,
                 createProgress: opts.createProgress,
+                dialogHost: opts.dialogHost,
             });
         } finally {
             this._pendingTransfer = null;
@@ -5251,6 +5317,8 @@
                 },
                 onSelectionContextMenu: (text, x, y, opts) => this._showAcpSelectionMenu(sessionId, text, x, y, opts),
                 onImageContextMenu: (opts) => this._showImageContextMenu?.(opts),
+                onSubTermEvent: (ev) => this._onSubTermEvent?.(sessionId, ev),
+                onSendToSubTerm: (cmd, anchorEl) => this.sendTextToSubTerm?.(sessionId, cmd, anchorEl),
                 onAgentSelectionChange: (change) => {
                     const sess = (this.sessions || []).find(s => s.id === sessionId);
                     const devId = sess?.device_id || '';
@@ -5267,7 +5335,10 @@
                 registerPopupEscape: (el, onEscape) => this._registerPopupEscape?.(el, onEscape),
                 isFrozen: () => false,
                 sendCommand: (cmd) => {
-                    const readOnly = ['sync', 'history_page', 'history_detail', 'refresh_quota'].includes(cmd?.op);
+                    const readOnly = [
+                        'sync', 'history_page', 'history_detail', 'refresh_quota',
+                        'sub_term_open', 'sub_term_input', 'sub_term_resize', 'sub_term_close',
+                    ].includes(cmd?.op);
                     const payload = JSON.stringify(cmd);
                     return new Promise((resolve) => {
                         const queued = readOnly
@@ -5394,6 +5465,7 @@
             entry.el.remove();
         }
         this._removeFilesInstance(sessionId);
+        this._removeSubTermInstance?.(sessionId);
         delete this.terminals[sessionId];
         delete this._inputboxDrafts[sessionId];
         delete this._inputboxOpenStates[sessionId];
@@ -5786,6 +5858,15 @@
             this._fileViewMode = 'view';
             this._fileRawContent = null;
             this._currentFileItems = {};
+        }
+        if (this._subTermPanelOpen) {
+            if (this._subTermPanelSessions?.has(sessionId) && this._isAcpSession?.(sessionId)) {
+                this.openSubTermPanel?.({ sessionId, focus: false });
+            } else {
+                this._hideSubTermPanelForSessionSwitch?.();
+            }
+        } else if (this._subTermPanelSessions?.has(sessionId) && this._isAcpSession?.(sessionId)) {
+            this.openSubTermPanel?.({ sessionId, focus: false });
         }
         if (this._filesPanelOpen) {
             // The panel is per-session visible state (like the terminal
@@ -6509,6 +6590,25 @@
             }
         };
 
+        if (!fromPoint && sessionId && this._isAcpSession?.(sessionId) && typeof this.sendTextToSubTerm === 'function') {
+            const sendToTerm = document.createElement('div');
+            sendToTerm.className = 'ctx-item';
+            sendToTerm.id = 'terminalSelectionSendToTerm';
+            sendToTerm.setAttribute('role', 'button');
+            sendToTerm.tabIndex = 0;
+            sendToTerm.textContent = this._terminalT('sub_term_send');
+            const activateSendToTerm = () => {
+                const anchorRect = sendToTerm.getBoundingClientRect?.();
+                closeMenu();
+                this.sendTextToSubTerm(sessionId, text, anchorRect);
+            };
+            sendToTerm.onclick = activateSendToTerm;
+            sendToTerm.onkeydown = (e) => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateSendToTerm(); }
+            };
+            menu.querySelector('#terminalSelectionCopy').after(sendToTerm);
+        }
+
         if (urls.length) {
             const url = urls.length === 1 ? urls[0] : null;
             let linkPreview;
@@ -6644,7 +6744,6 @@
             menu.style.top = Math.max(visTop, top) + 'px';
         };
 
-        const icons = document.getElementById('terminalSelectionIcons')?.content;
         const makeMenuItem = (id, label, title, onActivate) => {
             const el = document.createElement('div');
             el.className = 'ctx-item';
@@ -6657,8 +6756,10 @@
             el.onkeydown = (e) => {
                 if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onActivate(); }
             };
-            const icon = icons?.querySelector(`[data-icon="${id}"]`);
-            if (icon) el.prepend(icon.cloneNode(true));
+            const icon = typeof this._lookupContextMenuIcon === 'function'
+                ? this._lookupContextMenuIcon(id, ['terminalSelectionIcons', 'commonContextIcons'])
+                : document.getElementById('terminalSelectionIcons')?.content?.querySelector(`[data-icon="${id}"]`)?.cloneNode(true);
+            if (icon) el.prepend(icon);
             return el;
         };
         const renderFileItems = () => {
@@ -6733,9 +6834,14 @@
             positionAcpSelectionMenu();
         };
 
-        for (const item of menu.querySelectorAll('.ctx-item')) {
-            const icon = icons?.querySelector(`[data-icon="${item.id}"]`);
-            if (icon) item.prepend(icon.cloneNode(true));
+        if (typeof this._hydrateContextMenuIcons === 'function') {
+            this._hydrateContextMenuIcons(menu, ['terminalSelectionIcons', 'commonContextIcons']);
+        } else {
+            const selIcons = document.getElementById('terminalSelectionIcons')?.content;
+            for (const item of menu.querySelectorAll('.ctx-item')) {
+                const icon = selIcons?.querySelector(`[data-icon="${item.id}"]`);
+                if (icon) item.prepend(icon.cloneNode(true));
+            }
         }
 
         document.body.appendChild(menu);
@@ -13810,6 +13916,12 @@
         if (entry.reconnectTimer) { clearTimeout(entry.reconnectTimer); entry.reconnectTimer = null; }
         if (this._splitView) this._splitClearReconnect(sessionId);
         else this._hideOverlay();
+        // Issue #10 #4: if the relay socket is still OPEN/CONNECTING (e.g.
+        // _waitForOfflineRelay keeps it open while waiting for a device),
+        // _attachSession would no-op without detaching it first.
+        if (entry.ws && (entry.ws.readyState === WebSocket.OPEN || entry.ws.readyState === WebSocket.CONNECTING)) {
+            this._detachSession(sessionId);
+        }
         this._startReconnectAttempt(sessionId, entry);
         this._attachSession(sessionId);
         this._updateHeaderReconnectBtn();
@@ -13870,11 +13982,16 @@
             // attach/switch flows that flip false→true within the window.
             this._armConnDotReconnecting?.();
         }
-        // Enable/disable Files tab
+        // Enable/disable Files tab & Companion Terminal tab
         const tabFiles = document.getElementById('viewTabFiles');
         if (tabFiles) {
             tabFiles.disabled = !val;
             tabFiles.title = val ? this._terminalT('browse_files') : this._terminalT('connect_session_first');
+        }
+        const tabSubTerm = document.getElementById('viewTabSubTerm');
+        if (tabSubTerm) {
+            tabSubTerm.disabled = !val;
+            tabSubTerm.title = val ? this._terminalT('sub_term_toggle') : this._terminalT('connect_session_first');
         }
         if (val) {
             const entry = this.currentSessionId ? this.terminals[this.currentSessionId] : null;

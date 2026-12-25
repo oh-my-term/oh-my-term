@@ -168,6 +168,7 @@ impl SessionState {
         settle.push(AcpWireEvent::snapshot(json!({
             "type": "edit_capability_update",
             "can_edit_last_message": self.can_edit_last_message(),
+            "edit_mode": self.edit_last_message_mode(),
         })));
         let mut end = json!({
             "type": "snapshot_end",
@@ -557,10 +558,40 @@ impl SessionState {
         false
     }
 
+    pub(in crate::acp) fn can_fork_edit_last_message(&self) -> bool {
+        if self.has_active_background_tasks() {
+            return false;
+        }
+        match &self.fork_edit_prev_point {
+            Some(ForkEditPoint::FreshSession) => true,
+            Some(ForkEditPoint::AtMessage(_)) => self.supports_fork_session,
+            None => false,
+        }
+    }
+
+    pub(in crate::acp) fn edit_last_message_mode(&self) -> Option<&'static str> {
+        if self.last_rewind_cursor_id.is_some() {
+            Some("rewind")
+        } else if self.has_command("undo") || self.has_command("rewind") {
+            Some("slash_undo")
+        } else if self.can_fork_edit_last_message() {
+            Some("fork")
+        } else {
+            None
+        }
+    }
+
     pub(in crate::acp) fn can_edit_last_message(&self) -> bool {
-        self.last_rewind_cursor_id.is_some()
-            || self.has_command("undo")
-            || self.has_command("rewind")
+        self.edit_last_message_mode().is_some()
+    }
+
+    pub(in crate::acp) fn edit_capability_event(&self) -> Value {
+        let mode = self.edit_last_message_mode();
+        json!({
+            "type": "edit_capability_update",
+            "can_edit_last_message": mode.is_some(),
+            "edit_mode": mode,
+        })
     }
 
     pub(in crate::acp) fn session_capabilities_json(&self) -> Value {
@@ -576,6 +607,7 @@ impl SessionState {
             "attachments": true,
             "queue": true,
             "subagents": true,
+            "sub_term": true,
             "login_resume": true,
             "new_session": true,
             "load_session": self.supports_load_session,

@@ -3628,7 +3628,7 @@
                 ? all.filter(s => this._sessionSearchableText(s).includes(query))
                 : all;
             if (query && sessions.length === 0) continue;
-            html += `<div class="group-header" data-group="${this.escAttr(g)}"
+            html += `<div class="group-header" role="button" tabindex="0" aria-expanded="${!collapsed}" data-group="${this.escAttr(g)}"
                 title="${this.escAttr(displayName)}"
                 data-act="group-header" data-arg-name="${this.escAttr(displayName)}" data-arg-group="${this.escAttr(g)}">
                 <span class="group-chevron">${chevron}</span>
@@ -3681,6 +3681,20 @@
         if (this._sessionKeyboardMenuList === list) return;
         this._sessionKeyboardMenuList = list;
         list.addEventListener('keydown', event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                const header = event.target.closest('.group-header');
+                if (header && !this._sessionDragging) {
+                    event.preventDefault();
+                    header.click();
+                    return;
+                }
+                const row = event.target.closest('.session-item');
+                if (row && !this._sessionDragging && event.target.matches('.status-badge, .session-item')) {
+                    event.preventDefault();
+                    row.click();
+                    return;
+                }
+            }
             if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
             const row = event.target.closest('.session-item');
             if (!row || this._sessionDragging) return;
@@ -5229,11 +5243,15 @@
         this._ctxMenuFadeTimer = null;
         menu.classList.remove('ctx-menu-closing');
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
-        const icons = document.getElementById('sessionContextIcons')?.content;
-        for (const item of menu.children) {
-            const iconKey = item.dataset.iconKey || item.dataset.act;
-            const icon = icons?.querySelector(`[data-icon="${iconKey}"]`);
-            if (icon) item.prepend(icon.cloneNode(true));
+        if (typeof this._hydrateContextMenuIcons === 'function') {
+            this._hydrateContextMenuIcons(menu, ['sessionContextIcons', 'commonContextIcons']);
+        } else {
+            const icons = document.getElementById('sessionContextIcons')?.content;
+            for (const item of menu.children) {
+                const iconKey = item.dataset.iconKey || item.dataset.act;
+                const icon = icons?.querySelector(`[data-icon="${iconKey}"]`);
+                if (icon) item.prepend(icon.cloneNode(true));
+            }
         }
         this._showSnapshotMenuState?.(menu, session?.device_id);
         this._bindContextMenuHoverSubmenus(menu, 'session');
@@ -5334,11 +5352,15 @@
             html += `<button type="button" class="nav-dropdown-item ctx-item danger" data-act="ctx-delete-session">${this._sessionTHtml('session_context_delete')}</button>`;
         }
         container.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
-        const icons = document.getElementById('sessionContextIcons')?.content;
-        for (const item of container.children) {
-            const iconKey = item.dataset.iconKey || item.dataset.act;
-            const icon = icons?.querySelector(`[data-icon="${iconKey}"]`);
-            if (icon) item.prepend(icon.cloneNode(true));
+        if (typeof this._hydrateContextMenuIcons === 'function') {
+            this._hydrateContextMenuIcons(container, ['sessionContextIcons', 'commonContextIcons']);
+        } else {
+            const icons = document.getElementById('sessionContextIcons')?.content;
+            for (const item of container.children) {
+                const iconKey = item.dataset.iconKey || item.dataset.act;
+                const icon = icons?.querySelector(`[data-icon="${iconKey}"]`);
+                if (icon) item.prepend(icon.cloneNode(true));
+            }
         }
         this._showSnapshotMenuState?.(container, session?.device_id);
         this._bindContextMenuHoverSubmenus?.(container, 'session');
@@ -5902,6 +5924,7 @@
         if (!supportsAcp && !this._deviceViewerTarget?.(deviceId)) {
             const empty = document.createElement('div');
             empty.className = 'ctx-item ctx-item-disabled';
+            empty.dataset.iconKey = 'ctx-info';
             empty.textContent = this._sessionT('acp_requires_device_catalog');
             menu.appendChild(empty);
         } else {
@@ -5931,6 +5954,7 @@
                 menu.appendChild(item);
             }
         }
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         trigger?.setAttribute('aria-expanded', 'true');
         document.body.appendChild(menu);
         const parentRect = (parentMenuEl || trigger?.parentElement)?.getBoundingClientRect();
@@ -5966,6 +5990,7 @@
         add.classList.add('ctx-divider');
         menu.setAttribute('role', 'menu');
         menu.replaceChildren(...groups, add);
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         const resolvedTrigger = trigger || ctxMenu.querySelector('[data-act="ctx-move-to-group"]');
         resolvedTrigger?.setAttribute('aria-expanded', 'true');
         const triggerRect = resolvedTrigger?.getBoundingClientRect();
@@ -6013,10 +6038,11 @@
         menu.className = 'ctx-submenu session-color-menu';
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', this._sessionT('settings_colors_tab'));
-        const button = (name, action, checked) => {
+        const button = (name, action, checked, iconKey = 'color-preset') => {
             const item = document.createElement('button');
             item.type = 'button';
             item.className = 'ctx-item session-color-menu-item';
+            item.dataset.iconKey = iconKey;
             item.textContent = name;
             item.setAttribute('role', checked === undefined ? 'menuitem' : 'menuitemradio');
             if (checked !== undefined) item.setAttribute('aria-checked', String(checked));
@@ -6024,7 +6050,7 @@
             menu.appendChild(item);
             return item;
         };
-        const select = (name, value, checked) => button(name, async () => {
+        const select = (name, value, checked, iconKey) => button(name, async () => {
             this.hideContextMenu();
             try {
                 const syncTask = this._saveTerminalColorPreference('session', sid, value);
@@ -6034,21 +6060,23 @@
             } catch (_) {
                 this.showToast(this._sessionT('terminal_colors_save_failed'));
             }
-        }, checked);
-        const inherit = select(this._sessionT('terminal_colors_inherit_device'), null, !current);
+        }, checked, iconKey);
+        const inherit = select(this._sessionT('terminal_colors_inherit_device'), null, !current, 'color-inherit');
         for (const mode of ['light', 'dark']) {
             select(this._sessionT('terminal_colors_' + mode), { mode, custom: {} },
-                current?.mode === mode && !current.preset && !Object.keys(current.custom).length);
+                current?.mode === mode && !current.preset && !Object.keys(current.custom).length,
+                mode === 'light' ? 'color-light' : 'color-dark');
         }
         for (const preset of presets) {
-            select(preset.name, { preset: preset.id }, current?.preset === preset.id);
+            select(preset.name, { preset: preset.id }, current?.preset === preset.id, 'color-preset');
         }
         const edit = button(this._sessionT('terminal_colors_configure'), () => {
             const anchor = this._menuAnchorEl;
             this.hideContextMenu();
             this.showSessionTerminalColors(sid, anchor);
-        });
+        }, undefined, 'color-configure');
         edit.classList.add('ctx-divider');
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
 
         trigger.setAttribute('aria-expanded', 'true');
         document.body.appendChild(menu);
@@ -6144,6 +6172,7 @@
             <div class="ctx-item" data-act="group-rename">${this._sessionTHtml('session_context_rename_group')}</div>
             <div class="ctx-item danger" data-act="group-delete">${this._sessionTHtml('session_context_delete_group')}</div>
         `);
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         menu.style.display = 'block';
         menu.style.left = x + 'px';
         menu.style.top = y + 'px';
@@ -6215,15 +6244,16 @@
         if (groupName === undefined) return;
         const rect = ctxMenu.getBoundingClientRect();
         const display = (g) => g || this._sessionT('default_group');
-        let html = `<div class="ctx-item" data-act="group-move-pos" data-arg-pos="top">${this._sessionTHtml('group_move_top')}</div>`
-            + `<div class="ctx-item" data-act="group-move-pos" data-arg-pos="bottom">${this._sessionTHtml('group_move_bottom')}</div>`;
+        let html = `<div class="ctx-item" data-act="group-move-pos" data-icon-key="move-pos-top" data-arg-pos="top">${this._sessionTHtml('group_move_top')}</div>`
+            + `<div class="ctx-item" data-act="group-move-pos" data-icon-key="move-pos-bottom" data-arg-pos="bottom">${this._sessionTHtml('group_move_bottom')}</div>`;
         const others = this._sessionGroupFullOrder().filter(g => g !== groupName);
         if (others.length) html += '<div class="ctx-divider"></div>';
         for (const g of others) {
             const label = this._sessionT('group_move_after', { name: display(g) });
-            html += `<div class="ctx-item" data-act="group-move-pos" data-arg-pos="${this.escAttr('after:' + g)}">${this.escHtml(label)}</div>`;
+            html += `<div class="ctx-item" data-act="group-move-pos" data-icon-key="move-pos-after" data-arg-pos="${this.escAttr('after:' + g)}">${this.escHtml(label)}</div>`;
         }
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        this._hydrateContextMenuIcons?.(menu, ['commonContextIcons']);
         this._positionSubmenu(menu, rect);
     }
 

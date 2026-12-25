@@ -646,19 +646,29 @@
         };
     }
 
+    _readAutoResolvedMirrorId() {
+        try {
+            const v = localStorage.getItem('omt_auto_mirror_resolved');
+            if (v && this._builtinMirrors()[v]) return v;
+        } catch (_) {}
+        return 'builtin:github';
+    }
+
     // Default-mirror id, with READ-TIME fallback to the retired preset key:
     // any reader (Add-Device before the settings page ever opens) sees the
-    // right value with zero ordering dependency. The retired key is cleaned
-    // up by tail.html's idempotent removeItem. An id that no longer resolves
-    // (e.g. its custom mirror was removed) falls back the same way.
+    // right value with zero ordering dependency. When the user has not
+    // explicitly pinned a mirror, default to 'builtin:auto' so updates
+    // automatically probe and pick the fastest reachable official mirror.
     _readDefaultMirrorId() {
         try {
             const v = localStorage.getItem('omt_default_mirror');
+            if (v === 'builtin:auto') return 'builtin:auto';
             if (v && this._resolveMirror(v)) return v;
             const legacy = localStorage.getItem('omt_channel_preset');
             if (legacy === 'gitee') return 'builtin:gitee';
+            if (legacy === 'github') return 'builtin:github';
         } catch (_) {}
-        return 'builtin:github';
+        return 'builtin:auto';
     }
 
     _readCustomMirrors() {
@@ -701,10 +711,24 @@
         return url.origin + path;
     }
 
-    // Resolve a mirror id to a unified record. A CUSTOM mirror is a dist
-    // -layout root serving omta-update.json / metainfo.json / every
-    // component artifact under one base (the omtd-mirror layout).
+    // Resolve a mirror id to a unified record. 'builtin:auto' delegates its
+    // URLs to the fastest resolved official mirror (falling back to GitHub
+    // before the first speed probe). A CUSTOM mirror is a dist-layout root
+    // serving omta-update.json / metainfo.json / every component artifact.
     _resolveMirror(id) {
+        if (id === 'builtin:auto') {
+            const resolvedId = this._readAutoResolvedMirrorId();
+            const target = this._builtinMirrors()[resolvedId] || this._builtinMirrors()['builtin:github'];
+            return {
+                id: 'builtin:auto',
+                builtin: true,
+                auto: true,
+                resolvedId,
+                base: null,
+                ...target,
+                label: 'Auto',
+            };
+        }
         const builtin = this._builtinMirrors()[id];
         if (builtin) return { id, builtin: true, base: null, ...builtin };
         const custom = this._readCustomMirrors().find((m) => m.id === id);
@@ -727,15 +751,99 @@
         };
     }
 
-    // All selectable mirrors — builtins first, customs in add order — for
-    // the settings list and the Add-Device picker.
+    // All selectable mirrors — Auto + builtins first, customs in add order.
     _allMirrors() {
-        const out = Object.keys(this._builtinMirrors()).map((id) => this._resolveMirror(id));
+        const out = [
+            this._resolveMirror('builtin:auto'),
+            ...Object.keys(this._builtinMirrors()).map((id) => this._resolveMirror(id)),
+        ];
         for (const m of this._readCustomMirrors()) {
             const rec = this._resolveMirror(m.id);
             if (rec) out.push(rec);
         }
         return out;
+    }
+
+    // Race official mirrors in parallel using the side-effect-free native
+    // Ed25519 probe (`omta_update_channel_validate`) and return the fastest
+    // reachable candidate `{ id, mirror, latencyMs, result }`, or null when
+    // none respond before timeout.
+    async _detectFastestMirror({ pubkey = null, excludeIds = [], timeoutMs = 4500 } = {}) {
+        const probe = this._omtaValidateBridge?.();
+        if (!probe) return null;
+        const excluded = new Set(excludeIds || []);
+        const candidates = Object.keys(this._builtinMirrors())
+            .filter((id) => !excluded.has(id))
+            .map((id) => this._resolveMirror(id))
+            .filter(Boolean);
+        if (!candidates.length) return null;
+        const started = Date.now();
+        const raceOne = (mirror) => new Promise((resolve, reject) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    reject(new Error('probe timeout'));
+                }
+            }, timeoutMs);
+            Promise.resolve(probe('omta_update_channel_validate', {
+                manifestUrl: mirror.omtaManifest,
+                pubkeyB64: pubkey || null,
+                allowHttp: false,
+            })).then((result) => {
+                clearTimeout(timer);
+                if (!settled) {
+                    settled = true;
+                    resolve({
+                        id: mirror.id,
+                        mirror,
+                        latencyMs: Math.max(1, Date.now() - started),
+                        result,
+                    });
+                }
+            }, (err) => {
+                clearTimeout(timer);
+                if (!settled) {
+                    settled = true;
+                    reject(err);
+                }
+            });
+        });
+        try {
+            const winner = await Promise.any(candidates.map(raceOne));
+            try { localStorage.setItem('omt_auto_mirror_resolved', winner.id); } catch (_) {}
+            return winner;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // When Auto mirror is selected on a shell that supports silent official
+    // mirror switching (`official_mirror_auto`), race the built-in official
+    // mirrors and sync the shell's omta manifest URL before probing.
+    async _ensureAutoMirrorReady() {
+        if (this._shellInfo?.official_mirror_auto !== true) return null;
+        const omtaWrite = this._omtaUpdateBridge?.();
+        if (!omtaWrite) return null;
+        const fastest = await this._detectFastestMirror();
+        if (!fastest) return null;
+        try {
+            const cfg = await omtaWrite('omta_update_get_config');
+            const currentUrl = String(cfg?.manifest_url || '').trim();
+            const builtins = Object.values(this._builtinMirrors()).map((m) => m.omtaManifest);
+            const isOfficial = !currentUrl || builtins.includes(currentUrl);
+            if (isOfficial && cfg?.allow_http !== true && currentUrl !== fastest.mirror.omtaManifest) {
+                await omtaWrite('omta_update_set_config', {
+                    config: {
+                        update_enabled: true,
+                        manifest_url: fastest.mirror.omtaManifest,
+                        allow_http: false,
+                        pinned_pubkey_b64: null,
+                    },
+                });
+            }
+        } catch (_) {}
+        return fastest;
     }
 
     // Mirror panel (replaces the preset chips, 2026-09-24): a radio list of
@@ -749,8 +857,14 @@
             const title = m.builtin
                 ? this.tHtml('settings_mirror_name_' + m.id.replace('builtin:', ''))
                 : this.escHtml(m.label || m.id);
-            const desc = m.builtin ? this.tHtml('settings_mirror_desc_' + m.id.replace('builtin:', ''))
-                : this.escHtml(m.base || '');
+            const desc = m.auto
+                ? (localStorage.getItem('omt_auto_mirror_resolved')
+                    ? this.tHtml('settings_mirror_desc_auto_current', {
+                        name: this._mirrorDisplayName(this._resolveMirror(m.resolvedId)),
+                    })
+                    : this.tHtml('settings_mirror_desc_auto'))
+                : (m.builtin ? this.tHtml('settings_mirror_desc_' + m.id.replace('builtin:', ''))
+                    : this.escHtml(m.base || ''));
             const remove = m.builtin ? '' : `
                 <button type="button" class="modal-btn" data-act="mirror-remove" data-arg-id="${this.escAttr(m.id)}"
                     ${m.id === current ? ' disabled title="' + this.escAttr(this.t('settings_mirror_remove_blocked')) + '"' : ''}
@@ -894,7 +1008,7 @@
             this.showToast?.(this.t('settings_mirror_add_pending'), 4000);
             return false;
         }
-        const mirror = this._resolveMirror(mirrorId);
+        let mirror = this._resolveMirror(mirrorId);
         if (!mirror) {
             // e.g. the selected custom mirror was removed from another
             // tab — a silent no-op reads as a dead button (review P3).
@@ -910,7 +1024,7 @@
             }
         };
         if (button) button.disabled = true;
-        setStatus(this.t('settings_mirror_checking'), false);
+        setStatus(this.t(mirror.auto ? 'settings_mirror_auto_detecting' : 'settings_mirror_checking'), false);
         // Per-channel outcome for the final status line — never a blanket
         // "failed": the user must see WHICH channel refused.
         const done = { omta: false, omtn: false };
@@ -929,6 +1043,19 @@
             // every Apply converges the channels to the field, idempotently.
             const pubkey = (document.getElementById('settMirrorPubkey')?.value || '').trim();
 
+            let autoResolvedId = null;
+            let alreadyProbedOmta = false;
+            if (mirror.auto && probe && this._shellInfo?.official_mirror_auto === true) {
+                const fastest = await this._detectFastestMirror({ pubkey });
+                if (!fastest) {
+                    setStatus(this.t('settings_mirror_auto_none'), true);
+                    return false;
+                }
+                autoResolvedId = fastest.id;
+                mirror = { ...fastest.mirror, id: 'builtin:auto', auto: true, resolvedId: fastest.id };
+                alreadyProbedOmta = true;
+            }
+
             // allow_http follows the mirror's protocol, else ECHOES the
             // shell's current value (review P2-2): an http mirror (loopback
             // only, by the base rules) cannot work with allow_http off —
@@ -943,7 +1070,7 @@
             }
             if (mirrorWantsHttp) allowHttp = true;
 
-            if (probe) {
+            if (probe && !alreadyProbedOmta) {
                 await probe('omta_update_channel_validate', {
                     manifestUrl: mirror.omtaManifest,
                     pubkeyB64: pubkey || null,
@@ -985,6 +1112,7 @@
                 ['omt_mirror_pubkey', pubkey || null],
                 ['omt_omtc_pubkey', null],
                 ['omt_default_mirror', mirror.id],
+                ...(autoResolvedId ? [['omt_auto_mirror_resolved', autoResolvedId]] : []),
             ];
             const previous = preferences.map(([mirrorStorageKey]) => [
                 mirrorStorageKey, localStorage.getItem(mirrorStorageKey),
@@ -1034,6 +1162,12 @@
 
     _mirrorDisplayName(mirror) {
         if (!mirror) return '';
+        if (mirror.auto && mirror.resolvedId) {
+            const inner = this._resolveMirror(mirror.resolvedId);
+            const innerName = inner ? this._mirrorDisplayName(inner) : '';
+            const base = this.t('settings_mirror_name_auto');
+            return innerName ? `${base} · ${innerName}` : base;
+        }
         return mirror.builtin
             ? this.t('settings_mirror_name_' + mirror.id.replace('builtin:', ''))
             : (mirror.label || mirror.id);
@@ -1191,7 +1325,7 @@
         } catch (_) { return; }
         const source = this._readOmtcSource();
         if (source) {
-            const match = this._allMirrors().find((m) => m.omtc === source && m.builtin);
+            const match = this._allMirrors().find((m) => m.omtc === source && m.builtin && !m.auto);
             if (match) {
                 try { localStorage.setItem('omt_default_mirror', match.id); } catch (_) { return; }
                 this._rerenderMirrorPanel(match.id);
@@ -1501,12 +1635,38 @@
     // 更新」页迁出，有自己的 tab；设备级连接代理覆盖仍在设备详情弹窗
     // （per-device 语义，不属于全局设置）。
     _renderNetworkSettings(el) {
+        const hasPeers = this._shellInfo?.peer_transfer === true;
+        const peersOnline = this._peerOnlineEnabled ? this._peerOnlineEnabled() : (localStorage.getItem('omt_peers_online_enabled') !== '0');
+        const peersBubble = this._peerNotifyBubbleEnabled ? this._peerNotifyBubbleEnabled() : (localStorage.getItem('omt_peers_notify_bubble') !== '0');
+        const peersBadge = this._peerNotifyBadgeEnabled ? this._peerNotifyBadgeEnabled() : (localStorage.getItem('omt_peers_notify_badge') !== '0');
         el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <h3 class="settings-section-title">${this.tHtml('settings_network_tab')}</h3>
             <div style="font-size:12px;color:var(--omt-muted);line-height:1.5;margin-bottom:16px">
                 ${this.tHtml('settings_network_desc')}
             </div>
             ${this._renderProxyPanel()}
+            ${hasPeers ? `
+            <div class="settings-block" data-settings-peers-block>
+                <h4 class="settings-block-title">${this.tHtml('settings_network_peers_title')}</h4>
+                <p style="font-size:12px;color:var(--omt-muted);line-height:1.5;margin:0 0 10px 0">
+                    ${this.tHtml('settings_network_peers_desc')}
+                </p>
+                <div style="display:flex;flex-direction:column;gap:8px;font-size:13px">
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                        <input type="checkbox" id="settPeersOnline"${peersOnline ? ' checked' : ''}>
+                        <span>${this.tHtml('settings_network_peers_online')}</span>
+                    </label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                        <input type="checkbox" id="settPeersNotifyBubble"${peersBubble ? ' checked' : ''}>
+                        <span>${this.tHtml('peers_notify_bubble_label')}</span>
+                    </label>
+                    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                        <input type="checkbox" id="settPeersNotifyBadge"${peersBadge ? ' checked' : ''}>
+                        <span>${this.tHtml('peers_notify_badge_label')}</span>
+                    </label>
+                </div>
+            </div>
+            ` : ''}
             <div class="settings-block">
                 <h4 class="settings-block-title">${this.tHtml('settings_network_device_title')}</h4>
                 <p style="font-size:12px;color:var(--omt-muted);line-height:1.5;margin:0">
@@ -1518,6 +1678,18 @@
         // entering the page echoes the shell's current config once.
         el.querySelectorAll('input[name="omtProxyMode"]').forEach((r) => {
             r.addEventListener('change', () => this._syncProxyUrlField());
+        });
+        el.querySelector('#settPeersOnline')?.addEventListener('change', (event) => {
+            if (typeof this.peerToggleOnline === 'function') this.peerToggleOnline(event.target.checked);
+            else { try { localStorage.setItem('omt_peers_online_enabled', event.target.checked ? '1' : '0'); } catch (_) {} }
+        });
+        el.querySelector('#settPeersNotifyBubble')?.addEventListener('change', (event) => {
+            if (typeof this.peerSetNotifyBubble === 'function') this.peerSetNotifyBubble(event.target.checked);
+            else { try { localStorage.setItem('omt_peers_notify_bubble', event.target.checked ? '1' : '0'); } catch (_) {} }
+        });
+        el.querySelector('#settPeersNotifyBadge')?.addEventListener('change', (event) => {
+            if (typeof this.peerSetNotifyBadge === 'function') this.peerSetNotifyBadge(event.target.checked);
+            else { try { localStorage.setItem('omt_peers_notify_badge', event.target.checked ? '1' : '0'); } catch (_) {} }
         });
         if (this._proxyBridge()) void this._loadProxyConfig();
     }
@@ -1812,12 +1984,15 @@
 
     _omtaVersionPicker() {
         if (!this._developerMode() || !this._omtaUpdateBridge()) return '';
-        return `<div class="omta-target">
-            <label>${this.tHtml('target_version')}<input data-omta-version maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="5.9.0-beta.1"></label>
-            <button class="modal-btn" type="button" data-omta-install>${this.tHtml('target_install')}</button>
-            <small>${this.tHtml('target_hint')}</small>
-            <span role="status" data-target-status></span>
-        </div>`;
+        return `<details class="omta-target-disclosure">
+            <summary class="omta-target-summary">${this.tHtml('target_version')}</summary>
+            <div class="omta-target">
+                <input data-omta-version maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="5.9.0-beta.1" aria-label="${this.escAttr(this.t('target_version'))}">
+                <button class="modal-btn" type="button" data-omta-install>${this.tHtml('target_install')}</button>
+                <small>${this.tHtml('target_hint')}</small>
+                <span role="status" data-target-status></span>
+            </div>
+        </details>`;
     }
 
     _bindOmtaVersionPicker(root) {
@@ -2685,15 +2860,12 @@
         const fingerprint = document.getElementById('settOmtaFingerprint');
         if (autoCheck) {
             try {
-                // gitea#27 (user call 2026-09-19): the startup auto-check is
-                // opt-IN — only an explicit '1' enables it. This reverts
-                // gitea#12's opt-out default ("if it works, don't update");
-                // the startup policy in shell_bridge.js reads the same way.
-                autoCheck.checked = localStorage.getItem('omt_omta_auto_check_enabled') === '1';
+                // Default ON (once per local day on startup); only an explicit
+                // '0' disables the daily startup check. Matches shell_bridge.js.
+                autoCheck.checked = localStorage.getItem('omt_omta_auto_check_enabled') !== '0';
             } catch (_) {
                 // Storage unavailable: the startup policy cannot read the
-                // preference either and stays conservative (no check), so
-                // show OFF — never advertise an update toggle that will not run.
+                // preference either, so keep the checkbox conservative (OFF).
                 autoCheck.checked = false;
             }
         }

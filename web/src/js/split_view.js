@@ -918,7 +918,7 @@
             columnWeights: this._splitTrackWeights(saved?.columnWeights, columns),
             rowWeights: this._splitTrackWeights(saved?.rowWeights, rows),
             dividers: [],
-            panes: new Map(), empty: new Map(), filePanels: new Map(), resumeSlots: new Map(), storageKey: null, previous,
+            panes: new Map(), empty: new Map(), filePanels: new Map(), subTermPanels: new Map(), resumeSlots: new Map(), storageKey: null, previous,
             filesLayer: this._splitElement('div', 'split-files-layer'),
             connection: otherView?.connection || {
                 restricted: this._shellBillingActive && this._billingTierUnderQuota(),
@@ -1355,6 +1355,7 @@
         clearTimeout(view.resizeTimer);
         view.broadcast?.close();
         for (const sid of Array.from(view.filePanels.keys())) this._closeSplitFilesPanel(sid);
+        for (const sid of Array.from(view.subTermPanels?.keys() || [])) this._closeSplitSubTermPanel(sid);
         view.filesLayer.remove();
         view.listeners.abort();
         view.flights?.forEach(flight => flight.cancel());
@@ -1392,6 +1393,7 @@
         for (const [tab, button] of Object.entries(view.workspaceButtons)) {
             button.setAttribute('aria-expanded', String(!view.sessionsWindow.hidden && this._activeTab === tab));
         }
+        this._syncPeerUnreadBadges?.();
     }
 
     _splitSetSessionsOpen(view, open, slot = null) {
@@ -1676,6 +1678,10 @@
         view.grid.style.setProperty('--split-cell-height', geometry.cellHeight + 'px');
         this._splitSyncGridSelects(view.selects, geometry);
         for (const panel of view.filePanels.values()) this._clampFilesPanelPosition(panel);
+        for (const panel of (view.subTermPanels?.values() || [])) {
+            this._clampSubTermPanelPosition(panel);
+            this._scheduleSubTermFit?.(panel.sid);
+        }
         this._splitPositionSessions(view);
         this._positionFloatingKeyboard?.();
     }
@@ -1940,6 +1946,8 @@
         const close = this._splitIconButton('filesPanelHeader', 'split_detach', () => this._splitConfirmPaneDetach(view, pane),
             '[data-act="files-panel-close"]');
         close.classList.add('split-pane-close');
+        pane.subTerm = this._splitIconButton('viewTabSubTerm', 'sub_term_toggle', (ev) => this._splitOpenSubTerm(sid, ev?.currentTarget || pane.subTerm));
+        pane.subTerm.classList.add('split-pane-subterm');
         pane.files = this._splitIconButton('viewTabFiles', 'files', () => this._splitOpenFiles(sid));
         pane.files.classList.add('split-pane-files');
         pane.freeze = this._splitButton('', () => this._splitToggleFreeze(sid), 'split-icon-button freeze-btn');
@@ -1958,7 +1966,7 @@
         pane.fontToggle.setAttribute('aria-label', pane.fontToggle.title);
         pane.fontToggle.setAttribute('aria-expanded', 'false');
         const actions = this._splitElement('div', 'split-pane-actions');
-        actions.append(pane.files, pane.freeze, pane.nav, pane.fontToggle, pane.font);
+        actions.append(pane.subTerm, pane.files, pane.freeze, pane.nav, pane.fontToggle, pane.font);
         const windowActions = this._splitElement('div', 'split-pane-window-actions');
         windowActions.append(minimize, pane.expand, close);
         pane.header.append(pane.title, actions, windowActions);
@@ -2149,6 +2157,11 @@
             pane.transfer.hidden = conflict;
             pane.transfer.disabled = !!view.connection.transferring;
             const isAcp = !!this._isAcpSession?.(pane.sid);
+            if (pane.subTerm) {
+                pane.subTerm.hidden = !isAcp;
+                pane.subTerm.disabled = !isAcp || preview || entry?.ws?.readyState !== WebSocket.OPEN;
+                pane.subTerm.setAttribute('aria-pressed', String(Boolean(view.subTermPanels?.has(pane.sid))));
+            }
             pane.freeze.hidden = isAcp;
             pane.freeze.disabled = isAcp || preview || conflict || !entry;
             if (!isAcp) this._syncFreezeButton(pane.freeze, !!entry?.splitFrozen);
@@ -2440,6 +2453,8 @@
                 pane.expand.setAttribute('aria-expanded', 'true');
                 const files = view.filePanels.get(pane.sid);
                 if (files) this._focusSplitFilesPanel(files);
+                const subTerm = view.subTermPanels?.get(pane.sid);
+                if (subTerm) this._focusSplitSubTermPanel(subTerm);
                 this._splitActivate(pane.sid);
                 this.applyFontSettings(pane.sid, 'split-pane-expand');
             });
@@ -3675,20 +3690,33 @@
 
     _splitSyncFiles() {
         const view = this._splitView;
-        for (const [sid, panel] of view.filePanels) {
-            panel.panel.inert = !!view.expandedPane && view.expandedPane.sid !== sid;
-            const pane = view.panes.get(sid);
-            const locate = panel.header.querySelector('.split-files-locate');
-            if (!pane || !locate) continue;
-            this._updateFilesPanelTitle(panel);
+        const locateIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3"/><circle cx="12" cy="12" r="2.5"/></svg>';
+        const restoreIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 15l6-6M10 9h5v5"/></svg>';
+        const applyLocate = (locate, pane, sid) => {
             locate.hidden = false;
-            locate.textContent = pane.minimized ? '▣' : '⌖';
+            locate.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(pane.minimized ? restoreIcon : locateIcon);
             locate.title = this.t(pane.minimized ? 'split_restore' : 'split_locate');
             locate.setAttribute('aria-label', locate.title);
             locate.onclick = () => {
                 if (pane.minimized) this._splitRestore(pane);
                 else this._splitActivate(sid, true);
             };
+        };
+        for (const [sid, panel] of view.filePanels) {
+            panel.panel.inert = !!view.expandedPane && view.expandedPane.sid !== sid;
+            const pane = view.panes.get(sid);
+            const locate = panel.header.querySelector('.split-files-locate');
+            if (!pane || !locate) continue;
+            this._updateFilesPanelTitle(panel);
+            applyLocate(locate, pane, sid);
+        }
+        for (const [sid, panel] of (view.subTermPanels || [])) {
+            panel.panel.inert = !!view.expandedPane && view.expandedPane.sid !== sid;
+            const pane = view.panes.get(sid);
+            const locate = panel.header.querySelector('.split-subterm-locate');
+            if (!pane || !locate) continue;
+            this._updateSubTermPanelTitle(panel, sid);
+            applyLocate(locate, pane, sid);
         }
     }
 
@@ -3725,7 +3753,15 @@
         view.keyboardToggle.setAttribute('aria-pressed', String(visible));
         if (mounted) this._setFloatingKeyboardVisible(visible);
         for (const [sid, entry] of Object.entries(this.terminals)) {
-            if (entry?.isAcp) continue;
+            if (entry?.isAcp) {
+                const subInput = entry._subTerm?.termInner?.querySelector?.('textarea');
+                if (subInput) {
+                    if (sid !== this._activeSubTermInputSessionId?.()) subInput.setAttribute('inputmode', 'none');
+                    else if (this.isMobile) this._syncInputMode(subInput);
+                    else subInput.removeAttribute('inputmode');
+                }
+                continue;
+            }
             const input = entry.el?.querySelector('textarea');
             if (!input) continue;
             if (sid !== this.currentSessionId) input.setAttribute('inputmode', 'none');

@@ -165,18 +165,40 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.modelCtxBtn.title).not.toContain('claude-opus');
     });
 
-    it('only enables new conversations on a compatible, idle holder', () => {
+    it('only starts new conversations on a compatible, idle holder and guides the user when blocked', () => {
         view.render();
         const button = view.newSessionBtn;
         expect(button.hidden).toBe(true);
         emit(1, { type: 'session_ready', capabilities: { new_session: true } });
         expect(button.hidden).toBe(false);
-        expect(button.nextElementSibling).toBe(view.historyWrap);
+        expect(view.newSessionWrap.nextElementSibling).toBe(view.historyWrap);
         expect(button.getAttribute('aria-label')).toBe('New agent conversation');
         emit(2, { type: 'agent_status', state: 'thinking' });
-        expect(button.disabled).toBe(true);
+        expect(button.getAttribute('aria-disabled')).toBe('true');
+        expect(button.classList.contains('is-blocked')).toBe(true);
         button.click();
         expect(sent).toEqual([]);
+        expect(view.newSessionPopover.hidden).toBe(false);
+        expect(view.newSessionPopover.textContent).toContain('current turn');
+        // Clicking the guided Stop CTA cancels the running turn.
+        view.newSessionPopover.querySelector('.acp-new-session-pop-cta').click();
+        expect(sent).toEqual([{ op: 'cancel' }]);
+        expect(view.newSessionPopover.hidden).toBe(true);
+
+        // When blocked by active background tasks, clicking + explains why and offers one-click jump to tasks panel.
+        emit(3, { type: 'agent_status', state: 'idle' });
+        view.handleWireEvent({ seq: 0, ts: Date.now(), event: {
+            type: 'background_tasks', session_id: view.acpSessionId,
+            tasks: [{ id: 'bg1', state: 'started', can_stop: true }],
+        } });
+        view.render();
+        const openTasks = vi.spyOn(view, '_openTasks').mockImplementation(() => {});
+        button.click();
+        expect(view.newSessionPopover.hidden).toBe(false);
+        expect(view.newSessionPopover.textContent).toContain('1 background task');
+        view.newSessionPopover.querySelector('.acp-new-session-pop-cta').click();
+        expect(openTasks).toHaveBeenCalledWith(true);
+        openTasks.mockRestore();
     });
 
     it.each([['', 'proxy'], ['proxy', '']])('offers a fresh Codex session for %s -> %s without stopping the original', async (from, to) => {
@@ -469,6 +491,55 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.loginPanel.hidden).toBe(true);
         expect(host.querySelector('.acp-auth-guidance')?.hidden).toBe(true);
         expect(host.querySelector('.acp-auth-guidance button')).toBeNull();
+    });
+
+    it('guides inline macOS Keychain unlock for Claude without opening a terminal and handles wrong password', () => {
+        view.session.agent_id = view.agentId = 'claude';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, {
+            type: 'turn_error',
+            auth_issue: 'claude_macos_keychain_locked',
+            inline_login: true,
+            login_resume: true,
+        });
+        view.render();
+        const card = host.querySelector('.acp-auth-guidance');
+        expect(card).not.toBeNull();
+        expect(card.textContent).toContain('Keychain is locked');
+        const unlockBtn = card.querySelector('.acp-unlock-keychain-btn');
+        expect(unlockBtn).not.toBeNull();
+
+        unlockBtn.click();
+        expect(view.loginPanel.hidden).toBe(false);
+        const pwInput = view.loginPanel.querySelector('.acp-keychain-password-input');
+        const submitBtn = view.loginPanel.querySelector('.acp-keychain-unlock-submit');
+        expect(pwInput?.type).toBe('password');
+        expect(submitBtn?.disabled).toBe(true);
+
+        pwInput.value = 'wrong-pw';
+        pwInput.dispatchEvent(new Event('input'));
+        expect(submitBtn.disabled).toBe(false);
+        submitBtn.click();
+        expect(pwInput.value).toBe('');
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'unlock_keychain', reply: 'wrong-pw' });
+
+        emit(0, { type: 'agent_login', state: 'keychain_wrong_password' });
+        expect(view.loginPanel.hidden).toBe(false);
+        expect(view.loginPanel.textContent).toContain('Incorrect');
+
+        // Re-open prompt and submit valid password.
+        view.loginPanel.querySelector('button').click();
+        const pwInput2 = view.loginPanel.querySelector('.acp-keychain-password-input');
+        const submitBtn2 = view.loginPanel.querySelector('.acp-keychain-unlock-submit');
+        pwInput2.value = 'real-pw';
+        pwInput2.dispatchEvent(new Event('input'));
+        submitBtn2.click();
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'unlock_keychain', reply: 'real-pw' });
+
+        emit(0, { type: 'agent_login', state: 'restarting' });
+        emit(2, { type: 'session_ready', acp_session_id: 'resumed-after-unlock' });
+        expect(view.loginPanel.hidden).toBe(true);
+        expect(host.querySelector('.acp-auth-guidance')?.hidden).toBe(true);
     });
 
     it('offers guided inline sign-in and retry buttons on legacy session/prompt OAuth expiry for supported agents', () => {
@@ -2049,6 +2120,82 @@ describe('ACP local drafts and state', () => {
         restored.destroy();
     });
 
+    it('restores unsent image and file attachments per session and clears them only after send', async () => {
+        const { AcpDraftAttachmentStore } = await import('../acp_history_cache.js');
+        const store = new AcpDraftAttachmentStore(null);
+        let sent = false;
+        const open = (key) => new AcpSessionView(document.createElement('div'), {
+            sessionId: 'd~s',
+            session: { agent_state: 'idle' },
+            draftKey: key,
+            draftStore: store,
+            historyCache: null,
+            uploadAttachment: async (file) => ({ path: `/tmp/${file.name}` }),
+            sendCommand: () => sent,
+        });
+        const key = 'test.acp.draft.attachments';
+        const imgFile = new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' });
+        const docFile = new File(['hello draft'], 'notes.txt', { type: 'text/plain' });
+
+        const first = open(key);
+        await first._handlePickedFiles([imgFile, docFile]);
+        expect(first.pendingAttachments).toHaveLength(2);
+        first.destroy();
+
+        const other = open(key + '.other');
+        await new Promise((r) => setTimeout(r, 0));
+        expect(other.pendingAttachments).toHaveLength(0);
+        other.destroy();
+
+        const restored = open(key);
+        await vi.waitFor(() => expect(restored.pendingAttachments).toHaveLength(2));
+        expect(restored.pendingAttachments.map((a) => [a.kind, a.name])).toEqual([
+            ['image', 'shot.png'],
+            ['file', 'notes.txt'],
+        ]);
+        expect(restored.pendingAttachments[0].file).toBeTruthy();
+        expect(restored.pendingAttachments[1].file).toBeTruthy();
+        expect(restored.attachPreview.hidden).toBe(false);
+
+        // Failed send keeps cached draft attachments intact.
+        await restored._submitPrompt();
+        expect(restored.pendingAttachments).toHaveLength(2);
+        expect(await store.load(key)).toHaveLength(2);
+
+        // Successful send clears both UI and cached attachments.
+        sent = true;
+        await restored._submitPrompt();
+        expect(restored.pendingAttachments).toHaveLength(0);
+        await vi.waitFor(async () => expect(await store.load(key)).toHaveLength(0));
+        restored.destroy();
+    });
+
+    it('keeps a dedicated fixed-height working slot outside the message stream across idle and running turns', () => {
+        const host = document.createElement('div');
+        const v = new AcpSessionView(host, {
+            sessionId: 'd~s',
+            session: { agent_state: 'idle' },
+            historyCache: null,
+            sendCommand: () => true,
+        });
+        expect(v.workingSlot).toBeTruthy();
+        expect(v.streamStage.contains(v.workingSlot)).toBe(true);
+        expect(v.stream.contains(v.workingSlot)).toBe(false);
+        expect(v.workingSlot.querySelector('.acp-working-indicator')).toBeNull();
+
+        v.handleWireEvent({ seq: 1, ts: Date.now(), event: { type: 'user_message', turn_id: 't1', text: 'hi' } });
+        v.handleWireEvent({ seq: 2, ts: Date.now(), event: { type: 'agent_status', state: 'thinking' } });
+        v.render();
+        expect(v.workingSlot.querySelector('.acp-working-indicator')).toBeTruthy();
+        expect(v.stream.querySelector('.acp-working-indicator')).toBeNull();
+
+        v.handleWireEvent({ seq: 3, ts: Date.now(), event: { type: 'agent_status', state: 'idle' } });
+        v.render();
+        expect(v.workingSlot.querySelector('.acp-working-indicator')).toBeNull();
+        expect(v.streamStage.contains(v.workingSlot)).toBe(true);
+        v.destroy();
+    });
+
     it('reports live state, not cached replay, and explains missing history', () => {
         const onLiveState = vi.fn();
         const v = new AcpSessionView(document.createElement('div'), {
@@ -2060,6 +2207,24 @@ describe('ACP local drafts and state', () => {
         expect(onLiveState).toHaveBeenCalledWith('exited', -1);
         v.handleWireEvent({ event: { type: 'system_banner', reason: 'missing_history', text: 'History missing' } });
         expect(v.items.at(-1).text).toBe('History missing');
+        v.destroy();
+    });
+
+    it('keeps caret scrolled to bottom line when pressing Alt+Enter at end of scrollable composer', () => {
+        const v = new AcpSessionView(document.createElement('div'), {
+            sessionId: 'd~alt-enter', historyCache: null, sendCommand: () => true,
+        });
+        const ta = v.textarea;
+        ta.value = 'line1\nline2\nline3\nline4\nline5';
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
+        Object.defineProperty(ta, 'clientHeight', { value: 80, configurable: true });
+        Object.defineProperty(ta, 'scrollHeight', { value: 240, configurable: true });
+        ta.scrollTop = 40;
+
+        v._insertNewlineAtCaret(ta);
+        expect(ta.value).toBe('line1\nline2\nline3\nline4\nline5\n');
+        expect(ta.selectionStart).toBe(ta.value.length);
+        expect(ta.scrollTop).toBe(240);
         v.destroy();
     });
 });

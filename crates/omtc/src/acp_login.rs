@@ -1,12 +1,19 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zeroize::Zeroize;
 
 type Viewer = mpsc::Sender<TerminalMessage>;
 
 const CLAUDE_MACOS_KEYCHAIN_CONFLICT: &str = "claude_macos_keychain_conflict";
+const CLAUDE_MACOS_KEYCHAIN_LOCKED: &str = "claude_macos_keychain_locked";
 
 enum ClearKeychainError {
     Locked,
+    Failed,
+}
+
+enum UnlockKeychainError {
+    WrongPassword,
     Failed,
 }
 
@@ -14,6 +21,99 @@ enum LoginRunError {
     Failed,
     KeychainLocked,
     KeychainFailed,
+    KeychainWrongPassword,
+    KeychainUnlockFailed,
+}
+
+#[cfg(target_os = "macos")]
+mod macos_keychain {
+    use std::ffi::{CString, c_char, c_void};
+    use zeroize::Zeroize;
+
+    const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_AUTH_FAILED: i32 = -25293;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainOpen(path_name: *const c_char, keychain: *mut *mut c_void) -> i32;
+        fn SecKeychainUnlock(
+            keychain: *mut c_void,
+            password_length: u32,
+            password: *const c_void,
+            use_password: u8,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    pub(super) fn unlock(
+        keychain_path: Option<&str>,
+        mut password: String,
+    ) -> Result<(), super::UnlockKeychainError> {
+        let result = (|| {
+            let pass_len = u32::try_from(password.len())
+                .map_err(|_| super::UnlockKeychainError::Failed)?;
+            let mut kc: *mut c_void = std::ptr::null_mut();
+            if let Some(path) = keychain_path
+                && let Ok(c_path) = CString::new(path)
+            {
+                let open_status = unsafe { SecKeychainOpen(c_path.as_ptr(), &mut kc) };
+                if open_status != ERR_SEC_SUCCESS {
+                    kc = std::ptr::null_mut();
+                }
+            }
+            let status = unsafe {
+                SecKeychainUnlock(kc, pass_len, password.as_ptr().cast::<c_void>(), 1)
+            };
+            if !kc.is_null() {
+                unsafe { CFRelease(kc.cast::<c_void>()) };
+            }
+            match status {
+                ERR_SEC_SUCCESS => Ok(()),
+                ERR_SEC_AUTH_FAILED => Err(super::UnlockKeychainError::WrongPassword),
+                _ => Err(super::UnlockKeychainError::Failed),
+            }
+        })();
+        password.zeroize();
+        result
+    }
+}
+
+fn parse_security_keychain_path(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .find(|line| line.trim_start().starts_with("keychain:"))?;
+    let first_quote = line.find('"')?;
+    let rest = &line[first_quote + 1..];
+    let second_quote = rest.find('"')?;
+    let path = rest[..second_quote].trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+fn default_login_keychain_path(extra_env: &HashMap<String, String>) -> Option<String> {
+    let home = extra_env
+        .get("HOME")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Keychains")
+            .join("login.keychain-db")
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -221,7 +321,10 @@ async fn interact(
                     continue;
                 }
                 if !viewer.same_channel(&req.viewer)
-                    || matches!(req.action.as_str(), "start" | "resume" | "retry" | "clear_keychain")
+                    || matches!(
+                        req.action.as_str(),
+                        "start" | "resume" | "retry" | "clear_keychain" | "unlock_keychain"
+                    )
                 {
                     let _ = send(&req.viewer,sid,"busy","").await;
                     continue;
@@ -368,6 +471,161 @@ impl AcpSession {
         Ok(())
     }
 
+    async fn detect_claude_macos_keychain_locked(&self) -> bool {
+        if self.agent_id != "claude" {
+            return false;
+        }
+        let Some(security_bin) = self.keychain_security_bin() else {
+            return false;
+        };
+        let Some((_, service)) = claude_credentials_location(&self.extra_env) else {
+            return false;
+        };
+        // Metadata-only lookup (never pass `-w`): confirms a Claude Code login
+        // entry actually exists in macOS Keychain before checking lock state.
+        let mut find_cmd = Command::new(&security_bin);
+        find_cmd
+            .args(["find-generic-password", "-s", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let Ok(Ok(find_out)) =
+            tokio::time::timeout(Duration::from_secs(5), find_cmd.output()).await
+        else {
+            return false;
+        };
+        if !find_out.status.success() {
+            return false;
+        }
+        let find_stdout = String::from_utf8_lossy(&find_out.stdout);
+        let Some(kc_path) = parse_security_keychain_path(&find_stdout)
+            .or_else(|| default_login_keychain_path(&self.extra_env))
+        else {
+            return false;
+        };
+        let mut info_cmd = Command::new(&security_bin);
+        info_cmd
+            .args(["show-keychain-info", &kc_path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let Ok(Ok(info_out)) =
+            tokio::time::timeout(Duration::from_secs(5), info_cmd.output()).await
+        else {
+            return false;
+        };
+        if info_out.status.success() {
+            return false;
+        }
+        if info_out.status.code() == Some(36) {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&info_out.stderr);
+        stderr
+            .to_ascii_lowercase()
+            .contains("user interaction is not allowed")
+    }
+
+    async fn unlock_claude_macos_keychain(
+        &self,
+        mut password: String,
+    ) -> Result<(), UnlockKeychainError> {
+        if password.is_empty() || password.len() > 4096 || password.contains('\0') {
+            password.zeroize();
+            return Err(UnlockKeychainError::Failed);
+        }
+        let kc_path = {
+            let mut resolved = None;
+            if let Some(security_bin) = self.keychain_security_bin()
+                && let Some((_, service)) = claude_credentials_location(&self.extra_env)
+            {
+                let mut find_cmd = Command::new(&security_bin);
+                find_cmd
+                    .args(["find-generic-password", "-s", &service])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                if let Ok(Ok(out)) =
+                    tokio::time::timeout(Duration::from_secs(5), find_cmd.output()).await
+                    && out.status.success()
+                {
+                    resolved =
+                        parse_security_keychain_path(&String::from_utf8_lossy(&out.stdout));
+                }
+            }
+            resolved.or_else(|| default_login_keychain_path(&self.extra_env))
+        };
+
+        #[cfg(test)]
+        let test_keychain_cli = self
+            .test_descriptor
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|d| d.env.get("TEST_KEYCHAIN_CLI"))
+            .cloned();
+        #[cfg(test)]
+        if let Some(path) = test_keychain_cli {
+            let mut cmd = Command::new(path);
+            cmd.arg("unlock-keychain-stdin");
+            if let Some(kc) = kc_path.as_deref() {
+                cmd.arg(kc);
+            }
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(_) => {
+                    password.zeroize();
+                    return Err(UnlockKeychainError::Failed);
+                }
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let write_res = stdin.write_all(password.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+                password.zeroize();
+                if write_res.is_err() {
+                    return Err(UnlockKeychainError::Failed);
+                }
+            } else {
+                password.zeroize();
+                return Err(UnlockKeychainError::Failed);
+            }
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .map_err(|_| UnlockKeychainError::Failed)?
+                .map_err(|_| UnlockKeychainError::Failed)?;
+            return if status.success() {
+                Ok(())
+            } else if status.code() == Some(51) {
+                Err(UnlockKeychainError::WrongPassword)
+            } else {
+                Err(UnlockKeychainError::Failed)
+            };
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            return tokio::task::spawn_blocking(move || {
+                macos_keychain::unlock(kc_path.as_deref(), password)
+            })
+            .await
+            .map_err(|_| UnlockKeychainError::Failed)?;
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = kc_path;
+            password.zeroize();
+            Err(UnlockKeychainError::Failed)
+        }
+    }
+
     pub(super) async fn login_request(
         self: &Arc<Self>,
         viewer: &Viewer,
@@ -389,7 +647,10 @@ impl AcpSession {
         } else if login_command(&self.agent_id).is_some()
             && (req.action == "start"
                 || (self.agent_id == "claude"
-                    && matches!(req.action.as_str(), "retry" | "clear_keychain")))
+                    && matches!(
+                        req.action.as_str(),
+                        "retry" | "clear_keychain" | "unlock_keychain"
+                    )))
         {
             let target = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -469,6 +730,8 @@ impl AcpSession {
         let cwd = self.current_cwd();
         let effective_issue = if !manual && self.detect_claude_macos_keychain_conflict().await {
             CLAUDE_MACOS_KEYCHAIN_CONFLICT
+        } else if !manual && self.detect_claude_macos_keychain_locked().await {
+            CLAUDE_MACOS_KEYCHAIN_LOCKED
         } else {
             issue
         };
@@ -496,20 +759,24 @@ impl AcpSession {
         while let Some(req) = rx.recv().await {
             let external = self.agent_id == "claude" && req.action == "retry";
             let clear_keychain = self.agent_id == "claude" && req.action == "clear_keychain";
-            if !external && !clear_keychain && req.action != "start" {
+            let unlock_keychain = self.agent_id == "claude" && req.action == "unlock_keychain";
+            if !external && !clear_keychain && !unlock_keychain && req.action != "start" {
                 if req.action == "resume" {
                     let _ = send(&req.viewer, &self.id, "unavailable", "").await;
                 }
                 continue;
             }
             let mut viewer = req.viewer;
+            let mut reply = req.reply;
             let run = async {
                 // Explicit retry after signing in outside OMT. Reopen the
                 // adapter to reload credentials; never request the token.
                 if external {
+                    reply.zeroize();
                     return Ok::<bool, LoginRunError>(true);
                 }
                 if clear_keychain {
+                    reply.zeroize();
                     send(&viewer, &self.id, "restarting", "")
                         .await
                         .map_err(|_| LoginRunError::Failed)?;
@@ -517,6 +784,21 @@ impl AcpSession {
                         ClearKeychainError::Locked => LoginRunError::KeychainLocked,
                         ClearKeychainError::Failed => LoginRunError::KeychainFailed,
                     })?;
+                    return Ok(true);
+                }
+                if unlock_keychain {
+                    send(&viewer, &self.id, "restarting", "")
+                        .await
+                        .map_err(|_| LoginRunError::Failed)?;
+                    let secret = std::mem::take(&mut reply);
+                    self.unlock_claude_macos_keychain(secret)
+                        .await
+                        .map_err(|err| match err {
+                            UnlockKeychainError::WrongPassword => {
+                                LoginRunError::KeychainWrongPassword
+                            }
+                            UnlockKeychainError::Failed => LoginRunError::KeychainUnlockFailed,
+                        })?;
                     return Ok(true);
                 }
                 send(&viewer, &self.id, "starting", "")
@@ -559,7 +841,7 @@ impl AcpSession {
                 };
                 command.args(args);
                 if bin == "opencode" {
-                    let id = req.reply.trim();
+                    let id = reply.trim();
                     if id.is_empty()
                         || id.len() > 100
                         || !id.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -593,6 +875,8 @@ impl AcpSession {
                         Ok(Ok(false)) => "cancelled",
                         Ok(Err(LoginRunError::KeychainLocked)) => "keychain_locked",
                         Ok(Err(LoginRunError::KeychainFailed)) => "keychain_failed",
+                        Ok(Err(LoginRunError::KeychainWrongPassword)) => "keychain_wrong_password",
+                        Ok(Err(LoginRunError::KeychainUnlockFailed)) => "keychain_unlock_failed",
                         Err(_) => "timeout",
                         _ => "failed",
                     };
@@ -690,6 +974,16 @@ impl AcpSession {
 #[cfg(test)]
 mod keychain_tests {
     use super::*;
+
+    #[test]
+    fn parse_security_keychain_path_extracts_quoted_path() {
+        let sample = "keychain: \"/Users/demo/Library/Keychains/login.keychain-db\"\nversion: 512\n";
+        assert_eq!(
+            parse_security_keychain_path(sample).as_deref(),
+            Some("/Users/demo/Library/Keychains/login.keychain-db")
+        );
+        assert_eq!(parse_security_keychain_path("no keychain line"), None);
+    }
 
     #[test]
     fn parse_security_mdat_extracts_utc_seconds() {

@@ -9,7 +9,7 @@
 //! — we do NOT re-implement it here.
 
 use crate::error::{MobileError, Result};
-use omt_common::version::WEB_ASSETS;
+use crate::shell_config::bundled_omta_version;
 use omta_updater::{seed_from_bundle_if_needed, State, StateMachine, Store};
 use std::path::Path;
 
@@ -58,7 +58,7 @@ pub fn seed_active(root: &Path, bundle_bytes: &[u8]) -> Result<bool> {
     let store = Store::new(&web_root);
     store.ensure_layout()?;
     let mut state = load_or_new_state(&store)?;
-    let seeded = seed_from_bundle_if_needed(&store, &mut state, WEB_ASSETS, bundle_bytes)?;
+    let seeded = seed_from_bundle_if_needed(&store, &mut state, bundled_omta_version(), bundle_bytes)?;
     Ok(seeded)
 }
 
