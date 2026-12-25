@@ -25,6 +25,10 @@ pub struct PageBounds {
     pub height: f64,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default)]
+    pub standalone: bool,
+    #[serde(default)]
+    pub focus: bool,
 }
 
 fn default_true() -> bool {
@@ -101,6 +105,7 @@ struct PageEntry {
     state: String,
     auto_approved_count: u64,
     visible: bool,
+    standalone: bool,
     scripts: HashMap<String, StoredScript>,
     script_audit: Vec<ScriptAuditEntry>,
     downloads: Vec<PageDownloadRecord>,
@@ -699,6 +704,19 @@ pub fn build_bridge_init_script(
       if (!b) return false;
       const r = b.getBoundingClientRect();
       return r.width < 1 && r.height < 1 && b.children && b.children.length > 0;
+    }} catch (_) {{
+      return false;
+    }}
+  }}
+
+  function isSubtreeSkipped(el) {{
+    try {{
+      if (el.hidden === true) return true;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || parseFloat(style.opacity) === 0) {{
+        return true;
+      }}
+      return false;
     }} catch (_) {{
       return false;
     }}
@@ -1400,12 +1418,12 @@ pub fn build_bridge_init_script(
       const tag = el.tagName.toLowerCase();
       if (SKIP_TAGS.has(tag)) return null;
       const isRoot = depth === 0;
+      if (!full && !isRoot && isSubtreeSkipped(el)) return null;
       const visible = isRoot ? !isCssHidden(el) : isVisible(el);
-      if (!full && !visible) return null;
-      if (nodesVisited >= maxNodes || depth > 14) {{
+      if (nodesVisited >= maxNodes || depth > 32) {{
         truncated = true;
         if (omittedSubtrees.length < 25) {{
-          omittedSubtrees.push({{ selector: cssPath(el), tag, reason: depth > 14 ? 'max_depth' : 'max_nodes' }});
+          omittedSubtrees.push({{ selector: cssPath(el), tag, reason: depth > 32 ? 'max_depth' : 'max_nodes' }});
         }}
         return null;
       }}
@@ -1440,11 +1458,14 @@ pub fn build_bridge_init_script(
         }}
       }}
 
-      const keepSelf = full || !!iType || isDialog || isHeading || (ownText.length > 0 && visible) || keptChildren.length > 0;
+      const keepSelf = full
+        || (visible && (!!iType || isDialog || isHeading || ownText.length > 0))
+        || keptChildren.length > 0;
       if (!keepSelf) return null;
 
+      const isWrapperTag = tag === 'div' || tag === 'span' || tag === 'section' || tag === 'main' || tag.includes('-');
       if (!full && !iType && !isDialog && !isHeading && !ownText && keptChildren.length === 1
-        && (tag === 'div' || tag === 'span' || tag === 'section') && !el.id && !role) {{
+        && isWrapperTag && !el.id && !role) {{
         return keptChildren[0];
       }}
 
@@ -2087,6 +2108,32 @@ pub fn build_bridge_init_script(
     writable: false,
   }});
 
+  Object.defineProperty(window, '__omtPageReportEval', {{
+    value: function(secret, requestId, result) {{
+      if (secret !== NONCE) return;
+      report('action_result', requestId, result);
+    }},
+    configurable: false,
+    enumerable: false,
+    writable: false,
+  }});
+
+  Object.defineProperty(window, '__omtPageRegisterCleanup', {{
+    value: function(secret, injectionId, fn) {{
+      if (secret !== NONCE) return;
+      if (injectedCleanups.has(injectionId)) {{
+        try {{ injectedCleanups.get(injectionId)(); }} catch (_) {{}}
+        injectedCleanups.delete(injectionId);
+      }}
+      if (typeof fn === 'function') {{
+        injectedCleanups.set(injectionId, fn);
+      }}
+    }},
+    configurable: false,
+    enumerable: false,
+    writable: false,
+  }});
+
   function tickObserver() {{
     try {{
       const curUrl = location.href;
@@ -2286,6 +2333,10 @@ fn apply_bounds(
         child_win.hide().map_err(|e| format!("hide failed: {e}"))?;
         return Ok(());
     }
+    let _ = child_win.set_decorations(bounds.standalone);
+    let _ = child_win.set_shadow(bounds.standalone);
+    let _ = child_win.set_resizable(bounds.standalone);
+    let _ = child_win.set_skip_taskbar(!bounds.standalone);
     let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
     child_win
         .set_position(LogicalPosition::new(abs_x, abs_y))
@@ -2296,8 +2347,87 @@ fn apply_bounds(
             bounds.height.max(1.0),
         ))
         .map_err(|e| format!("set_size failed: {e}"))?;
+    let _ = child_win.unminimize();
     child_win.show().map_err(|e| format!("show failed: {e}"))?;
+    if bounds.standalone || bounds.focus {
+        let _ = child_win.set_focus();
+    }
     Ok(())
+}
+
+/// Evaluate user JS directly through native `webview.eval(...)` (WKWebView
+/// `evaluateJavaScript` / WebView2 `ExecuteScript`), avoiding `eval()` and
+/// `new Function()` so sites enforcing CSP `require-trusted-types-for 'script'`
+/// (such as Gemini / Google) never block execution.
+fn dispatch_native_eval(
+    webview: &tauri::Webview,
+    nonce: &str,
+    request_id: &str,
+    code: &str,
+) -> Result<(), String> {
+    let nonce_json = serde_json::to_string(nonce).map_err(|e| e.to_string())?;
+    let req_json = serde_json::to_string(request_id).map_err(|e| e.to_string())?;
+    let script = format!(
+        "(async function(){{\
+            const __n = {nonce_json}; const __r = {req_json};\
+            const __rep = function(res){{ try {{ if (window.__omtPageReportEval) window.__omtPageReportEval(__n, __r, res); }} catch(_) {{}} }};\
+            try {{\
+                const __fn = async function(omt){{\n{code}\n}};\
+                const __val = await __fn(window.__omt);\
+                let __ser = null;\
+                try {{ __ser = __val === undefined ? null : JSON.parse(JSON.stringify(__val)); }}\
+                catch(_) {{ __ser = String(__val); }}\
+                __rep({{ ok: true, result: __ser }});\
+            }} catch(e) {{\
+                __rep({{ ok: false, error: String((e && e.message) || e) }});\
+            }}\
+        }})();"
+    );
+    webview.eval(&script).map_err(|e| format!("eval failed: {e}"))
+}
+
+/// Inject a probe/script directly through native `webview.eval(...)` to bypass
+/// page Trusted Types and CSP `unsafe-eval` while preserving origin binding and
+/// isolated-world lexical shadowing.
+fn dispatch_native_inject(
+    webview: &tauri::Webview,
+    nonce: &str,
+    request_id: &str,
+    injection_id: &str,
+    world: &str,
+    origin_expected: &str,
+    code: &str,
+) -> Result<(), String> {
+    let nonce_json = serde_json::to_string(nonce).map_err(|e| e.to_string())?;
+    let req_json = serde_json::to_string(request_id).map_err(|e| e.to_string())?;
+    let inj_json = serde_json::to_string(injection_id).map_err(|e| e.to_string())?;
+    let world_json = serde_json::to_string(world).map_err(|e| e.to_string())?;
+    let origin_json = serde_json::to_string(origin_expected).map_err(|e| e.to_string())?;
+    let runner = if world == "main" {
+        format!("(function(omt, injectionId){{\n{code}\n}})(window.__omt, __id)")
+    } else {
+        format!(
+            "(function(omt, injectionId, __TAURI_INTERNALS__, __omtPageDispatch, __omtPageReportEval, __omtPageRegisterCleanup){{\n\"use strict\";\n{code}\n}})(window.__omt, __id, undefined, undefined, undefined, undefined)"
+        )
+    };
+    let script = format!(
+        "(function(){{\
+            const __n = {nonce_json}; const __r = {req_json}; const __id = {inj_json}; const __w = {world_json}; const __exp = {origin_json};\
+            const __rep = function(res){{ try {{ if (__r && window.__omtPageReportEval) window.__omtPageReportEval(__n, __r, res); }} catch(_) {{}} }};\
+            if (__exp && location.origin !== __exp) {{\
+                __rep({{ ok: false, injection_id: __id, error: 'origin_mismatch: expected ' + __exp + ', got ' + location.origin }});\
+                return;\
+            }}\
+            try {{\
+                const __cleanup = {runner};\
+                if (window.__omtPageRegisterCleanup) window.__omtPageRegisterCleanup(__n, __id, __cleanup);\
+                __rep({{ ok: true, injection_id: __id, world: __w, origin: location.origin, has_cleanup: typeof __cleanup === 'function' }});\
+            }} catch(e) {{\
+                __rep({{ ok: false, injection_id: __id, error: String((e && e.message) || e) }});\
+            }}\
+        }})();"
+    );
+    webview.eval(&script).map_err(|e| format!("inject eval failed: {e}"))
 }
 
 fn dispatch_eval_action(
@@ -2347,6 +2477,7 @@ pub async fn page_session_open(
                 entry.yolo = yolo_flag;
                 entry.rules = rules_val.clone();
                 entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
+                entry.standalone = bounds.standalone;
                 if needs_nav {
                     entry.url = parsed_url.to_string();
                 }
@@ -2432,12 +2563,12 @@ pub async fn page_session_open(
         WebviewUrl::External(parsed_url.clone()),
     )
     .title(parsed_url.host_str().unwrap_or("Page Session"))
-    .decorations(false)
-    .shadow(false)
-    .skip_taskbar(true)
-    .resizable(false)
+    .decorations(bounds.standalone)
+    .shadow(bounds.standalone)
+    .skip_taskbar(!bounds.standalone)
+    .resizable(bounds.standalone)
     .visible(is_visible)
-    .focused(false)
+    .focused(is_visible && (bounds.standalone || bounds.focus))
     .inner_size(init_w, init_h)
     .position(init_x, init_y)
     .user_agent(page_session_user_agent())
@@ -2538,8 +2669,40 @@ pub async fn page_session_open(
         .build()
         .map_err(|e| format!("failed to create page session webview window: {e}"))?;
 
+    // If a user clicks the window close button on a standalone decorated Page Session
+    // window, demote it cleanly to hidden background mode instead of killing the live session.
+    {
+        let close_win = child.clone();
+        let close_state = Arc::clone(&state);
+        let close_child_label = child_label.clone();
+        let close_parent_label = parent_label.clone();
+        let close_page_id = page_id.clone();
+        child.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = close_win.hide();
+                if let Some(entry) = close_state.entries.lock().unwrap().get_mut(&close_child_label) {
+                    entry.visible = false;
+                    entry.standalone = false;
+                }
+                crate::emit_to_window(
+                    close_win.app_handle(),
+                    &close_parent_label,
+                    "omt-page-event",
+                    serde_json::json!({
+                        "page_id": close_page_id,
+                        "kind": "page_hidden",
+                        "payload": { "reason": "window_closed_to_background" },
+                    }),
+                );
+            }
+        });
+    }
+
     if !is_visible {
         let _ = child.hide();
+    } else if bounds.standalone || bounds.focus {
+        let _ = child.set_focus();
     }
 
     let summary = PageSessionSummary {
@@ -2574,6 +2737,7 @@ pub async fn page_session_open(
                 state: "loading".to_string(),
                 auto_approved_count: 0,
                 visible: is_visible,
+                standalone: bounds.standalone,
                 scripts: HashMap::new(),
                 script_audit: Vec::new(),
                 downloads: Vec::new(),
@@ -2613,6 +2777,7 @@ pub async fn page_session_set_bounds(
     apply_bounds(window.app_handle(), &parent_label, &child_win, &bounds)?;
     if let Some(entry) = state.entries.lock().unwrap().get_mut(&child_label) {
         entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
+        entry.standalone = bounds.standalone;
     }
     Ok(())
 }
@@ -2885,13 +3050,15 @@ pub async fn page_session_inject_script(
         .unwrap()
         .insert((child_label.clone(), req_id.clone()), tx);
 
-    let payload = serde_json::json!({
-        "injection_id": info.injection_id,
-        "code": code,
-        "world": info.world,
-        "origin": bound_origin,
-    });
-    if let Err(err) = dispatch_eval_action(&child, &nonce, &req_id, "inject_script", &payload) {
+    if let Err(err) = dispatch_native_inject(
+        &child,
+        &nonce,
+        &req_id,
+        &info.injection_id,
+        &info.world,
+        &bound_origin,
+        &code,
+    ) {
         state.pending.lock().unwrap().remove(&(child_label, req_id));
         return Err(err);
     }
@@ -3061,17 +3228,14 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
         list
     };
     for (nonce, info, code) in to_run {
-        let _ = dispatch_eval_action(
+        let _ = dispatch_native_inject(
             webview,
             &nonce,
             "",
-            "inject_script",
-            &serde_json::json!({
-                "injection_id": info.injection_id,
-                "code": code,
-                "world": info.world,
-                "origin": info.origin,
-            }),
+            &info.injection_id,
+            &info.world,
+            &info.origin,
+            &code,
         );
     }
 }
@@ -3135,7 +3299,24 @@ pub async fn page_session_action(
     }
 
     let payload_val = payload.unwrap_or_else(|| serde_json::json!({}));
-    if let Err(err) = dispatch_eval_action(&child, &nonce, &req_id, &action, &payload_val) {
+    let dispatch_res = if action == "eval" {
+        let code = payload_val
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if code.trim().is_empty() {
+            state
+                .pending
+                .lock()
+                .unwrap()
+                .remove(&(child_label.clone(), req_id));
+            return Ok(serde_json::json!({ "ok": false, "error": "code is required" }));
+        }
+        dispatch_native_eval(&child, &nonce, &req_id, code)
+    } else {
+        dispatch_eval_action(&child, &nonce, &req_id, &action, &payload_val)
+    };
+    if let Err(err) = dispatch_res {
         state
             .pending
             .lock()
@@ -3531,5 +3712,40 @@ mod tests {
         assert!(constant_time_eq("abc123", "abc123"));
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!constant_time_eq("abc123", "abc12"));
+    }
+
+    #[test]
+    fn page_bounds_supports_optional_standalone_and_focus_fields() {
+        let legacy: PageBounds = serde_json::from_str(
+            r#"{"x":10,"y":20,"width":800,"height":600,"visible":true}"#,
+        )
+        .unwrap();
+        assert!(!legacy.standalone);
+        assert!(!legacy.focus);
+
+        let standalone: PageBounds = serde_json::from_str(
+            r#"{"x":48,"y":48,"width":1280,"height":800,"visible":true,"standalone":true,"focus":true}"#,
+        )
+        .unwrap();
+        assert!(standalone.standalone);
+        assert!(standalone.focus);
+    }
+
+    #[test]
+    fn pruned_dom_snapshot_traverses_zero_size_wrappers_and_exposes_native_eval_hooks() {
+        let script = build_bridge_init_script(
+            "page_gemini",
+            "0123456789abcdef",
+            false,
+            &serde_json::json!({}),
+        );
+        // Must not short-circuit recursion on 0x0 Angular/custom-element wrappers
+        assert!(script.contains("function isSubtreeSkipped(el)"));
+        assert!(script.contains("if (!full && !isRoot && isSubtreeSkipped(el)) return null;"));
+        assert!(script.contains("depth > 32"));
+        assert!(script.contains("tag.includes('-')"));
+        // Must expose nonce-verified native eval/inject reporting hooks (Trusted Types safe)
+        assert!(script.contains("__omtPageReportEval"));
+        assert!(script.contains("__omtPageRegisterCleanup"));
     }
 }

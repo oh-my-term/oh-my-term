@@ -1646,6 +1646,12 @@ export function createBuiltinTools({ app, state }) {
                     const local = localById.get(s.id) || {};
                     const kind = s.session_kind || local.session_kind || 'terminal';
                     const entry = app && app.terminals && app.terminals[s.id];
+                    const pageNativeOpen = kind === 'page' && !!(app && app._pageNativeOpen && app._pageNativeOpen.has(s.id));
+                    const pageUiAttached = kind === 'page' && (
+                        typeof app?._isPageSessionAttachedToUi === 'function'
+                            ? app._isPageSessionAttachedToUi(s.id)
+                            : !!(app && ((app._pageStandaloneOpen && app._pageStandaloneOpen.has(s.id)) || (app._splitPane && app._splitPane(s.id)) || (app.currentSessionId === s.id && entry && entry.isPage)))
+                    );
                     const item = {
                         id: s.id,
                         name: s.name || local.name,
@@ -1653,7 +1659,7 @@ export function createBuiltinTools({ app, state }) {
                         device_id: s.device_id || local.device_id || undefined,
                         group: s.group_name || local.group_name || undefined,
                         attached: kind === 'page'
-                            ? !!(app && app._pageNativeOpen && app._pageNativeOpen.has(s.id))
+                            ? (pageUiAttached && (pageNativeOpen || !(app && app._pageSessionsSupported && app._pageSessionsSupported())))
                             : !!(entry && entry.ws && entry.ws.readyState === WebSocket.OPEN),
                         agent_created: (state && state.createdSessions && state.createdSessions.has(s.id)) || undefined,
                     };
@@ -1671,6 +1677,9 @@ export function createBuiltinTools({ app, state }) {
                         item.tags = (Array.isArray(s.tags) && s.tags.length) ? s.tags : ((Array.isArray(local.tags) && local.tags.length) ? local.tags : undefined);
                         item.partition = s.partition || local.partition || 'default';
                         item.visible = (s.visible ?? local.visible) !== false;
+                        item.native_open = pageNativeOpen;
+                        item.display_mode = (app && app._pageSessionsById && app._pageSessionsById.get(s.id)?.display_mode)
+                            || (pageUiAttached ? 'pane' : (item.visible ? 'detached' : 'background'));
                         item.close_policy = s.close_policy || local.close_policy || 'manual';
                         item.yolo = !!(s.yolo ?? local.yolo);
                         item.page_state = s.page_state || local.page_state || 'idle';
@@ -5083,6 +5092,10 @@ function registerPageSessionTools(registry, { app, state }) {
                 preset: created.preset,
                 partition: created.partition || 'default',
                 visible: created.visible !== false,
+                attached: typeof app._isPageSessionAttachedToUi === 'function'
+                    ? (app._isPageSessionAttachedToUi(created.id) && (!!(app._pageNativeOpen && app._pageNativeOpen.has(created.id)) || !(app._pageSessionsSupported && app._pageSessionsSupported())))
+                    : !!created.attached,
+                display_mode: created.display_mode || (created.visible === false ? 'background' : 'pane'),
                 viewport: created.viewport,
                 close_policy: created.close_policy || 'manual',
                 yolo: !!created.yolo,
@@ -5488,7 +5501,7 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
 
     registry.register({
         name: 'page_session_control',
-        description: 'Control an authorized Page Session: toggle YOLO mode (set_yolo), hot-update site adapter/YOLO rules (set_rules), approve/deny a pending prompt, stop generation, navigate/reload/back/forward, or read the YOLO auto-click audit_log.',
+        description: 'Control an authorized Page Session: show/focus a background or detached page in UI (show, focus), demote to background (hide), toggle YOLO mode (set_yolo), hot-update site adapter/YOLO rules (set_rules), approve/deny a pending prompt, stop generation, navigate/reload/back/forward, or read the YOLO auto-click audit_log.',
         risk: 'mutating',
         input_schema: {
             type: 'object',
@@ -5496,8 +5509,9 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
                 session_id: { type: 'string', description: 'Authorized Page Session id.' },
                 action: {
                     type: 'string',
-                    enum: ['set_yolo', 'set_rules', 'approve', 'deny', 'stop', 'navigate', 'reload', 'back', 'forward', 'audit_log'],
+                    enum: ['show', 'focus', 'hide', 'set_yolo', 'set_rules', 'approve', 'deny', 'stop', 'navigate', 'reload', 'back', 'forward', 'audit_log'],
                 },
+                open_in_split: { type: 'boolean', description: 'For show/focus: prefer placing in an available Split View cell when Split View is active (default true).' },
                 value: { type: 'boolean', description: 'For set_yolo: true/false.' },
                 url: { type: 'string', description: 'For navigate: target http(s) URL.' },
                 rules: {
@@ -5512,6 +5526,21 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
             throwIfAborted(signal);
             const sid = assertPageTarget(ctx, args.session_id, 'page_session_control');
             const act = String(args.action || '');
+            if (act === 'show' || act === 'focus') {
+                if (typeof app.showPageSession !== 'function') {
+                    throw new Error('page_session_control: show/focus is not available in this host');
+                }
+                return await callWithSignal(() => app.showPageSession(sid, {
+                    openInSplit: args.open_in_split !== false,
+                    focus: true,
+                }), signal);
+            }
+            if (act === 'hide') {
+                if (typeof app.hidePageSession !== 'function') {
+                    throw new Error('page_session_control: hide is not available in this host');
+                }
+                return await callWithSignal(() => app.hidePageSession(sid), signal);
+            }
             if (act === 'set_yolo') {
                 const enabled = await callWithSignal(() => app._pageSetYolo(sid, !!args.value), signal);
                 return { ok: true, session_id: sid, yolo: enabled };

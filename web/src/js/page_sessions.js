@@ -379,6 +379,11 @@
         } else if (kind === 'download_finished') {
             rec.downloads_count = (rec.downloads_count || 0) + 1;
             changed = true;
+        } else if (kind === 'page_hidden') {
+            rec.background = true;
+            rec.display_mode = 'background';
+            this._pageStandaloneOpen?.delete(pageId);
+            changed = true;
         } else if (kind === 'page_error') {
             try { console.warn('[omt-page-error]', JSON.stringify({ page_id: pageId, ...payload })); } catch (_) {}
         }
@@ -497,27 +502,193 @@
         }
 
         if (isBackground) {
+            rec.display_mode = 'background';
             if (this._pageSessionsSupported()) {
                 const opened = await this._ensureNativePageOpen(id, {
-                    x: 0, y: 0, width: vp.width, height: vp.height, visible: false,
+                    x: 0, y: 0, width: vp.width, height: vp.height, visible: false, standalone: false, focus: false,
                 });
                 if (!opened && this._pageLastOpenError?.get(id)) {
                     row.native_open_error = this._pageLastOpenError.get(id);
                 }
             }
         } else if (open) {
-            if (openInSplit && this._splitView) {
-                const slot = this._splitFirstSlot?.(1, 1);
-                if (slot) this._splitAddPane?.(id, slot);
-                else this._splitConnectSelection?.(id);
-            } else if (this._splitView) {
-                this._splitConnectSelection?.(id);
-            } else {
-                this.connectTerminal?.(id);
+            const shown = await this.showPageSession(id, { openInSplit, focus: true });
+            if (shown) {
+                row.attached = !!shown.attached;
+                row.display_mode = shown.display_mode;
+                if (shown.native_open_error) row.native_open_error = shown.native_open_error;
             }
-            this._schedulePageBoundsSync();
         }
         return row;
+    }
+
+    _isAgentOnlyWindow() {
+        return !!(this._shellInfo && this._shellInfo.agent_window === true);
+    }
+
+    _isPageSessionAttachedToUi(sessionId) {
+        if (!sessionId) return false;
+        if (this._pageStandaloneOpen?.has(sessionId)) return true;
+        if (this._splitPane?.(sessionId)) {
+            const pane = this._splitPane(sessionId);
+            return !pane.minimized;
+        }
+        const entry = this.terminals?.[sessionId];
+        return !!(entry && entry.isPage && this.currentSessionId === sessionId);
+    }
+
+    async _openPageStandaloneWindow(sessionId, { focus = true } = {}) {
+        const rec = this._getPageSessionRec(sessionId);
+        if (!rec) return { ok: false, attached: false, display_mode: 'background' };
+        const vp = rec.viewport || { width: 1280, height: 800 };
+        const bounds = {
+            x: 48,
+            y: 48,
+            width: vp.width || 1280,
+            height: vp.height || 800,
+            visible: true,
+            standalone: true,
+            focus: !!focus,
+        };
+        this._pageStandaloneOpen ||= new Set();
+        let opened = true;
+        if (this._pageSessionsSupported()) {
+            if (!this._pageNativeOpen?.has(sessionId)) {
+                opened = await this._ensureNativePageOpen(sessionId, bounds);
+            } else {
+                await this._pageInvoke('page_session_set_bounds', { pageId: sessionId, bounds });
+                this._pageLastBounds?.set(sessionId, bounds);
+            }
+        }
+        if (opened) {
+            this._pageStandaloneOpen.add(sessionId);
+            rec.background = false;
+            rec.display_mode = 'standalone_window';
+            rec.updated_at = new Date().toISOString();
+            this._upsertLocalPageSession(rec);
+            this._syncPageRowInSessions(rec);
+            this.renderSessionList?.();
+            return { ok: true, session_id: sessionId, visible: true, attached: true, display_mode: 'standalone_window' };
+        }
+        return {
+            ok: false,
+            session_id: sessionId,
+            visible: false,
+            attached: false,
+            display_mode: 'background',
+            native_open_error: this._pageLastOpenError?.get(sessionId) || undefined,
+        };
+    }
+
+    async showPageSession(sessionId, { openInSplit = true, focus = true } = {}) {
+        const rec = this._getPageSessionRec(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        this._pageStandaloneOpen ||= new Set();
+        rec.background = false;
+        rec.updated_at = new Date().toISOString();
+        this._upsertLocalPageSession(rec);
+        this._syncPageRowInSessions(rec);
+        this.renderSessionList?.();
+
+        // Standalone Osan window has no terminal/Split View surface; present a real
+        // decorated native window immediately so the user can interact & log in.
+        if (this._isAgentOnlyWindow()) {
+            return await this._openPageStandaloneWindow(sessionId, { focus });
+        }
+
+        // If the user is in fullscreen Agent mode inside a normal window, dock Osan
+        // beside the terminal/Split View so the newly shown page pane isn't occluded.
+        if (typeof document !== 'undefined' && document.body?.classList?.contains('agent-mode')) {
+            if (typeof this._agentSetPlacement === 'function') {
+                this._agentSetPlacement('docked');
+            } else if (typeof this.setView === 'function') {
+                this.setView('terminal');
+            }
+        }
+
+        this._pageStandaloneOpen.delete(sessionId);
+        let mountedInUi = false;
+        let displayMode = 'terminal_pane';
+        if (this._splitView) {
+            if (this._splitView.expandedPane && this._splitView.expandedPane.sid !== sessionId) {
+                this._splitTogglePaneExpansion?.(this._splitView.expandedPane);
+            }
+            const existingPane = this._splitPane?.(sessionId);
+            if (existingPane) {
+                this._splitConnectSelection?.(sessionId);
+            } else if (openInSplit) {
+                const slot = this._splitFirstSlot?.(1, 1);
+                if (slot) this._splitAddPane?.(sessionId, slot);
+                else this._splitConnectSelection?.(sessionId);
+            } else {
+                this._splitConnectSelection?.(sessionId);
+            }
+            const pane = this._splitPane?.(sessionId);
+            mountedInUi = !!(pane && !pane.minimized);
+            displayMode = mountedInUi ? 'split_pane' : 'standalone_window';
+        } else if (typeof this.connectTerminal === 'function') {
+            this.connectTerminal(sessionId);
+            mountedInUi = !!(this.terminals?.[sessionId]?.isPage && this.currentSessionId === sessionId);
+            displayMode = mountedInUi ? 'terminal_pane' : 'standalone_window';
+        }
+
+        if (mountedInUi) {
+            rec.display_mode = displayMode;
+            if (this._pageSessionsSupported()) {
+                await this._syncPageSessionsBounds({ focusSessionId: focus ? sessionId : null });
+                // If viewport is still occluded/zero-sized (e.g. Split View hidden or narrow
+                // layout), fall back to a visible standalone native window so the user sees it.
+                const lastB = this._pageLastBounds?.get(sessionId);
+                if (!this._pageNativeOpen?.has(sessionId) || !lastB || !lastB.visible) {
+                    return await this._openPageStandaloneWindow(sessionId, { focus });
+                }
+            }
+            this._upsertLocalPageSession(rec);
+            this._syncPageRowInSessions(rec);
+            this.renderSessionList?.();
+            return {
+                ok: true,
+                session_id: sessionId,
+                visible: true,
+                attached: true,
+                display_mode: displayMode,
+            };
+        }
+
+        // Split View was full or terminal surface unavailable: show as standalone native window.
+        return await this._openPageStandaloneWindow(sessionId, { focus });
+    }
+
+    async hidePageSession(sessionId) {
+        const rec = this._getPageSessionRec(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        this._pageStandaloneOpen?.delete(sessionId);
+        rec.background = true;
+        rec.display_mode = 'background';
+        rec.updated_at = new Date().toISOString();
+        if (this._splitViewForSession?.(sessionId)) {
+            this._splitRemovePane?.(sessionId);
+        } else if (this.currentSessionId === sessionId) {
+            const entry = this.terminals?.[sessionId];
+            if (entry?.el) entry.el.style.display = 'none';
+            this.currentSessionId = null;
+        }
+        const vp = rec.viewport || { width: 1280, height: 800 };
+        if (this._pageSessionsSupported() && this._pageNativeOpen?.has(sessionId)) {
+            const hiddenBounds = {
+                x: 0, y: 0, width: vp.width || 1280, height: vp.height || 800,
+                visible: false, standalone: false, focus: false,
+            };
+            this._pageLastBounds?.set(sessionId, hiddenBounds);
+            try {
+                await this._pageInvoke('page_session_set_bounds', { pageId: sessionId, bounds: hiddenBounds });
+            } catch (_) { /* ignore */ }
+        }
+        this._upsertLocalPageSession(rec);
+        this._syncPageRowInSessions(rec);
+        this.renderSessionList?.();
+        this._renderSplitChrome?.();
+        return { ok: true, session_id: sessionId, visible: false, attached: false, display_mode: 'background' };
     }
 
     async deletePageSession(sessionId) {
@@ -552,6 +723,7 @@
 
     async _closeNativePageSession(sessionId) {
         this._pageNativeOpen?.delete(sessionId);
+        this._pageStandaloneOpen?.delete(sessionId);
         this._pageLastBounds?.delete(sessionId);
         if (!this._pageSessionsSupported()) return;
         try {
@@ -757,6 +929,14 @@
             scrollState: { autoFollow: true, dispose: () => {} },
         };
         this.terminals[sessionId] = entry;
+        if (rec && rec.background) {
+            rec.background = false;
+            rec.display_mode = this._splitPane?.(sessionId) ? 'split_pane' : 'terminal_pane';
+            this._pageStandaloneOpen?.delete(sessionId);
+            this._upsertLocalPageSession(rec);
+            this._syncPageRowInSessions(rec);
+            this.renderSessionList?.();
+        }
         this._updatePageViewChrome(sessionId);
         this._schedulePageBoundsSync();
         return entry;
@@ -835,16 +1015,17 @@
         });
     }
 
-    async _syncPageSessionsBounds() {
+    async _syncPageSessionsBounds({ focusSessionId = null } = {}) {
         if (!this._pageSessionsSupported()) return;
         const pageIds = new Set([
             ...Array.from(this._pageNativeOpen || []),
             ...Object.keys(this.terminals || {}).filter(sid => this.terminals[sid]?.isPage),
         ]);
         for (const sid of pageIds) {
+            if (this._pageStandaloneOpen?.has(sid)) continue;
             const entry = this.terminals?.[sid];
             const vp = entry?.pageView?.viewport;
-            let bounds = { x: 0, y: 0, width: 1, height: 1, visible: false };
+            let bounds = { x: 0, y: 0, width: 1, height: 1, visible: false, standalone: false, focus: false };
             if (vp && entry.el?.style?.display !== 'none' && !this._isPageViewportOccluded(vp)) {
                 const rect = vp.getBoundingClientRect();
                 bounds = {
@@ -853,6 +1034,8 @@
                     width: Math.round(rect.width),
                     height: Math.round(rect.height),
                     visible: true,
+                    standalone: false,
+                    focus: focusSessionId === sid,
                 };
             }
             if (!this._pageNativeOpen?.has(sid)) {
@@ -864,6 +1047,7 @@
             const prev = this._pageLastBounds?.get(sid);
             if (prev
                 && prev.visible === bounds.visible
+                && !bounds.focus
                 && (!bounds.visible || (
                     Math.abs(prev.x - bounds.x) <= 1
                     && Math.abs(prev.y - bounds.y) <= 1

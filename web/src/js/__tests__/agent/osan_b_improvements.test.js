@@ -739,3 +739,133 @@ describe('Osan queue overflow guard & ACP-aligned user attachment bubble + previ
         app._agentCloseAttachmentPreview();
     });
 });
+
+describe('P0 Page Session UI visibility, standalone fallback, and show/hide controls', () => {
+    const PageSessionsMixin = loadMixinClass('page_sessions.js');
+
+    function makeUiPageApp(invokeMock, { agentWindow = false, splitView = null, agentMode = false } = {}) {
+        localStorage.clear();
+        document.body.className = agentMode ? 'agent-mode' : '';
+        document.body.innerHTML = '<div id="terminal"></div>';
+        const app = new PageSessionsMixin();
+        app._shellInfo = { desktop_shell: true, agent_window: agentWindow, capabilities: { page_sessions: true } };
+        app._pageSessionsSupported = () => true;
+        app._pageInvoke = invokeMock;
+        app.sessions = [];
+        app.terminals = {};
+        app.currentSessionId = null;
+        app.renderSessionList = vi.fn();
+        app._renderSplitChrome = vi.fn();
+        app._splitView = splitView;
+        app._splitPane = (sid) => (splitView && splitView.panes ? splitView.panes.get(sid) : null);
+        app._splitViewForSession = (sid) => (splitView && splitView.panes && splitView.panes.has(sid) ? splitView : null);
+        app._splitFirstSlot = splitView ? (() => (splitView.full ? null : { col: 0, row: 0, width: 1, height: 1 })) : undefined;
+        app._splitAddPane = splitView ? vi.fn((sid) => {
+            const termEl = document.createElement('div');
+            document.body.appendChild(termEl);
+            splitView.panes.set(sid, { sid, minimized: false, terminal: termEl });
+            const entry = app._createPageTerminalEntry(sid);
+            // Mock non-zero bounding rect so _isPageViewportOccluded returns false
+            entry.pageView.viewport.getBoundingClientRect = () => ({ left: 20, top: 60, right: 620, bottom: 560, width: 600, height: 500 });
+            return true;
+        }) : undefined;
+        app._splitRemovePane = splitView ? vi.fn((sid) => { splitView.panes.delete(sid); }) : undefined;
+        app._splitConnectSelection = splitView ? vi.fn((sid) => {
+            const existing = splitView.panes.get(sid);
+            if (existing) existing.minimized = false;
+        }) : undefined;
+        app._agentSetPlacement = vi.fn((mode) => {
+            if (mode === 'docked') {
+                document.body.classList.remove('agent-mode');
+                document.body.classList.add('agent-docked');
+            }
+        });
+        app._isPageViewportOccluded = () => false;
+        app._initPageSessions();
+        return app;
+    }
+
+    it('opens visible:true page in standalone native window from standalone Osan window and reports attached:true immediately', async () => {
+        const calls = [];
+        const invoke = vi.fn(async (cmd, args) => {
+            calls.push({ cmd, args });
+            return { page_id: args.pageId, visible: !!args.bounds?.visible };
+        });
+        const app = makeUiPageApp(invoke, { agentWindow: true });
+        const state = { createdSessions: new Map(), plan: [], scope: { mode: 'scoped', deviceIds: [], sessionIds: [] } };
+        const reg = toolsMod.createBuiltinTools({ app, state });
+        const ctx = { scope: state.scope };
+
+        const cr = await reg.execute('page_session_create', {
+            url: 'https://gemini.google.com/app',
+            name: 'Gemini Login',
+            visible: true,
+            open_in_split: true,
+        }, ctx);
+        expect(cr.ok).toBe(true);
+        expect(cr.result.attached).toBe(true);
+        expect(cr.result.visible).toBe(true);
+        expect(cr.result.display_mode).toBe('standalone_window');
+        const openCall = calls.find((c) => c.cmd === 'page_session_open');
+        expect(openCall.args.bounds.visible).toBe(true);
+        expect(openCall.args.bounds.standalone).toBe(true);
+
+        const listed = await reg.execute('session_list', {}, ctx);
+        const row = listed.result.sessions.find((s) => s.id === cr.result.session_id);
+        expect(row.attached).toBe(true);
+        expect(row.visible).toBe(true);
+        expect(row.native_open).toBe(true);
+        expect(row.display_mode).toBe('standalone_window');
+    });
+
+    it('creates visible:false background page (attached:false) then promotes via page_session_control(show) and demotes via hide', async () => {
+        const calls = [];
+        const invoke = vi.fn(async (cmd, args) => {
+            calls.push({ cmd, args });
+            return { page_id: args.pageId, visible: !!args.bounds?.visible };
+        });
+        const splitView = { panes: new Map(), full: false };
+        const app = makeUiPageApp(invoke, { agentWindow: false, splitView, agentMode: true });
+        const state = { createdSessions: new Map(), plan: [], scope: { mode: 'scoped', deviceIds: [], sessionIds: [] } };
+        const reg = toolsMod.createBuiltinTools({ app, state });
+        const ctx = { scope: state.scope };
+
+        const cr = await reg.execute('page_session_create', {
+            url: 'https://example.com',
+            name: 'BG Worker',
+            visible: false,
+            partition: 'ephemeral',
+        }, ctx);
+        expect(cr.ok).toBe(true);
+        const sid = cr.result.session_id;
+
+        // Background page: native_open=true, attached=false, visible=false
+        let listed = await reg.execute('session_list', {}, ctx);
+        let row = listed.result.sessions.find((s) => s.id === sid);
+        expect(row.attached).toBe(false);
+        expect(row.native_open).toBe(true);
+        expect(row.visible).toBe(false);
+        expect(row.display_mode).toBe('background');
+
+        // Promote via page_session_control(action:"show") -> docks fullscreen Osan, attaches Split pane, shows native WebView!
+        const shown = await reg.execute('page_session_control', { session_id: sid, action: 'show' }, ctx);
+        expect(shown.ok).toBe(true);
+        expect(shown.result.attached).toBe(true);
+        expect(shown.result.visible).toBe(true);
+        expect(shown.result.display_mode).toBe('split_pane');
+        expect(app._agentSetPlacement).toHaveBeenCalledWith('docked');
+
+        listed = await reg.execute('session_list', {}, ctx);
+        row = listed.result.sessions.find((s) => s.id === sid);
+        expect(row.attached).toBe(true);
+        expect(row.visible).toBe(true);
+        expect(row.display_mode).toBe('split_pane');
+
+        // Demote back via page_session_control(action:"hide")
+        const hidden = await reg.execute('page_session_control', { session_id: sid, action: 'hide' }, ctx);
+        expect(hidden.ok).toBe(true);
+        expect(hidden.result.attached).toBe(false);
+        expect(hidden.result.visible).toBe(false);
+        expect(hidden.result.display_mode).toBe('background');
+    });
+});
