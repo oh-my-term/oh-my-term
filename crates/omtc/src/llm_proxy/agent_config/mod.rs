@@ -456,7 +456,9 @@ fn prepare_qoder_settings_file(
 ) -> Result<(tempfile::TempDir, String), String> {
     let (protocol, auth_type, base_url) = match provider.protocol {
         LlmProtocol::Anthropic => ("anthropic", "api-key", proxy_base.to_string()),
-        LlmProtocol::Openai => ("openai", "bearer", format!("{proxy_base}/v1")),
+        LlmProtocol::Openai | LlmProtocol::OpenaiResponses => {
+            ("openai", "bearer", format!("{proxy_base}/v1"))
+        }
     };
     let build_qoder_model =
         |mid: &str, meta: Option<&super::provider::LlmProviderModelConfig>| -> Value {
@@ -675,7 +677,7 @@ pub(super) fn prepare_agent_launch(
                     .or_insert_with(|| effort.to_string());
             }
         }
-        LlmProtocol::Openai => {
+        LlmProtocol::Openai | LlmProtocol::OpenaiResponses => {
             env.insert("OPENAI_BASE_URL".into(), format!("{proxy_base}/v1"));
             env.insert("OPENAI_API_KEY".into(), virtual_token.to_string());
             if let Some(ref model) = clean_model_opt {
@@ -781,6 +783,7 @@ pub(super) fn prepare_agent_launch(
             let npm_pkg = match provider.protocol {
                 LlmProtocol::Anthropic => "@ai-sdk/anthropic",
                 LlmProtocol::Openai => "@ai-sdk/openai-compatible",
+                LlmProtocol::OpenaiResponses => "@ai-sdk/openai",
             };
             let model_id = configured_proxy_model()?;
             let mut models_map = serde_json::Map::new();

@@ -39,6 +39,7 @@ mod detached_spawn;
 mod holder_seat;
 mod launcher_gate;
 mod llm_proxy;
+mod chat_to_responses_bridge;
 mod responses_bridge;
 mod runtime;
 mod takeover_lock;

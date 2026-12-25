@@ -452,6 +452,85 @@ pub(crate) fn find_executable(program: &str) -> Option<PathBuf> {
     find_executable_in_path(program, &path_var)
 }
 
+fn is_node_runtime_or_shim(path: &Path) -> bool {
+    if let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+        && matches!(
+            stem.to_ascii_lowercase().as_str(),
+            "node" | "npm" | "npx"
+        )
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+        }) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = std::fs::File::open(path) {
+            let mut buf = [0u8; 128];
+            if let Ok(n) = file.read(&mut buf) {
+                let first_line = buf[..n].split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(&[]);
+                if first_line.starts_with(b"#!")
+                    && let Ok(shebang) = std::str::from_utf8(first_line)
+                    && shebang.to_ascii_lowercase().contains("node")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Build the `PATH` for spawning `program`: when `program` is a Node runtime or
+/// `#!/usr/bin/env node` shim installed alongside its own co-located `node`
+/// binary (such as `~/.npm-global/bin` provisioned by `npm.sh`, or an nvm/fnm
+/// version directory), prepend that directory so the shim and its children use
+/// the matching Node version instead of an older system `/usr/bin/node`.
+pub(crate) fn effective_agent_path_for_program(
+    program: &Path,
+    base_effective_path: &OsStr,
+) -> OsString {
+    let resolved = if program.components().count() > 1 {
+        Some(program.to_path_buf())
+    } else {
+        program
+            .to_str()
+            .and_then(|name| find_executable_in_path(name, base_effective_path))
+    };
+    let Some(resolved) = resolved else {
+        return base_effective_path.to_os_string();
+    };
+    let Some(parent) = resolved.parent() else {
+        return base_effective_path.to_os_string();
+    };
+    if parent.as_os_str().is_empty() {
+        return base_effective_path.to_os_string();
+    }
+    #[cfg(windows)]
+    let sibling_node = parent.join("node.exe");
+    #[cfg(not(windows))]
+    let sibling_node = parent.join("node");
+
+    if !is_executable_file(&sibling_node) || !is_node_runtime_or_shim(&resolved) {
+        return base_effective_path.to_os_string();
+    }
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    push_unique_dir(&mut dirs, &mut seen, parent.to_path_buf());
+    for dir in std::env::split_paths(base_effective_path) {
+        push_unique_dir(&mut dirs, &mut seen, dir);
+    }
+    std::env::join_paths(&dirs).unwrap_or_else(|_| base_effective_path.to_os_string())
+}
+
 fn pi_sdk_dir(cwd: &Path, path: &OsStr) -> Option<PathBuf> {
     const PACKAGE: &str = "@earendil-works/pi-coding-agent";
     if cwd.ancestors().any(|dir| dir.join("node_modules").join(PACKAGE).join("package.json").is_file()) {
@@ -1216,6 +1295,56 @@ mod tests {
             find_executable_in_path("opencode", &effective),
             Some(home.join(".opencode/bin/opencode"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn effective_agent_path_for_program_prepends_colocated_node_for_npm_shims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sys_bin = dir.path().join("usr-bin");
+        let npm_global_bin = dir.path().join("home/.npm-global/bin");
+        let make_exec = |path: &Path, content: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+
+        make_exec(&sys_bin.join("node"), "#!/bin/sh\necho v18\n");
+        make_exec(&sys_bin.join("native-tool"), "\x7fELF");
+        make_exec(&npm_global_bin.join("node"), "#!/bin/sh\necho v24\n");
+        make_exec(
+            &npm_global_bin.join("openma-pi-acp"),
+            "#!/usr/bin/env node\nconsole.log('ok');\n",
+        );
+
+        let base_path = std::env::join_paths([&sys_bin, &npm_global_bin]).unwrap();
+        // Global discovery keeps sys_bin first
+        assert_eq!(
+            find_executable_in_path("node", &base_path),
+            Some(sys_bin.join("node"))
+        );
+
+        // Spawning openma-pi-acp prepends its co-located ~/.npm-global/bin so
+        // #!/usr/bin/env node resolves to the v24 node installed alongside it.
+        let pi_path = effective_agent_path_for_program(
+            &npm_global_bin.join("openma-pi-acp"),
+            &base_path,
+        );
+        let pi_split: Vec<PathBuf> = std::env::split_paths(&pi_path).collect();
+        assert_eq!(pi_split[0], npm_global_bin);
+        assert_eq!(pi_split[1], sys_bin);
+        assert_eq!(
+            find_executable_in_path("node", &pi_path),
+            Some(npm_global_bin.join("node"))
+        );
+
+        // Non-Node binaries keep original PATH order untouched.
+        let native_path = effective_agent_path_for_program(&sys_bin.join("native-tool"), &base_path);
+        assert_eq!(native_path, base_path);
     }
 }
 

@@ -106,6 +106,8 @@ pub(crate) enum LlmProtocol {
     #[default]
     Anthropic,
     Openai,
+    #[serde(rename = "openai-responses")]
+    OpenaiResponses,
 }
 
 impl LlmProtocol {
@@ -113,6 +115,7 @@ impl LlmProtocol {
         match self {
             LlmProtocol::Anthropic => "anthropic",
             LlmProtocol::Openai => "openai",
+            LlmProtocol::OpenaiResponses => "openai-responses",
         }
     }
 
@@ -120,8 +123,11 @@ impl LlmProtocol {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "anthropic" | "claude" => Ok(LlmProtocol::Anthropic),
             "openai" | "codex" | "pi" => Ok(LlmProtocol::Openai),
+            "openai-responses" | "openai_responses" | "responses" => {
+                Ok(LlmProtocol::OpenaiResponses)
+            }
             other => Err(format!(
-                "invalid LLM protocol {other:?} (expected: anthropic or openai)"
+                "invalid LLM protocol {other:?} (expected: anthropic, openai, or openai-responses)"
             )),
         }
     }
@@ -660,8 +666,9 @@ pub(crate) async fn test_provider_connection(
                 }))
         }
         LlmProtocol::Openai => {
+            let v1 = if base.ends_with("/v1") { "" } else { "/v1" };
             if let Some(ref target_model) = model {
-                let url = format!("{base}/chat/completions");
+                let url = format!("{base}{v1}/chat/completions");
                 client
                     .post(url)
                     .bearer_auth(&api_key)
@@ -672,7 +679,25 @@ pub(crate) async fn test_provider_connection(
                         "messages": [{ "role": "user", "content": "hi" }],
                     }))
             } else {
-                let url = format!("{base}/models");
+                let url = format!("{base}{v1}/models");
+                client.get(url).bearer_auth(&api_key)
+            }
+        }
+        LlmProtocol::OpenaiResponses => {
+            let v1 = if base.ends_with("/v1") { "" } else { "/v1" };
+            if let Some(ref target_model) = model {
+                let url = format!("{base}{v1}/responses");
+                client
+                    .post(url)
+                    .bearer_auth(&api_key)
+                    .header("content-type", "application/json")
+                    .json(&serde_json::json!({
+                        "model": target_model,
+                        "input": "hi",
+                        "max_output_tokens": 16,
+                    }))
+            } else {
+                let url = format!("{base}{v1}/models");
                 client.get(url).bearer_auth(&api_key)
             }
         }

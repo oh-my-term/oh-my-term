@@ -254,7 +254,9 @@ pub(super) fn login_command(agent: &str) -> Option<(&'static str, &'static [&'st
 }
 
 fn configure_login_path(command: &mut Command, bin: &str, cwd: &Path, path: &std::ffi::OsStr) {
-    command.env("PATH", path);
+    let program = command.as_std().get_program().to_owned();
+    let effective = crate::acp_registry::effective_agent_path_for_program(Path::new(&program), path);
+    command.env("PATH", effective);
     if bin == "pi-acp" {
         // OpenMA resolves project dependencies relative to the process directory.
         command.current_dir(cwd);

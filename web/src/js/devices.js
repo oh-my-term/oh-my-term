@@ -5866,7 +5866,11 @@
 
             const protoSel = document.createElement('select');
             protoSel.dataset.dsLlmInput = 'protocol';
-            for (const [val, key] of [['openai', 'ds_llm_proto_openai'], ['anthropic', 'ds_llm_proto_anthropic']]) {
+            for (const [val, key] of [
+                ['openai', 'ds_llm_proto_openai'],
+                ['openai-responses', 'ds_llm_proto_openai_responses'],
+                ['anthropic', 'ds_llm_proto_anthropic'],
+            ]) {
                 const opt = document.createElement('option');
                 opt.value = val;
                 opt.textContent = tr(key);

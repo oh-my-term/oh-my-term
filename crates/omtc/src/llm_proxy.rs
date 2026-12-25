@@ -611,9 +611,72 @@ async fn handle_proxy_conn(
         &http
     };
 
-    let can_bridge = provider.protocol == LlmProtocol::Anthropic
+    let is_chat_post = method == reqwest::Method::POST
+        && crate::chat_to_responses_bridge::is_chat_completions_path(raw_target);
+    if provider.protocol == LlmProtocol::OpenaiResponses && is_chat_post {
+        let mut translated = match crate::chat_to_responses_bridge::chat_req_to_responses(&body) {
+            Ok(t) => t,
+            Err(err) => {
+                return crate::responses_bridge::write_request_error(reader.get_mut(), &err).await;
+            }
+        };
+        let resp_url = if base.ends_with("/v1") {
+            format!("{base}/responses")
+        } else {
+            format!("{base}/v1/responses")
+        };
+        let mut bridge_req = client_for_upstream.post(&resp_url);
+        if !provider.custom_headers.contains_key("content-type") {
+            bridge_req = bridge_req.header("content-type", "application/json");
+        }
+        if !provider.custom_headers.contains_key("x-opencode-session")
+            && is_opencode_ai_base_url(&provider.base_url)
+            && let Some(sid) = opencode_session_header_value(&lease_session_id)
+        {
+            bridge_req = bridge_req.header("x-opencode-session", sid);
+        }
+        match with_provider_headers(bridge_req, &provider)
+            .body(std::mem::take(&mut translated.body))
+            .send()
+            .await
+        {
+            Ok(bridge_resp) if bridge_resp.status().is_success() => {
+                let mut sock = reader.into_inner();
+                return crate::chat_to_responses_bridge::stream_responses_to_chat(
+                    bridge_resp,
+                    &translated,
+                    &mut sock,
+                )
+                .await;
+            }
+            Ok(bridge_err) => {
+                let status = bridge_err.status();
+                let reason = status.canonical_reason().unwrap_or("");
+                let err_body = bridge_err.bytes().await.unwrap_or_default();
+                let head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status.as_u16(),
+                    reason,
+                    err_body.len()
+                );
+                let mut sock = reader.into_inner();
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&err_body).await;
+                let _ = sock.flush().await;
+                return Ok(());
+            }
+            Err(err) => {
+                write_upstream_error(reader.get_mut(), err).await;
+                return Ok(());
+            }
+        }
+    }
+
+    let can_bridge_anthropic = provider.protocol == LlmProtocol::Anthropic
         && method == reqwest::Method::POST
         && crate::responses_bridge::is_responses_path(raw_target);
+    let can_bridge_chat_to_responses = provider.protocol == LlmProtocol::Openai && is_chat_post;
+    let can_bridge = can_bridge_anthropic || can_bridge_chat_to_responses;
     let mut request = client_for_upstream.request(method, &upstream_url);
     let mut has_anthropic_version = provider.custom_headers.contains_key("anthropic-version");
     let mut has_opencode_session = provider.custom_headers.contains_key("x-opencode-session");
@@ -659,8 +722,10 @@ async fn handle_proxy_conn(
         }
     };
 
-    // Some dual-protocol gateways expose Responses but reject a model's tool set.
-    // Preserve the inspected prefix for transparent forwarding of all other 400s.
+    // Some dual-protocol gateways expose Responses but reject a model's tool set,
+    // and some OpenAI gateways only expose Responses (`/v1/responses`) and reject
+    // `/v1/chat/completions`. Preserve inspected bytes for transparent forwarding
+    // of all other 400s.
     let mut inspected = Vec::new();
     let mut bridge = matches!(resp.status().as_u16(), 404 | 405);
     if original.is_some() && resp.status() == reqwest::StatusCode::BAD_REQUEST {
@@ -668,8 +733,15 @@ async fn handle_proxy_conn(
             let Some(chunk) = resp.chunk().await
                 .map_err(|e| format!("read upstream chunk: {}", e.without_url()))?
             else {
-                bridge = serde_json::from_slice::<serde_json::Value>(&inspected)
-                    .is_ok_and(|v| v["error"]["code"] == "unsupported_tool");
+                bridge = if can_bridge_anthropic {
+                    serde_json::from_slice::<serde_json::Value>(&inspected)
+                        .is_ok_and(|v| v["error"]["code"] == "unsupported_tool")
+                } else {
+                    crate::chat_to_responses_bridge::should_fallback_to_responses(
+                        resp.status(),
+                        &inspected,
+                    )
+                };
                 break;
             };
             inspected.extend_from_slice(&chunk);
@@ -683,50 +755,102 @@ async fn handle_proxy_conn(
             .body()
             .and_then(reqwest::Body::as_bytes)
             .unwrap_or_default();
-        let mut translated = match crate::responses_bridge::responses_req_to_anthropic(body) {
-            Ok(translated) => translated,
-            Err(err) => {
-                return crate::responses_bridge::write_request_error(reader.get_mut(), &err).await;
+        if can_bridge_chat_to_responses {
+            let mut translated =
+                match crate::chat_to_responses_bridge::chat_req_to_responses(body) {
+                    Ok(translated) => translated,
+                    Err(err) => {
+                        return crate::responses_bridge::write_request_error(
+                            reader.get_mut(),
+                            &err,
+                        )
+                        .await;
+                    }
+                };
+            inspected.clear();
+            drop(original);
+            let resp_url = if base.ends_with("/v1") {
+                format!("{base}/responses")
+            } else {
+                format!("{base}/v1/responses")
+            };
+            let mut bridge_req = client_for_upstream.post(&resp_url);
+            if !provider.custom_headers.contains_key("content-type") {
+                bridge_req = bridge_req.header("content-type", "application/json");
             }
-        };
-        inspected.clear();
-        drop(original);
-        let msg_url = if base.ends_with("/v1") {
-            format!("{base}/messages")
+            if !provider.custom_headers.contains_key("x-opencode-session")
+                && is_opencode_ai_base_url(&provider.base_url)
+                && let Some(sid) = opencode_session_header_value(&lease_session_id)
+            {
+                bridge_req = bridge_req.header("x-opencode-session", sid);
+            }
+            match with_provider_headers(bridge_req, &provider)
+                .body(std::mem::take(&mut translated.body))
+                .send()
+                .await
+            {
+                Ok(bridge_resp) if bridge_resp.status().is_success() => {
+                    let mut sock = reader.into_inner();
+                    return crate::chat_to_responses_bridge::stream_responses_to_chat(
+                        bridge_resp,
+                        &translated,
+                        &mut sock,
+                    )
+                    .await;
+                }
+                Ok(bridge_err) => resp = bridge_err,
+                Err(err) => {
+                    write_upstream_error(reader.get_mut(), err).await;
+                    return Ok(());
+                }
+            }
         } else {
-            format!("{base}/v1/messages")
-        };
-        let mut bridge_req = client_for_upstream.post(&msg_url);
-        if !provider.custom_headers.contains_key("content-type") {
-            bridge_req = bridge_req.header("content-type", "application/json");
-        }
-        if !provider.custom_headers.contains_key("anthropic-version") {
-            bridge_req = bridge_req.header("anthropic-version", "2023-06-01");
-        }
-        if !provider.custom_headers.contains_key("x-opencode-session")
-            && is_opencode_ai_base_url(&provider.base_url)
-            && let Some(sid) = opencode_session_header_value(&lease_session_id)
-        {
-            bridge_req = bridge_req.header("x-opencode-session", sid);
-        }
-        match with_provider_headers(bridge_req, &provider)
-            .body(std::mem::take(&mut translated.body))
-            .send()
-            .await
-        {
-            Ok(bridge_resp) if bridge_resp.status().is_success() => {
-                let mut sock = reader.into_inner();
-                return crate::responses_bridge::stream_anthropic_to_responses(
-                    bridge_resp,
-                    &translated,
-                    &mut sock,
-                )
-                .await;
+            let mut translated = match crate::responses_bridge::responses_req_to_anthropic(body) {
+                Ok(translated) => translated,
+                Err(err) => {
+                    return crate::responses_bridge::write_request_error(reader.get_mut(), &err)
+                        .await;
+                }
+            };
+            inspected.clear();
+            drop(original);
+            let msg_url = if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            };
+            let mut bridge_req = client_for_upstream.post(&msg_url);
+            if !provider.custom_headers.contains_key("content-type") {
+                bridge_req = bridge_req.header("content-type", "application/json");
             }
-            Ok(bridge_err) => resp = bridge_err,
-            Err(err) => {
-                write_upstream_error(reader.get_mut(), err).await;
-                return Ok(());
+            if !provider.custom_headers.contains_key("anthropic-version") {
+                bridge_req = bridge_req.header("anthropic-version", "2023-06-01");
+            }
+            if !provider.custom_headers.contains_key("x-opencode-session")
+                && is_opencode_ai_base_url(&provider.base_url)
+                && let Some(sid) = opencode_session_header_value(&lease_session_id)
+            {
+                bridge_req = bridge_req.header("x-opencode-session", sid);
+            }
+            match with_provider_headers(bridge_req, &provider)
+                .body(std::mem::take(&mut translated.body))
+                .send()
+                .await
+            {
+                Ok(bridge_resp) if bridge_resp.status().is_success() => {
+                    let mut sock = reader.into_inner();
+                    return crate::responses_bridge::stream_anthropic_to_responses(
+                        bridge_resp,
+                        &translated,
+                        &mut sock,
+                    )
+                    .await;
+                }
+                Ok(bridge_err) => resp = bridge_err,
+                Err(err) => {
+                    write_upstream_error(reader.get_mut(), err).await;
+                    return Ok(());
+                }
             }
         }
     }
@@ -1868,5 +1992,132 @@ mod tests {
         let loaded = load_providers_from(&store_path);
         assert_eq!(loaded.providers.len(), 1);
         assert!(!provider_matches_agent(&loaded.providers[0].agents, "qoder"));
+    }
+
+    #[tokio::test]
+    async fn opencode_and_pi_use_native_responses_and_proxy_falls_back_from_chat_completions() {
+        // 1) OpenCode uses @ai-sdk/openai for openai-responses protocol
+        let proxy = LlmProxy::start().await.unwrap();
+        let resp_provider = LlmProviderConfig {
+            id: "pirten-resp".into(),
+            name: "pirten".into(),
+            protocol: LlmProtocol::OpenaiResponses,
+            base_url: "https://api.example.com".into(),
+            api_key: "sk-secret".into(),
+            default_model: Some("gpt-6.3-astra".into()),
+            max_context_window: None,
+            models: Vec::new(),
+            custom_headers: HashMap::new(),
+            extra_env: HashMap::new(),
+            extra_args: Vec::new(),
+            agents: Vec::new(),
+            source: "local".into(),
+        };
+        let oc_binding = proxy
+            .bind_session_lease_for_agent(
+                "s-oc-resp",
+                "opencode",
+                resp_provider.clone(),
+                None,
+                &Command::new("opencode"),
+            )
+            .unwrap();
+        let oc_cfg: serde_json::Value =
+            serde_json::from_str(&oc_binding.env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        assert_eq!(oc_cfg["provider"]["omt-proxy"]["npm"], "@ai-sdk/openai");
+        proxy.revoke_token(&oc_binding.token);
+
+        // 2) Live loopback mock upstream that rejects /v1/chat/completions with a
+        //    Responses-only 400 and succeeds on /v1/responses (SSE).
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_url = format!("http://{}", upstream.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            for expected_idx in 0..2 {
+                let (mut sock, _) = upstream.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut sock);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let target = req_line.split_ascii_whitespace().nth(1).unwrap_or("").to_string();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).await.unwrap();
+                }
+                if expected_idx == 0 {
+                    assert_eq!(target, "/v1/chat/completions");
+                    let err = r#"{"error":{"code":"invalid_request_error","message":"本站当前仅开放 OpenAI Responses 协议（/v1/responses）"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err.len(),
+                        err
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    assert_eq!(target, "/v1/responses");
+                    let req_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(req_json["model"], "gpt-6.3-astra");
+                    assert_eq!(req_json["stream"], true);
+                    let sse = concat!(
+                        "event: response.created\n",
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"created_at\":1700000000}}\n\n",
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello!\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let mut openai_provider = resp_provider;
+        openai_provider.protocol = LlmProtocol::Openai;
+        openai_provider.base_url = up_url;
+        let binding = proxy
+            .bind_session_lease_for_agent(
+                "s-fallback",
+                "opencode",
+                openai_provider,
+                None,
+                &Command::new("opencode"),
+            )
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let res = client
+            .post(format!("{}/v1/chat/completions", proxy.base_url()))
+            .bearer_auth(&binding.token)
+            .json(&serde_json::json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let text = res.text().await.unwrap();
+        assert!(text.contains("\"chat.completion.chunk\""));
+        assert!(text.contains("\"content\":\"Hello!\""));
+        assert!(text.contains("data: [DONE]"));
+        proxy.revoke_token(&binding.token);
+        server_task.await.unwrap();
     }
 }

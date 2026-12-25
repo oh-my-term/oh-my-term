@@ -761,6 +761,11 @@ pub(super) fn prepare_pi_overlay(
             format!("{proxy_base}/v1"),
             "$OPENAI_API_KEY",
         ),
+        LlmProtocol::OpenaiResponses => (
+            "openai-responses",
+            format!("{proxy_base}/v1"),
+            "$OPENAI_API_KEY",
+        ),
     };
     let mut pi_models: Vec<Value> = Vec::new();
     let mut enabled_models: Vec<String> = Vec::new();

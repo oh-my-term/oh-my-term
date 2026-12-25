@@ -63,13 +63,17 @@ pub(crate) fn agent_command_with_options(
         None => (descriptor.command.clone().into(), descriptor.args.clone()),
     };
     let mut command = Command::new(&program);
+    let spawn_path = crate::acp_registry::effective_agent_path_for_program(
+        Path::new(&program),
+        &crate::acp_registry::effective_agent_path(),
+    );
     command
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .env("PATH", crate::acp_registry::effective_agent_path());
+        .env("PATH", spawn_path);
     if is_npx_command(&program.to_string_lossy()) {
         // Complete built-in adapters already launch directly via node. On a
         // cold install or repair, stale npm packuments can disagree on the
