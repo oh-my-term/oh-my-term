@@ -4380,7 +4380,7 @@ pub mod ws {
                 "{}?pid={}&version={}&os={}&protocol={}",
                 base,
                 pid,
-                omt_common::version::CLIENT,
+                omt_common::version::CLIENT_BUILD,
                 client_os,
                 omt_common::version::PROTOCOL
             );

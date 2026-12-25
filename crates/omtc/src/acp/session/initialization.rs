@@ -387,7 +387,7 @@ impl AcpSession {
         json!({
             "protocolVersion": 1,
             "clientCapabilities": capabilities,
-            "clientInfo": { "name": "oh-my-term", "version": omt_common::version::CLIENT },
+            "clientInfo": { "name": "oh-my-term", "version": omt_common::version::CLIENT_BUILD },
         })
     }
 

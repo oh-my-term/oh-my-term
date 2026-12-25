@@ -832,7 +832,7 @@ async fn run_codex_app_server_rpc(method: &str, params: Value) -> Result<Value, 
             "params": {
                 "clientInfo": {
                     "name": "oh-my-term",
-                    "version": omt_common::version::CLIENT,
+                    "version": omt_common::version::CLIENT_BUILD,
                 }
             }
         });

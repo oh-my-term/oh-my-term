@@ -252,7 +252,11 @@
                 'toggle-freeze': () => this.toggleFreeze(),
                 'toggle-menu': () => this.toggleMenu(),
                 // Lives in the nav dropdown (#235) — close that, not the gear menu.
-                'paste-file': navThen((_, sid) => {
+                'paste-file': navThen((_, sid, isSubTerm) => {
+                    if (isSubTerm) {
+                        this.pasteFileFromMenu(sid, { subTerm: true });
+                        return;
+                    }
                     this._activateNavTarget(sid);
                     this.pasteFileFromMenu();
                 }),
@@ -335,9 +339,19 @@
                 'nav-clear-screen': navThen((_, sid, isSubTerm) => isSubTerm
                     ? this.sendSubTermCtrlL(sid)
                     : this.sendCtrlL(sid)),
-                'nav-freeze': navThen((_, sid) => this._navSessionId ? this._splitToggleFreeze(sid) : this.toggleFreeze()),
+                'nav-freeze': navThen((_, sid, isSubTerm) => isSubTerm
+                    ? this.toggleSubTermFreeze(sid)
+                    : (this._navSessionId ? this._splitToggleFreeze(sid) : this.toggleFreeze())),
                 'nav-export-acp-history': navThen((_, sid) => this.exportAcpHistory(sid)),
-                'toggle-inputbox': () => this.toggleInputbox(this._navSessionId || this.currentSessionId),
+                'toggle-inputbox': () => {
+                    if (this._navSubTerm) {
+                        const sid = this._navSessionId || this.currentSessionId;
+                        this.closeNavDropdown();
+                        this.toggleSubTermInputbox(sid);
+                        return;
+                    }
+                    this.toggleInputbox(this._navSessionId || this.currentSessionId);
+                },
                 'files-mkdir': (el) => this.fileMkdir(el.closest('.files-panel')),
                 'files-new-file': (el) => this.fileNewFile(el.closest('.files-panel')),
                 'files-upload-pick': () => this._filesElement('fileUploadInput')?.click(),

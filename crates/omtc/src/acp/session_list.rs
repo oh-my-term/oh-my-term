@@ -344,7 +344,7 @@ pub(crate) async fn list_agent_sessions_ephemeral(
             "clientCapabilities": {},
             "clientInfo": {
                 "name": "oh-my-term",
-                "version": omt_common::version::CLIENT,
+                "version": omt_common::version::CLIENT_BUILD,
             }
         }
     });

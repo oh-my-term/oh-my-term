@@ -1290,11 +1290,11 @@
         setHidden('hr', isAcp);
         setHidden('[data-act="nav-refit"]', isAcp);
         setHidden('.session-font-actions', isAcp);
-        setHidden('[data-act="nav-session-colors"]', isAcp || isSubTerm || !sid);
+        setHidden('[data-act="nav-session-colors"]', isAcp || !sid);
         setHidden('[data-act="nav-refresh-snapshot"]', isAcp);
         setHidden('[data-act="nav-clear-screen"]', isAcp);
-        setHidden('#pasteFileMenuItem', isAcp || isSubTerm);
-        setHidden('#navDropdownFreezeItem', isAcp || isSubTerm);
+        setHidden('#pasteFileMenuItem', isAcp);
+        setHidden('#navDropdownFreezeItem', isAcp);
         const exportBtn = dropdown.querySelector('#navExportAcpHistoryItem');
         if (exportBtn) {
             exportBtn.hidden = !isAcp;
@@ -1320,8 +1320,14 @@
         }
         this._syncSessionFontControl(dropdown.querySelector('.session-font-actions'), sid);
         if (isSubTerm) {
+            const subFrozen = Boolean(this.terminals?.[sid]?._subTerm?.frozen);
+            this._syncFreezeButton(document.getElementById('navDropdownFreezeItem'), subFrozen, true);
+            this._syncPasteFileMenuItem();
             const inputbox = document.getElementById('navInputboxItem');
-            if (inputbox) inputbox.style.display = 'none';
+            if (inputbox) {
+                const wsOpen = this.terminals?.[sid]?.ws?.readyState === WebSocket.OPEN;
+                inputbox.style.display = wsOpen ? '' : 'none';
+            }
             return;
         }
         const frozen = this._navSessionId ? this.terminals[sid]?.splitFrozen : this._frozen;
