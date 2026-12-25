@@ -130,6 +130,14 @@ describe('window.__omtShellBack consumption layers', () => {
         expect(app.switchView).toHaveBeenCalledWith('terminal');
     });
 
+    it('minimizes an open ephemeral shell on Back instead of exiting the app', () => {
+        const app = makeApp();
+        const minimize = vi.fn();
+        app._ephemeralShell = { isOpen: () => true, minimize };
+        expect(app.__omtShellBack()).toBe(true);
+        expect(minimize).toHaveBeenCalledTimes(1);
+    });
+
     it('a bare terminal answers false — the shell keeps its exit semantics', () => {
         const app = makeApp();
         expect(app.__omtShellBack()).toBe(false);

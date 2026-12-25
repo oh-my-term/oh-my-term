@@ -1301,6 +1301,8 @@ export const OMT_I18N_DICTIONARIES = {
         ephemeral_shell_title: { en: 'Temp Shell (SSH)', zh: '临时终端(支持SSH)' },
         ephemeral_shell_welcome: { en: 'Quick start: ssh user@host [-p 22] · curl · nc · dns · ls · help · exit', zh: '快速开始：ssh user@host [-p 22] · curl · nc · dns · ls · help · exit' },
         ephemeral_shell_quick_ssh: { en: 'Quick SSH', zh: '快捷 SSH' },
+        ephemeral_shell_recent_ssh: { en: 'Recent', zh: '最近' },
+        ephemeral_shell_remove_history: { en: 'Remove from history', zh: '从历史移除' },
         ephemeral_shell_minimize: { en: 'Minimize', zh: '最小化' },
         ephemeral_shell_discard: { en: 'End & Discard', zh: '结束并丢弃' },
         ephemeral_shell_connect: { en: 'Connect', zh: '连接' },

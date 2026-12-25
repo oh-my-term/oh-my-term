@@ -2249,6 +2249,10 @@
                         if (top.onEscape) top.onEscape();
                         return true;
                     }
+                    if (this._ephemeralShell?.isOpen?.()) {
+                        this._ephemeralShell.minimize();
+                        return true;
+                    }
                     const back = document.getElementById('serverUrlBack');
                     if (back?.getClientRects().length) {
                         back.click();

@@ -20,16 +20,74 @@ function b64DecodeBytes(b64) {
     return out;
 }
 
+const SSH_HISTORY_STORAGE_KEY = 'omt_ephemeral_ssh_history_v1';
+const SSH_HISTORY_MAX = 12;
+
+export function parseSshTargetLabel(raw) {
+    const s = String(raw || '').trim();
+    if (!s || /[\s;&|`$<>\\'"\r\n]/.test(s)) return null;
+    // Handle `user@[ipv6]:port` or `[ipv6]:port`
+    const bracketed = s.match(/^([^@\s]+@)?(\[[^\]]+\])(?::(\d{1,5}))?$/);
+    if (bracketed) {
+        const port = bracketed[3] ? Number(bracketed[3]) : 22;
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+        return { target: `${bracketed[1] || ''}${bracketed[2]}`, port };
+    }
+    const lastColon = s.lastIndexOf(':');
+    const atIdx = s.indexOf('@');
+    if (lastColon > atIdx && lastColon > 0) {
+        const maybePort = s.slice(lastColon + 1);
+        if (/^\d{1,5}$/.test(maybePort)) {
+            const port = Number(maybePort);
+            const target = s.slice(0, lastColon);
+            if (!target || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+            return { target, port };
+        }
+    }
+    return { target: s, port: 22 };
+}
+
 export function buildQuickSshCommand(targetRaw, portRaw) {
-    const target = String(targetRaw || '').trim();
-    if (!target) return '';
+    const rawTarget = String(targetRaw || '').trim();
+    if (!rawTarget) return '';
     // Reject shell metacharacters so Quick SSH can never inject extra commands.
-    if (/[\s;&|`$<>\\'"\r\n]/.test(target)) return '';
+    if (/[\s;&|`$<>\\'"\r\n]/.test(rawTarget)) return '';
     const portStr = String(portRaw || '').trim();
     if (portStr && !/^\d{1,5}$/.test(portStr)) return '';
-    const portNum = portStr ? Number(portStr) : 22;
+    let target = rawTarget;
+    let portNum = portStr ? Number(portStr) : 22;
+    // Allow pasting `user@host:2222` directly into the target box when port is default/empty.
+    if (!portStr || portNum === 22) {
+        const parsed = parseSshTargetLabel(rawTarget);
+        if (parsed && parsed.port !== 22) {
+            target = parsed.target;
+            portNum = parsed.port;
+        }
+    }
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return '';
     return portNum !== 22 ? `ssh -p ${portNum} ${target}` : `ssh ${target}`;
+}
+
+export function formatSshHistoryLabel(entry) {
+    if (!entry?.target) return '';
+    const port = Number(entry.port) || 22;
+    return port !== 22 ? `${entry.target}:${port}` : entry.target;
+}
+
+export function recordSshHistoryEntry(list, rawTarget, rawPort) {
+    const parsed = parseSshTargetLabel(rawTarget);
+    if (!parsed) return Array.isArray(list) ? list : [];
+    const explicitPort = rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== ''
+        ? Number(String(rawPort).trim())
+        : null;
+    const port = (explicitPort && Number.isInteger(explicitPort) && explicitPort >= 1 && explicitPort <= 65535)
+        ? (explicitPort !== 22 || parsed.port === 22 ? explicitPort : parsed.port)
+        : parsed.port;
+    const next = { target: parsed.target, port };
+    const key = `${next.target}:${next.port}`;
+    const prev = Array.isArray(list) ? list : [];
+    const filtered = prev.filter((item) => item && `${item.target}:${Number(item.port) || 22}` !== key);
+    return [next, ...filtered].slice(0, SSH_HISTORY_MAX);
 }
 
 export class EphemeralShellController {
@@ -38,12 +96,13 @@ export class EphemeralShellController {
         this.doc = this.win?.document;
         this.app = app || null;
         this.overlay = null;
-        this.pill = null;
         this.termHost = null;
         this.badgeEl = null;
         this.quickBar = null;
         this.quickTargetInput = null;
         this.quickPortInput = null;
+        this.quickHistoryEl = null;
+        this._selectedHistoryKey = null;
         this.term = null;
         this.fitAddon = null;
         this.resizeObserver = null;
@@ -168,9 +227,12 @@ export class EphemeralShellController {
                 <span class="es-warning-text" data-es-warning></span>
             </div>
             <div class="es-quick-ssh" data-es-quick-bar hidden>
-                <input type="text" class="es-quick-input" data-es-ssh-target autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
-                <input type="text" inputmode="numeric" class="es-quick-port" data-es-ssh-port value="22" maxlength="5" autocomplete="off" />
-                <button type="button" class="es-btn es-btn-connect" data-es-act="connect-quick-ssh"></button>
+                <div class="es-quick-row">
+                    <input type="text" class="es-quick-input" data-es-ssh-target autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+                    <input type="text" inputmode="numeric" class="es-quick-port" data-es-ssh-port value="22" maxlength="5" autocomplete="off" />
+                    <button type="button" class="es-btn es-btn-connect" data-es-act="connect-quick-ssh"></button>
+                </div>
+                <div class="es-ssh-history" data-es-ssh-history hidden></div>
             </div>
             <div class="es-canvas-frame">
                 <div class="es-terminal-host" data-es-term-host></div>
@@ -198,29 +260,27 @@ export class EphemeralShellController {
         this.quickBar = el.querySelector('[data-es-quick-bar]');
         this.quickTargetInput = el.querySelector('[data-es-ssh-target]');
         this.quickPortInput = el.querySelector('[data-es-ssh-port]');
-
-        // Floating pill shown only while minimized with an active temporary session.
-        const pill = d.createElement('button');
-        pill.type = 'button';
-        pill.id = 'omtEphemeralPill';
-        pill.className = 'omt-ephemeral-pill';
-        pill.hidden = true;
-        pill.innerHTML = trusted('<span class="es-live-dot" aria-hidden="true"></span><span data-es-pill-text></span>');
-        pill.addEventListener('click', () => this.open());
-        (d.body || d.documentElement).appendChild(pill);
-        this.pill = pill;
+        this.quickHistoryEl = el.querySelector('[data-es-ssh-history]');
 
         this._populateLabels();
 
         el.querySelector('[data-es-act="toggle-quick-ssh"]').addEventListener('click', () => {
             this.quickBar.hidden = !this.quickBar.hidden;
             if (!this.quickBar.hidden) {
+                this._renderSshHistory();
                 this.quickTargetInput.focus();
             } else {
+                this._selectedHistoryKey = null;
                 this.term?.focus?.();
             }
             this._scheduleFit();
         });
+        const onQuickInputChange = () => {
+            this._selectedHistoryKey = null;
+            this._syncHistorySelection();
+        };
+        this.quickTargetInput.addEventListener('input', onQuickInputChange);
+        this.quickPortInput.addEventListener('input', onQuickInputChange);
         el.querySelector('[data-es-act="minimize"]').addEventListener('click', () => this.minimize());
         el.querySelector('[data-es-act="discard"]').addEventListener('click', () => void this.discard());
         el.querySelector('[data-es-act="connect-quick-ssh"]').addEventListener('click', () => this._submitQuickSsh());
@@ -294,20 +354,132 @@ export class EphemeralShellController {
         this.badgeEl.textContent = isSsh
             ? this._t('ephemeral_shell_badge_ssh', 'TEMP SSH · {target}', { target: this.sshTarget })
             : this._t('ephemeral_shell_badge_local', 'TEMP · NON-PERSISTENT');
-        const pillText = this.pill?.querySelector('[data-es-pill-text]');
-        if (pillText) {
-            pillText.textContent = isSsh
-                ? this._t('ephemeral_shell_pill_ssh', 'Temp SSH: {target}', { target: this.sshTarget })
-                : this._t('ephemeral_shell_pill_local', 'Temp Shell Active');
+        this._syncGearIndicators();
+    }
+
+    _syncGearIndicators() {
+        if (!this.doc) return;
+        const running = this.isActive();
+        const menu = this.doc.getElementById('headerMenu');
+        const menuBtn = menu?.parentElement?.querySelector('.menu-btn') || this.doc.querySelector('.menu-btn');
+        if (menuBtn) {
+            menuBtn.classList.toggle('has-ephemeral-active', running);
+        }
+        const menuItem = this.doc.getElementById('ephemeralShellMenuItem');
+        if (menuItem) {
+            menuItem.classList.toggle('has-ephemeral-active', running);
+        }
+    }
+
+    _readSshHistory() {
+        try {
+            const raw = this.win?.localStorage?.getItem?.(SSH_HISTORY_STORAGE_KEY);
+            if (!raw) return [];
+            const arr = JSON.parse(raw);
+            if (!Array.isArray(arr)) return [];
+            return arr
+                .filter((x) => x && typeof x.target === 'string' && x.target.trim())
+                .map((x) => ({ target: x.target.trim(), port: Number(x.port) || 22 }))
+                .slice(0, SSH_HISTORY_MAX);
+        } catch (_) {
+            return [];
+        }
+    }
+
+    _writeSshHistory(list) {
+        try {
+            this.win?.localStorage?.setItem?.(SSH_HISTORY_STORAGE_KEY, JSON.stringify(list.slice(0, SSH_HISTORY_MAX)));
+        } catch (_) {}
+    }
+
+    _rememberSshTarget(rawTarget, rawPort) {
+        const next = recordSshHistoryEntry(this._readSshHistory(), rawTarget, rawPort);
+        this._writeSshHistory(next);
+        this._renderSshHistory();
+    }
+
+    _removeSshHistoryEntry(key) {
+        const next = this._readSshHistory().filter((item) => `${item.target}:${Number(item.port) || 22}` !== key);
+        if (this._selectedHistoryKey === key) this._selectedHistoryKey = null;
+        this._writeSshHistory(next);
+        this._renderSshHistory();
+        this._scheduleFit();
+    }
+
+    _syncHistorySelection() {
+        if (!this.quickHistoryEl) return;
+        for (const chip of this.quickHistoryEl.querySelectorAll('.es-ssh-chip')) {
+            chip.classList.toggle('is-selected', chip.dataset.esKey === this._selectedHistoryKey);
+        }
+    }
+
+    _renderSshHistory() {
+        if (!this.quickHistoryEl || !this.doc) return;
+        const list = this._readSshHistory();
+        this.quickHistoryEl.textContent = '';
+        if (!list.length) {
+            this.quickHistoryEl.hidden = true;
+            return;
+        }
+        this.quickHistoryEl.hidden = false;
+        const label = this.doc.createElement('span');
+        label.className = 'es-ssh-history-label';
+        label.textContent = this._t('ephemeral_shell_recent_ssh', 'Recent');
+        this.quickHistoryEl.appendChild(label);
+
+        const removeTitle = this._t('ephemeral_shell_remove_history', 'Remove from history');
+        for (const item of list) {
+            const key = `${item.target}:${item.port}`;
+            const chip = this.doc.createElement('span');
+            chip.className = 'es-ssh-chip' + (this._selectedHistoryKey === key ? ' is-selected' : '');
+            chip.dataset.esKey = key;
+
+            const pickBtn = this.doc.createElement('button');
+            pickBtn.type = 'button';
+            pickBtn.className = 'es-ssh-chip-pick';
+            pickBtn.textContent = formatSshHistoryLabel(item);
+            pickBtn.addEventListener('click', () => {
+                const alreadySelected = this._selectedHistoryKey === key
+                    && this.quickTargetInput?.value?.trim() === item.target
+                    && String(this.quickPortInput?.value || '22').trim() === String(item.port);
+                if (this.quickTargetInput) this.quickTargetInput.value = item.target;
+                if (this.quickPortInput) this.quickPortInput.value = String(item.port);
+                this._selectedHistoryKey = key;
+                this._syncHistorySelection();
+                if (alreadySelected) {
+                    this._submitQuickSsh();
+                } else {
+                    this.quickTargetInput?.focus?.();
+                }
+            });
+
+            const delBtn = this.doc.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'es-ssh-chip-del';
+            delBtn.textContent = '×';
+            delBtn.setAttribute('aria-label', removeTitle);
+            delBtn.title = removeTitle;
+            delBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                this._removeSshHistoryEntry(key);
+            });
+
+            chip.appendChild(pickBtn);
+            chip.appendChild(delBtn);
+            this.quickHistoryEl.appendChild(chip);
         }
     }
 
     _submitQuickSsh() {
-        const cmd = buildQuickSshCommand(this.quickTargetInput?.value, this.quickPortInput?.value);
+        const rawTarget = this.quickTargetInput?.value;
+        const rawPort = this.quickPortInput?.value;
+        const cmd = buildQuickSshCommand(rawTarget, rawPort);
         if (!cmd) {
             this.app?.showToast?.(this._t('ephemeral_shell_ssh_invalid', 'Enter a valid user@host and port (1–65535).'));
             return;
         }
+        this._rememberSshTarget(rawTarget, rawPort);
+        this._selectedHistoryKey = null;
         this.quickBar.hidden = true;
         this._sendRaw(cmd + '\r');
         this.term?.focus?.();
@@ -401,7 +573,6 @@ export class EphemeralShellController {
         this._populateLabels();
         this._dockSoftKeyboard();
         this.overlay.hidden = false;
-        this.pill.hidden = true;
         this._open = true;
         this._minimized = false;
         this.doc?.body?.classList?.add('ephemeral-shell-open');
@@ -442,6 +613,9 @@ export class EphemeralShellController {
             } else if (ev.type === 'mode') {
                 this.mode = ev.mode || 'local';
                 this.sshTarget = ev.target || null;
+                if (this.mode === 'ssh' && this.sshTarget) {
+                    this._rememberSshTarget(this.sshTarget);
+                }
                 this._syncModeBadge();
             } else if (ev.type === 'exit') {
                 this._exited = true;
@@ -450,7 +624,6 @@ export class EphemeralShellController {
                 this.sshTarget = null;
                 this._syncModeBadge();
                 if (this._minimized) {
-                    this.pill.hidden = true;
                     this._minimized = false;
                 } else {
                     this.term?.write?.('\r\n[Temporary shell ended — close or reopen to start a fresh sandbox]\r\n');
@@ -464,8 +637,10 @@ export class EphemeralShellController {
                 onEvent: channel,
             });
             this.sessionId = res?.session_id || null;
+            this._syncGearIndicators();
         } catch (err) {
             this._exited = true;
+            this._syncGearIndicators();
             this.term?.write?.(`\r\n\x1b[31mFailed to start temporary shell: ${err?.message || err}\x1b[0m\r\n`);
         }
     }
@@ -479,14 +654,8 @@ export class EphemeralShellController {
         this.app?.cancelKeyboardHolds?.();
         this.app?._updateSoftKeyboardVisibility?.();
         this.app?._syncAllInputModes?.();
-        if (this.isActive()) {
-            this._minimized = true;
-            this.pill.hidden = false;
-            this._syncModeBadge();
-        } else {
-            this._minimized = false;
-            this.pill.hidden = true;
-        }
+        this._minimized = this.isActive();
+        this._syncGearIndicators();
     }
 
     async discard() {
@@ -500,7 +669,6 @@ export class EphemeralShellController {
         this.doc?.body?.classList?.remove('ephemeral-shell-open');
         this._restoreSoftKeyboard();
         if (this.overlay) this.overlay.hidden = true;
-        if (this.pill) this.pill.hidden = true;
         if (this.quickBar) this.quickBar.hidden = true;
         if (this.resizeObserver) {
             this.resizeObserver.disconnect();
@@ -511,6 +679,7 @@ export class EphemeralShellController {
             this.term = null;
             this.fitAddon = null;
         }
+        this._syncGearIndicators();
         this.app?.cancelKeyboardHolds?.();
         this.app?._updateSoftKeyboardVisibility?.();
         this.app?._syncAllInputModes?.();
