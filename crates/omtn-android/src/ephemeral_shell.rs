@@ -737,18 +737,11 @@ impl EphemeralShell {
     }
 
     fn prompt_str(&self) -> String {
-        format!("\x1b[1;33mtemp\x1b[0m:\x1b[36m{}\x1b[0m $ ", self.cwd)
+        format!("\x1b[1mtemp\x1b[0m:\x1b[36m{}\x1b[0m $ ", self.cwd)
     }
 
     async fn run(&mut self) {
         self.emit_mode("local", None);
-        self.emit_str(
-            "\x1b[1;33m╭─────────────────────────────────────────────────────────╮\r\n\
-             │  TEMPORARY LOCAL SHELL  ·  Exits when the app closes    │\r\n\
-             ╰─────────────────────────────────────────────────────────╯\x1b[0m\r\n\
-             \x1b[90mSandboxed in-app shell (not synced or persisted like omtc sessions).\r\n\
-             Quick start: \x1b[0m\x1b[1mssh user@host [-p 22]\x1b[0m\x1b[90m · \x1b[0mcurl\x1b[90m · \x1b[0mnc\x1b[90m · \x1b[0mdns\x1b[90m · \x1b[0mls\x1b[90m · \x1b[0mhelp\x1b[90m · \x1b[0mexit\x1b[0m\r\n\r\n",
-        );
 
         while !self.closed {
             let prompt = self.prompt_str();

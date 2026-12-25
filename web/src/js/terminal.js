@@ -501,6 +501,7 @@
             } catch (e) {}
             try { entry.term.options.minimumContrastRatio = ratio; } catch (e) {}
         }
+        if (!sessionId) this._ephemeralShell?.syncTheme?.();
     }
 
     // Read persisted font settings from localStorage, clamped/defaulted.

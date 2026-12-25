@@ -902,8 +902,9 @@
         // surface). Anything but the stored '0' keeps the default: auto-show.
         let autoShow = true;
         try { autoShow = localStorage.getItem('omt_soft_kb_auto') !== '0'; } catch (_) {}
-        const activeIsAcp = !this._splitView && !!(this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp);
-        const show = this.isMobile && autoShow && softKeyboardCapable && terminalVisible && !settingsOpen && !loginShown && !activeIsAcp;
+        const ephemeralOpen = Boolean(this._ephemeralShell?.isOpen?.());
+        const activeIsAcp = !ephemeralOpen && !this._splitView && !!(this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp);
+        const show = this.isMobile && autoShow && softKeyboardCapable && (ephemeralOpen || (terminalVisible && !settingsOpen && !loginShown && !activeIsAcp));
         const wasShown = softKb.style.display === 'block';
         softKb.style.display = show ? 'block' : 'none';
         // 整板隐藏(切 view/登录/设置)时按键 touch 流一并被吞 — 清掉 hold,

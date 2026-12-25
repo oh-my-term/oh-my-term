@@ -1,10 +1,10 @@
 // Mobile Ephemeral Local Shell + Temporary SSH Overlay (omtn-android / iOS).
 //
-// Visually and behaviorally separated from persistent remote `omtc` sessions:
-//   - Warm amber dashed header + non-persistence notice strip + warm-tinted
-//     dashed terminal canvas so users always know closing the app ends it.
-//   - Never creates entries in the persistent Sessions or Devices lists.
-//   - Communicates exclusively via Tauri v2 `Channel` (`ephemeral_shell_*`).
+// Matches the main app's visual theme and reuses the native Soft Keyboard v3,
+// while staying clearly distinct from persistent `omtc` sessions via a dashed
+// sandbox frame, non-persistence notice strip, and temporary status pill.
+// Never creates entries in the persistent Sessions or Devices lists.
+// Communicates exclusively via Tauri v2 `Channel` (`ephemeral_shell_*`).
 
 function b64EncodeUtf8(str) {
     const bytes = new TextEncoder().encode(str);
@@ -50,11 +50,10 @@ export class EphemeralShellController {
         this.sessionId = null;
         this.mode = 'local';
         this.sshTarget = null;
-        this.ctrlArmed = false;
-        this._ctrlBtn = null;
         this._open = false;
         this._minimized = false;
         this._exited = false;
+        this._kbRestoreAnchor = null;
     }
 
     _t(key, fallback, vars) {
@@ -79,39 +78,64 @@ export class EphemeralShellController {
         return info?.ephemeral_shell === true && typeof this._invoke() === 'function';
     }
 
+    isOpen() {
+        return Boolean(this._open);
+    }
+
     isActive() {
         return Boolean(this.sessionId && !this._exited);
     }
 
+    getTextarea() {
+        return this.termHost?.querySelector?.('textarea') || null;
+    }
+
+    sendInput(seq) {
+        if (!seq || !this.isActive()) return false;
+        this._sendRaw(seq);
+        return true;
+    }
+
+    pasteText(text) {
+        if (!text || !this.isActive()) return false;
+        this._sendRaw(text);
+        return true;
+    }
+
     _termTheme() {
+        if (typeof this.app?._activeTerminalTheme === 'function') {
+            try {
+                const theme = this.app._activeTerminalTheme();
+                if (theme && typeof theme === 'object') return theme;
+            } catch (_) {}
+        }
         const light = this.doc?.body?.classList?.contains('theme-light');
         if (light) {
             return {
-                background: '#fcf9f2',
-                foreground: '#262118',
-                cursor: '#d97706',
-                selectionBackground: 'rgba(217, 119, 6, 0.22)',
-                yellow: '#b45309',
-                cyan: '#0e7490',
-                red: '#b91c1c',
-                green: '#15803d',
+                background: '#f8fafc',
+                foreground: '#1e293b',
+                cursor: '#2563eb',
+                selectionBackground: 'rgba(37, 99, 235, 0.2)',
             };
         }
         return {
-            background: '#16130e',
-            foreground: '#f3ede2',
-            cursor: '#f59e0b',
-            selectionBackground: 'rgba(245, 158, 11, 0.28)',
-            yellow: '#fbbf24',
-            cyan: '#38bdf8',
-            red: '#f87171',
-            green: '#4ade80',
+            background: '#0f172a',
+            foreground: '#e2e8f0',
+            cursor: '#60a5fa',
+            selectionBackground: 'rgba(96, 165, 250, 0.28)',
         };
     }
 
     syncTheme() {
+        const theme = this._termTheme();
+        if (this.overlay && theme?.background) {
+            this.overlay.style.setProperty('--es-term-bg', theme.background);
+        }
         if (this.term) {
-            try { this.term.options.theme = this._termTheme(); } catch (_) {}
+            try { this.term.options.theme = theme; } catch (_) {}
+            if (typeof this.app?._terminalContrastRatio === 'function') {
+                try { this.term.options.minimumContrastRatio = this.app._terminalContrastRatio(); } catch (_) {}
+            }
         }
     }
 
@@ -151,9 +175,23 @@ export class EphemeralShellController {
             <div class="es-canvas-frame">
                 <div class="es-terminal-host" data-es-term-host></div>
             </div>
-            <div class="es-quick-keys" data-es-quick-keys></div>
         `);
-        (d.body || d.documentElement).appendChild(el);
+
+        // Mount inside `#app` right above `#softKeyboard` when present so the
+        // existing Soft Keyboard v3 sits directly underneath and shares all
+        // native IME / safe-area / layout logic with normal terminals.
+        const appEl = d.getElementById('app');
+        const softKb = d.getElementById('softKeyboard');
+        if (appEl) {
+            if (softKb && softKb.parentNode === appEl) {
+                appEl.insertBefore(el, softKb);
+            } else {
+                appEl.appendChild(el);
+            }
+        } else {
+            (d.body || d.documentElement).appendChild(el);
+        }
+
         this.overlay = el;
         this.badgeEl = el.querySelector('[data-es-badge]');
         this.termHost = el.querySelector('[data-es-term-host]');
@@ -173,7 +211,6 @@ export class EphemeralShellController {
         this.pill = pill;
 
         this._populateLabels();
-        this._buildQuickKeys(el.querySelector('[data-es-quick-keys]'));
 
         el.querySelector('[data-es-act="toggle-quick-ssh"]').addEventListener('click', () => {
             this.quickBar.hidden = !this.quickBar.hidden;
@@ -199,6 +236,35 @@ export class EphemeralShellController {
         };
         this.quickTargetInput.addEventListener('keydown', onQuickEnter);
         this.quickPortInput.addEventListener('keydown', onQuickEnter);
+    }
+
+    _dockSoftKeyboard() {
+        if (!this.doc) return;
+        const appEl = this.doc.getElementById('app');
+        const softKb = this.doc.getElementById('softKeyboard');
+        if (!appEl || !softKb) return;
+        if (softKb.parentNode !== appEl) {
+            this._kbRestoreAnchor = {
+                parent: softKb.parentNode,
+                nextSibling: softKb.nextSibling,
+            };
+            appEl.appendChild(softKb);
+        }
+    }
+
+    _restoreSoftKeyboard() {
+        const anchor = this._kbRestoreAnchor;
+        this._kbRestoreAnchor = null;
+        if (!anchor || !this.doc) return;
+        const softKb = this.doc.getElementById('softKeyboard');
+        if (!softKb || !anchor.parent) return;
+        try {
+            if (anchor.nextSibling && anchor.nextSibling.parentNode === anchor.parent) {
+                anchor.parent.insertBefore(softKb, anchor.nextSibling);
+            } else {
+                anchor.parent.appendChild(softKb);
+            }
+        } catch (_) {}
     }
 
     _populateLabels() {
@@ -236,70 +302,6 @@ export class EphemeralShellController {
         }
     }
 
-    _buildQuickKeys(bar) {
-        if (!bar) return;
-        bar.textContent = '';
-        const keys = [
-            { label: 'Esc', seq: '\x1b' },
-            { label: 'Tab', seq: '\t' },
-            { label: 'Ctrl', toggleCtrl: true },
-            { label: '^C', seq: '\x03', accent: true },
-            { label: '^D', seq: '\x04' },
-            { label: '↑', seq: '\x1b[A' },
-            { label: '↓', seq: '\x1b[B' },
-            { label: '←', seq: '\x1b[D' },
-            { label: '→', seq: '\x1b[C' },
-            { label: '/', seq: '/' },
-            { label: '~', seq: '~' },
-            { label: '|', seq: '|' },
-            { label: '-', seq: '-' },
-            { label: this._t('paste', 'Paste'), paste: true },
-        ];
-        for (const spec of keys) {
-            const btn = this.doc.createElement('button');
-            btn.type = 'button';
-            btn.className = 'es-key-btn' + (spec.accent ? ' is-accent' : '');
-            btn.textContent = spec.label;
-            btn.addEventListener('pointerdown', (ev) => {
-                // Keep terminal keyboard focus intact when tapping helper keys.
-                ev.preventDefault();
-            });
-            btn.addEventListener('click', () => {
-                if (spec.toggleCtrl) {
-                    this.ctrlArmed = !this.ctrlArmed;
-                    btn.setAttribute('aria-pressed', String(this.ctrlArmed));
-                    btn.classList.toggle('is-armed', this.ctrlArmed);
-                    return;
-                }
-                if (spec.paste) {
-                    void this._pasteFromClipboard();
-                    return;
-                }
-                this._sendRaw(spec.seq);
-                this.term?.focus?.();
-            });
-            if (spec.toggleCtrl) {
-                btn.setAttribute('aria-pressed', 'false');
-                this._ctrlBtn = btn;
-            }
-            bar.appendChild(btn);
-        }
-    }
-
-    async _pasteFromClipboard() {
-        let text = '';
-        try {
-            const bridge = this.win?.__omtShellBridge;
-            if (bridge?.readClipboardText) {
-                text = await bridge.readClipboardText(this.win, this.app?._shellInfo);
-            } else if (this.win?.navigator?.clipboard?.readText) {
-                text = await this.win.navigator.clipboard.readText();
-            }
-        } catch (_) {}
-        if (text) this._sendRaw(text);
-        this.term?.focus?.();
-    }
-
     _submitQuickSsh() {
         const cmd = buildQuickSshCommand(this.quickTargetInput?.value, this.quickPortInput?.value);
         if (!cmd) {
@@ -314,23 +316,11 @@ export class EphemeralShellController {
 
     _sendRaw(data) {
         if (!data || !this.sessionId || this._exited) return;
-        let payload = String(data);
-        if (this.ctrlArmed && payload.length === 1) {
-            const code = payload.toUpperCase().charCodeAt(0);
-            if (code >= 64 && code <= 95) {
-                payload = String.fromCharCode(code - 64);
-            }
-            this.ctrlArmed = false;
-            if (this._ctrlBtn) {
-                this._ctrlBtn.setAttribute('aria-pressed', 'false');
-                this._ctrlBtn.classList.remove('is-armed');
-            }
-        }
         const invoke = this._invoke();
         if (!invoke) return;
         void invoke('ephemeral_shell_input', {
             sessionId: this.sessionId,
-            dataB64: b64EncodeUtf8(payload),
+            dataB64: b64EncodeUtf8(String(data)),
         }).catch(() => {});
     }
 
@@ -362,14 +352,23 @@ export class EphemeralShellController {
         const TerminalCtor = this.win?.Terminal || globalThis.Terminal;
         const FitCtor = this.win?.FitAddon?.FitAddon || globalThis.FitAddon?.FitAddon;
         if (typeof TerminalCtor !== 'function') return;
+        const fontOpts = (typeof this.app?._readFontSettings === 'function' && this.app._readFontSettings()) || {
+            fontSize: 13,
+            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        };
+        const contrastRatio = typeof this.app?._terminalContrastRatio === 'function'
+            ? this.app._terminalContrastRatio()
+            : undefined;
+        const theme = this._termTheme();
         this.termHost.textContent = '';
         this.term = new TerminalCtor({
             cols: 80,
             rows: 24,
             cursorBlink: true,
-            fontSize: 13,
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-            theme: this._termTheme(),
+            allowTransparency: true,
+            ...fontOpts,
+            ...(contrastRatio !== undefined ? { minimumContrastRatio: contrastRatio } : {}),
+            theme,
             scrollback: 2000,
             convertEol: false,
         });
@@ -378,10 +377,10 @@ export class EphemeralShellController {
             this.term.loadAddon(this.fitAddon);
         }
         this.term.open(this.termHost);
-        // Ensure the temporary shell's textarea accepts direct mobile typing.
-        const ta = this.termHost.querySelector('textarea');
+        // Let Soft Keyboard v3 manage `inputmode` consistently across Android
+        // & iOS, while keeping autocapitalize/autocorrect/spellcheck off.
+        const ta = this.getTextarea();
         if (ta) {
-            ta.setAttribute('inputmode', 'text');
             ta.setAttribute('autocapitalize', 'off');
             ta.setAttribute('autocorrect', 'off');
             ta.setAttribute('spellcheck', 'false');
@@ -400,12 +399,17 @@ export class EphemeralShellController {
         }
         this._ensureDom();
         this._populateLabels();
+        this._dockSoftKeyboard();
         this.overlay.hidden = false;
         this.pill.hidden = true;
         this._open = true;
         this._minimized = false;
+        this.doc?.body?.classList?.add('ephemeral-shell-open');
         this._ensureTerminal();
         this.syncTheme();
+        this.app?.cancelKeyboardHolds?.();
+        this.app?._updateSoftKeyboardVisibility?.();
+        this.app?._syncAllInputModes?.();
         this._scheduleFit();
 
         if (!this.sessionId || this._exited) {
@@ -414,6 +418,11 @@ export class EphemeralShellController {
             this.sshTarget = null;
             this._syncModeBadge();
             this.term?.reset?.();
+            const welcome = this._t(
+                'ephemeral_shell_welcome',
+                'Quick start: ssh user@host [-p 22] · curl · nc · dns · ls · help · exit',
+            );
+            this.term?.write?.(`${welcome}\r\n\r\n`);
             await this._startBackendSession();
         }
         this.term?.focus?.();
@@ -444,7 +453,7 @@ export class EphemeralShellController {
                     this.pill.hidden = true;
                     this._minimized = false;
                 } else {
-                    this.term?.write?.('\r\n\x1b[33m[Temporary shell ended — close or reopen to start a fresh sandbox]\x1b[0m\r\n');
+                    this.term?.write?.('\r\n[Temporary shell ended — close or reopen to start a fresh sandbox]\r\n');
                 }
             }
         };
@@ -465,6 +474,11 @@ export class EphemeralShellController {
         if (!this.overlay) return;
         this.overlay.hidden = true;
         this._open = false;
+        this.doc?.body?.classList?.remove('ephemeral-shell-open');
+        this._restoreSoftKeyboard();
+        this.app?.cancelKeyboardHolds?.();
+        this.app?._updateSoftKeyboardVisibility?.();
+        this.app?._syncAllInputModes?.();
         if (this.isActive()) {
             this._minimized = true;
             this.pill.hidden = false;
@@ -483,6 +497,8 @@ export class EphemeralShellController {
         this._minimized = false;
         this.mode = 'local';
         this.sshTarget = null;
+        this.doc?.body?.classList?.remove('ephemeral-shell-open');
+        this._restoreSoftKeyboard();
         if (this.overlay) this.overlay.hidden = true;
         if (this.pill) this.pill.hidden = true;
         if (this.quickBar) this.quickBar.hidden = true;
@@ -495,6 +511,9 @@ export class EphemeralShellController {
             this.term = null;
             this.fitAddon = null;
         }
+        this.app?.cancelKeyboardHolds?.();
+        this.app?._updateSoftKeyboardVisibility?.();
+        this.app?._syncAllInputModes?.();
         if (sid) {
             const invoke = this._invoke();
             try { await invoke?.('ephemeral_shell_close', { sessionId: sid }); } catch (_) {}
