@@ -1173,18 +1173,11 @@
         const inst = entry?._subTerm;
         const wsOpen = entry?.ws?.readyState === WebSocket.OPEN;
         if (!force && wsOpen && inst?.ready && !inst?.exited) {
-            if (inst.closing) return;
-            inst.closing = true;
-            if (inst.closeWatchdog) clearTimeout(inst.closeWatchdog);
-            // Ask omtc to close; if child processes are running, omtc replies
-            // `sub_term_close_confirm` instead of killing immediately.
+            // Optimistically close the UI immediately so network RTT never
+            // delays clicking X; omtc tears down the PTY asynchronously (or
+            // replies `sub_term_close_confirm` if child processes are running).
             this._sendSubTermCommand(sid, { op: 'sub_term_close', force: false });
-            inst.closeWatchdog = setTimeout(() => {
-                inst.closeWatchdog = null;
-                if (inst.closing) {
-                    inst.closing = false;
-                }
-            }, 3000);
+            this._finalizeSubTermClosed(sid);
             return;
         }
         this._sendSubTermCommand(sid, { op: 'sub_term_close', force: true });
@@ -1321,7 +1314,11 @@
                     ? this.showConfirm(title, body, confirmBtn, undefined, sessionId, undefined, dialogHost)
                     : Promise.resolve(true);
                 Promise.resolve(ask).then((confirmed) => {
-                    if (confirmed) this.stopSubTerm(sessionId, { force: true });
+                    if (confirmed) {
+                        this.stopSubTerm(sessionId, { force: true });
+                    } else if (this.terminals?.[sessionId]) {
+                        this.openSubTermPanel({ sessionId, focus: true });
+                    }
                 });
                 break;
             }
