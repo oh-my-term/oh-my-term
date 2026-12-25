@@ -3,6 +3,8 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=OMT_OMTN_VERSION");
+    println!("cargo:rerun-if-env-changed=OMT_BUNDLED_OMTA_VERSION");
     tauri_build::build();
     assert_release_pubkey_anchor();
     build_web_bundle_and_patch();

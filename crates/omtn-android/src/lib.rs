@@ -623,7 +623,7 @@ pub fn run() {
                 let pinned_pubkey_b64 = read_effective_activation_pin();
                 let runtime = omtn_shell::OmtaRuntime::initialize(
                     &app_data_dir,
-                    omt_common::version::WEB_ASSETS,
+                    crate::shell_config::bundled_omta_version(),
                     bundle_bytes.as_deref(),
                     pinned_pubkey_b64.as_deref(),
                 )
@@ -686,7 +686,7 @@ pub fn run() {
                     let include_missing_active = false;
                     omtn_shell::spawn_omta_health_watchdog(
                         &runtime,
-                        omt_common::version::WEB_ASSETS,
+                        crate::shell_config::bundled_omta_version(),
                         window_generation,
                         OMTA_HEALTH_CHECK_DEADLINE_SECS,
                         include_missing_active,
@@ -1119,7 +1119,7 @@ fn sync_dev_bundled_omta(
     omta_updater::seed_from_bundle_if_needed(
         &store,
         &mut state,
-        omt_common::version::WEB_ASSETS,
+        crate::shell_config::bundled_omta_version(),
         bundle_bytes,
     )
     .map_err(|e| e.to_string())?;
@@ -2224,7 +2224,7 @@ async fn omta_update_activate_now(
         let app_handle = window.app_handle().clone();
         omtn_shell::spawn_omta_health_watchdog(
             &watchdog_runtime,
-            omt_common::version::WEB_ASSETS,
+            crate::shell_config::bundled_omta_version(),
             window_generation,
             OMTA_HEALTH_CHECK_DEADLINE_SECS,
             true,

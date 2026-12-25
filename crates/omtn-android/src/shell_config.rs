@@ -321,6 +321,26 @@ async fn probe_web_base_url(normalized: &str) -> Result<String, String> {
     Ok(normalized.to_string())
 }
 
+/// The omtn build version reported to omta and self-update checks. Pre-release
+/// builds (e.g. `5.11.2-beta.1`) pass `OMT_OMTN_VERSION` at compile time so
+/// the shell identifies itself honestly without mutating `PROJECT` on main.
+pub fn omtn_build_version() -> &'static str {
+    match option_env!("OMT_OMTN_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => omt_common::version::PROJECT,
+    }
+}
+
+/// The omta bundle version shipped inside this mobile build. Pre-release builds
+/// can pass `OMT_BUNDLED_OMTA_VERSION` (e.g. `5.11.5-beta.16`) so upgrading
+/// over an existing stable install refreshes `web/active/` automatically.
+pub fn bundled_omta_version() -> &'static str {
+    match option_env!("OMT_BUNDLED_OMTA_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => omt_common::version::WEB_ASSETS,
+    }
+}
+
 pub fn mobile_shell_info() -> ShellInfo {
     // One mobile crate, two platforms with different input stories:
     //
@@ -339,7 +359,7 @@ pub fn mobile_shell_info() -> ShellInfo {
     let (platform, native_shortcut_bridge) = ("android", true);
     ShellInfo {
         contract_version: omt_common::version::OMTN_CONTRACT,
-        omtn_version: omt_common::version::PROJECT.to_string(),
+        omtn_version: omtn_build_version().to_string(),
         platform: platform.to_string(),
         mobile_shell: true,
         desktop_shell: false,
@@ -617,7 +637,7 @@ mod tests {
     fn mobile_shell_info_advertises_versioned_mobile_capabilities() {
         let info = mobile_shell_info();
         assert_eq!(info.contract_version, omt_common::version::OMTN_CONTRACT);
-        assert_eq!(info.omtn_version, omt_common::version::PROJECT);
+        assert_eq!(info.omtn_version, omtn_build_version());
         assert_eq!(info.platform, "android");
         assert!(info.mobile_shell);
         assert!(!info.desktop_shell);
