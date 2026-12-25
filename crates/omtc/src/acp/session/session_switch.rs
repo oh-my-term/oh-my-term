@@ -161,6 +161,7 @@ impl AcpSession {
             prev_explicit_kill,
             child_gen,
             supports_load,
+            supports_fork,
             prev_acp_sid_live,
         ) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,6 +203,7 @@ impl AcpSession {
                 st.explicit_kill,
                 st.child_gen,
                 st.supports_load_session,
+                st.supports_fork_session,
                 st.acp_session_id.clone(),
             )
         };
@@ -246,6 +248,7 @@ impl AcpSession {
                     cwd: &target_cwd,
                     do_fork,
                     supports_load,
+                    supports_fork,
                     expected_gen: child_gen,
                     timeout: Duration::from_secs(45),
                     buffered_replay: true,

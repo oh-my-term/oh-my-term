@@ -988,6 +988,7 @@ struct ExternalSessionOpenSpec<'a> {
     cwd: &'a str,
     do_fork: bool,
     supports_load: bool,
+    supports_fork: bool,
     expected_gen: u64,
     timeout: Duration,
     buffered_replay: bool,

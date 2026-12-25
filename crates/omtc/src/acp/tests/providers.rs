@@ -982,6 +982,96 @@ fn pi_sdk_errors_are_actionable_without_exposing_paths() {
 }
 
 #[tokio::test]
+async fn codex_provider_switch_forks_on_model_provider_mismatch_and_recreates_when_unprompted() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("codex_fake.py");
+    std::fs::write(&script, r#"
+import json, sys, uuid, os
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req["method"]
+    params = req.get("params", {})
+    reply = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+    if method == "initialize":
+        reply["result"] = {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"fork": {}}},
+        }
+    elif method == "session/new":
+        reply["result"] = {"sessionId": f"codex-{uuid.uuid4().hex[:8]}"}
+    elif method == "session/prompt":
+        with open("transcript", "w") as f:
+            f.write(params["sessionId"])
+        reply["result"] = {"stopReason": "end_turn"}
+    elif method == "session/load":
+        # Simulate real codex-acp refusing thread/resume across model_provider.
+        del reply["result"]
+        reply["error"] = {
+            "code": -32600,
+            "message": 'Invalid request: This chat uses model provider "omt_proxy" and cannot continue on "openai".',
+            "data": {"reason": "model_provider_mismatch"},
+        }
+    elif method == "session/fork":
+        reply["result"] = {"sessionId": f"forked-from-{params['sessionId']}"}
+    print(json.dumps(reply), flush=True)
+"#).unwrap();
+
+    let mgr = Arc::new(AcpManager::new(None));
+    let desc = python_agent("codex", "Codex", &script);
+    let (sess, _tx, _rx) = spawn_test_acp_ready(&mgr, "codex-prov", dir.path().to_str().unwrap(), desc).await;
+    wait_test_acp_idle(&sess).await;
+
+    // 1. Unprompted Codex session recreates cleanly via session/new on provider switch.
+    let before = sess.state.lock().unwrap().acp_session_id.clone().unwrap();
+    sess.state.lock().unwrap().provider_id = Some("third-party".into());
+    assert!(sess.try_preclaim_provider_switch());
+    sess.switch_provider(None).await;
+    let after_unprompted = sess.state.lock().unwrap().acp_session_id.clone().unwrap();
+    assert_ne!(after_unprompted, before);
+    assert!(!after_unprompted.starts_with("forked-from-"));
+    assert!(sess.state.lock().unwrap().provider_id.is_none());
+
+    // 2. Prompted Codex session switches across providers via session/fork (never failing with model_provider_mismatch)
+    //    and preserves prior history in the same logical session.
+    sess.submit_prompt("hello codex".into(), vec![], None, None).await;
+    wait_test_acp_idle(&sess).await;
+    sess.state.lock().unwrap().provider_id = Some("third-party".into());
+    assert!(sess.try_preclaim_provider_switch());
+    sess.switch_provider(None).await;
+    {
+        let st = sess.state.lock().unwrap();
+        assert!(!st.sleeping, "session should stay awake after cross-provider fork");
+        assert!(st.provider_id.is_none());
+        assert_eq!(st.acp_session_id.as_deref(), Some(format!("forked-from-{after_unprompted}").as_str()));
+        assert!(st.history.iter().any(|(ev, _)| ev.event["type"] == "user_message" && ev.event["text"] == "hello codex"));
+        assert!(st.history.iter().any(|(ev, _)| ev.event["type"] == "system_notice" && ev.event["text"].as_str().unwrap_or("").contains("forked")));
+    }
+
+    // 3. Opening a historical Codex session via session/load that hits model_provider_mismatch auto-forks and replays.
+    let cur_gen = sess.state.lock().unwrap().child_gen;
+    let res = sess
+        .open_external_session_rpc(ExternalSessionOpenSpec {
+            target_sid: "old-openai-sid".into(),
+            cwd: dir.path().to_str().unwrap(),
+            do_fork: false,
+            supports_load: true,
+            supports_fork: true,
+            expected_gen: cur_gen,
+            timeout: Duration::from_secs(5),
+            buffered_replay: true,
+            claude_meta: None,
+            emit_startup_steps: false,
+        })
+        .await
+        .expect("cross-provider load should auto-fork on Codex");
+    assert_eq!(res.0, "forked-from-old-openai-sid");
+
+    sess.kill().await;
+}
+
+#[tokio::test]
 #[ignore = "requires globally installed Pi and OpenMA"]
 async fn real_pi_global_sdk_initialize() {
     use tokio::io::AsyncWriteExt;

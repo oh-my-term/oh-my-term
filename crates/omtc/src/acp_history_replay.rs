@@ -22,6 +22,14 @@ pub(crate) fn is_codex_active_writer_error(err: &str) -> bool {
         || lower.contains("thread_active_writer")
 }
 
+pub(crate) fn is_codex_model_provider_mismatch_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("model_provider_mismatch")
+        || lower.contains("modelprovidermismatch")
+        || lower.contains("cannot change this thread's model provider")
+        || (lower.contains("uses model provider") && lower.contains("cannot continue on"))
+}
+
 pub(crate) fn codex_writer_lock_path(session_id: &str) -> Option<PathBuf> {
     let trimmed = session_id.trim();
     if trimmed.is_empty()
@@ -1028,6 +1036,217 @@ fn collect_claude_jsonl_timestamp_records(
     records
 }
 
+fn is_codex_harness_injected_user_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("# AGENTS.md instructions for ")
+        || trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<permissions instructions>")
+        || trimmed.starts_with("<collaboration_mode>")
+        || trimmed.starts_with("<user_instructions>")
+        || trimmed.starts_with("<turn_aborted>")
+}
+
+fn extract_codex_message_text(payload: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(arr) = payload.get("content").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty()
+            {
+                parts.push(t);
+            }
+        }
+    } else if let Some(t) = payload.get("content").and_then(Value::as_str)
+        && !t.trim().is_empty()
+    {
+        parts.push(t);
+    }
+    parts.join("\n")
+}
+
+fn extract_codex_reasoning_text(payload: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(arr) = payload.get("summary").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(t) = item
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+                && !t.trim().is_empty()
+            {
+                parts.push(t);
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// Fallback replay reader for Codex rollout JSONL files when `session/fork`
+/// followed by `session/load` / `_session/read` yields no replay events (for
+/// example, a freshly forked cross-provider thread whose rollout has not been
+/// materialized yet).
+pub(crate) fn read_codex_session_replay_events(
+    session_id: &str,
+    max_events: usize,
+    max_text_bytes: usize,
+) -> Vec<Value> {
+    let Some(path) = find_codex_session_file(session_id) else {
+        return Vec::new();
+    };
+    read_codex_jsonl_replay_events(&path, max_events, max_text_bytes)
+}
+
+pub(crate) fn read_codex_jsonl_replay_events(
+    file_path: &Path,
+    max_events: usize,
+    max_text_bytes: usize,
+) -> Vec<Value> {
+    if max_events == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(file_path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut events: Vec<Value> = Vec::new();
+    let mut turn_seq: u64 = 0;
+    let mut active_turn_id = String::new();
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("response_item") {
+            continue;
+        }
+        let Some(payload) = entry.get("payload") else {
+            continue;
+        };
+        let ts_ms = extract_timestamp_ms(entry.get("timestamp"));
+        let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        match payload_type {
+            "message" => {
+                let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                let text = extract_codex_message_text(payload);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                match role {
+                    "user" => {
+                        if is_codex_harness_injected_user_text(&text) {
+                            continue;
+                        }
+                        turn_seq += 1;
+                        active_turn_id = format!("replay-{turn_seq}");
+                        let mut ev = json!({
+                            "type": "user_message",
+                            "turn_id": active_turn_id,
+                            "text": truncate_utf8(&text, max_text_bytes),
+                            "replayed": true,
+                        });
+                        if let Some(ts) = ts_ms {
+                            stamp_replay_event_ts(&mut ev, ts);
+                        }
+                        events.push(ev);
+                    }
+                    "assistant" => {
+                        let mut ev = json!({
+                            "type": "agent_message_chunk",
+                            "turn_id": active_turn_id,
+                            "text": truncate_utf8(&text, max_text_bytes),
+                            "replayed": true,
+                        });
+                        if let Some(ts) = ts_ms {
+                            stamp_replay_event_ts(&mut ev, ts);
+                        }
+                        events.push(ev);
+                    }
+                    _ => {}
+                }
+            }
+            "reasoning" => {
+                let text = extract_codex_reasoning_text(payload);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let mut ev = json!({
+                    "type": "agent_thought_chunk",
+                    "turn_id": active_turn_id,
+                    "text": truncate_utf8(&text, max_text_bytes),
+                    "replayed": true,
+                });
+                if let Some(ts) = ts_ms {
+                    stamp_replay_event_ts(&mut ev, ts);
+                }
+                events.push(ev);
+            }
+            "function_call" | "custom_tool_call" => {
+                let Some(call_id) = payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let title = payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let mut ev = json!({
+                    "type": "tool_call",
+                    "turn_id": active_turn_id,
+                    "tool_call_id": call_id,
+                    "title": title,
+                    "status": "in_progress",
+                    "replayed": true,
+                });
+                if let Some(ts) = ts_ms {
+                    stamp_replay_event_ts(&mut ev, ts);
+                }
+                events.push(ev);
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                let Some(call_id) = payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let output = payload
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut ev = json!({
+                    "type": "tool_call_update",
+                    "turn_id": active_turn_id,
+                    "tool_call_id": call_id,
+                    "status": "completed",
+                    "content": truncate_utf8(output, max_text_bytes),
+                    "replayed": true,
+                });
+                if let Some(ts) = ts_ms {
+                    stamp_replay_event_ts(&mut ev, ts);
+                }
+                events.push(ev);
+            }
+            _ => {}
+        }
+    }
+
+    if events.len() > max_events {
+        events.drain(0..(events.len() - max_events));
+    }
+    events
+}
+
 fn find_codex_session_file(session_id: &str) -> Option<PathBuf> {
     let trimmed = session_id.trim();
     if trimmed.is_empty()
@@ -1280,6 +1499,40 @@ mod tests {
         assert!(!is_codex_managed_daemon_cmdline(
             "/usr/bin/codex app-server"
         ));
+        assert!(is_codex_model_provider_mismatch_error(
+            "ACP 'session/load' error: Invalid request: This chat uses model provider \"openai\" and cannot continue on \"omt_proxy\"."
+        ));
+        assert!(is_codex_model_provider_mismatch_error(
+            "Cannot change this thread's model provider from `openai` to `omt_proxy` on resume"
+        ));
+        assert!(!is_codex_model_provider_mismatch_error("Session not found"));
+    }
+
+    #[test]
+    fn codex_jsonl_replay_skips_harness_wrappers_and_replays_turns() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rollout-test.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        for line in [
+            json!({"timestamp":"2026-12-25T06:31:07.000Z","type":"session_meta","payload":{"id":"t1","model_provider":"openai"}}),
+            json!({"timestamp":"2026-12-25T06:31:08.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo\n<INSTRUCTIONS>rules</INSTRUCTIONS>"}]}}),
+            json!({"timestamp":"2026-12-25T06:31:09.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the bug"}]}}),
+            json!({"timestamp":"2026-12-25T06:31:10.000Z","type":"response_item","payload":{"type":"reasoning","summary":[{"text":"Inspecting logs"}]}}),
+            json!({"timestamp":"2026-12-25T06:31:11.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell"}}),
+            json!({"timestamp":"2026-12-25T06:31:12.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}),
+            json!({"timestamp":"2026-12-25T06:31:13.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fixed it."}]}}),
+        ] {
+            writeln!(f, "{line}").unwrap();
+        }
+        let events = read_codex_jsonl_replay_events(&path, 50, 4096);
+        let types: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+        assert_eq!(
+            types,
+            vec!["user_message", "agent_thought_chunk", "tool_call", "tool_call_update", "agent_message_chunk"]
+        );
+        assert_eq!(events[0]["text"], "Check the bug");
+        assert_eq!(events[4]["text"], "Fixed it.");
+        assert_eq!(events[0]["replayed"], true);
     }
 
     #[tokio::test]

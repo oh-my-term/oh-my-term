@@ -219,7 +219,8 @@ impl AcpSession {
         if let Some(ref meta) = spec.claude_meta {
             params["_meta"] = meta.clone();
         }
-        let rpc_method = if spec.do_fork {
+        let mut effective_fork = spec.do_fork;
+        let rpc_method = if effective_fork {
             "session/fork"
         } else {
             "session/load"
@@ -235,7 +236,7 @@ impl AcpSession {
             )
             .await;
 
-        if !spec.do_fork
+        if !effective_fork
             && self.agent_id.eq_ignore_ascii_case("codex")
             && let Err(ref err) = res
             && crate::acp_history_replay::is_codex_active_writer_error(err)
@@ -245,6 +246,42 @@ impl AcpSession {
             let retry = self
                 .run_replay_rpc(
                     rpc_method,
+                    params.clone(),
+                    spec.timeout,
+                    spec.expected_gen,
+                    spec.buffered_replay,
+                )
+                .await;
+            res = retry.0;
+            replayed = retry.1;
+            has_replayed = retry.2;
+        }
+
+        // Codex refuses `session/load` (`thread/resume`) across different
+        // `model_provider`s (e.g. default `openai` -> 3rd-party `omt_proxy`),
+        // but `session/fork` (`thread/fork`) cleanly branches onto the new
+        // provider with full context inherited.
+        if !effective_fork
+            && spec.supports_fork
+            && self.agent_id.eq_ignore_ascii_case("codex")
+            && let Err(ref err) = res
+            && crate::acp_history_replay::is_codex_model_provider_mismatch_error(err)
+        {
+            tracing::info!(
+                sid = %self.id,
+                target_sid = %spec.target_sid,
+                "Codex session/load rejected cross-provider resume; falling back to session/fork"
+            );
+            if spec.emit_startup_steps {
+                self.emit_startup_step(
+                    "opening_session",
+                    "Forking Codex session onto selected provider…",
+                );
+            }
+            effective_fork = true;
+            let retry = self
+                .run_replay_rpc(
+                    "session/fork",
                     params,
                     spec.timeout,
                     spec.expected_gen,
@@ -264,7 +301,7 @@ impl AcpSession {
             .map(String::from)
             .unwrap_or_else(|| spec.target_sid.clone());
 
-        if spec.do_fork && !has_replayed {
+        if effective_fork && !has_replayed {
             // ACP session/fork creates the branch without replaying prior messages.
             // Follow up with session/load on the new branch (or read-only fallback)
             // so the user immediately sees the inherited conversation history.
@@ -326,6 +363,24 @@ impl AcpSession {
                     .await;
                 if read_res.is_ok() && read_has_replayed {
                     replayed = read_replayed;
+                    has_replayed = true;
+                }
+            }
+
+            if !has_replayed && self.agent_id.eq_ignore_ascii_case("codex") {
+                let local_events = crate::acp_history_replay::read_codex_session_replay_events(
+                    &spec.target_sid,
+                    MAX_HISTORY_EVENTS,
+                    MAX_TEXT_FIELD_BYTES,
+                );
+                if !local_events.is_empty() {
+                    if spec.buffered_replay {
+                        replayed = local_events;
+                    } else {
+                        for ev in local_events {
+                            self.emit_event(ev);
+                        }
+                    }
                     has_replayed = true;
                 }
             }
@@ -458,6 +513,7 @@ impl AcpSession {
                     cwd: &current_cwd,
                     do_fork,
                     supports_load: supports_load_session,
+                    supports_fork: supports_fork_session,
                     expected_gen: cur_gen,
                     timeout: open_timeout,
                     buffered_replay: true,
@@ -488,7 +544,11 @@ impl AcpSession {
         let unprompted_local = loaded.is_none()
             && matches!(
                 omt_common::acp_agents::BuiltinAcpAgent::from_id(&self.agent_id),
-                Some(omt_common::acp_agents::BuiltinAcpAgent::Claude | omt_common::acp_agents::BuiltinAcpAgent::Qoder)
+                Some(
+                    omt_common::acp_agents::BuiltinAcpAgent::Claude
+                        | omt_common::acp_agents::BuiltinAcpAgent::Codex
+                        | omt_common::acp_agents::BuiltinAcpAgent::Qoder
+                )
             );
         let (acp_session_id, new_res) = if let Some((resolved_sid, reply, replayed)) = loaded {
             if !replayed.is_empty() {
