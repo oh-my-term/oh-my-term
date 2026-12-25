@@ -6209,6 +6209,16 @@
             this._agentRenderGoal(harness.goal);
             return;
         }
+        if (text === '/goal clear') {
+            clearInput();
+            try {
+                if (typeof harness.clearGoal === 'function') await harness.clearGoal();
+                else harness.goal = null;
+            } catch (e) { restoreInput(); throw e; }
+            this._agentGoalUi = null;
+            this._agentRenderGoal(null);
+            return;
+        }
         if (text === '/goal pause') {
             clearInput();
             try { await harness.pauseGoal(); } catch (e) { restoreInput(); throw e; }
@@ -6245,9 +6255,12 @@
             return;
         }
         let goalStart = null;
-        if (!goalResume && text.startsWith('/goal ')) {
-            goalStart = text.slice('/goal '.length).trim();
-            if (!goalStart) return;
+        if (!goalResume) {
+            const goalMatch = /^\/goal(?:\s+([\s\S]+))$/.exec(text);
+            if (goalMatch) {
+                goalStart = goalMatch[1].trim();
+                if (!goalStart) return;
+            }
         }
         // The model about to be used decides whether images may go out, so
         // it is settled before anything leaves the composer.
@@ -6266,8 +6279,19 @@
             clearInput();
             takeAttachments();
             this._agentTakenAttachments = null;
-            if (attachments) harness.steer(text, attachments);
-            else harness.steer(text);
+            if (goalStart) {
+                try {
+                    await harness.setGoal(goalStart);
+                    this._agentGoalUi = { goalText: goalStart, minimized: false, editing: false, confirmingClear: false, expanded: false };
+                    this._agentRenderGoal(harness.goal);
+                } catch (e) {
+                    restoreInput();
+                    throw e;
+                }
+            }
+            const steerText = goalStart || text;
+            if (attachments) harness.steer(steerText, attachments);
+            else harness.steer(steerText);
             this._agentSetQueueStatus((harness._steerQueue || []).length);
             return;
         }
@@ -6476,7 +6500,12 @@
         const ts = Date.now();
         this._agentTurnUserTs = ts;
         const hasAttachments = this._agentAppendUserAttachments(blocks, ts);
-        if (text || !hasAttachments) this._agentAppendMessage('user', text, { ts });
+        const sysKind = !hasAttachments ? this._agentSystemStripKind(text) : null;
+        if (sysKind) {
+            this._agentAppendSystemStrip(sysKind, text, ts);
+        } else if (text || !hasAttachments) {
+            this._agentAppendMessage('user', text, { ts });
+        }
     }
 
     // The name of the file an attached-file text block carries (the form
@@ -6865,7 +6894,131 @@
         return null;
     }
 
+    _agentParseEventStrip(text) {
+        const raw = String(text || '');
+        const typeMatch = /^\[event:\s*([a-z0-9_.-]+)\]/i.exec(raw);
+        const eventType = typeMatch ? typeMatch[1].toLowerCase() : 'event';
+        const firstLine = (raw.split('\n')[0] || '').trim();
+        const sessMatch = /session "([^"]+)"/.exec(firstLine);
+        let sessionName = '';
+        let sessionId = '';
+        if (sessMatch) {
+            const full = sessMatch[1];
+            const paren = /^(.*)\s+\(([^)]+)\)$/.exec(full);
+            if (paren) {
+                sessionName = paren[1].trim();
+                sessionId = paren[2].trim();
+            } else {
+                sessionName = full.trim();
+            }
+        }
+        const devMatch = /on device "([^"]+)"/.exec(firstLine);
+        const deviceName = devMatch ? devMatch[1].trim() : '';
+        const cronMatch = /In-session timer "([^"]+)" \(([^)]+)\)/.exec(firstLine);
+        const cronId = cronMatch ? cronMatch[1].trim() : '';
+        const cronSpec = cronMatch ? cronMatch[2].trim() : '';
+        const noteMatch = /(?:^|\n)(?:Context note|Reminder \/ instruction):\s*([\s\S]*?)(?=\n<tool_output|$)/.exec(raw);
+        const note = noteMatch ? noteMatch[1].trim() : '';
+        const payloadMatch = /<tool_output[^>]*>\s*([\s\S]*?)\s*<\/tool_output>/.exec(raw);
+        let payload = null;
+        let payloadRaw = '';
+        if (payloadMatch) {
+            payloadRaw = payloadMatch[1].trim();
+            try { payload = JSON.parse(payloadRaw); } catch (_) { payload = null; }
+        }
+        return { eventType, sessionName, sessionId, deviceName, cronId, cronSpec, note, payload, payloadRaw };
+    }
+
+    _agentAppendEventCard(text, ts) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        const parsed = this._agentParseEventStrip(text);
+        const metaMap = {
+            acp_turn_done: ['⚡', 'agent_event_acp_turn_done', 'is-done'],
+            acp_permission_needed: ['🔐', 'agent_event_acp_permission_needed', 'is-warn'],
+            acp_error: ['⚠', 'agent_event_acp_error', 'is-error'],
+            pty_pattern: ['⚡', 'agent_event_pty_pattern', 'is-done'],
+            pty_idle: ['💤', 'agent_event_pty_idle', 'is-info'],
+            session_ended: ['⏹', 'agent_event_session_ended', 'is-warn'],
+            watch_checkin: ['👁', 'agent_event_watch_checkin', 'is-info'],
+            watch_timeout: ['⏰', 'agent_event_watch_timeout', 'is-warn'],
+            cron_tick: ['⏱', 'agent_event_cron_tick', 'is-cron'],
+        };
+        const [icon, labelKey, tone] = metaMap[parsed.eventType] || ['⚡', 'agent_strip_event', 'is-info'];
+        const card = document.createElement('div');
+        card.className = `agent-event-card ${tone}`;
+        card.dataset.eventType = parsed.eventType;
+        if (ts) card.dataset.ts = String(ts);
+
+        const head = document.createElement('div');
+        head.className = 'agent-event-head';
+        const badge = document.createElement('span');
+        badge.className = `agent-event-badge ${tone}`;
+        badge.textContent = `${icon} ${this._agentT(labelKey)}`;
+        head.appendChild(badge);
+
+        const targetText = parsed.sessionName
+            ? (parsed.deviceName ? `${parsed.sessionName} · ${parsed.deviceName}` : parsed.sessionName)
+            : (parsed.cronSpec || parsed.cronId || '');
+        if (targetText) {
+            const target = document.createElement('span');
+            target.className = 'agent-event-target';
+            target.textContent = targetText;
+            target.title = parsed.sessionId ? `${targetText} (${parsed.sessionId})` : targetText;
+            head.appendChild(target);
+        }
+        if (parsed.payload && parsed.payload.previous_state && parsed.payload.state) {
+            const trans = document.createElement('span');
+            trans.className = 'agent-event-trans';
+            trans.textContent = `${parsed.payload.previous_state} → ${parsed.payload.state}`;
+            head.appendChild(trans);
+        }
+        const timeText = this._agentFmtTs(ts);
+        if (timeText) {
+            const timeEl = document.createElement('span');
+            timeEl.className = 'agent-event-time';
+            timeEl.textContent = timeText;
+            head.appendChild(timeEl);
+        }
+        card.appendChild(head);
+
+        if (parsed.note) {
+            const noteEl = document.createElement('div');
+            noteEl.className = 'agent-event-note';
+            noteEl.textContent = parsed.note;
+            card.appendChild(noteEl);
+        }
+
+        const detail = document.createElement('details');
+        detail.className = 'agent-event-detail';
+        const sum = document.createElement('summary');
+        sum.textContent = this._agentT('agent_strip_detail');
+        detail.appendChild(sum);
+        const body = document.createElement('pre');
+        body.className = 'agent-tool-args';
+        const detailLines = [];
+        if (parsed.sessionId) detailLines.push(`session_id: ${parsed.sessionId}`);
+        if (parsed.note) detailLines.push(`note: ${parsed.note}`);
+        if (parsed.payload) {
+            detailLines.push(JSON.stringify(parsed.payload, null, 2));
+        } else if (parsed.payloadRaw) {
+            detailLines.push(parsed.payloadRaw);
+        } else {
+            detailLines.push(String(text || ''));
+        }
+        body.textContent = detailLines.join('\n');
+        detail.appendChild(body);
+        card.appendChild(detail);
+
+        this._agentAppendTranscriptNode(transcript, card);
+        this._agentScrollTranscript();
+    }
+
     _agentAppendSystemStrip(kind, text, ts) {
+        if (kind === 'event') {
+            this._agentAppendEventCard(text, ts);
+            return;
+        }
         const transcript = document.getElementById('agentTranscript');
         if (!transcript) return;
         const strip = document.createElement('div');
@@ -8104,10 +8257,27 @@
     _agentRenderGoal(goal, forceShow) {
         const el = document.getElementById('agentGoal');
         if (!el) return;
-        if (!goal) {
+        if (!goal || (!goal.text && goal.status !== 'done')) {
+            this._agentGoalUi = null;
+            el.style.display = 'none';
+            el.textContent = '';
+            return;
+        }
+        if (goal.status === 'done' && !forceShow) {
             el.style.display = 'none';
             return;
         }
+        if (!this._agentGoalUi || this._agentGoalUi.goalText !== goal.text) {
+            const prev = this._agentGoalUi || {};
+            this._agentGoalUi = {
+                goalText: goal.text || '',
+                minimized: !!prev.minimized,
+                editing: false,
+                confirmingClear: false,
+                expanded: false,
+            };
+        }
+        const ui = this._agentGoalUi;
         const labels = {
             active: '● ' + this._agentT('agent_goal_active'),
             waiting: '⏳ ' + this._agentT('agent_goal_waiting'),
@@ -8115,17 +8285,12 @@
             done: '✓ ' + this._agentT('agent_goal_done'),
             limit_reached: '⚠ ' + this._agentT('agent_goal_limit'),
         };
-        let text = labels[goal.status] || goal.status;
-        if (goal.status === 'active' || goal.status === 'waiting') {
-            text += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
+        let statusText = labels[goal.status] || goal.status;
+        if (goal.status === 'active' || goal.status === 'waiting' || goal.status === 'limit_reached') {
+            statusText += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
         }
-        if (goal.status === 'done' && goal.summary) text += ' — ' + goal.summary;
-        if (goal.status === 'limit_reached') text += ' · ' + this._agentT('agent_goal_round', { n: goal.rounds || 0 });
-        el.textContent = '';
-        const textSpan = document.createElement('span');
-        textSpan.className = 'agent-goal-text';
-        textSpan.textContent = text;
-        el.appendChild(textSpan);
+        if (goal.status === 'done' && goal.summary) statusText += ' — ' + goal.summary;
+
         const sendCmd = (cmd) => {
             const input = document.getElementById('agentInput');
             if (!input) return;
@@ -8135,36 +8300,153 @@
                 if (!input.value) input.value = prev;
             });
         };
-        if (goal.status === 'active' || goal.status === 'waiting') {
-            const actions = document.createElement('span');
-            actions.className = 'agent-goal-actions';
-            const pauseBtn = document.createElement('button');
-            pauseBtn.type = 'button';
-            pauseBtn.className = 'agent-goal-btn';
-            pauseBtn.textContent = this._agentT('agent_goal_btn_pause');
-            pauseBtn.addEventListener('click', () => sendCmd('/goal pause'));
-            const stopBtn = document.createElement('button');
-            stopBtn.type = 'button';
-            stopBtn.className = 'agent-goal-btn is-danger';
-            stopBtn.textContent = this._agentT('agent_goal_btn_stop');
-            stopBtn.addEventListener('click', () => sendCmd('/goal stop'));
-            actions.append(pauseBtn, stopBtn);
-            el.appendChild(actions);
-        } else if (goal.status === 'paused' || goal.status === 'limit_reached') {
-            const actions = document.createElement('span');
-            actions.className = 'agent-goal-actions';
-            const resumeBtn = document.createElement('button');
-            resumeBtn.type = 'button';
-            resumeBtn.className = 'agent-goal-btn is-primary';
-            resumeBtn.textContent = this._agentT('agent_goal_btn_resume');
-            resumeBtn.addEventListener('click', () => sendCmd('/goal resume'));
-            actions.append(resumeBtn);
-            el.appendChild(actions);
-        }
+        const rerender = () => this._agentRenderGoal(
+            (this._agentCurrentHarness() && this._agentCurrentHarness().goal) || goal,
+            forceShow,
+        );
+
+        el.textContent = '';
         el.title = goal.text || '';
-        el.classList.toggle('agent-goal-active', goal.status === 'active' || goal.status === 'waiting');
-        el.classList.toggle('agent-goal-done', goal.status === 'done');
-        el.style.display = (goal.status !== 'done' || forceShow) ? 'flex' : 'none';
+        el.className = 'agent-goal'
+            + (goal.status === 'active' || goal.status === 'waiting' ? ' agent-goal-active' : '')
+            + (goal.status === 'done' ? ' agent-goal-done' : '')
+            + (ui.minimized ? ' is-minimized' : '')
+            + (ui.editing ? ' is-editing' : '');
+        el.style.display = 'flex';
+
+        const head = document.createElement('div');
+        head.className = 'agent-goal-head';
+        const labelWrap = document.createElement('div');
+        labelWrap.className = 'agent-goal-label-wrap';
+        const badge = document.createElement('span');
+        badge.className = 'agent-goal-badge';
+        badge.textContent = '🎯 ' + this._agentT('agent_goal_label');
+        const statusEl = document.createElement('span');
+        statusEl.className = 'agent-goal-status status-' + goal.status;
+        statusEl.textContent = statusText;
+        labelWrap.append(badge, statusEl);
+
+        if (ui.minimized) {
+            const preview = document.createElement('button');
+            preview.type = 'button';
+            preview.className = 'agent-goal-preview';
+            preview.textContent = goal.text || '';
+            preview.addEventListener('click', () => { ui.minimized = false; rerender(); });
+            labelWrap.appendChild(preview);
+            const restoreBtn = document.createElement('button');
+            restoreBtn.type = 'button';
+            restoreBtn.className = 'agent-goal-btn';
+            restoreBtn.dataset.goalAction = 'restore';
+            restoreBtn.textContent = this._agentT('agent_goal_btn_restore');
+            restoreBtn.addEventListener('click', () => { ui.minimized = false; rerender(); });
+            head.append(labelWrap, restoreBtn);
+            el.appendChild(head);
+            return;
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'agent-goal-actions';
+        const makeBtn = (labelKey, cls, action, fn) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'agent-goal-btn' + (cls ? ' ' + cls : '');
+            if (action) b.dataset.goalAction = action;
+            b.textContent = this._agentT(labelKey);
+            b.addEventListener('click', fn);
+            return b;
+        };
+
+        if (ui.editing) {
+            actions.append(
+                makeBtn('agent_goal_btn_cancel', '', 'cancel-edit', () => { ui.editing = false; rerender(); }),
+                makeBtn('agent_goal_btn_save', 'is-primary', 'save-edit', async () => {
+                    const ta = el.querySelector('.agent-goal-editor');
+                    const nextText = String(ta ? ta.value : '').trim();
+                    if (!nextText) return;
+                    const h = this._agentCurrentHarness();
+                    ui.editing = false;
+                    if (h && typeof h.setGoal === 'function') {
+                        await h.setGoal(nextText);
+                        this._agentRenderGoal(h.goal, forceShow);
+                    } else {
+                        goal.text = nextText;
+                        this._agentRenderGoal(goal, forceShow);
+                    }
+                }),
+            );
+        } else if (ui.confirmingClear) {
+            const promptEl = document.createElement('span');
+            promptEl.className = 'agent-goal-confirm-text';
+            promptEl.textContent = this._agentT('agent_goal_clear_confirm_prompt');
+            actions.append(
+                promptEl,
+                makeBtn('agent_goal_clear_confirm', 'is-danger', 'confirm-clear', async () => {
+                    const h = this._agentCurrentHarness();
+                    ui.confirmingClear = false;
+                    if (h && typeof h.clearGoal === 'function') {
+                        await h.clearGoal();
+                    } else if (h) {
+                        h.goal = null;
+                    }
+                    this._agentGoalUi = null;
+                    this._agentRenderGoal(null);
+                }),
+                makeBtn('agent_goal_btn_cancel', '', 'cancel-clear', () => { ui.confirmingClear = false; rerender(); }),
+            );
+        } else {
+            if (goal.status === 'active' || goal.status === 'waiting') {
+                actions.appendChild(makeBtn('agent_goal_btn_pause', '', 'pause', () => sendCmd('/goal pause')));
+            } else if (goal.status === 'paused' || goal.status === 'limit_reached') {
+                actions.appendChild(makeBtn('agent_goal_btn_resume', 'is-primary', 'resume', () => sendCmd('/goal resume')));
+            }
+            actions.appendChild(makeBtn('agent_goal_btn_edit', '', 'edit', () => {
+                ui.editing = true;
+                ui.confirmingClear = false;
+                rerender();
+                const ta = el.querySelector('.agent-goal-editor');
+                if (ta) { try { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } catch (_) {} }
+            }));
+            actions.appendChild(makeBtn('agent_goal_btn_clear', 'is-danger', 'clear', () => {
+                ui.confirmingClear = true;
+                ui.editing = false;
+                rerender();
+            }));
+            actions.appendChild(makeBtn('agent_goal_btn_minimize', '', 'minimize', () => {
+                ui.minimized = true;
+                rerender();
+            }));
+        }
+        head.append(labelWrap, actions);
+        el.appendChild(head);
+
+        if (ui.editing) {
+            const ta = document.createElement('textarea');
+            ta.className = 'agent-goal-editor';
+            ta.rows = 3;
+            ta.value = goal.text || '';
+            ta.setAttribute('aria-label', this._agentT('agent_goal_label'));
+            ta.addEventListener('keydown', (ev) => {
+                if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+                    ev.preventDefault();
+                    const saveBtn = el.querySelector('[data-goal-action="save-edit"]');
+                    if (saveBtn) saveBtn.click();
+                } else if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    ui.editing = false;
+                    rerender();
+                }
+            });
+            el.appendChild(ta);
+        } else if (goal.text) {
+            const body = document.createElement('div');
+            body.className = 'agent-goal-body' + (ui.expanded ? ' is-expanded' : '');
+            body.textContent = goal.text;
+            body.addEventListener('click', () => {
+                ui.expanded = !ui.expanded;
+                body.classList.toggle('is-expanded', ui.expanded);
+            });
+            el.appendChild(body);
+        }
     }
 
     _agentScrollTranscript(force = false) {
@@ -9210,10 +9492,32 @@
                     copyBtn.className = 'agent-info-copy-btn';
                     copyBtn.textContent = this._agentT('agent_chat_info_copy_id');
                     copyBtn.addEventListener('click', () => {
-                        const clip = navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
-                            ? navigator.clipboard.writeText(copyValue)
-                            : Promise.resolve();
-                        void Promise.resolve(clip).then(() => {
+                        const doCopy = async () => {
+                            const sb = window.__omtShellBridge;
+                            if (sb && typeof sb.writeClipboardText === 'function') {
+                                await sb.writeClipboardText(window, this._shellInfo, { text: copyValue });
+                                return true;
+                            }
+                            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                                await navigator.clipboard.writeText(copyValue);
+                                return true;
+                            }
+                            const ta = document.createElement('textarea');
+                            ta.value = copyValue;
+                            ta.setAttribute('readonly', '');
+                            ta.style.position = 'fixed';
+                            ta.style.opacity = '0';
+                            document.body.appendChild(ta);
+                            ta.select();
+                            try {
+                                const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+                                return !!ok;
+                            } finally {
+                                ta.remove();
+                            }
+                        };
+                        void doCopy().then((ok) => {
+                            if (!ok) return;
                             copyBtn.textContent = this._agentT('agent_chat_info_copied');
                             setTimeout(() => { copyBtn.textContent = this._agentT('agent_chat_info_copy_id'); }, 1500);
                         }).catch(() => {});
@@ -9522,6 +9826,7 @@
             { name: '/goal pause', desc: 'agent_slash_goal_pause' },
             { name: '/goal resume', desc: 'agent_slash_goal_resume' },
             { name: '/goal stop', desc: 'agent_slash_goal_stop' },
+            { name: '/goal clear', desc: 'agent_slash_goal_clear' },
             { name: '/help', desc: 'agent_slash_help' },
         ];
     }

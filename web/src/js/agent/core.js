@@ -1197,6 +1197,13 @@ export class AgentHarness {
         return true;
     }
 
+    async clearGoal() {
+        if (!this.goal) return;
+        this.goal = null;
+        await this._persist('goal', null);
+        this._emitEvent('goal', { goal: null });
+    }
+
     async _runTurn(initialInput, opts = {}) {
         this._turnCounter = (this._turnCounter || 0) + 1;
         this._abort = new AbortController();
@@ -1678,7 +1685,7 @@ export class AgentHarness {
             'Tool usage:',
             '- For oh-my-term self-diagnosis, call omt_diagnose, omt_console_logs, and omt_network_probe first to gather concrete evidence.',
             '- For shell tasks on a device, prefer terminal_exec on a reusable or newly created terminal session; use terminal_write + terminal_key + terminal_wait for interactive TUIs.',
-            '- For coding tasks delegated to Claude Code, Codex, Antigravity, Pi, etc., use acp_session_create, acp_session_prompt, acp_session_read, and acp_session_control.',
+            '- For coding tasks delegated to Claude Code, Codex, Antigravity, Pi, etc., use acp_session_create, acp_session_prompt, acp_session_read, and acp_session_control. To withdraw or prioritize a queued prompt, read queued_prompts via acp_session_read and call acp_session_control(action: "cancel_queued" | "send_queued_now", queue_id: ...) — NEVER fake a withdrawal by sending a follow-up "cancel previous message" prompt. To replace the last sent prompt when idle, use acp_session_control(action: "edit_last_message", ...).',
             '- Fan out: terminal_exec and acp_session_prompt calls on DIFFERENT sessions issued in the same reply run concurrently once allowed. For the same step on several devices, issue all the calls together instead of one device per reply; then compare the results side by side and report per device.',
             '- Start multi-device work from device_list and session_list, not from names you remember: devices go offline and sessions end.',
             '- When the user explicitly provides specific session_id(s) or device_id(s) that are not yet authorized in scope, call scope_request with those exact session_ids / device_ids first (instead of blind device_list) so the approval dialog pre-selects them for one-click confirmation and returns their metadata.',

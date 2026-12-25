@@ -2609,9 +2609,25 @@ export function createBuiltinTools({ app, state }) {
             const pendingPerms = [];
             if (view.pendingPerms && typeof view.pendingPerms.values === 'function') {
                 for (const p of view.pendingPerms.values()) {
-                    pendingPerms.push({ request_id: p.requestId, title: p.title, kind: p.toolKind });
+                    pendingPerms.push({
+                        request_id: p.requestId,
+                        title: p.title,
+                        kind: p.toolKind,
+                        options: Array.isArray(p.options)
+                            ? p.options.map((o) => ({ option_id: o.optionId || o.option_id, name: o.name, kind: o.kind }))
+                            : [],
+                    });
                 }
             }
+            const queuedPrompts = Array.isArray(view.queuedPrompts)
+                ? view.queuedPrompts.map((q) => ({
+                    queue_id: q.queue_id,
+                    text: String(q.full_text || q.text || '').slice(0, 1200),
+                    created_at_ms: q.created_at_ms || null,
+                    prioritized: Boolean(q.prioritized),
+                    delivery_unknown: Boolean(q.delivery_unknown),
+                }))
+                : [];
             return {
                 session_id: sid,
                 agent_id: view.agentId || '',
@@ -2622,6 +2638,11 @@ export function createBuiltinTools({ app, state }) {
                 provider_id: view.providerId || null,
                 model: view._getModelSummary ? view._getModelSummary().id : (view.selectedModelId || null),
                 usage: view.usage || null,
+                keep_alive: Boolean(view.keepAlive),
+                goal: view.activeGoal && view.activeGoal.objective ? view.activeGoal : null,
+                can_edit_last_message: Boolean(view.canEditLastMessage),
+                edit_last_message_mode: view.editLastMessageMode || null,
+                queued_prompts: queuedPrompts,
                 pending_permissions: pendingPerms,
                 total_items: Array.isArray(view.items) ? view.items.length : 0,
                 items,
@@ -2670,7 +2691,14 @@ export function createBuiltinTools({ app, state }) {
             const payload = JSON.stringify({ op: 'prompt', text, client_req_id: clientReqId });
             await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, payload, entry.ws, onSettled));
             if (args.wait === false) {
-                return { sent: true, session_id: sid, client_req_id: clientReqId, state: view.agentState || 'thinking' };
+                const queuedNow = busyStates.includes(curState) || hasQueued;
+                return {
+                    sent: true,
+                    queued: queuedNow,
+                    session_id: sid,
+                    client_req_id: clientReqId,
+                    state: view.agentState || 'thinking',
+                };
             }
             const timeout = Math.min(Math.max(1000, Number(args.timeout_ms) || 60000), 300000);
             const startedAt = Date.now();
@@ -2746,14 +2774,38 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'acp_session_control',
-        description: 'Control an authorized ACP agent session: switch model (set_model), switch LLM provider (set_provider), change permission mode (set_permission_mode), or cancel the active turn (cancel).',
+        description: 'Control an authorized ACP agent session: cancel active turn (cancel), withdraw queued prompt(s) (cancel_queued), immediately insert/prioritize queued prompt(s) (send_queued_now), edit/rewind/fork the last user message when idle (edit_last_message), answer a pending permission request (respond_permission), switch model (set_model), switch LLM provider (set_provider), change permission mode (set_permission_mode), change cwd (set_cwd), set/clear goal (set_goal), set config option (set_config), toggle keep_alive (set_keep_alive), retry immediately (retry_now), or start a fresh conversation (new_session).',
         risk: 'mutating',
         input_schema: {
             type: 'object',
             properties: {
                 session_id: { type: 'string' },
-                action: { type: 'string', enum: ['set_model', 'set_provider', 'set_permission_mode', 'cancel'] },
-                value: { type: 'string', description: 'model_id, provider_id (empty string for default), or permission_mode (ask|auto_edit|yolo)' },
+                action: {
+                    type: 'string',
+                    enum: [
+                        'cancel',
+                        'cancel_queued',
+                        'send_queued_now',
+                        'edit_last_message',
+                        'respond_permission',
+                        'set_model',
+                        'set_provider',
+                        'set_permission_mode',
+                        'set_cwd',
+                        'set_goal',
+                        'set_config',
+                        'set_keep_alive',
+                        'retry_now',
+                        'new_session',
+                    ],
+                },
+                value: { type: 'string', description: 'model_id, provider_id (empty for default), permission_mode (ask|auto_edit|yolo), new text for edit_last_message, cwd path, goal text (empty to clear), config value, or "true"/"false" for set_keep_alive.' },
+                queue_id: { type: 'string', description: 'For cancel_queued / send_queued_now: target queue_id from acp_session_read().queued_prompts, or "all" to act on all queued prompts.' },
+                request_id: { type: 'string', description: 'For respond_permission: request_id from acp_session_read().pending_permissions.' },
+                option_id: { type: 'string', description: 'For respond_permission: chosen option_id (omit or set cancelled=true to reject/cancel).' },
+                cancelled: { type: 'boolean', description: 'For respond_permission: true to cancel/reject the permission prompt.' },
+                config_id: { type: 'string', description: 'For set_config: config option ID (e.g. thinking level / speed).' },
+                confirm_fork: { type: 'boolean', description: 'For edit_last_message: set true to confirm forking when edit_last_message_mode is "fork".' },
             },
             required: ['session_id', 'action'],
         },
@@ -2765,8 +2817,70 @@ export function createBuiltinTools({ app, state }) {
             if (!entry || !entry.isAcp) {
                 throw new Error(`acp_session_control: session "${sid}" is not an ACP agent session.`);
             }
+            const view = entry.acpView;
+            if (args.action === 'cancel_queued') {
+                const qid = String(args.queue_id || args.value || '').trim();
+                const currentQ = Array.isArray(view && view.queuedPrompts) ? view.queuedPrompts.slice() : [];
+                if (!qid) {
+                    throw new Error('acp_session_control(cancel_queued): queue_id (or "all") is required; inspect acp_session_read().queued_prompts first.');
+                }
+                const targetIds = qid === 'all'
+                    ? currentQ.map((q) => q && q.queue_id).filter(Boolean)
+                    : [qid];
+                if (!targetIds.length) {
+                    return { sent: true, session_id: sid, action: 'cancel_queued', cancelled_ids: [], remaining_queued: 0 };
+                }
+                for (const id of targetIds) {
+                    const p = JSON.stringify({ op: 'cancel_queued', queue_id: id });
+                    await sendWhenStillApproved(app, state, ctx, sid, signal, (onSettled) => app._sendInput(sid, p, entry.ws, onSettled));
+                }
+                if (view && Array.isArray(view.queuedPrompts)) {
+                    const drop = new Set(targetIds);
+                    view.queuedPrompts = view.queuedPrompts.filter((q) => q && !drop.has(q.queue_id));
+                    view._renderQueueBar?.();
+                }
+                return {
+                    sent: true,
+                    session_id: sid,
+                    action: 'cancel_queued',
+                    cancelled_ids: targetIds,
+                    remaining_queued: view && Array.isArray(view.queuedPrompts) ? view.queuedPrompts.length : 0,
+                };
+            }
             let cmd;
-            if (args.action === 'set_model') {
+            if (args.action === 'send_queued_now') {
+                const qid = String(args.queue_id || args.value || '').trim();
+                if (!qid || qid === 'all') {
+                    cmd = { op: 'promote_all_queued' };
+                } else {
+                    cmd = { op: 'send_queued_now', queue_id: qid };
+                }
+            } else if (args.action === 'edit_last_message') {
+                const nextText = String(args.value || '').trim();
+                if (!nextText) throw new Error('acp_session_control(edit_last_message): value (replacement text) is required');
+                if (view && view.editLastMessageMode === 'fork' && args.confirm_fork !== true) {
+                    throw new Error('acp_session_control(edit_last_message): this agent forks the conversation to edit the last message; re-call with confirm_fork: true after confirming with the user.');
+                }
+                const reqRand = new Uint8Array(6);
+                crypto.getRandomValues(reqRand);
+                const clientReqId = 'osan-edit-' + Array.from(reqRand, (b) => b.toString(16).padStart(2, '0')).join('');
+                cmd = {
+                    op: 'edit_last_message',
+                    text: nextText,
+                    client_req_id: clientReqId,
+                    ...(args.confirm_fork === true || (view && view.editLastMessageMode === 'fork') ? { confirm_fork: true } : {}),
+                };
+            } else if (args.action === 'respond_permission') {
+                const rid = String(args.request_id || '').trim();
+                if (!rid) throw new Error('acp_session_control(respond_permission): request_id is required');
+                const optId = args.option_id != null && String(args.option_id).trim() ? String(args.option_id).trim() : null;
+                cmd = {
+                    op: 'permission',
+                    request_id: rid,
+                    option_id: optId,
+                    cancelled: args.cancelled === true || !optId,
+                };
+            } else if (args.action === 'set_model') {
                 const mid = String(args.value || '').trim();
                 if (!mid) throw new Error('acp_session_control: set_model requires value');
                 cmd = { op: 'set_model', model_id: mid };
@@ -2779,12 +2893,32 @@ export function createBuiltinTools({ app, state }) {
                     throw new Error('acp_session_control: set_permission_mode value must be ask, auto_edit, or yolo');
                 }
                 cmd = { op: 'set_permission_mode', mode };
+            } else if (args.action === 'set_cwd') {
+                const cwd = String(args.value || '').trim();
+                if (!cwd) throw new Error('acp_session_control: set_cwd requires value');
+                cmd = { op: 'set_cwd', cwd };
+            } else if (args.action === 'set_goal') {
+                const goal = String(args.value || '').trim();
+                cmd = goal ? { op: 'set_goal', goal } : { op: 'set_goal', action: 'clear', goal: '' };
+            } else if (args.action === 'set_config') {
+                const cid = String(args.config_id || '').trim();
+                if (!cid) throw new Error('acp_session_control: set_config requires config_id');
+                cmd = { op: 'set_config', config_id: cid, value: String(args.value ?? '') };
+            } else if (args.action === 'set_keep_alive') {
+                const raw = String(args.value ?? '').trim().toLowerCase();
+                if (!['true', 'false', '1', '0'].includes(raw)) {
+                    throw new Error('acp_session_control: set_keep_alive value must be "true" or "false"');
+                }
+                cmd = { op: 'set_keep_alive', keep_alive: raw === 'true' || raw === '1' };
+            } else if (args.action === 'retry_now') {
+                cmd = { op: 'retry_now' };
+            } else if (args.action === 'new_session') {
+                cmd = { op: 'new_session' };
             } else if (args.action === 'cancel') {
                 cmd = { op: 'cancel' };
             } else {
                 throw new Error('acp_session_control: unsupported action ' + args.action);
             }
-            const view = entry.acpView;
             const beforeItemsLen = view && Array.isArray(view.items) ? view.items.length : 0;
             const beforeSeq = view ? Number(view.lastSeq || 0) : 0;
             const payload = JSON.stringify(cmd);

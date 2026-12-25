@@ -948,4 +948,178 @@ describe('Osan UX polish (9 reported issues)', () => {
             localStorage.removeItem(scheduleMod.SCHEDULES_KEY);
         }
     });
+
+    it('19: renders live/replay [event: ...] as compact Event Card (not raw YOU bubble), copies Session ID via shell bridge, and supports full ACP queue/control ops', async () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+
+        // 1. Live [event: acp_turn_done] renders as .agent-event-card instead of a raw YOU user bubble.
+        const rawEvent = [
+            '[event: acp_turn_done] Watched session "demo-agent (dev1~sess-1)" on device "dev-box" triggered "acp_turn_done".',
+            'Context note: demo-agent stage 1 complete.',
+            '<tool_output source="event" untrusted="true">',
+            JSON.stringify({ previous_state: 'thinking', state: 'idle', last_reply_snippet: 'Done!' }, null, 2),
+            '</tool_output>',
+            'Inspect the session if needed and proceed with the next authorized step.',
+        ].join('\n');
+        app._agentAppendUserLive(rawEvent, [{ type: 'text', text: rawEvent }]);
+        expect(document.querySelector('#agentTranscript .agent-msg-user')).toBeNull();
+        const card = document.querySelector('#agentTranscript .agent-event-card');
+        expect(card).toBeTruthy();
+        expect(card.dataset.eventType).toBe('acp_turn_done');
+        expect(card.querySelector('.agent-event-target').textContent).toBe('demo-agent · dev-box');
+        expect(card.querySelector('.agent-event-trans').textContent).toBe('thinking → idle');
+        expect(card.querySelector('.agent-event-note').textContent).toBe('demo-agent stage 1 complete.');
+        expect(card.querySelector('.agent-event-detail pre').textContent).not.toContain('<tool_output');
+
+        // 2. Session ID Copy button uses __omtShellBridge.writeClipboardText (works in macOS WKWebView).
+        const copied = [];
+        window.__omtShellBridge = {
+            writeClipboardText: vi.fn(async (_w, _info, { text }) => { copied.push(text); }),
+        };
+        app._agentState.sessionId = 'agent-copy-test-1';
+        app._agentState.draftMeta = null;
+        app._agentState.sessionMeta = { id: 'agent-copy-test-1', title: 'Copy Test' };
+        document.getElementById('agentInfoBtn').click();
+        const copyBtn = Array.from(document.querySelectorAll('#agentPopover .agent-info-copy-btn'))
+            .find((b) => b.id !== 'agentInfoRenameBtn');
+        expect(copyBtn).toBeTruthy();
+        copyBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(copied).toEqual(['agent-copy-test-1']);
+        delete window.__omtShellBridge;
+
+        // 3. acp_session_read exposes queued_prompts + edit/goal/keep_alive; acp_session_control supports cancel_queued, send_queued_now, edit_last_message, respond_permission.
+        const { createBuiltinTools } = await import('../../agent/tools.js');
+        const sentPayloads = [];
+        const acpView = {
+            agentId: 'claude',
+            agentName: 'Claude Code',
+            agentState: 'thinking',
+            cwd: '/repo',
+            permissionMode: 'yolo',
+            providerId: null,
+            selectedModelId: 'opus',
+            keepAlive: true,
+            canEditLastMessage: true,
+            editLastMessageMode: 'fork',
+            activeGoal: { objective: 'ship v1', status: 'active' },
+            queuedPrompts: [
+                { queue_id: 'q-1', text: 'first queued', created_at_ms: 1000 },
+                { queue_id: 'q-2', text: 'second queued', created_at_ms: 2000 },
+            ],
+            pendingPerms: new Map([['req-1', { requestId: 'req-1', title: 'Run bash', toolKind: 'execute', options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }] }]]),
+            items: [],
+            _renderQueueBar: vi.fn(),
+        };
+        const fakeApp = {
+            sessions: [{ id: 'dev1~acp-1', name: 'demo-project', device_id: 'dev1', session_kind: 'acp', agent_state: 'thinking' }],
+            terminals: { 'dev1~acp-1': { ws: { readyState: 1 }, e2eReady: true, isAcp: true, acpView } },
+            _sendInput: vi.fn((_sid, payload, _ws, onSettled) => {
+                sentPayloads.push(JSON.parse(payload));
+                if (typeof onSettled === 'function') onSettled(true);
+            }),
+        };
+        const tools = createBuiltinTools({
+            app: fakeApp,
+            state: { createdSessions: new Map(), scope: { mode: 'scoped', deviceIds: [], sessionIds: ['dev1~acp-1'] } },
+        });
+        const ctx = { agent: { sessionId: 'agent-copy-test-1' } };
+        const snap = await tools.execute('acp_session_read', { session_id: 'dev1~acp-1' }, ctx);
+        expect(snap.ok).toBe(true);
+        expect(snap.result.queued_prompts).toHaveLength(2);
+        expect(snap.result.queued_prompts[0].queue_id).toBe('q-1');
+        expect(snap.result.can_edit_last_message).toBe(true);
+        expect(snap.result.edit_last_message_mode).toBe('fork');
+        expect(snap.result.keep_alive).toBe(true);
+        expect(snap.result.pending_permissions[0].options[0].option_id).toBe('allow_once');
+
+        // Withdraw q-1 cleanly via cancel_queued (no bogus follow-up prompt sent!).
+        const cancelRes = await tools.execute('acp_session_control', {
+            session_id: 'dev1~acp-1', action: 'cancel_queued', queue_id: 'q-1',
+        }, ctx);
+        expect(cancelRes.ok).toBe(true);
+        expect(cancelRes.result.cancelled_ids).toEqual(['q-1']);
+        expect(cancelRes.result.remaining_queued).toBe(1);
+        expect(sentPayloads[0]).toEqual({ op: 'cancel_queued', queue_id: 'q-1' });
+
+        // Prioritize remaining q-2 via send_queued_now.
+        const prioRes = await tools.execute('acp_session_control', {
+            session_id: 'dev1~acp-1', action: 'send_queued_now', queue_id: 'q-2',
+        }, ctx);
+        expect(prioRes.ok).toBe(true);
+        expect(sentPayloads[1]).toEqual({ op: 'send_queued_now', queue_id: 'q-2' });
+
+        // Fork-mode edit_last_message requires confirm_fork: true.
+        const needConfirm = await tools.execute('acp_session_control', {
+            session_id: 'dev1~acp-1', action: 'edit_last_message', value: 'revised prompt',
+        }, ctx);
+        expect(needConfirm.ok).toBe(false);
+        const editOk = await tools.execute('acp_session_control', {
+            session_id: 'dev1~acp-1', action: 'edit_last_message', value: 'revised prompt', confirm_fork: true,
+        }, ctx);
+        expect(editOk.ok).toBe(true);
+        expect(sentPayloads[2].op).toBe('edit_last_message');
+        expect(sentPayloads[2].confirm_fork).toBe(true);
+
+        // Respond to pending permission request.
+        const permRes = await tools.execute('acp_session_control', {
+            session_id: 'dev1~acp-1', action: 'respond_permission', request_id: 'req-1', option_id: 'allow_once',
+        }, ctx);
+        expect(permRes.ok).toBe(true);
+        expect(sentPayloads[3]).toEqual({ op: 'permission', request_id: 'req-1', option_id: 'allow_once', cancelled: false });
+    });
+
+    it('20: activates /goal immediately even while running and renders pinned Goal bar with Edit, Clear, and Hide controls', async () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+        const steered = [];
+        const mockHarness = {
+            sessionId: 'chat-goal-ui-1',
+            state: { running: true },
+            goal: null,
+            _steerQueue: [],
+            setGoal: vi.fn(async (t) => { mockHarness.goal = { text: t, status: 'active', rounds: 0 }; }),
+            clearGoal: vi.fn(async () => { mockHarness.goal = null; }),
+            steer: vi.fn((t) => { steered.push(t); mockHarness._steerQueue.push(t); }),
+        };
+        app._agentState.sessionId = 'chat-goal-ui-1';
+        app._agentState.harness = mockHarness;
+
+        const input = document.getElementById('agentInput');
+        input.value = '/goal ship release v2 and verify all checks';
+        await app._agentSend();
+        expect(mockHarness.setGoal).toHaveBeenCalledWith('ship release v2 and verify all checks');
+        expect(steered).toEqual(['ship release v2 and verify all checks']);
+        const bar = document.getElementById('agentGoal');
+        expect(bar.style.display).toBe('flex');
+        expect(bar.querySelector('.agent-goal-body').textContent).toBe('ship release v2 and verify all checks');
+
+        // Edit goal inline.
+        bar.querySelector('[data-goal-action="edit"]').click();
+        const editor = bar.querySelector('.agent-goal-editor');
+        expect(editor).toBeTruthy();
+        editor.value = 'updated release goal';
+        bar.querySelector('[data-goal-action="save-edit"]').click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockHarness.setGoal).toHaveBeenLastCalledWith('updated release goal');
+        expect(bar.querySelector('.agent-goal-body').textContent).toBe('updated release goal');
+
+        // Minimize & restore.
+        bar.querySelector('[data-goal-action="minimize"]').click();
+        expect(bar.classList.contains('is-minimized')).toBe(true);
+        bar.querySelector('[data-goal-action="restore"]').click();
+        expect(bar.classList.contains('is-minimized')).toBe(false);
+
+        // Clear goal with inline confirmation.
+        bar.querySelector('[data-goal-action="clear"]').click();
+        expect(bar.querySelector('[data-goal-action="confirm-clear"]')).toBeTruthy();
+        bar.querySelector('[data-goal-action="confirm-clear"]').click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockHarness.clearGoal).toHaveBeenCalled();
+        expect(bar.style.display).toBe('none');
+    });
 });
