@@ -6,7 +6,11 @@
             document.body.append(this._splitInsetProbe);
         }
         const probe = getComputedStyle(this._splitInsetProbe);
-        const width = root.clientWidth;
+        const dockEl = document.body.classList.contains('agent-docked') ? document.getElementById('agentView') : null;
+        const dockWidth = dockEl
+            ? (dockEl.offsetWidth || parseFloat(getComputedStyle(document.body).getPropertyValue('--osan-dock-width')) || 0)
+            : 0;
+        const width = Math.max(0, root.clientWidth - dockWidth);
         const height = root.dataset.omtImeVisible === '1'
             ? Math.max(root.clientHeight, this._splitView?.geometry?.viewportHeight || 0)
             : root.clientHeight;
@@ -1556,7 +1560,14 @@
         view.broadcastToggle = control('broadcast', 'split_broadcast', () => this._splitOpenBroadcast());
         view.broadcastToggle.classList.add('split-broadcast-toggle');
         view.broadcastToggle.setAttribute('aria-expanded', 'false');
-        options.append(view.keyboardToggle, view.clipboardToggle, minimized, view.broadcastToggle);
+        view.agentToggle = control('agent', 'agent_tab_label', () => this._toggleOsanFromSplitView?.());
+        view.agentToggle.classList.add('split-agent-toggle');
+        view.agentToggle.title = this.t('agent_tab_title');
+        view.agentToggle.setAttribute('aria-label', this.t('agent_tab_title'));
+        view.agentToggle.setAttribute('aria-pressed', String(!!this._agentDocked));
+        if (this._agentDocked) view.agentToggle.classList.add('is-docked');
+        view.agentToggle.hidden = !(this._agentEnabled?.() && !this._shellInfo?.mobile_shell);
+        options.append(view.keyboardToggle, view.clipboardToggle, minimized, view.broadcastToggle, view.agentToggle);
         if (this._splitMobileViews) {
             view.viewsToggle = this._splitButton(this.t('split_views') + ' ▾', event => this._splitOpenMobileViewMenu(view, event),
                 'split-views-toggle');

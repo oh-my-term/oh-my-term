@@ -97,27 +97,43 @@
         this.closeSettingsMobileMenu();
         this._identityRenderToken = (this._identityRenderToken || 0) + 1;
         settingsView.style.display = 'none';
-        document.getElementById('mainArea').style.display = 'flex';
+        const mainArea = document.getElementById('mainArea');
+        if (mainArea) mainArea.style.display = 'flex';
         this._settingsActive = false;
         this._settingsBaseline = null;
         this._settingsTab = null;
-        document.getElementById('settingsContent').textContent = '';
-        this._emitCdpEvent('navigation', { view: 'terminal' });
-        this._updateSoftKeyboardVisibility();
+        const settingsContent = document.getElementById('settingsContent');
+        if (settingsContent) settingsContent.textContent = '';
+        this._emitCdpEvent?.('navigation', { view: 'terminal' });
+        this._updateSoftKeyboardVisibility?.();
         this._syncSplitEntryPoint?.();
-        if (this._settingsReturnToAgent) {
+        if (this._settingsReturnToAgentDocked) {
+            this._settingsReturnToAgentDocked = false;
+            if (this._agentEnabled?.() !== false) this._agentShowDocked?.();
+        } else if (this._settingsReturnToAgent) {
             this._settingsReturnToAgent = false;
-            if (this._agentEnabled?.() !== false) this.switchAgentView(true);
+            if (this._agentEnabled?.() !== false) this.switchAgentView?.(true);
         }
     }
 
     openSettingsTab(tab) {
         const settingsView = document.getElementById('settingsView');
         const mainArea = document.getElementById('mainArea');
+        const terminalView = document.getElementById('terminalView');
         const opening = mainArea && settingsView?.style.display === 'none';
         if (opening) {
-            this._settingsReturnToAgent = document.body.classList.contains('agent-mode');
-            if (this._settingsReturnToAgent) this.switchAgentView(false);
+            const fromFullPage = document.body.classList.contains('agent-mode');
+            const fromDocked = this._agentDocked === true;
+            const fromOwnWindow = this._agentInOwnWindow?.() === true;
+            this._settingsReturnToAgent = fromFullPage || fromOwnWindow;
+            this._settingsReturnToAgentDocked = fromDocked;
+            if (fromFullPage || fromDocked) this.switchAgentView?.(false);
+            if (fromOwnWindow) document.body.classList.add('omt-agent-own-window');
+            // Settings lives inside #terminalView; standalone Osan windows
+            // start with #terminalView hidden and would otherwise go blank.
+            if (terminalView && terminalView.style.display === 'none') {
+                terminalView.style.display = 'block';
+            }
             mainArea.style.display = 'none';
             const help = document.getElementById('helpView');
             if (help) help.style.display = 'none';

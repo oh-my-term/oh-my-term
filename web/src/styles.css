@@ -1530,6 +1530,7 @@ svg[stroke="currentColor"] {
         /* Terminal container */
         #terminalArea {
             flex: 1;
+            min-width: 0;
             display: flex;
             flex-direction: column;
             overflow: hidden;
@@ -4424,8 +4425,8 @@ svg[stroke="currentColor"] {
         /* Composer model picker sits in a flex row — keep the old select's
            footprint and match the compact send/stop buttons. */
         .agent-composer-controls .omt-dd-btn {
-            flex: 0 1 auto; min-width: 110px; max-width: 240px; box-sizing: border-box;
-            min-height: 34px; padding: 4px 8px;
+            flex: 0 1 auto; min-width: 0; max-width: 240px; box-sizing: border-box;
+            min-height: 32px; padding: 4px 8px;
         }
         /* Copy overlay for overlay-mode long-press selection (omtn-android).
            z-index sits ABOVE the drag handles (.term-sel-handle, 10000): the
@@ -8683,6 +8684,8 @@ svg[stroke="currentColor"] {
             font-size: 11.5px; font-weight: 500; color: var(--omt-muted); margin-left: auto;
             white-space: nowrap; flex-shrink: 0;
         }
+        .agent-status[hidden],
+        .agent-status:empty { display: none !important; }
         .agent-transcript {
             flex: 1; min-height: 0; overflow-y: auto;
             display: flex; flex-direction: column; gap: 12px;
@@ -8905,6 +8908,7 @@ svg[stroke="currentColor"] {
             min-width: 0;
         }
         .agent-model-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+        .agent-model-field .omt-dd-btn { width: 100%; min-height: 34px; box-sizing: border-box; }
         .agent-model-field input {
             width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; min-height: 42px;
             padding: 8px 9px; border: 1px solid var(--omt-border); border-radius: 5px;
@@ -9255,14 +9259,15 @@ svg[stroke="currentColor"] {
         }
         .agent-composer textarea { width: 100%; min-height: 44px; max-height: 132px; box-sizing: border-box; line-height: 1.5; }
         .agent-composer-footer {
-            display: flex; align-items: center; justify-content: space-between; gap: 10px;
-            min-width: 0; flex-wrap: wrap; padding-top: 6px;
+            display: flex; align-items: center; justify-content: space-between; gap: 6px;
+            min-width: 0; flex-wrap: nowrap; padding-top: 6px;
             border-top: 1px solid color-mix(in srgb, var(--omt-border-soft) 75%, transparent);
         }
-        .agent-composer-controls { display: flex; align-items: center; gap: 8px; margin-left: auto; min-width: 0; }
-        .agent-composer-model { width: auto; max-width: 260px; min-height: 32px; box-sizing: border-box; padding: 4px 10px; font-size: 12px; border-radius: 8px; }
+        .agent-composer-controls { display: flex; align-items: center; gap: 6px; margin-left: auto; min-width: 0; flex: 0 1 auto; }
+        .agent-composer-controls .omt-dd-btn { min-width: 0; max-width: 240px; }
+        .agent-composer-model { width: auto; max-width: 240px; min-height: 32px; box-sizing: border-box; padding: 4px 10px; font-size: 12px; border-radius: 8px; }
         .agent-input-hint { color: var(--omt-subtle); font-size: 11px; line-height: 1.35; }
-        .agent-composer-actions { display: flex; align-items: center; gap: 6px; }
+        .agent-composer-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
         .agent-composer-actions .modal-btn { min-height: 32px; padding: 5px 14px; white-space: nowrap; border-radius: 8px; font-family: var(--omt-ui-font); font-size: 12.5px; }
         .agent-queue-status { max-width: 1048px; width: 100%; margin: 0 auto; color: var(--omt-muted); font-size: 11px; line-height: 1.4; }
         .agent-scroll-bottom { position: absolute; right: clamp(16px, 4vw, 48px); bottom: 132px; z-index: 2; min-height: 30px; padding: 5px 10px; color: var(--omt-accent); background: var(--omt-surface); box-shadow: 0 3px 14px rgba(0, 0, 0, .25); }
@@ -9340,11 +9345,13 @@ svg[stroke="currentColor"] {
             .agent-transcript { padding: 10px 12px; }
             .agent-composer { padding-bottom: max(12px, env(safe-area-inset-bottom)); gap: 6px; }
             .agent-composer textarea { min-height: 56px; }
-            .agent-composer-footer { flex-wrap: wrap; row-gap: 6px; }
-            .agent-input-hint { flex: 1 1 100%; order: 2; }
-            .agent-composer-controls { flex: 1 1 100%; order: 1; justify-content: flex-end; }
-            .agent-composer-model { flex: 1 1 auto; width: auto; min-width: 0; }
-            .agent-composer-actions .modal-btn { min-height: 38px; }
+            .agent-composer-footer { flex-wrap: nowrap; gap: 6px; }
+            .agent-input-hint { display: none; }
+            .agent-composer-controls { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 6px; }
+            .agent-composer-controls .omt-dd-btn { flex: 0 1 auto; min-width: 0; max-width: 170px; padding: 4px 8px; font-size: 11.5px; }
+            .agent-composer-model { flex: 0 1 auto; width: auto; min-width: 0; max-width: 170px; }
+            .agent-composer-actions .modal-btn { min-height: 32px; padding: 4px 11px; font-size: 12px; }
+            .agent-ctx-bar { display: none; }
             .agent-welcome-tasks { grid-template-columns: 1fr; max-width: 330px; }
             .agent-welcome-task { min-height: 44px; }
             .agent-scroll-bottom { right: 12px; bottom: 110px; }
@@ -10011,7 +10018,12 @@ body.omt-split-active #offlineInput,
 body.omt-split-active #desktopNavBtn {
     display: none !important;
 }
-body.omt-split-active #terminalArea { display: flex !important; }
+body.omt-split-active #terminalArea { display: flex !important; min-width: 0; }
+body.omt-split-active.agent-docked #terminalArea { flex: 1 1 0%; min-width: 0; }
+body.omt-agent-own-window #header { display: none !important; }
+body.omt-agent-own-window #settingsView { padding-top: var(--omt-safe-top, 0px); }
+.split-toolbar .split-agent-toggle[hidden] { display: none; }
+.split-toolbar .split-agent-toggle.is-docked { color: var(--omt-accent); border-color: var(--omt-accent); }
 body.omt-split-active #app { padding-bottom: 0 !important; }
 body.omt-split-active #mainArea { margin: var(--split-safe-margin, 0); }
 body.omt-toolbar-bottom:not(.omt-split-active) #mainArea { padding-top: var(--omt-safe-top); }
@@ -21792,9 +21804,9 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
 .agent-thinking-body { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; max-height: 320px; overflow-y: auto; }
 
 .agent-popover {
-    position: absolute; bottom: calc(100% + 6px); z-index: 20;
+    position: fixed; z-index: 125;
     display: flex; flex-direction: column; gap: 4px;
-    width: max-content; min-width: 230px; max-width: min(340px, calc(100% - 8px)); box-sizing: border-box;
+    width: max-content; min-width: 230px; max-width: min(340px, calc(100vw - 16px)); box-sizing: border-box;
     padding: 8px; border: 1px solid var(--omt-border); border-radius: 10px;
     background: var(--omt-surface-raised, var(--omt-surface)); color: var(--omt-text);
     box-shadow: 0 8px 28px var(--omt-shadow, rgba(0, 0, 0, .35));
@@ -21833,7 +21845,9 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
 .agent-slash-item.is-active, .agent-slash-item:hover { background: var(--omt-accent-soft); }
 
 .agent-notice { white-space: pre-wrap; }
-.agent-export-btn { margin-left: 6px; }
+.agent-export-btn { margin-left: 0; }
+.agent-chat-header { gap: 6px; }
+body.agent-docked .agent-chat-header .osan-scope-btn { padding: 0 8px; font-size: 11px; }
 .osan-session-running {
     display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%;
     background: var(--omt-accent); vertical-align: middle;
@@ -21894,10 +21908,29 @@ body.agent-docked .agent-chat-header { min-height: 42px; padding: 8px 12px 4px; 
 body.agent-docked .agent-chat-header h1 { font-size: 13.5px; }
 body.agent-docked .agent-transcript { padding: 10px 12px; }
 body.agent-docked .agent-composer { padding: 8px 10px 10px; }
-body.agent-docked .agent-composer-footer { row-gap: 6px; }
+body.agent-docked .agent-composer-footer { flex-wrap: nowrap; gap: 6px; }
 body.agent-docked .agent-input-hint { display: none; }
-body.agent-docked .agent-composer-controls { flex: 1 1 auto; justify-content: flex-end; }
-body.agent-docked .agent-composer-model { flex: 1 1 auto; min-width: 0; max-width: 190px; }
+body.agent-docked .agent-composer-controls { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 6px; }
+body.agent-docked .agent-composer-controls .omt-dd-btn { flex: 0 1 auto; min-width: 0; max-width: 170px; padding: 4px 8px; font-size: 11.5px; }
+body.agent-docked .agent-composer-model { flex: 0 1 auto; min-width: 0; max-width: 170px; }
+body.agent-docked .agent-ctx-bar { width: 22px; }
+.agent-test-result {
+    margin-top: 8px;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-surface-raised, var(--omt-surface));
+    color: var(--omt-text);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.agent-test-result[hidden] { display: none; }
+.agent-test-result.is-info { border-color: var(--omt-border); color: var(--omt-muted); }
+.agent-test-result.is-saved,
+.agent-test-result.is-success { border-color: var(--omt-success-border, var(--omt-accent)); background: var(--omt-accent-soft); color: var(--omt-accent); }
+.agent-test-result.is-error { border-color: var(--omt-danger-border); background: var(--omt-danger-soft); color: var(--omt-danger); }
 body.agent-docked .agent-welcome-tasks { grid-template-columns: 1fr; }
 body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 @media (max-width: 640px) {

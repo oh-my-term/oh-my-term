@@ -32,13 +32,16 @@
 
     _updateAgentEntryVisibility() {
         const tab = document.getElementById('viewTabAgent');
-        if (!tab) return;
+        if (!tab && !this._splitView?.agentToggle) return;
         // The harness is desktop-only while experimental: mobile shells ship
         // no agent commands (ShellInfo agent bits read false there), so the
         // opt-in flag alone must never surface the tab on them.
         const mobile = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
         const enabled = this._agentEnabled() && !mobile;
-        tab.style.display = enabled ? '' : 'none';
+        if (tab) tab.style.display = enabled ? '' : 'none';
+        if (this._splitView?.agentToggle) {
+            this._splitView.agentToggle.hidden = !enabled;
+        }
         // Osan's own window may ask this page to take a chat back.
         if (enabled) { this._agentOpenChannel(); this._agentStartScheduler(); }
         else this._agentStopScheduler();
@@ -259,6 +262,7 @@
             this._settingsActive = false;
             this._helpActive = false;
             if (softKeyboard) softKeyboard.style.display = 'none';
+            if (this._agentInOwnWindow()) document.body.classList.add('omt-agent-own-window');
             document.body.classList.add('agent-mode');
             if (agentView) agentView.style.display = 'flex';
             if (this._agentState) this._agentRenderSessionList();
@@ -271,8 +275,8 @@
             if (snapshot) {
                 if (terminalView) terminalView.style.display = snapshot.terminalView;
                 if (mainArea) mainArea.style.display = snapshot.mainArea;
-                if (termEl) termEl.style.display = snapshot.terminal;
-                if (placeholder) placeholder.style.display = snapshot.placeholder;
+                if (termEl) termEl.style.display = this._splitView ? 'block' : snapshot.terminal;
+                if (placeholder) placeholder.style.display = this._splitView ? 'none' : snapshot.placeholder;
                 if (filesView) filesView.style.display = snapshot.files;
                 if (loginView) loginView.style.display = snapshot.login;
                 if (loadingView) loadingView.style.display = snapshot.loading;
@@ -415,6 +419,7 @@
         sidebarFoot.appendChild(settingsBtn);
         const footBack = document.createElement('button');
         footBack.type = 'button';
+        footBack.id = 'agentSidebarBackBtn';
         footBack.className = 'agent-sidebar-foot-btn';
         footBack.textContent = this._agentT('agent_back_omt');
         footBack.addEventListener('click', () => this.switchAgentView(false));
@@ -430,6 +435,13 @@
         const chatTitle = document.createElement('h1');
         chatTitle.id = 'agentChatTitle';
         chatHeader.appendChild(chatTitle);
+        const permBtn = document.createElement('button');
+        permBtn.type = 'button';
+        permBtn.id = 'agentPermBtn';
+        permBtn.className = 'osan-scope-btn agent-perm-pill';
+        permBtn.setAttribute('aria-haspopup', 'menu');
+        permBtn.addEventListener('click', () => this._agentOpenPermMenu(permBtn));
+        chatHeader.appendChild(permBtn);
         const scopeBtn = document.createElement('button');
         scopeBtn.type = 'button';
         scopeBtn.id = 'agentScopeBtn';
@@ -447,6 +459,7 @@
         const status = document.createElement('span');
         status.id = 'agentStatus';
         status.className = 'agent-status';
+        status.hidden = true;
         chatHeader.appendChild(status);
         chat.appendChild(chatHeader);
 
@@ -1287,7 +1300,24 @@
         this._agentSettingsUpdateStatus();
     }
 
+    _agentSetTestResult(text, kind) {
+        const box = document.getElementById('agentProfileTestResult');
+        if (!box) return;
+        if (!text) {
+            box.textContent = '';
+            box.className = 'agent-test-result';
+            box.hidden = true;
+            return;
+        }
+        box.textContent = text;
+        box.className = 'agent-test-result' + (kind ? ' is-' + kind : '');
+        box.hidden = false;
+    }
+
     _agentSettingsUpdateStatus(text, kind) {
+        if (this._agentTestResultActive && text !== undefined) {
+            this._agentSetTestResult(text, kind);
+        }
         const status = document.getElementById('agentSettingsStatus');
         if (!status) return;
         if (text !== undefined) {
@@ -1335,6 +1365,8 @@
     _agentSettingsCancelProbe() {
         const probe = this._agentSettingsProbe;
         this._agentSettingsProbe = null;
+        this._agentTestResultActive = false;
+        this._agentSetTestResult('');
         probe?.abort();
         this._agentSettingsUpdateStatus();
     }
@@ -2158,6 +2190,12 @@
         clearKeyBtn.addEventListener('click', () => { void this._agentClearProviderSecret(); });
         actions.appendChild(clearKeyBtn);
         form.appendChild(actions);
+        const testResult = document.createElement('div');
+        testResult.id = 'agentProfileTestResult';
+        testResult.className = 'agent-test-result';
+        testResult.setAttribute('role', 'status');
+        testResult.hidden = true;
+        form.appendChild(testResult);
         const providerLevel = mountEditor('provider', profileSection, form,
             [profileHeader, cardsHost], () => this._agentSaveProfile());
         picker.openEditor = id => {
@@ -2734,7 +2772,7 @@
         visionLabel.className = 'agent-model-field-label';
         visionLabel.textContent = this._agentT('agent_model_vision');
         const vision = document.createElement('select');
-        vision.className = 'agent-model-vision';
+        vision.className = 'agent-select agent-model-vision omt-dd';
         vision.setAttribute('data-agent-settings-control', 'true');
         for (const value of ['auto', 'yes', 'no']) {
             const option = document.createElement('option');
@@ -2749,6 +2787,7 @@
         cardFields.appendChild(visionField);
         row.appendChild(cardFields);
         body.appendChild(row);
+        window.__omtDropdowns?.mountOmtDropdownsIn?.(row);
         this._agentSettingsRefreshModelChoice();
     }
 
@@ -3506,6 +3545,7 @@
     async _agentRunProviderProbe(run) {
         if (this._agentSettingsBusy) return;
         this._agentSettingsCancelProbe();
+        this._agentTestResultActive = true;
         const urlInput = document.getElementById('agentProfileBaseUrl');
         const protoInput = document.getElementById('agentProfileProtocol');
         const keyInput = document.getElementById('agentProfileApiKey');
@@ -3523,6 +3563,7 @@
         } catch (_) { /* reported below */ }
         if (!endpoint || !url) {
             this._agentSettingsUpdateStatus(this._agentT('osan_test_need_url'), 'error');
+            this._agentTestResultActive = false;
             return;
         }
         const key = String(keyInput?.value || '').trim();
@@ -3530,6 +3571,7 @@
             keyInput.value = '';
             this._agentKeyBoundOrigin = '';
             this._agentSettingsUpdateStatus(this._agentT('agent_profile_origin_changed'), 'error');
+            this._agentTestResultActive = false;
             return;
         }
         const nativeAvailable = this._agentCanUseNativeProvider();
@@ -3551,6 +3593,7 @@
             }, { directApiKey: key || tabKey, sessionId: 'osan', transportKind: saved ? 'omtn' : 'direct' });
         } catch (error) {
             this._agentReportProfileError(error);
+            this._agentTestResultActive = false;
             return;
         }
         const controller = new AbortController();
@@ -3636,6 +3679,7 @@
         } finally {
             clearTimeout(timer);
             if (this._agentSettingsProbe === controller) this._agentSettingsProbe = null;
+            this._agentTestResultActive = false;
         }
     }
 
@@ -4262,20 +4306,22 @@
 
     // How many chats want the user, on the Osan tab.
     _agentRenderAttention() {
-        const tab = document.getElementById('viewTabAgent');
-        if (!tab) return;
+        const targets = [document.getElementById('viewTabAgent'), this._splitView?.agentToggle].filter(Boolean);
+        if (!targets.length) return;
         const waiting = [...this._agentRunMap().values()].filter((run) => run.pendingAsks.length).length;
         const n = waiting + this._agentFinishedMap().size;
-        let badge = tab.querySelector('.agent-tab-badge');
-        if (!n) { if (badge) badge.remove(); return; }
-        if (!badge) {
-            badge = document.createElement('span');
-            badge.className = 'agent-tab-badge';
-            tab.appendChild(badge);
+        for (const tab of targets) {
+            let badge = tab.querySelector('.agent-tab-badge');
+            if (!n) { if (badge) badge.remove(); continue; }
+            if (!badge) {
+                badge = document.createElement('span');
+                badge.className = 'agent-tab-badge';
+                tab.appendChild(badge);
+            }
+            badge.textContent = String(n);
+            badge.classList.toggle('is-waiting', waiting > 0);
+            badge.setAttribute('aria-label', this._agentT('agent_bg_attention', { n }));
         }
-        badge.textContent = String(n);
-        badge.classList.toggle('is-waiting', waiting > 0);
-        badge.setAttribute('aria-label', this._agentT('agent_bg_attention', { n }));
     }
 
     // One chat works on a session at a time — in this window by the map, in
@@ -6430,6 +6476,7 @@
         if (modeOverride === 'lock-unavailable') text = this._agentT('agent_lock_unavailable');
         if (modeOverride === 'lock-unsupported') text = this._agentT('agent_lock_unsupported');
         el.textContent = text;
+        el.hidden = !text;
     }
 
     // --- transcript rendering ---------------------------------------------------
@@ -7574,6 +7621,9 @@
     }
 
     _agentPlacement() {
+        if (this._agentLocalPlacement && ['dock', 'page'].includes(this._agentLocalPlacement)) {
+            return this._agentLocalPlacement;
+        }
         const info = this._shellInfo || {};
         const nativeWindow = info.desktop_shell === true && info.agent_window === true;
         let chosen = null;
@@ -7608,17 +7658,31 @@
             // Before anything asynchronous: a browser opens a window only
             // from the click itself.
             if (!this._agentOpenOwnWindow()) return;
+            this._agentLocalPlacement = null;
             this._agentStorePlacement(next);
             this._agentDockOnce = false;
             this.switchAgentView(false);
             return;
         }
+        // Keep dock/page changes scoped to THIS window (never disturb other open windows).
+        this._agentLocalPlacement = next;
         this._agentStorePlacement(next);
         this._agentDockOnce = false;
         // Close in the current layout, reopen in the other one.
         this.switchAgentView(false);
         this.switchAgentView(true);
         this._agentRenderPlacement();
+    }
+
+    _toggleOsanFromSplitView() {
+        if (this._agentDocked || document.body.classList.contains('agent-mode')) {
+            this.switchAgentView(false);
+            return;
+        }
+        if (!this._agentLocalPlacement) {
+            this._agentLocalPlacement = this._agentDockAllowed() ? 'dock' : 'page';
+        }
+        this.switchAgentView(true);
     }
 
     // The Osan tab, when Osan lives in its own window. False: show it here.
@@ -7903,6 +7967,10 @@
             tab.classList.add('is-docked');
             tab.setAttribute('aria-pressed', 'true');
         }
+        if (this._splitView?.agentToggle) {
+            this._splitView.agentToggle.classList.add('is-docked');
+            this._splitView.agentToggle.setAttribute('aria-pressed', 'true');
+        }
         this._agentToggleSessionSidebar(false);
         this._agentRenderPlacement();
         if (this._agentState) this._agentRenderSessionList();
@@ -7922,11 +7990,19 @@
             tab.classList.remove('is-docked');
             tab.removeAttribute('aria-pressed');
         }
+        if (this._splitView?.agentToggle) {
+            this._splitView.agentToggle.classList.remove('is-docked');
+            this._splitView.agentToggle.setAttribute('aria-pressed', 'false');
+        }
         this._agentNotifyLayoutChanged();
     }
 
-    // The terminal area changed width: let the terminal refit its grid.
+    // The terminal area changed width: let the terminal / Split View refit its grid.
     _agentNotifyLayoutChanged() {
+        if (this._splitView && typeof this._splitApplyGeometry === 'function') {
+            const geom = this._splitViewportGeometry?.() || this._splitView.geometry;
+            if (geom) this._splitApplyGeometry(this._splitView, geom);
+        }
         try { window.dispatchEvent(new Event('resize')); } catch (e) { /* best-effort */ }
     }
 
@@ -7935,8 +8011,10 @@
         if (!group) return;
         const own = this._agentInOwnWindow();
         const now = own ? 'window' : this._agentDocked ? 'dock' : 'page';
-        // On a phone there is only one place.
-        group.hidden = !own && !this._agentPlacementAllowed('window') && !this._agentPlacementAllowed('dock');
+        // Standalone Osan windows have no terminal surface to dock into; never
+        // offer controls that would hijack another window. On a phone there is
+        // only full-page.
+        group.hidden = own || (!this._agentPlacementAllowed('window') && !this._agentPlacementAllowed('dock'));
         for (const btn of group.querySelectorAll('button')) {
             const name = btn.dataset.placement;
             const allowed = own || name === now || this._agentPlacementAllowed(name);
@@ -7952,6 +8030,8 @@
             back.hidden = own;
             back.textContent = this._agentT(this._agentDocked ? 'agent_dock_close' : 'agent_back_omt');
         }
+        const footBack = document.getElementById('agentSidebarBackBtn');
+        if (footBack) footBack.hidden = own;
     }
 
     _agentEnsureDockHandle(view) {
@@ -8055,14 +8135,6 @@
         attach.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>');
         attach.addEventListener('click', () => fileInput.click());
         tools.appendChild(attach);
-
-        const perm = document.createElement('button');
-        perm.type = 'button';
-        perm.id = 'agentPermBtn';
-        perm.className = 'agent-tool-btn agent-perm-pill';
-        perm.setAttribute('aria-haspopup', 'menu');
-        perm.addEventListener('click', () => this._agentOpenPermMenu(perm));
-        tools.appendChild(perm);
 
         const ctx = document.createElement('button');
         ctx.type = 'button';
@@ -8260,7 +8332,7 @@
     // --- popover (permission menu, context details) -----------------------------
 
     _agentOpenPopover(anchor, build) {
-        const host = document.getElementById('agentComposerBox');
+        const host = document.getElementById('agentView') || document.body;
         if (!host || !anchor) return null;
         const wasOpenFor = this._agentPopoverAnchor;
         this._agentClosePopover();
@@ -8270,9 +8342,21 @@
         pop.className = 'agent-popover';
         build(pop);
         host.appendChild(pop);
-        const hostRect = host.getBoundingClientRect();
         const anchorRect = anchor.getBoundingClientRect();
-        pop.style.left = Math.max(0, Math.round(anchorRect.left - hostRect.left)) + 'px';
+        const vw = window.innerWidth || document.documentElement.clientWidth || 1024;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 768;
+        const openAbove = anchorRect.top > vh * 0.45;
+        if (openAbove) {
+            pop.style.top = 'auto';
+            pop.style.bottom = Math.max(8, Math.round(vh - anchorRect.top + 6)) + 'px';
+        } else {
+            pop.style.bottom = 'auto';
+            pop.style.top = Math.max(8, Math.round(anchorRect.bottom + 6)) + 'px';
+        }
+        const popW = pop.getBoundingClientRect().width || 240;
+        const preferRight = anchorRect.left > vw * 0.55;
+        const rawLeft = preferRight ? (anchorRect.right - popW) : anchorRect.left;
+        pop.style.left = Math.max(8, Math.min(Math.round(rawLeft), Math.max(8, Math.round(vw - popW - 8)))) + 'px';
         anchor.setAttribute('aria-expanded', 'true');
         this._agentPopoverAnchor = anchor;
         this._agentPopoverOutside = (ev) => {
