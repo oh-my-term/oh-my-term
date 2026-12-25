@@ -388,6 +388,9 @@ describe('ACP companion terminal panel and command linkages', () => {
         expect(inst._selectionEntry.selectionFrozen).toBe(false);
         expect(inst.term.writes.length).toBe(beforeSelWrites + 1);
 
+        // _subTermDialogHost resolves to inst.root when mounted inside .sub-term-panel-body.
+        expect(app._subTermDialogHost('acp-1')).toBe(inst.root);
+
         delete window.__omtTerminalSelectionText;
         delete window.__omtTerminalPathLinks;
         app._removeSubTermInstance('acp-1');

@@ -787,7 +787,7 @@
     // state (fileManagerPath / breadcrumb / CWD broadcast). Resolves the
     // chosen directory path, or null on cancel. Pinned to sessionId so a
     // Files panel open on another session is never consulted.
-    pickDirectory(startDir, sessionId) {
+    pickDirectory(startDir, sessionId, _ws, dialogHost = null) {
         sessionId = sessionId || this.currentSessionId;
         // The `ws` referenced by the listing calls below was never defined
         // — a classic (non-module) script throws ReferenceError on the read,
@@ -812,7 +812,7 @@
                 + '</div>'
                 + '</div>');
             if (this._mountSessionPopup) {
-                if (!this._mountSessionPopup(overlay, sessionId, this._fileDialogHost(sessionId))) return resolve(null);
+                if (!this._mountSessionPopup(overlay, sessionId, dialogHost || this._fileDialogHost(sessionId))) return resolve(null);
             } else document.body.appendChild(overlay);
             let cwd = String(startDir || '/').trim() || '/';
             let loadedOk = false;
@@ -3815,6 +3815,7 @@
                 sessionId,
                 totalBytes,
                 onCancel,
+                dialogHost: opts.dialogHost,
             });
         this._uploadCancelled = false;
 

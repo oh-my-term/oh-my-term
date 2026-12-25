@@ -15641,6 +15641,7 @@ ol.acp-md-list ol.acp-md-list ol.acp-md-list { list-style-type: lower-roman; }
     overflow: hidden;
 }
 .sub-term-instance {
+    position: relative;
     display: flex;
     flex-direction: column;
     flex: 1;
