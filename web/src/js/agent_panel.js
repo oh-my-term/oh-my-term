@@ -33,11 +33,7 @@
     _updateAgentEntryVisibility() {
         const tab = document.getElementById('viewTabAgent');
         if (!tab && !this._splitView?.agentToggle) return;
-        // The harness is desktop-only while experimental: mobile shells ship
-        // no agent commands (ShellInfo agent bits read false there), so the
-        // opt-in flag alone must never surface the tab on them.
-        const mobile = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
-        const enabled = this._agentEnabled() && !mobile;
+        const enabled = this._agentEnabled();
         if (tab) tab.style.display = enabled ? '' : 'none';
         if (this._splitView?.agentToggle) {
             this._splitView.agentToggle.hidden = !enabled;
@@ -8589,8 +8585,6 @@
     // its own page, which this one cannot hand a session to).
     _agentCanAskFromSession() {
         if (!this._agentEnabled()) return false;
-        const info = this._shellInfo;
-        if (info && info.mobile_shell === true) return false;
         // Osan's own window cannot show it beside the session.
         return this._agentPlacement() !== 'window';
     }

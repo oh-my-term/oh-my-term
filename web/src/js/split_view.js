@@ -1566,7 +1566,7 @@
         view.agentToggle.setAttribute('aria-label', this.t('agent_tab_title'));
         view.agentToggle.setAttribute('aria-pressed', String(!!this._agentDocked));
         if (this._agentDocked) view.agentToggle.classList.add('is-docked');
-        view.agentToggle.hidden = !(this._agentEnabled?.() && !this._shellInfo?.mobile_shell);
+        view.agentToggle.hidden = !this._agentEnabled?.();
         options.append(view.keyboardToggle, view.clipboardToggle, minimized, view.broadcastToggle, view.agentToggle);
         if (this._splitMobileViews) {
             view.viewsToggle = this._splitButton(this.t('split_views') + ' ▾', event => this._splitOpenMobileViewMenu(view, event),

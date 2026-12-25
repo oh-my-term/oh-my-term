@@ -19,33 +19,24 @@ beforeEach(() => {
     document.body.classList.remove('agent-mode');
 });
 
-describe('mobile shells ship without agent commands', () => {
-    it.each([true, false])('syncs both settings entries for mobile_shell=%s', mobile => {
+describe('Osan settings entry stays visible on mobile while experimental opt-in defaults off', () => {
+    it.each([true, false])('keeps both settings entries visible for mobile_shell=%s', mobile => {
         const desktop = document.getElementById('settingsAgentTab');
         const menu = document.querySelector('#settingsMobileMenu button[data-tab="agent"]');
-        desktop.style.display = menu.style.display = mobile ? '' : 'none';
+        desktop.style.display = menu.style.display = 'none';
         makeApp(mobile)._syncAgentTabVisibility();
-        expect(desktop.style.display).toBe(mobile ? 'none' : '');
-        expect(menu.style.display).toBe(mobile ? 'none' : '');
+        expect(desktop.style.display).toBe('');
+        expect(menu.style.display).toBe('');
     });
 
-    it('hides a stale mobile opt-in and exits an active agent view', () => {
+    it.each([true, false])('honors the experimental opt-in for mobile_shell=%s', mobile => {
         const tab = document.getElementById('viewTabAgent');
-        tab.style.display = '';
-        const app = makeApp(true);
-        app._updateAgentEntryVisibility();
-        expect(tab.style.display).toBe('none');
-        expect(app.switchAgentView).not.toHaveBeenCalled();
-        document.body.classList.add('agent-mode');
-        app._updateAgentEntryVisibility();
-        expect(app.switchAgentView).toHaveBeenCalledExactlyOnceWith(false);
-    });
-
-    it('honors the desktop opt-in', () => {
-        const tab = document.getElementById('viewTabAgent');
-        makeApp(false, true)._updateAgentEntryVisibility();
+        makeApp(mobile, true)._updateAgentEntryVisibility();
         expect(tab.style.display).toBe('');
-        makeApp(false, false)._updateAgentEntryVisibility();
+        const off = makeApp(mobile, false);
+        document.body.classList.add('agent-mode');
+        off._updateAgentEntryVisibility();
         expect(tab.style.display).toBe('none');
+        expect(off.switchAgentView).toHaveBeenCalledExactlyOnceWith(false);
     });
 });

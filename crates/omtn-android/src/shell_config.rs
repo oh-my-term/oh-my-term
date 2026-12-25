@@ -399,10 +399,9 @@ pub fn mobile_shell_info() -> ShellInfo {
         peer_transfer: true,
         peer_local: true,
         ephemeral_shell: true,
-        // The agent harness is desktop-only for now (feature `agent`, off in
-        // every mobile build): with the feature off no agent command exists
-        // and every bit reads false, which is what keeps omta's agent
-        // settings entry and view tab hidden on mobile.
+        // The agent harness rides the default `agent` feature on mobile builds
+        // (opt-in / off by default in omta Settings → Osan). MCP process
+        // spawning stays desktop-only (`mcp: false`).
         agent: AgentCaps {
             secrets: cfg!(feature = "agent"),
             http: cfg!(feature = "agent"),
@@ -646,8 +645,8 @@ mod tests {
         assert!(info.ws_proxy_available);
         assert!(info.p2p);
         assert!(info.native_shortcut_bridge);
-        // Agent bits: structurally always present; true exactly when the
-        // desktop-only `agent` feature is on (never in mobile builds today).
+        // Agent bits: structurally always present; true when the default
+        // `agent` feature is enabled.
         assert_eq!(info.agent.secrets, cfg!(feature = "agent"));
         assert_eq!(info.agent.http, cfg!(feature = "agent"));
         assert_eq!(info.agent.http_cancel, cfg!(feature = "agent"));

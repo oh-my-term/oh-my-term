@@ -590,7 +590,7 @@ describe('docked beside the terminal', () => {
         localStorage.setItem('omt_agent_placement', 'dock');
         expect(app._agentCanAskFromSession()).toBe(true);
         app._shellInfo = { mobile_shell: true };
-        expect(app._agentCanAskFromSession()).toBe(false);
+        expect(app._agentCanAskFromSession()).toBe(true);
     });
 });
 

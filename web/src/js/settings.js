@@ -154,8 +154,7 @@
 
     settingsTab(tab, fromMobileMenu, skipLeaveCheck = false, keepMobileMenu = false) {
         this._bindSettingsSearch();
-        if ((tab === 'plan' && !this._shellBillingActive)
-            || (tab === 'agent' && this._shellInfo?.mobile_shell === true)) tab = 'profile';
+        if (tab === 'plan' && !this._shellBillingActive) tab = 'profile';
         this._agentSettingsCancelProbe?.();
         if (!skipLeaveCheck && this._settingsTab && tab !== this._settingsTab && this._settingsHasUnsavedChanges()) {
             return this._confirmSettingsLeave(() => this.settingsTab(tab, fromMobileMenu, true));
@@ -271,8 +270,7 @@
         const dirtyBeforeHarvest = this._settingsHasUnsavedChanges();
         try {
             for (const tab of this._settingsSearchTabs) {
-                if ((tab === 'plan' && !this._shellBillingActive)
-                    || (tab === 'agent' && this._shellInfo?.mobile_shell === true)) continue;
+                if (tab === 'plan' && !this._shellBillingActive) continue;
                 try {
                     const holder = document.createElement('div');
                     const rendered = this._renderSettingsTabContent(tab, holder, null);
@@ -2301,16 +2299,15 @@
         if (gear) gear.style.display = capable && !paid ? '' : 'none';
     }
 
-    // Agent tab is desktop-only while the harness stays experimental: mobile
-    // shells (omtn-android / omtn-ios) ship no agent commands at all, so the
-    // nav entry and the mobile dropdown option never render there.
+    // Settings → Osan is shown on every shell (desktop, web, mobile, store
+    // builds); the experimental master switch itself stays off by default
+    // until the user explicitly opts in.
     _syncAgentTabVisibility() {
-        const visible = this._shellInfo?.mobile_shell !== true;
         const desktop = document.getElementById('settingsAgentTab');
-        if (desktop) desktop.style.display = visible ? '' : 'none';
+        if (desktop) desktop.style.display = '';
         document
             .querySelectorAll('#settingsMobileMenu button[data-tab="agent"]')
-            .forEach(btn => { btn.style.display = visible ? '' : 'none'; });
+            .forEach(btn => { btn.style.display = ''; });
     }
 
     _formatPlanDate(ms) {

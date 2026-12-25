@@ -542,6 +542,31 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.querySelector('.acp-auth-guidance')?.hidden).toBe(true);
     });
 
+    it('keeps claude_macos_keychain_locked unlock card visible across reconnect delta snapshots', () => {
+        view.session.agent_id = view.agentId = 'claude';
+        view.sendCommand = vi.fn(() => true);
+        emit(1, {
+            type: 'turn_error',
+            auth_issue: 'claude_macos_keychain_locked',
+            inline_login: true,
+            login_resume: true,
+            message: 'Sign-in required',
+        });
+        view.render();
+        expect(host.querySelector('.acp-auth-guidance')?.hidden).toBe(false);
+        expect(host.querySelector('.acp-unlock-keychain-btn')).not.toBeNull();
+
+        // Simulate a reconnect delta snapshot where omtc replays stale ready_event (seq 0)
+        // while the session is still waiting in await_login.
+        emit(0, { type: 'snapshot_begin', after_seq: 1, latest_seq: 1, state: 'starting' });
+        emit(0, { type: 'session_ready', acp_session_id: 'old-session-before-lock' });
+        emit(0, { type: 'snapshot_end', latest_seq: 1, state: 'starting' });
+        view.render();
+
+        expect(host.querySelector('.acp-auth-guidance')?.hidden).toBe(false);
+        expect(host.querySelector('.acp-unlock-keychain-btn')).not.toBeNull();
+    });
+
     it('offers guided inline sign-in and retry buttons on legacy session/prompt OAuth expiry for supported agents', () => {
         view.session.agent_id = view.agentId = 'claude';
         view.sendCommand = vi.fn(() => true);

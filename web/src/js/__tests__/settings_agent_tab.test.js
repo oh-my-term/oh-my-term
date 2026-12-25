@@ -381,10 +381,7 @@ describe('agent settings render (real panel fragment)', () => {
         expect(document.getElementById('agentPluginBox')).toBeTruthy();
     });
 
-    it('falls back to Profile on mobile shells — the agent tab is desktop-only now', async () => {
-        // Reconciled with 450078e: mobile shells render NO agent tab at all
-        // (the built-in-workspace variant this case used to pin is gone;
-        // agent_mobile_hidden.test.js pins the nav/tab hiding).
+    it('renders the agent tab on mobile shells with built-in workspace and no MCP form', async () => {
         const app = makeApp();
         app._shellInfo = { mobile_shell: true, platform: 'android' };
         app._agentCaps = () => ({ secrets: true, http: true, fs: true, mcp: false });
@@ -392,10 +389,10 @@ describe('agent settings render (real panel fragment)', () => {
         app.settingsTab('agent');
         await new Promise((resolve) => setTimeout(resolve, 0));
 
-        // The guard retargets the render (not the stored tab field), so the
-        // content pane is what proves the fallback.
-        expect(document.getElementById('settingsContent').dataset.settingsTab).toBe('profile');
-        expect(document.getElementById('agentWsBox')).toBeNull();
+        expect(document.getElementById('settingsContent').dataset.settingsTab).toBe('agent');
+        expect(document.getElementById('agentWsBox')).toBeTruthy();
+        expect(document.getElementById('agentWsAdd')).toBeNull();
+        expect(document.querySelector('.agent-mcp-form').hidden).toBe(true);
     });
 
     it('hides workspace add and MCP form when capabilities are unavailable', () => {

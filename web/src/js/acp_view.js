@@ -6225,8 +6225,10 @@ export class AcpSessionView {
                             el.querySelectorAll('button').forEach(btn => btn.remove());
                         });
                     }
+                    if (completedLogin || seq > 0) {
+                        this.streamStage.querySelectorAll('.acp-auth-guidance[data-inline-login="1"]').forEach(el => { el.hidden = true; });
+                    }
                 }
-                this.streamStage.querySelectorAll('.acp-auth-guidance[data-inline-login="1"]').forEach(el => { el.hidden = true; });
                 this.startupPhase = 'ready';
                 this.startupDetail = '';
                 this._stopStartupTimer();

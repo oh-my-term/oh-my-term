@@ -101,6 +101,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-security = { version = "0.3", features = ["SecItem"] }
 
 [features]
+default = ["agent"]
 # Declared but NEVER enabled here: crates/omtn_agent.rs (shared via #[path])
 # cfg-gates its mcp section on this feature, which only omtn-desktop turns
 # on. Declaring it keeps the cfg expected; mobile keeps the symmetric
@@ -121,13 +122,9 @@ apk-installer = []
 # bookkeeping stays host-testable; without this feature every entry point
 # is inert.
 billing = []
-# The agent harness (native agent_secret/http/fs/mcp commands + state).
-# DESKTOP-ONLY for now: never enabled in this crate's builds (dist-mobile
-# and build_ios_appstore.sh both omit it), so mobile ships no agent
-# commands and shell_config::mobile_shell_info reads every agent
-# capability bit false — which is what keeps omta's agent UI hidden.
-# Re-enabling is a one-flag experiment; the whole surface compiles either
-# way (see the cfg(feature = "agent") gates in src/lib.rs).
+# The agent harness (native agent_secret/http/fs/mcp-stub commands + state).
+# Enabled by default on mobile builds (including Play / App Store / dev APK)
+# while remaining opt-in (off by default) in omta's Settings → Osan.
 agent = []
 
 [build-dependencies]

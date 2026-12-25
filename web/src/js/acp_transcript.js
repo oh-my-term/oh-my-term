@@ -97,8 +97,13 @@ export class AcpTranscript {
         const count = this.items.length;
         switch (ev.type) {
             case 'session_ready':
-                for (const item of this.items) {
-                    if (item.inlineLogin) item.loginResolved = true;
+                // Snapshot metadata replays the last cached ready_event with seq=0 even
+                // while an inline login / keychain unlock turn_error is still unresolved;
+                // only a real post-auth session_ready (seq > 0) resolves earlier prompts.
+                if (seq > 0) {
+                    for (const item of this.items) {
+                        if (item.inlineLogin) item.loginResolved = true;
+                    }
                 }
                 return false;
             case 'system_banner':

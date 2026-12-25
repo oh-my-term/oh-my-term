@@ -542,7 +542,7 @@ pub async fn agent_http_fetch(
     headers_only: Option<bool>,
 ) -> Result<(), String> {
     let owner = window.label().to_string();
-    let cancel = state.http.reserve(&request_id, &owner)?;
+    let cancel = state.http.reserve_scoped("", &request_id, &owner)?;
     let req = HttpFetchReq {
         request_id: request_id.clone(),
         url,
@@ -556,7 +556,7 @@ pub async fn agent_http_fetch(
     let spec = match validated_fetch_with_secret(req).await {
         Ok(spec) => spec,
         Err(error) => {
-            state.http.release(&request_id, &owner);
+            state.http.release_scoped("", &request_id, &owner);
             return Err(error);
         }
     };
@@ -571,7 +571,7 @@ pub async fn agent_http_fetch(
             crate::proxy_config::egress_for_updater(), // #3 §4: the fetch follows the shell's egress decision
         )
         .await;
-        http.release(&rid, &owner);
+        http.release_scoped("", &rid, &owner);
     });
     Ok(())
 }
@@ -587,7 +587,7 @@ pub fn agent_http_cancel(
     request_id: String,
 ) -> Result<(), String> {
     let owner = window.label().to_string();
-    match state.http.cancel(&request_id, &owner) {
+    match state.http.cancel_scoped("", &request_id, &owner) {
         omtn_agent::HttpCancelResult::Cancelled
         | omtn_agent::HttpCancelResult::AlreadyCancelled
         | omtn_agent::HttpCancelResult::NotFound => Ok(()),
