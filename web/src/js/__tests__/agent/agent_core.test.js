@@ -211,10 +211,19 @@ describe('execution and recovery boundaries', () => {
     });
     it('iteration limit means unfinished and cannot restart a goal', async () => {
         let calls = 0;
-        const { harness } = setup({ maxIterations: 1, stream: async () => { calls++; return tool(); } });
+        const { harness } = setup({ maxIterations: 1, stream: async ({ tools }) => {
+            calls++;
+            // The status report is asked for without tools; a tool call that
+            // comes back with it anyway must not be stored.
+            return calls === 1 ? tool() : { blocks: [{ type: 'text', text: 'status' }].concat(tool().blocks) };
+        } });
         await harness.setGoal('task');
         expect((await harness.sendUserMessage('go')).status).toBe('iteration_limit');
-        expect(calls).toBe(1);
+        // One tool round, then one call for the status report.
+        expect(calls).toBe(2);
+        const last = harness.messages[harness.messages.length - 1];
+        expect(last.role).toBe('assistant');
+        expect(last.blocks).toEqual([{ type: 'text', text: 'status' }]);
         expect(harness.goal.status).toBe('limit_reached');
         expect(await harness.resumeGoal()).toBe(true);
         expect(harness.goal.status).toBe('active');
@@ -288,7 +297,7 @@ describe('execution and recovery boundaries', () => {
             },
         });
         expect((await harness.sendUserMessage('retry')).status).toBe('stopped');
-        expect(waits).toEqual([{ purpose: 'turn', attempt: 1, delay_ms: 1000 }]);
+        expect(waits).toEqual([{ purpose: 'turn', attempt: 1, delay_ms: 1000, class: 'rate_limited' }]);
     });
     it('keeps write-before-read ordering in a tool batch', async () => {
         const { harness, effects } = setup();

@@ -73,13 +73,14 @@ it('设置页、连接测试和四种生成请求使用相同的认证方式与�
     await harness._forcedSummaryTurn();
     await harness._summarize([{ role: 'user', blocks: [{ type: 'text', text: 'x' }] }], '');
     await harness.generateTitle();
-    expect(calls).toHaveLength(5);
+    // The test asks twice: the model list, then the model itself.
+    expect(calls).toHaveLength(6);
     for (const [i, call] of calls.entries()) {
         expect(call.path).toBe('/inference/go/anthropic/v1/' + (i ? 'messages' : 'models'));
         expect(call.headers.authorization).toBe('Bearer test-key');
         expect(call.headers['x-api-key']).toBeUndefined();
         expect(call.headers['anthropic-version']).toBe('2023-06-01');
-        expect(call.headers['x-opencode-session']).toBe(i ? 'conversation-42' : 'osan');
+        expect(call.headers['x-opencode-session']).toBe(i > 1 ? 'conversation-42' : 'osan');
     }
     document.querySelector('.osan-preset-chip').click();
     expect(headers.value).toBe('');
@@ -208,12 +209,12 @@ it('保存、探测和直连发送按 Fetch 规则校验，并实际发送 Latin
         directApiKey: 'temporary-key', sessionId: 'chat-42',
     };
     await provider.streamCompletion(completion);
-    expect(requests.map(entry => entry.path)).toEqual(['/v1/models', '/v1/chat/completions']);
+    expect(requests.map(entry => entry.path)).toEqual(['/v1/models', '/v1/chat/completions', '/v1/chat/completions']);
     for (const [index, { headers: sent, rawHeaders }] of requests.entries()) {
         expect(sent['x-a']).toBe(large);
         expect(sent['x-d']).toBe(large);
         expect(sent['x-header-31']).toBe('value');
-        expect(sent['x-header-0']).toBe(index ? 'chat-42' : 'osan');
+        expect(sent['x-header-0']).toBe(index === 2 ? 'chat-42' : 'osan');
         expect(rawHeaders.filter((part, i) => i % 2 === 0 && part.toLowerCase() === 'x-header-0')).toHaveLength(1);
         expect(sent['x-custom-key']).toBe('temporary-key');
         expect(sent.authorization).toBeUndefined();
@@ -224,5 +225,5 @@ it('保存、探测和直连发送按 Fetch 规则校验，并实际发送 Latin
         .rejects.toThrow(/第 1 行.*Latin-1/);
     await expect(provider.streamCompletion({ ...completion, directApiKey: '测试不应出现在错误中的值' }))
         .rejects.toThrow('请检查 API Key 和对应的请求头是否适用于浏览器连接。');
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
 });

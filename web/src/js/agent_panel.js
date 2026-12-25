@@ -39,7 +39,10 @@
         const mobile = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
         const enabled = this._agentEnabled() && !mobile;
         tab.style.display = enabled ? '' : 'none';
-        if (!enabled && document.body.classList.contains('agent-mode')) {
+        // Osan's own window may ask this page to take a chat back.
+        if (enabled) { this._agentOpenChannel(); this._agentStartScheduler(); }
+        else this._agentStopScheduler();
+        if (!enabled && (document.body.classList.contains('agent-mode') || this._agentDocked)) {
             this.switchAgentView(false);
         }
     }
@@ -48,6 +51,8 @@
         return {
             provider: window.__omtAgentProvider,
             core: window.__omtAgentCore,
+            memory: window.__omtAgentMemory,
+            schedule: window.__omtAgentSchedule,
             tools: window.__omtAgentTools,
             store: window.__omtAgentStore,
             perm: window.__omtAgentPerm,
@@ -148,6 +153,13 @@
             });
         }
         window.addEventListener('pagehide', () => this._agentSettingsCancelProbe());
+        // Another window turned auto-approve off: so is it here. Turning it
+        // on stays with the window (and the dialog) it was confirmed in.
+        window.addEventListener('storage', (event) => {
+            if (event.key !== null && event.key !== 'omt_agent_yolo') return;
+            const perm = this._agentMods().perm;
+            if (perm && perm.loadYolo && !perm.loadYolo(localStorage)) this._agentSyncYolo(false);
+        });
         this._agentState = {
             inited: true,
             harness: null,
@@ -157,8 +169,9 @@
             draftMeta: null,
             plan: [],
             running: false,
-            directKey: '',
             renderLog: [],
+            // Files and images staged in the composer for the next message.
+            attachments: [],
             // Remembered (provider, model) selection from the last visit.
             activeProfileId: (() => {
                 try { return localStorage.getItem('omt_agent_active_profile'); } catch (e) { return null; }
@@ -175,11 +188,29 @@
         this._agentRenderProfiles();
         this._agentRefreshSessionList();
         this._agentUpdateStatus();
+        this._agentOpenChannel();
+        if (this._agentInOwnWindow()) this._agentPost({ type: 'ready' });
         return true;
     }
 
     switchAgentView(show) {
         if (show && !this._agentEnsureInited()) return;
+        // Docked: Osan sits beside the terminal instead of replacing it, so
+        // none of the full-page bookkeeping below applies.
+        if (show && this._agentDockWanted()) { this._agentShowDocked(); return; }
+        if (this._agentDocked) {
+            // Closing the dock — or the window became too narrow for it and
+            // the view opens full page instead.
+            this._agentHideDocked();
+            if (!show) return;
+        }
+        this.switchAgentViewFullPage(show);
+        if (show) this._agentRenderPlacement();
+    }
+
+    // Osan as the whole page: the terminal chrome stays mounted underneath
+    // and comes back exactly as it was.
+    switchAgentViewFullPage(show) {
         const agentView = document.getElementById('agentView');
         const terminalView = document.getElementById('terminalView');
         const mainArea = document.getElementById('mainArea');
@@ -308,6 +339,28 @@
         topNew.appendChild(topNewLabel);
         topNew.addEventListener('click', () => { void this._agentNewSession(); });
         headerActions.appendChild(topNew);
+        // Where Osan lives: beside the terminal, the whole page, or a
+        // window of its own.
+        const placement = document.createElement('div');
+        placement.id = 'agentPlacement';
+        placement.className = 'agent-placement';
+        placement.setAttribute('role', 'group');
+        placement.setAttribute('aria-label', this._agentT('agent_placement'));
+        const shapes = {
+            dock: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/>',
+            page: '<rect x="3" y="4" width="18" height="16" rx="2"/>',
+            window: '<path d="M14 4h6v6M20 4l-8 8M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
+        };
+        for (const name of ['dock', 'page', 'window']) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.placement = name;
+            btn.className = 'agent-placement-btn';
+            btn.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + shapes[name] + '</svg>');
+            btn.addEventListener('click', () => { void this._agentSetPlacement(name); });
+            placement.appendChild(btn);
+        }
+        headerActions.appendChild(placement);
         const back = document.createElement('button');
         back.type = 'button';
         back.id = 'agentBackBtn';
@@ -341,7 +394,10 @@
         search.autocomplete = 'off';
         search.placeholder = this._agentT('agent_search_chats');
         search.setAttribute('aria-label', this._agentT('agent_search_chats'));
-        search.addEventListener('input', () => this._agentRenderSessionList());
+        search.addEventListener('input', () => {
+            this._agentRenderSessionList();
+            this._agentQueueTranscriptSearch();
+        });
         sidebarHead.appendChild(search);
         sidebar.appendChild(sidebarHead);
         const sessionList = document.createElement('div');
@@ -380,6 +436,14 @@
         scopeBtn.className = 'osan-scope-btn';
         scopeBtn.addEventListener('click', () => { void this._agentOpenScopeDialog(); });
         chatHeader.appendChild(scopeBtn);
+        const exportBtn = document.createElement('button');
+        exportBtn.type = 'button';
+        exportBtn.id = 'agentExportBtn';
+        exportBtn.className = 'osan-scope-btn agent-export-btn';
+        exportBtn.textContent = this._agentT('agent_export_chat');
+        exportBtn.title = this._agentT('agent_export_chat_title');
+        exportBtn.addEventListener('click', () => { void this._agentExportCurrentSession(); });
+        chatHeader.appendChild(exportBtn);
         const status = document.createElement('span');
         status.id = 'agentStatus';
         status.className = 'agent-status';
@@ -434,13 +498,50 @@
         composer.className = 'agent-composer';
         const composerBox = document.createElement('div');
         composerBox.className = 'agent-composer-box';
+        composerBox.id = 'agentComposerBox';
+        const slashMenu = document.createElement('div');
+        slashMenu.id = 'agentSlashMenu';
+        slashMenu.className = 'agent-slash-menu';
+        slashMenu.hidden = true;
+        slashMenu.setAttribute('role', 'listbox');
+        composerBox.appendChild(slashMenu);
+        const attachRow = document.createElement('div');
+        attachRow.id = 'agentAttachments';
+        attachRow.className = 'agent-attachments';
+        attachRow.hidden = true;
+        composerBox.appendChild(attachRow);
         const input = document.createElement('textarea');
         input.id = 'agentInput';
         input.rows = 2;
         input.placeholder = this._agentT('agent_input_placeholder');
         input.setAttribute('aria-label', this._agentT('agent_input_placeholder'));
-        input.addEventListener('input', () => this._agentResizeInput(input));
+        input.addEventListener('input', () => {
+            this._agentResizeInput(input);
+            this._agentUpdateSlashMenu();
+        });
+        // Files on the clipboard (a screenshot, a copied file) attach
+        // instead of pasting their name as text.
+        input.addEventListener('paste', (ev) => {
+            const files = ev.clipboardData && ev.clipboardData.files;
+            if (!files || !files.length) return;
+            ev.preventDefault();
+            void this._agentAddFiles(files);
+        });
+        composerBox.addEventListener('dragover', (ev) => {
+            if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types || []).includes('Files')) return;
+            ev.preventDefault();
+            composerBox.classList.add('is-drop-target');
+        });
+        composerBox.addEventListener('dragleave', () => composerBox.classList.remove('is-drop-target'));
+        composerBox.addEventListener('drop', (ev) => {
+            composerBox.classList.remove('is-drop-target');
+            const files = ev.dataTransfer && ev.dataTransfer.files;
+            if (!files || !files.length) return;
+            ev.preventDefault();
+            void this._agentAddFiles(files);
+        });
         input.addEventListener('keydown', (ev) => {
+            if (this._agentSlashMenuKey(ev)) return;
             if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;
             // Mobile keyboards use Enter for a line break; Ctrl/Meta+Enter
             // remains an explicit send shortcut on every platform.
@@ -455,6 +556,7 @@
         // swap by run state (only one is ever visible).
         const footer = document.createElement('div');
         footer.className = 'agent-composer-footer';
+        footer.appendChild(this._agentBuildComposerTools());
         const inputHint = document.createElement('div');
         inputHint.className = 'agent-input-hint';
         inputHint.textContent = this._agentT('agent_input_hint');
@@ -504,6 +606,9 @@
         this._agentBindEscapeHandler();
         this._agentResizeInput(input);
         window.__omtDropdowns?.mountOmtDropdownsIn(controls);
+        this._agentRenderPlacement();
+        this._agentRenderPermPill();
+        this._agentRenderContextMeter();
     }
 
     _agentModalHost() {
@@ -974,6 +1079,7 @@
                 if (harness && typeof harness.requestStop === 'function') harness.requestStop();
                 return;
             }
+            if (this._agentClosePopover()) return;
             const sidebar = document.getElementById('agentSessionSidebar');
             if (sidebar && sidebar.classList.contains('is-open')) {
                 this._agentToggleSessionSidebar(false);
@@ -992,7 +1098,7 @@
         sidebar.classList.toggle('is-open', next);
         if (backdrop) backdrop.classList.toggle('is-visible', next);
         if (toggle) toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
-        sidebar.setAttribute('aria-hidden', this.isNarrowViewport() && !next ? 'true' : 'false');
+        sidebar.setAttribute('aria-hidden', this._agentCompactLayout() && !next ? 'true' : 'false');
     }
 
     // Auto-grow between 2 rows (~56px) and 5 rows (~118px) at the current
@@ -1356,6 +1462,133 @@
         void this._agentSettingsSelectProfile('__new__', picker);
     }
 
+    _agentProviderPresets() {
+        // Quick provider presets bar (sourced from verified endpoints; uncertain
+        // model limits default to 262144 / 65536).
+        const DEFAULT_CTX = 262144;
+        const DEFAULT_OUT = 65536;
+        const list = [
+            { label: 'DeepSeek', name: 'DeepSeek', keys: 'https://platform.deepseek.com/api_keys', url: 'https://api.deepseek.com/v1', protocol: 'openai', alias: 'deepseek 深度求索', models: [
+                { id: 'deepseek-v4.1-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-v4-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-reasoner', ctx: 128000, out: 65536 },
+            ] },
+            { label: 'Anthropic Claude', name: 'Anthropic', keys: 'https://console.anthropic.com/settings/keys', url: 'https://api.anthropic.com', protocol: 'anthropic', alias: 'claude 克劳德', models: [
+                { id: 'claude-sonnet-5-6', ctx: 200000, out: 64000, vision: true },
+                { id: 'claude-opus-5-6', ctx: 200000, out: 64000, vision: true },
+                { id: 'claude-haiku-5-5', ctx: 200000, out: 64000, vision: true },
+            ] },
+            { label: 'OpenAI', name: 'OpenAI', keys: 'https://platform.openai.com/api-keys', url: 'https://api.openai.com/v1', protocol: 'openai', alias: 'openai gpt', models: [
+                { id: 'gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'gpt-6-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Google Gemini', name: 'Google Gemini', keys: 'https://aistudio.google.com/apikey', url: 'https://generativelanguage.googleapis.com/v1beta/openai', protocol: 'openai', alias: 'gemini 谷歌', models: [
+                { id: 'gemini-3.8-flash', ctx: 1048576, out: 65536 },
+                { id: 'gemini-flash-latest', ctx: 1048576, out: 65536 },
+            ] },
+            { label: 'xAI Grok', name: 'xAI Grok', keys: 'https://console.x.ai', url: 'https://api.x.ai/v1', protocol: 'openai', alias: 'grok 马斯克', models: [
+                { id: 'grok-4.7', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'grok-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'OpenRouter', name: 'OpenRouter', keys: 'https://openrouter.ai/settings/keys', url: 'https://openrouter.ai/api/v1', protocol: 'openai', alias: 'openrouter 聚合', models: [
+                { id: 'openai/gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'anthropic/claude-sonnet-5-5', ctx: 200000, out: 64000 },
+            ] },
+            { label: '智谱（bigmodel.cn）', name: '智谱', keys: 'https://open.bigmodel.cn/usercenter/apikeys', url: 'https://open.bigmodel.cn/api/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 glm bigmodel', models: [
+                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '智谱 Coding Plan', name: '智谱 Coding Plan', url: 'https://open.bigmodel.cn/api/coding/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 coding glm', models: [
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'z.ai（API）', name: 'z.ai', url: 'https://api.z.ai/api/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 glm', models: [
+                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'z.ai（Coding Plan）', name: 'z.ai Coding Plan', url: 'https://api.z.ai/api/coding/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 coding glm', models: [
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Kimi（Moonshot）', name: 'Kimi', keys: 'https://platform.moonshot.cn/console/api-keys', url: 'https://api.moonshot.cn/v1', protocol: 'openai', alias: 'kimi moonshot 月之暗面', models: [
+                { id: 'kimi-k3', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'kimi-k2.7-code-highspeed', ctx: 262144, out: DEFAULT_OUT },
+            ] },
+            { label: 'Kimi Coding', name: 'Kimi Coding', url: 'https://api.kimi.com/coding/v1', protocol: 'openai', alias: 'kimi coding 月之暗面', models: [
+                { id: 'kimi-for-coding', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'k3-256k', ctx: 262144, out: DEFAULT_OUT },
+            ] },
+            { label: 'MiniMax', name: 'MiniMax', url: 'https://api.minimax.cn/anthropic/v1', protocol: 'anthropic', alias: 'minimax 海螺', models: [
+                { id: 'MiniMax-M3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'MiniMax-M2.7-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阿里云百炼', name: '阿里云百炼', keys: 'https://bailian.console.aliyun.com', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', protocol: 'openai', alias: 'dashscope qwen 通义 阿里', models: [
+                { id: 'qwen3.8-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阿里云百炼（Coding）', name: '阿里云百炼 Coding', url: 'https://coding.dashscope.aliyuncs.com/v1', protocol: 'openai', alias: 'dashscope qwen 通义 coding 阿里', models: [
+                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'qwen3.6-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '腾讯云 TokenHub', name: '腾讯云 TokenHub', url: 'https://tokenhub.tencentmaas.com/v1', protocol: 'openai', alias: 'tencent 腾讯 混元 hunyuan', models: [
+                { id: 'hy4-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'hy3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '腾讯云 Coding Plan', name: '腾讯云 Coding Plan', url: 'https://api.lkeap.cloud.tencent.com/coding/v3', protocol: 'openai', alias: 'tencent 腾讯 coding 混元', models: [
+                { id: 'tc-code-latest', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'hunyuan-turbos', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '字节火山方舟', name: '火山方舟', url: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 doubao 字节', models: [
+                { id: 'doubao-seed-1-6', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'deepseek-v3-1-terminus', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: '字节火山方舟（Coding）', name: '火山方舟 Coding', url: 'https://ark.cn-beijing.volces.com/api/coding/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 coding 字节', models: [
+                { id: 'doubao-seed-code-1-6', ctx: 262144, out: DEFAULT_OUT },
+                { id: 'klm-r-11b', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '小米 MiMo', name: '小米 MiMo', url: 'https://api.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米', models: [
+                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '小米 MiMo（Token Plan）', name: '小米 MiMo Token', url: 'https://token-plan-cn.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米 token', models: [
+                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'SiliconFlow 硅基流动', name: 'SiliconFlow', keys: 'https://cloud.siliconflow.cn/account/ak', url: 'https://api.siliconflow.cn/v1', protocol: 'openai', alias: 'siliconflow 硅基 聚合', models: [
+                { id: 'zai-org/GLM-5.2', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-ai/DeepSeek-V4-Pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '阶跃星辰 StepFun', name: 'StepFun', url: 'https://api.stepfun.com/v1', protocol: 'openai', alias: 'stepfun 阶跃', models: [
+                { id: 'step-5-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'step-3.7-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Mistral', name: 'Mistral', keys: 'https://console.mistral.ai/api-keys', url: 'https://api.mistral.ai/v1', protocol: 'openai', alias: 'mistral 法国', models: [
+                { id: 'mistral-large-latest', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: 'Groq', name: 'Groq', keys: 'https://console.groq.com/keys', url: 'https://api.groq.com/openai/v1', protocol: 'openai', alias: 'groq llama', models: [
+                { id: 'llama-3.3-70b-versatile', ctx: 131072, out: 32768 },
+            ] },
+            { label: 'Perplexity', name: 'Perplexity', url: 'https://api.perplexity.ai', protocol: 'openai', alias: 'perplexity 搜索', models: [
+                { id: 'sonar-pro', ctx: 200000, out: DEFAULT_OUT },
+            ] },
+            { label: 'Together', name: 'Together', url: 'https://api.together.xyz/v1', protocol: 'openai', alias: 'together 聚合', models: [
+                { id: 'meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'Fireworks', name: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1', protocol: 'openai', alias: 'fireworks 聚合', models: [
+                { id: 'accounts/fireworks/models/kimi-k2-instruct', ctx: 131072, out: DEFAULT_OUT },
+            ] },
+            { label: '讯飞星火 SenseNova', name: 'SenseNova', url: 'https://token.sensenova.cn/v1', protocol: 'openai', alias: '讯飞 iflytek sensenova 星火', models: [
+                { id: 'sensenova-6.8-flash-lite', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'deepseek-v4-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: '魔搭 ModelScope', name: 'ModelScope', url: 'https://api-inference.modelscope.cn/v1', protocol: 'openai', alias: 'modelscope 魔搭 阿里 免费', models: [
+                { id: 'ZhipuAI/GLM-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+        ];
+        return { DEFAULT_CTX, DEFAULT_OUT, list };
+    }
+
     _agentRenderAgentSettingsInto(el) {
         if (!el) return;
         // Entering from the Settings page (agent panel never opened) must
@@ -1508,128 +1741,7 @@
         const form = document.createElement('div');
         form.className = 'agent-settings-form';
 
-        // Quick provider presets bar (sourced from verified endpoints; uncertain
-        // model limits default to 262144 / 65536).
-        const DEFAULT_CTX = 262144;
-        const DEFAULT_OUT = 65536;
-        const OSAN_PRESETS = [
-            { label: 'DeepSeek', name: 'DeepSeek', url: 'https://api.deepseek.com/v1', protocol: 'openai', alias: 'deepseek 深度求索', models: [
-                { id: 'deepseek-v4.1-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-v4-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-reasoner', ctx: 128000, out: 65536 },
-            ] },
-            { label: 'Anthropic Claude', name: 'Anthropic', url: 'https://api.anthropic.com', protocol: 'anthropic', alias: 'claude 克劳德', models: [
-                { id: 'claude-sonnet-5-5', ctx: 200000, out: 64000 },
-                { id: 'claude-haiku-5-5', ctx: 200000, out: 64000 },
-            ] },
-            { label: 'OpenAI', name: 'OpenAI', url: 'https://api.openai.com/v1', protocol: 'openai', alias: 'openai gpt', models: [
-                { id: 'gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'gpt-6-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Google Gemini', name: 'Google Gemini', url: 'https://generativelanguage.googleapis.com/v1beta/openai', protocol: 'openai', alias: 'gemini 谷歌', models: [
-                { id: 'gemini-3.8-flash', ctx: 1048576, out: 65536 },
-                { id: 'gemini-flash-latest', ctx: 1048576, out: 65536 },
-            ] },
-            { label: 'xAI Grok', name: 'xAI Grok', url: 'https://api.x.ai/v1', protocol: 'openai', alias: 'grok 马斯克', models: [
-                { id: 'grok-4.7', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'grok-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'OpenRouter', name: 'OpenRouter', url: 'https://openrouter.ai/api/v1', protocol: 'openai', alias: 'openrouter 聚合', models: [
-                { id: 'openai/gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'anthropic/claude-sonnet-5-5', ctx: 200000, out: 64000 },
-            ] },
-            { label: '智谱（bigmodel.cn）', name: '智谱', url: 'https://open.bigmodel.cn/api/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 glm bigmodel', models: [
-                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '智谱 Coding Plan', name: '智谱 Coding Plan', url: 'https://open.bigmodel.cn/api/coding/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 coding glm', models: [
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'z.ai（API）', name: 'z.ai', url: 'https://api.z.ai/api/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 glm', models: [
-                { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'z.ai（Coding Plan）', name: 'z.ai Coding Plan', url: 'https://api.z.ai/api/coding/paas/v4', protocol: 'openai', alias: 'zai 智谱国际 coding glm', models: [
-                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'glm-5.3-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Kimi（Moonshot）', name: 'Kimi', url: 'https://api.moonshot.cn/v1', protocol: 'openai', alias: 'kimi moonshot 月之暗面', models: [
-                { id: 'kimi-k3', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'kimi-k2.7-code-highspeed', ctx: 262144, out: DEFAULT_OUT },
-            ] },
-            { label: 'Kimi Coding', name: 'Kimi Coding', url: 'https://api.kimi.com/coding/v1', protocol: 'openai', alias: 'kimi coding 月之暗面', models: [
-                { id: 'kimi-for-coding', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'k3-256k', ctx: 262144, out: DEFAULT_OUT },
-            ] },
-            { label: 'MiniMax', name: 'MiniMax', url: 'https://api.minimax.cn/anthropic/v1', protocol: 'anthropic', alias: 'minimax 海螺', models: [
-                { id: 'MiniMax-M3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'MiniMax-M2.7-highspeed', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '阿里云百炼', name: '阿里云百炼', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', protocol: 'openai', alias: 'dashscope qwen 通义 阿里', models: [
-                { id: 'qwen3.8-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '阿里云百炼（Coding）', name: '阿里云百炼 Coding', url: 'https://coding.dashscope.aliyuncs.com/v1', protocol: 'openai', alias: 'dashscope qwen 通义 coding 阿里', models: [
-                { id: 'qwen3.7-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'qwen3.6-plus', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '腾讯云 TokenHub', name: '腾讯云 TokenHub', url: 'https://tokenhub.tencentmaas.com/v1', protocol: 'openai', alias: 'tencent 腾讯 混元 hunyuan', models: [
-                { id: 'hy4-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'hy3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '腾讯云 Coding Plan', name: '腾讯云 Coding Plan', url: 'https://api.lkeap.cloud.tencent.com/coding/v3', protocol: 'openai', alias: 'tencent 腾讯 coding 混元', models: [
-                { id: 'tc-code-latest', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'hunyuan-turbos', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '字节火山方舟', name: '火山方舟', url: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 doubao 字节', models: [
-                { id: 'doubao-seed-1-6', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'deepseek-v3-1-terminus', ctx: 131072, out: DEFAULT_OUT },
-            ] },
-            { label: '字节火山方舟（Coding）', name: '火山方舟 Coding', url: 'https://ark.cn-beijing.volces.com/api/coding/v3', protocol: 'openai', alias: 'volcengine 火山 豆包 coding 字节', models: [
-                { id: 'doubao-seed-code-1-6', ctx: 262144, out: DEFAULT_OUT },
-                { id: 'klm-r-11b', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '小米 MiMo', name: '小米 MiMo', url: 'https://api.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米', models: [
-                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '小米 MiMo（Token Plan）', name: '小米 MiMo Token', url: 'https://token-plan-cn.xiaomimimo.com/v1', protocol: 'openai', alias: 'xiaomi mimo 小米 token', models: [
-                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'mimo-v2.6-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'SiliconFlow 硅基流动', name: 'SiliconFlow', url: 'https://api.siliconflow.cn/v1', protocol: 'openai', alias: 'siliconflow 硅基 聚合', models: [
-                { id: 'zai-org/GLM-5.2', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-ai/DeepSeek-V4-Pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '阶跃星辰 StepFun', name: 'StepFun', url: 'https://api.stepfun.com/v1', protocol: 'openai', alias: 'stepfun 阶跃', models: [
-                { id: 'step-5-preview', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'step-3.7-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Mistral', name: 'Mistral', url: 'https://api.mistral.ai/v1', protocol: 'openai', alias: 'mistral 法国', models: [
-                { id: 'mistral-large-latest', ctx: 131072, out: DEFAULT_OUT },
-            ] },
-            { label: 'Groq', name: 'Groq', url: 'https://api.groq.com/openai/v1', protocol: 'openai', alias: 'groq llama', models: [
-                { id: 'llama-3.3-70b-versatile', ctx: 131072, out: 32768 },
-            ] },
-            { label: 'Perplexity', name: 'Perplexity', url: 'https://api.perplexity.ai', protocol: 'openai', alias: 'perplexity 搜索', models: [
-                { id: 'sonar-pro', ctx: 200000, out: DEFAULT_OUT },
-            ] },
-            { label: 'Together', name: 'Together', url: 'https://api.together.xyz/v1', protocol: 'openai', alias: 'together 聚合', models: [
-                { id: 'meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: 'Fireworks', name: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1', protocol: 'openai', alias: 'fireworks 聚合', models: [
-                { id: 'accounts/fireworks/models/kimi-k2-instruct', ctx: 131072, out: DEFAULT_OUT },
-            ] },
-            { label: '讯飞星火 SenseNova', name: 'SenseNova', url: 'https://token.sensenova.cn/v1', protocol: 'openai', alias: '讯飞 iflytek sensenova 星火', models: [
-                { id: 'sensenova-6.8-flash-lite', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'deepseek-v4-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-            { label: '魔搭 ModelScope', name: 'ModelScope', url: 'https://api-inference.modelscope.cn/v1', protocol: 'openai', alias: 'modelscope 魔搭 阿里 免费', models: [
-                { id: 'ZhipuAI/GLM-4.6', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-                { id: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
-            ] },
-        ];
+        const { DEFAULT_CTX, DEFAULT_OUT, list: OSAN_PRESETS } = this._agentProviderPresets();
         const presetWrap = document.createElement('details');
         const summary = document.createElement('summary');
         summary.textContent = this._agentT('osan_select_template');
@@ -1684,11 +1796,22 @@
                         display_name: m.id,
                         max_context: m.ctx || DEFAULT_CTX,
                         max_output: m.out || DEFAULT_OUT,
+                        ...(typeof m.vision === 'boolean' ? { vision: m.vision } : {}),
                     });
                 }
                 if (modelList[0]) this._agentSettingsRefreshModelChoice(modelList[0].id);
             }
+            this._agentResetModelCatalog();
+            this._agentRenderProviderTarget();
             this._agentSettingsUpdateStatus(this._agentT('agent_settings_unsaved'), 'dirty');
+        };
+        form.applyPreset = (name) => {
+            const preset = OSAN_PRESETS.find((p) => p.name === name);
+            if (!preset) return false;
+            applyPreset(preset);
+            summary.textContent = preset.label;
+            presetWrap.open = false;
+            return true;
         };
         const renderPresetChips = () => {
             const q = presetSearch.value.trim().toLowerCase();
@@ -1715,13 +1838,32 @@
                 chip.textContent = preset.label;
                 chip.title = `${preset.url} · ${(preset.models || []).map((m) => m.id).join(', ')}`;
                 chip.addEventListener('click', () => {
-                    applyPreset(preset);
-                    summary.textContent = preset.label;
-                    presetWrap.open = false;
+                    form.applyPreset(preset.name);
+                    document.getElementById('agentProfileApiKey')?.focus();
                 });
                 presetChips.appendChild(chip);
             }
+            const custom = document.createElement('button');
+            custom.type = 'button';
+            custom.className = 'osan-preset-chip is-custom';
+            custom.setAttribute('data-agent-settings-control', 'true');
+            custom.textContent = this._agentT('osan_preset_custom');
+            custom.addEventListener('click', () => {
+                summary.textContent = this._agentT('osan_preset_custom');
+                presetWrap.open = false;
+                advanced.open = true;
+                document.getElementById('agentProfileBaseUrl')?.focus();
+            });
+            presetChips.appendChild(custom);
         };
+        // What a preset fills in and few people need to touch. Everything
+        // appended here still sits in the same form.
+        const advanced = document.createElement('details');
+        advanced.id = 'agentProfileAdvanced';
+        advanced.className = 'agent-provider-advanced';
+        const advancedSummary = document.createElement('summary');
+        advancedSummary.textContent = this._agentT('agent_provider_advanced');
+        advanced.appendChild(advancedSummary);
         presetSearch.addEventListener('input', renderPresetChips);
         renderPresetChips();
         presetWrap.appendChild(presetChips);
@@ -1751,7 +1893,7 @@
                 hint.textContent = this._agentT(options.hint, options.vars);
                 field.appendChild(hint);
             }
-            form.appendChild(field);
+            advanced.appendChild(field);
             return input;
         };
         addField('agentProfileName', 'agent_profile_name', {
@@ -1765,6 +1907,7 @@
             spellcheck: false,
         });
         baseUrlInput.addEventListener('input', () => {
+            this._agentRenderProviderTarget();
             const keyEl = document.getElementById('agentProfileApiKey');
             if (!keyEl || !keyEl.value || !this._agentKeyBoundOrigin) return;
             try {
@@ -1803,7 +1946,7 @@
         protoHint.className = 'agent-field-hint';
         protoHint.textContent = this._agentT('agent_profile_protocol_hint');
         protoField.appendChild(protoHint);
-        form.appendChild(protoField);
+        advanced.appendChild(protoField);
 
         const modelsField = document.createElement('div');
         modelsField.className = 'agent-field agent-models-field';
@@ -1832,7 +1975,7 @@
         });
         modelsWrap.appendChild(addModelBtn);
         modelsField.appendChild(modelsWrap);
-        form.appendChild(modelsField);
+        advanced.appendChild(modelsField);
 
         const modelField = document.createElement('div');
         modelField.className = 'agent-field';
@@ -1850,7 +1993,22 @@
         modelHint.className = 'agent-field-hint';
         modelHint.textContent = this._agentT('agent_profile_default_model_hint');
         modelField.appendChild(modelHint);
-        form.appendChild(modelField);
+        const fetchRow = document.createElement('div');
+        fetchRow.className = 'agent-model-fetch-row';
+        const fetchBtn = document.createElement('button');
+        fetchBtn.type = 'button';
+        fetchBtn.id = 'agentModelFetch';
+        fetchBtn.className = 'modal-btn';
+        fetchBtn.setAttribute('data-agent-settings-control', 'true');
+        fetchBtn.textContent = this._agentT('agent_model_fetch');
+        fetchBtn.addEventListener('click', () => { void this._agentFetchModels(); });
+        fetchRow.appendChild(fetchBtn);
+        modelField.appendChild(fetchRow);
+        const catalog = document.createElement('div');
+        catalog.id = 'agentModelCatalog';
+        catalog.className = 'agent-model-catalog';
+        catalog.hidden = true;
+        modelField.appendChild(catalog);
 
         const keyField = document.createElement('div');
         keyField.className = 'agent-field agent-secret-field';
@@ -1900,7 +2058,34 @@
         keyState.className = 'agent-caps';
         keyState.setAttribute('role', 'status');
         keyField.appendChild(keyState);
+        const keyLink = document.createElement('a');
+        keyLink.id = 'agentKeyLink';
+        keyLink.className = 'agent-key-link';
+        keyLink.target = '_blank';
+        keyLink.rel = 'noopener noreferrer';
+        keyLink.textContent = this._agentT('agent_key_get') + ' ↗';
+        keyLink.hidden = true;
+        keyField.appendChild(keyLink);
+        if (!this._agentCanUseNativeProvider()) {
+            keyHint.textContent = this._agentT('agent_key_browser_hint');
+            const keep = document.createElement('label');
+            keep.className = 'agent-key-keep';
+            const keepBox = document.createElement('input');
+            keepBox.type = 'checkbox';
+            keepBox.id = 'agentKeyKeepTab';
+            const keepText = document.createElement('span');
+            keepText.textContent = this._agentT('agent_key_keep_tab');
+            keep.appendChild(keepBox);
+            keep.appendChild(keepText);
+            keyField.appendChild(keep);
+        }
+        const target = document.createElement('div');
+        target.id = 'agentProviderTarget';
+        target.className = 'agent-field-hint';
+        keyField.appendChild(target);
         form.appendChild(keyField);
+        form.appendChild(modelField);
+        form.appendChild(advanced);
 
         const schemeField = document.createElement('div');
         schemeField.className = 'agent-field';
@@ -1928,7 +2113,7 @@
         schemeHint.className = 'agent-field-hint';
         schemeHint.textContent = this._agentT('agent_profile_scheme_hint');
         schemeField.appendChild(schemeHint);
-        form.appendChild(schemeField);
+        advanced.appendChild(schemeField);
 
         addField('agentProfileExtraHeaders', 'agent_profile_extra_headers', {
             multiline: true,
@@ -1981,7 +2166,8 @@
             this._agentSettingsNewProfile = fresh;
             picker.dataset.editId = id;
             presetWrap.hidden = !fresh;
-            presetWrap.open = false;
+            presetWrap.open = fresh;
+            advanced.open = false;
             summary.textContent = this._agentT('osan_select_template');
             presetSearch.value = '';
             presetSearch.dispatchEvent(new window.Event('input'));
@@ -2001,6 +2187,14 @@
         this._agentLoadProfileForm();
         this._agentSettingsRenderProfileCards(profiles);
         this._agentRefreshKeyState();
+        // Came here from the setup card with a provider already picked.
+        const pending = this._agentPendingPreset;
+        if (pending && !this._settingsHarvestMode) {
+            this._agentPendingPreset = null;
+            picker.value = '__new__';
+            picker.openEditor('__new__');
+            if (!form.applyPreset(pending)) presetWrap.open = true;
+        }
 
         // yolo mode (§8.0) — double-confirm on enable, instant off. The
         // toggle lives in the settings page now, so it must read/write the
@@ -2045,8 +2239,7 @@
                 }
             }
             perm.saveYolo(localStorage, yoloCheck.checked);
-            const harness = this._agentCurrentHarness();
-            if (harness) harness.setYolo(yoloCheck.checked);
+            this._agentSyncYolo(yoloCheck.checked);
             yoloCheck.disabled = false;
             this._agentSettingsUpdateStatus(this._agentT('agent_settings_saved'), 'success');
             this._agentUpdateStatus();
@@ -2057,6 +2250,10 @@
         yoloLabel.appendChild(yoloText);
         yoloSection.appendChild(yoloLabel);
         el.appendChild(yoloSection);
+
+        this._agentRenderBehaviorSection(el);
+        this._agentRenderMemorySection(el);
+        this._agentRenderScheduleSection(el);
 
         // workspace grants (P2): desktop shells expose list + add + remove,
         // while mobile shells expose only their built-in app-private grant.
@@ -2304,45 +2501,101 @@
     // the active profile; the selection is remembered on the profile and
     // restored across restarts (localStorage round-trips via the profiles
     // array + the remembered active profile id).
+    //
+    // The picker lists every model of EVERY configured provider, so a chat
+    // can move to another provider from the composer — it used to list the
+    // active provider's models only, and changing provider meant a trip to
+    // Settings. An option's value carries both halves (see
+    // _agentModelOptionValue).
     _agentRenderModels() {
         const select = document.getElementById('agentModelSelect');
         if (!select) return;
-        const profile = this._agentActiveProfile();
+        const active = this._agentActiveProfile();
         select.textContent = '';
-        if (!profile) return;
-        const models = profile.models && profile.models.length ? profile.models : [profile.model];
-        const providerName = (profile.name || profile.id || '').trim();
-        for (const m of models) {
-            const opt = document.createElement('option');
-            const id = typeof m === 'string' ? m : m.id;
-            // Toolbar picker shows $provider/$model so the choice is
-            // unambiguous when several profiles expose the same model id.
-            opt.value = id;
-            opt.textContent = providerName ? (providerName + '/' + id) : id;
-            select.appendChild(opt);
+        if (!active) return;
+        for (const profile of this._agentProfiles()) {
+            const models = profile.models && profile.models.length ? profile.models : [profile.model];
+            const providerName = (profile.name || profile.id || '').trim();
+            for (const m of models) {
+                const opt = document.createElement('option');
+                const id = typeof m === 'string' ? m : m.id;
+                if (!id) continue;
+                // $provider/$model: unambiguous when several providers
+                // expose the same model id.
+                opt.value = this._agentModelOptionValue(profile.id, id);
+                opt.textContent = providerName ? (providerName + '/' + id) : id;
+                select.appendChild(opt);
+            }
         }
-        select.value = profile.model || models[0] || '';
+        select.value = this._agentModelOptionValue(active.id, active.model);
+    }
+
+    _agentModelOptionValue(profileId, modelId) {
+        return String(profileId) + '\u001f' + String(modelId);
     }
 
     _agentSelectedModel() {
         const select = document.getElementById('agentModelSelect');
-        if (select && select.value) return select.value;
+        if (select && select.value) {
+            const parts = String(select.value).split('\u001f');
+            return parts.length > 1 ? parts.slice(1).join('\u001f') : parts[0];
+        }
         const profile = this._agentActiveProfile();
         return profile ? profile.model : '';
     }
 
-    _agentOnModelChanged() {
-        const model = this._agentSelectedModel();
-        const profile = this._agentActiveProfile();
-        if (!model || !profile || profile.model === model) return;
+    _agentSelectedProfileId() {
+        const select = document.getElementById('agentModelSelect');
+        const parts = select && select.value ? String(select.value).split('\u001f') : [];
+        return parts.length > 1 ? parts[0] : (this._agentState && this._agentState.activeProfileId) || '';
+    }
+
+    // The provider entry a stored chat belongs to, with that chat's model
+    // selected again when the provider still lists it.
+    _agentProfileForMeta(meta) {
         const mods = this._agentMods();
         const profiles = this._agentProfiles();
-        const entry = profiles.find((p) => p.id === profile.id);
-        if (entry) {
-            entry.model = model;
-            mods.store.saveProfiles(localStorage, profiles);
+        const entry = meta ? profiles.find((p) => p.id === meta.provider) : null;
+        if (!entry) return null;
+        const wanted = meta.model ? String(meta.model) : '';
+        const listed = wanted && (entry.models || []).some((m) => (typeof m === 'string' ? m : m && m.id) === wanted);
+        if (listed && entry.model !== wanted) {
+            entry.model = wanted;
+            try { mods.store.saveProfiles(localStorage, profiles); } catch (e) { /* selection only */ }
         }
+        return entry;
+    }
+
+    _agentOnModelChanged() {
+        const model = this._agentSelectedModel();
+        const profileId = this._agentSelectedProfileId();
+        const current = this._agentActiveProfile();
+        if (!model || !current) return;
+        if (current.id === profileId && current.model === model) return;
+        const mods = this._agentMods();
+        const profiles = this._agentProfiles();
+        const entry = profiles.find((p) => p.id === profileId);
+        if (!entry) { this._agentRenderModels(); return; }
+        entry.model = model;
+        mods.store.saveProfiles(localStorage, profiles);
+        const providerChanged = current.id !== entry.id;
+        this._agentState.activeProfileId = entry.id;
         this._agentPersistSelection();
+        // The open chat follows at its next model call, and remembers the
+        // pair so reopening it comes back to the same provider and model.
+        const harness = this._agentCurrentHarness();
+        if (harness) {
+            this._agentApplyProfile(harness, entry);
+        }
+        void this._agentPatchCurrentMeta({ provider: entry.id, model });
+        if (providerChanged) {
+            if (document.getElementById('agentProfilePicker')) {
+                this._agentSettingsRenderProfilePicker(profiles);
+                this._agentLoadProfileForm();
+            }
+            void this._agentRefreshKeyState();
+        }
+        this._agentRenderContextMeter();
         this._agentUpdateStatus();
     }
 
@@ -2445,8 +2698,8 @@
         const fields = [
             ['agent_model_id', 'text', entry && entry.id, ''],
             ['agent_model_display', 'text', entry && entry.display_name, ''],
-            ['agent_model_ctx', 'number', entry && entry.max_context, '262144'],
-            ['agent_model_out', 'number', entry && entry.max_output, '65536'],
+            ['agent_model_ctx', 'number', (entry && entry.max_context) || '', this._agentT('agent_model_auto')],
+            ['agent_model_out', 'number', (entry && entry.max_output) || '', this._agentT('agent_model_auto')],
         ];
         const cardFields = document.createElement('div');
         cardFields.className = 'agent-model-card-fields';
@@ -2475,6 +2728,25 @@
             field.appendChild(input);
             cardFields.appendChild(field);
         }
+        const visionField = document.createElement('label');
+        visionField.className = 'agent-model-field';
+        const visionLabel = document.createElement('span');
+        visionLabel.className = 'agent-model-field-label';
+        visionLabel.textContent = this._agentT('agent_model_vision');
+        const vision = document.createElement('select');
+        vision.className = 'agent-model-vision';
+        vision.setAttribute('data-agent-settings-control', 'true');
+        for (const value of ['auto', 'yes', 'no']) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = this._agentT('agent_model_vision_' + value);
+            vision.appendChild(option);
+        }
+        vision.value = entry && typeof entry.vision === 'boolean' ? (entry.vision ? 'yes' : 'no') : 'auto';
+        vision.addEventListener('change', () => this._agentSettingsUpdateStatus());
+        visionField.appendChild(visionLabel);
+        visionField.appendChild(vision);
+        cardFields.appendChild(visionField);
         row.appendChild(cardFields);
         body.appendChild(row);
         this._agentSettingsRefreshModelChoice();
@@ -2493,16 +2765,24 @@
             if (inputs.length < 4) continue;
             const id = inputs[0].value.trim();
             if (!id) {
-                if (report) this.showMessageGuard(this._agentT('agent_model_need_id'));
+                if (report) {
+                    this._agentOpenAdvanced();
+                    this.showMessageGuard(this._agentT('agent_model_need_id'));
+                }
                 return null;
             }
             if (seen.has(id)) {
-                if (report) this.showMessageGuard(this._agentT('agent_model_dup_id', { id }));
+                if (report) {
+                    this._agentOpenAdvanced();
+                    this.showMessageGuard(this._agentT('agent_model_dup_id', { id }));
+                }
                 return null;
             }
             seen.add(id);
+            const vision = (row.querySelector('select.agent-model-vision') || {}).value;
             out.push({
                 id,
+                ...(vision === 'yes' || vision === 'no' ? { vision: vision === 'yes' } : {}),
                 display_name: inputs[1].value.trim() || id,
                 max_context: Math.max(0, Number(inputs[2].value) || 0),
                 max_output: Math.max(0, Number(inputs[3].value) || 0),
@@ -2562,7 +2842,166 @@
         if (profile && !document.getElementById('agentProfilePicker')?.dataset.editId) this._agentState.activeProfileId = profile.id;
         this._agentSettingsSyncProfilePicker();
         this._agentSettingsUpdateProfileActions();
+        this._agentResetModelCatalog();
+        this._agentRenderProviderTarget();
         this._agentSettingsMarkClean('provider');
+    }
+
+    _agentOpenAdvanced() {
+        const advanced = document.getElementById('agentProfileAdvanced');
+        if (advanced) advanced.open = true;
+    }
+
+    // Where the key will go, and where to get one: the address itself sits
+    // under Advanced.
+    _agentRenderProviderTarget() {
+        const target = document.getElementById('agentProviderTarget');
+        const link = document.getElementById('agentKeyLink');
+        const raw = String((document.getElementById('agentProfileBaseUrl') || {}).value || '').trim();
+        let origin = '';
+        try { origin = new URL(raw).origin; } catch (e) { /* still typing */ }
+        if (target) target.textContent = origin ? this._agentT('agent_provider_target', { origin }) : '';
+        if (link) {
+            const preset = origin && this._agentProviderPresets().list
+                .find((p) => p.keys && new URL(p.url).origin === origin);
+            link.hidden = !preset;
+            if (preset) link.href = preset.keys;
+        }
+    }
+
+    // --- the provider's own model list -------------------------------------
+
+    _agentResetModelCatalog() {
+        this._agentModelCatalog = null;
+        const host = document.getElementById('agentModelCatalog');
+        if (host) { host.textContent = ''; host.hidden = true; }
+    }
+
+    async _agentFetchModels() {
+        await this._agentRunProviderProbe(async ({ draft, transport, directApiKey, signal, isCurrent }) => {
+            this._agentSettingsUpdateStatus(this._agentT('agent_model_fetching'), 'info');
+            const models = await this._agentMods().provider.listModels({
+                profile: draft, transport, directApiKey, sessionId: 'osan', signal,
+            });
+            if (!isCurrent()) return;
+            this._agentModelCatalog = models;
+            this._agentRenderModelCatalog();
+            this._agentSettingsUpdateStatus(this._agentT(models.length
+                ? 'agent_model_fetched' : 'agent_model_fetched_none', { n: models.length }), 'info');
+        });
+    }
+
+    // Tick a model to offer it in the composer; its limits come along where
+    // the provider states them.
+    _agentRenderModelCatalog() {
+        const host = document.getElementById('agentModelCatalog');
+        const models = this._agentModelCatalog;
+        if (!host || !models) return;
+        host.textContent = '';
+        host.hidden = !models.length;
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'osan-preset-search';
+        search.placeholder = this._agentT('agent_model_filter');
+        search.setAttribute('aria-label', this._agentT('agent_model_filter'));
+        const list = document.createElement('div');
+        list.className = 'agent-model-catalog-list';
+        const rowFor = (id) => [...document.querySelectorAll('#agentModelRows .agent-model-row')]
+            .find((row) => row.querySelector('input').value.trim() === id);
+        const draw = () => {
+            const q = search.value.trim().toLowerCase();
+            list.textContent = '';
+            const hits = models.filter((m) => !q || (m.id + ' ' + m.display_name).toLowerCase().includes(q));
+            for (const model of hits.slice(0, 100)) {
+                const label = document.createElement('label');
+                label.className = 'agent-model-catalog-item';
+                const box = document.createElement('input');
+                box.type = 'checkbox';
+                box.value = model.id;
+                box.checked = !!rowFor(model.id);
+                box.addEventListener('change', () => {
+                    if (box.checked) {
+                        const blank = rowFor('');
+                        if (blank) blank.remove();
+                        this._agentAppendModelRow(model);
+                    } else {
+                        const row = rowFor(model.id);
+                        if (row) row.remove();
+                    }
+                    this._agentSettingsRefreshModelChoice();
+                    this._agentSettingsUpdateStatus();
+                });
+                const name = document.createElement('span');
+                name.textContent = model.id
+                    + (model.max_context ? ' · ' + this._agentFmtTokens(model.max_context) : '')
+                    + (model.vision === true ? ' · 🖼' : '');
+                label.appendChild(box);
+                label.appendChild(name);
+                list.appendChild(label);
+            }
+            if (hits.length > 100) {
+                const more = document.createElement('div');
+                more.className = 'agent-field-hint';
+                more.textContent = this._agentT('agent_model_filter_more', { n: hits.length - 100 });
+                list.appendChild(more);
+            }
+        };
+        search.addEventListener('input', draw);
+        draw();
+        host.appendChild(search);
+        host.appendChild(list);
+    }
+
+    // --- keys where nothing can store them ---------------------------------
+
+    // Without the native shell there is no key store. A key typed here lives
+    // in this page's memory; only on the user's say-so also in the tab's
+    // sessionStorage, which a reload keeps and closing the tab drops. It is
+    // bound to the provider's origin and never sent anywhere else.
+    _agentTabKeys() {
+        if (!this._agentTabKeyMap) {
+            this._agentTabKeyMap = {};
+            try {
+                const kept = JSON.parse(sessionStorage.getItem('omt_agent_tab_keys') || '{}');
+                if (kept && typeof kept === 'object') {
+                    for (const [id, item] of Object.entries(kept)) {
+                        if (item && item.key && item.origin) this._agentTabKeyMap[id] = { ...item, kept: true };
+                    }
+                }
+            } catch (e) { /* memory only */ }
+        }
+        return this._agentTabKeyMap;
+    }
+
+    _agentSetTabKey(profileId, key, origin, keep) {
+        const keys = this._agentTabKeys();
+        if (key) keys[profileId] = { key: String(key), origin, kept: keep === true };
+        else delete keys[profileId];
+        try {
+            const kept = Object.fromEntries(Object.entries(keys).filter(([, item]) => item.kept)
+                .map(([id, item]) => [id, { key: item.key, origin: item.origin }]));
+            if (Object.keys(kept).length) sessionStorage.setItem('omt_agent_tab_keys', JSON.stringify(kept));
+            else sessionStorage.removeItem('omt_agent_tab_keys');
+        } catch (e) { /* memory only */ }
+        for (const harness of this._agentLiveHarnesses()) {
+            if (harness.profile && harness.profile.id === profileId) {
+                harness._directApiKey = this._agentDirectKeyFor(harness.profile);
+            }
+        }
+    }
+
+    _agentDirectKeyFor(profile) {
+        const item = profile && this._agentTabKeys()[profile.id];
+        if (!item) return null;
+        try { return new URL(profile.base_url).origin === item.origin ? item.key : null; } catch (e) { return null; }
+    }
+
+    // Profile and key change together: a key must never go out with another
+    // provider's request.
+    _agentApplyProfile(harness, profile) {
+        harness._directApiKey = this._agentDirectKeyFor(profile);
+        if (typeof harness.setProfile === 'function') harness.setProfile(profile);
+        else harness.profile = profile;
     }
 
     _agentHeaderErrorMessage(error) {
@@ -2577,6 +3016,7 @@
         if (!error.headerError) return this.showMessageGuard(message);
         if (error.headerError === 'scheme') document.getElementById('agentProfileScheme')?.focus();
         if (error.headerError === 'api_key_value') document.getElementById('agentProfileApiKey')?.focus();
+        this._agentOpenAdvanced();
         const field = document.getElementById('agentProfileExtraHeaders');
         if (!field || !error.line) return;
         const lines = field.value.split('\n');
@@ -2595,6 +3035,7 @@
             return false;
         }
         if (!models.length) {
+            this._agentOpenAdvanced();
             this.showMessageGuard(this._agentT('agent_model_need_one'));
             this._agentSettingsUpdateStatus(this._agentT('agent_model_need_one'), 'error');
             return false;
@@ -2610,6 +3051,7 @@
             normalizedBaseUrl = mods.store.normalizeProviderBaseUrl(baseUrlValue);
             parsedBaseUrl = new URL(normalizedBaseUrl);
         } catch (e) {
+            this._agentOpenAdvanced();
             this.showMessageGuard(this._agentT('agent_profile_bad_url'));
             this._agentSettingsUpdateStatus(this._agentT('agent_profile_bad_url'), 'error');
             return false;
@@ -2716,12 +3158,10 @@
         const invoke = this._hostInvoke;
         const caps = this._agentCaps();
         if (typeof invoke !== 'function' || !caps.secrets) {
-            if (typeof this.showMessage === 'function') {
-                this.showMessage(this._agentT('agent_error'),
-                    this._agentT('agent_secrets_need_omtn'), 'error');
-            }
             this._agentSettingsSecretPending = false;
-            return false;
+            this._agentSetTabKey(profile.id, value, origin,
+                !!(document.getElementById('agentKeyKeepTab') || {}).checked);
+            return true;
         }
         try {
             this._agentSettingsSecretPending = false;
@@ -2752,6 +3192,14 @@
     async _agentClearProviderSecret() {
         const profile = this._agentProfiles().find(p => p.id === this._agentEditingId());
         const invoke = this._hostInvoke;
+        if (profile && this._agentTabKeys()[profile.id]) {
+            this._agentSetTabKey(profile.id, null);
+            if (typeof invoke !== 'function' || !this._agentCaps().secrets) {
+                this._agentSettingsUpdateStatus(this._agentT('agent_profile_key_removed'), 'success');
+                this._agentRefreshKeyState();
+                return true;
+            }
+        }
         if (!profile || typeof invoke !== 'function' || this._agentSettingsBusy) return false;
         this._agentSettingsCancelProbe();
         this._agentSettingsSetBusy(true);
@@ -2863,7 +3311,14 @@
             : null;
         this._agentKeyStateLookup = lookup;
         stateEl.textContent = '';
-        if (!lookup) return;
+        if (!lookup) {
+            const item = profile && this._agentTabKeys()[profile.id];
+            if (item) {
+                stateEl.textContent = this._agentT(item.origin !== currentOrigin ? 'agent_profile_key_origin_mismatch'
+                    : item.kept ? 'agent_key_in_tab' : 'agent_key_in_memory');
+            }
+            return;
+        }
         try {
             const status = await lookup;
             if (this._agentKeyStateLookup !== lookup || this._agentSettingsNewProfile
@@ -2894,6 +3349,7 @@
         const mods = this._agentMods();
         const profiles = this._agentProfiles().filter((p) => p.id !== current.id);
         mods.store.saveProfiles(localStorage, profiles);
+        this._agentSetTabKey(current.id, null);
         if (this._agentState.activeProfileId === current.id) this._agentState.activeProfileId = profiles[0]?.id;
         delete document.getElementById('agentProfilePicker')?.dataset.editId;
         this._agentSettingsNewProfile = !profiles.length;
@@ -2982,7 +3438,72 @@
         }
     }
 
+    // What to do about a provider error, in the user's words.
+    _agentProviderAdvice(error) {
+        const status = (error && error.status) || Number((/HTTP (\d{3})/.exec(String((error && error.message) || error)) || [])[1]);
+        const key = status === 401 || status === 403 ? 'agent_advice_key'
+            : status === 402 || status === 429 ? 'agent_advice_quota'
+            : status === 404 ? 'agent_advice_not_found'
+            : !status && /Failed to fetch|NetworkError|Load failed/i.test(String((error && error.message) || error))
+                && !this._agentCanUseNativeProvider() ? 'agent_advice_cors' : '';
+        return key ? this._agentT(key) : '';
+    }
+
+    // Two questions, answered apart: is the address right and the key
+    // accepted (the model list), and does the selected model answer.
     async _agentTestProfileConnection() {
+        await this._agentRunProviderProbe(async ({ url, headers, draft, transport, directApiKey, signal, saved, isCurrent, allow }) => {
+            this._agentSettingsUpdateStatus(this._agentT('osan_test_running'), 'info');
+            let startedAt = Date.now();
+            const { status } = await transport.get({
+                url, headers, signal, headersOnly: true,
+                secretName: draft.secret_name, secretScheme: draft.secret_name
+                    ? (draft.secret_scheme || (draft.protocol === 'anthropic' ? 'x-api-key' : 'bearer')) : null,
+            });
+            if (!isCurrent()) return;
+            const ms = Date.now() - startedAt;
+            const reached = status >= 200 && status < 300;
+            const noList = status === 404 || status === 405;
+            if (!reached && !noList) {
+                throw Object.assign(new Error(`HTTP ${status} (${ms} ms)`), { status });
+            }
+            const first = this._agentT(reached ? 'osan_test_ok' : 'osan_test_endpoint_unsupported', { status, ms });
+            if (!draft.model) {
+                this._agentSettingsUpdateStatus(first, reached ? 'saved' : 'info');
+                return;
+            }
+            this._agentSettingsUpdateStatus((reached ? first + ' ' : '')
+                + this._agentT('osan_test_model_running', { model: draft.model }), 'info');
+            await allow(this._agentMods().provider.joinEndpoint(draft.base_url,
+                draft.protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions'), saved);
+            startedAt = Date.now();
+            // The first sign of an answer is enough; the rest is not paid for.
+            const answered = new AbortController();
+            const stop = () => answered.abort();
+            signal.addEventListener('abort', stop, { once: true });
+            let heard = false;
+            const hear = () => { heard = true; answered.abort(); };
+            try {
+                await this._agentMods().provider.streamCompletion({
+                    profile: draft, transport, directApiKey, sessionId: 'osan', signal: answered.signal,
+                    system: '', tools: [], onDelta: hear, onThinking: hear,
+                    messages: [{ role: 'user', blocks: [{ type: 'text', text: 'Reply with: ok' }] }],
+                });
+            } catch (error) {
+                if (!heard) throw error;
+            } finally {
+                signal.removeEventListener('abort', stop);
+            }
+            if (!isCurrent()) return;
+            this._agentSettingsUpdateStatus((reached ? first + ' ' : '')
+                + this._agentT('osan_test_model_ok', { model: draft.model, ms: Date.now() - startedAt }), 'saved');
+        });
+    }
+
+    // Runs `run` against the provider as the form describes it, saved or
+    // not: checks the address, the key and its origin, asks for consent where
+    // the build requires it, and reports what went wrong.
+    async _agentRunProviderProbe(run) {
         if (this._agentSettingsBusy) return;
         this._agentSettingsCancelProbe();
         const urlInput = document.getElementById('agentProfileBaseUrl');
@@ -3015,6 +3536,8 @@
         const profileId = this._agentSettingsNewProfile ? null : this._agentEditingId();
         const saved = !key && nativeAvailable && profileId
             ? this._agentProfiles().find(profile => profile.id === profileId) : null;
+        const tabKey = !saved && profileId
+            ? this._agentDirectKeyFor({ id: profileId, base_url: normalizedBase }) : null;
         const protocol = protoInput?.value === 'anthropic' ? 'anthropic' : 'openai';
         const secretScheme = document.getElementById('agentProfileScheme').value;
         const extra = document.getElementById('agentProfileExtraHeaders').value;
@@ -3025,7 +3548,7 @@
             }
             headers = provider.providerHeaders({
                 protocol, secret_scheme: secretScheme, extra_headers: extra,
-            }, { directApiKey: key, sessionId: 'osan', transportKind: saved ? 'omtn' : 'direct' });
+            }, { directApiKey: key || tabKey, sessionId: 'osan', transportKind: saved ? 'omtn' : 'direct' });
         } catch (error) {
             this._agentReportProfileError(error);
             return;
@@ -3061,41 +3584,38 @@
                 await this._agentConfirmProviderSend({ id: profileId }, { url, signal, probe: true });
             }
             if (this._agentSettingsProbe !== controller) return;
-            const startedAt = Date.now();
-            timer = setTimeout(() => {
-                timedOut = true;
-                controller.abort();
-            }, 8000);
-            let status;
-            if (saved) {
-                const response = await this._agentTransportFor(saved).get({
-                    url,
-                    headers,
-                    signal,
-                    headersOnly: true,
-                    secretName: saved.secret_name,
-                    secretScheme: secretScheme || (protocol === 'anthropic' ? 'x-api-key' : 'bearer'),
-                });
-                status = response.status;
-            } else {
-                const response = await fetch(url, {
-                    method: 'GET', headers, signal, credentials: 'omit', redirect: 'error',
-                });
-                status = response.status;
-                void response.body?.cancel().catch(() => {});
-            }
-            if (this._agentSettingsProbe !== controller) return;
-            const ms = Date.now() - startedAt;
-            if (status >= 200 && status < 300) {
-                this._agentSettingsUpdateStatus(this._agentT('osan_test_ok', { status, ms }), 'saved');
-            } else if (status === 404 || status === 405) {
-                this._agentSettingsUpdateStatus(this._agentT('osan_test_endpoint_unsupported', { status, ms }), 'info');
-            } else {
-                this._agentSettingsUpdateStatus(
-                    this._agentT('osan_test_failed', { error: `HTTP ${status} (${ms} ms)` }),
-                    'error',
-                );
-            }
+            const arm = () => {
+                clearTimeout(timer);
+                timer = setTimeout(() => {
+                    timedOut = true;
+                    controller.abort();
+                }, 20000);
+            };
+            arm();
+            const modelEl = document.getElementById('agentProfileModel');
+            const transport = saved ? this._agentTransportFor(saved) : provider.createDirectTransport();
+            await run({
+                url, headers, signal, saved, transport, directApiKey: key || tabKey,
+                draft: {
+                    id: profileId || 'draft', protocol, base_url: normalizedBase,
+                    secret_scheme: secretScheme || null, extra_headers: extra,
+                    secret_name: saved ? saved.secret_name : null,
+                    model: (modelEl && modelEl.value) || '',
+                    models: this._agentReadModelRows(false) || [],
+                },
+                isCurrent: () => this._agentSettingsProbe === controller,
+                // A chat request is a new address for the consent rule. For
+                // a saved profile its transport asks, in the words used for
+                // chats; a test's consent never stands in for that one.
+                allow: async (chatUrl, viaTransport) => {
+                    if (this._shellInfo?.app_store_managed) {
+                        clearTimeout(timer);
+                        if (viaTransport) return;
+                        await this._agentConfirmProviderSend({ id: 'probe:' + profileId }, { url: chatUrl, signal, probe: true });
+                    }
+                    arm();
+                },
+            });
         } catch (error) {
             if (this._agentSettingsProbe === controller) {
                 if (error?.code === 'consent_cancelled') {
@@ -3105,8 +3625,10 @@
                 } else if (timedOut || error?.code === 'timeout') {
                     this._agentSettingsUpdateStatus(this._agentT('osan_test_timeout'), 'error');
                 } else {
+                    const advice = this._agentProviderAdvice(error);
                     this._agentSettingsUpdateStatus(
-                        this._agentT('osan_test_failed', { error: String(error?.message || error) }),
+                        this._agentT('osan_test_failed', { error: String(error?.message || error) })
+                            + (advice ? ' ' + advice : ''),
                         'error',
                     );
                 }
@@ -3154,12 +3676,19 @@
             if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
             return (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
         });
-        const visible = metas.filter((meta) => {
+        // Text found inside conversations (see _agentQueueTranscriptSearch),
+        // for the query the box holds right now.
+        const hits = search && state.searchHits
+            && String(state.searchHits.query || '').toLocaleLowerCase() === search
+            ? state.searchHits.byId : null;
+        const matching = metas.filter((meta) => {
             if (!search) return true;
             const hay = [meta.title, meta.preview, meta.model, meta.provider]
                 .filter(Boolean).join(' ').toLocaleLowerCase();
-            return hay.includes(search);
-        }).slice(0, 50);
+            return hay.includes(search) || !!(hits && hits.has(meta.id));
+        });
+        const limit = Math.max(50, Number(state.sessionListLimit) || 50);
+        const visible = matching.slice(0, limit);
         list.textContent = '';
         if (!visible.length) {
             const empty = document.createElement('div');
@@ -3205,11 +3734,28 @@
             open.setAttribute('aria-label', this._agentCurrentTitle(meta));
             const title = document.createElement('strong');
             title.className = 'agent-session-title';
-            title.textContent = this._agentCurrentTitle(meta);
+            const chatStatus = this._agentChatStatus(meta.id);
+            if (chatStatus) {
+                const dot = document.createElement('span');
+                dot.className = chatStatus === 'running' ? 'osan-session-running' : 'osan-session-status is-' + chatStatus;
+                const label = this._agentT('agent_chat_status_' + chatStatus);
+                dot.title = label;
+                dot.setAttribute('aria-label', label);
+                if (chatStatus !== 'running') dot.textContent = label;
+                title.appendChild(dot);
+                row.classList.add('is-' + chatStatus);
+            }
+            title.appendChild(document.createTextNode(this._agentCurrentTitle(meta)));
             open.appendChild(title);
             const preview = document.createElement('span');
             preview.className = 'agent-session-preview';
-            preview.textContent = meta.preview && meta.title ? String(meta.preview) : '';
+            const hit = hits && hits.get(meta.id);
+            if (hit) {
+                preview.classList.add('is-search-hit');
+                preview.textContent = hit;
+            } else {
+                preview.textContent = meta.preview && meta.title ? String(meta.preview) : '';
+            }
             open.appendChild(preview);
             const metaLine = document.createElement('div');
             metaLine.className = 'osan-session-meta-line';
@@ -3227,6 +3773,12 @@
                 mChip.textContent = String(meta.model);
                 metaLine.appendChild(mChip);
             }
+            if (meta.origin === 'schedule') {
+                const rChip = document.createElement('span');
+                rChip.className = 'osan-session-chip';
+                rChip.textContent = this._agentT('agent_schedule_chip');
+                metaLine.appendChild(rChip);
+            }
             if (meta.scope && meta.scope.mode === 'scoped') {
                 const sChip = document.createElement('span');
                 sChip.className = 'osan-session-chip is-scoped';
@@ -3234,6 +3786,12 @@
                 const sc = (meta.scope.sessionIds || []).length;
                 sChip.textContent = `🔒 ${dc}/${sc}`;
                 metaLine.appendChild(sChip);
+            }
+            if (meta.yolo === true) {
+                const aChip = document.createElement('span');
+                aChip.className = 'osan-session-chip is-auto';
+                aChip.textContent = this._agentT('agent_perm_mode_chat');
+                metaLine.appendChild(aChip);
             }
             open.appendChild(metaLine);
             open.addEventListener('click', () => { void this._agentSwitchSession(meta.id); });
@@ -3260,6 +3818,17 @@
                 () => { void this._agentDeleteSession(meta.id); }, this._agentT('agent_delete_chat')));
             row.appendChild(actions);
             list.appendChild(row);
+        }
+        if (matching.length > visible.length) {
+            const more = document.createElement('button');
+            more.type = 'button';
+            more.className = 'agent-session-more';
+            more.textContent = this._agentT('agent_show_more_chats', { n: matching.length - visible.length });
+            more.addEventListener('click', () => {
+                state.sessionListLimit = limit + 50;
+                this._agentRenderSessionList();
+            });
+            list.appendChild(more);
         }
     }
 
@@ -3403,6 +3972,10 @@
             { label: this._agentT('agent_cancel'), value: false },
         ]);
         if (confirmed !== true) return false;
+        const run = this._agentRunMap().get(id);
+        if (run) await this._agentStopRun(run);
+        this._agentFinishedMap().delete(id);
+        this._agentRenderAttention();
         if (id === this._agentState.sessionId) await this._agentStopCurrentHarness();
         const isDraft = this._agentState.draftMeta && this._agentState.draftMeta.id === id;
         if (!isDraft && this._agentStore) {
@@ -3423,6 +3996,7 @@
             this._agentState.harness = null;
             this._agentState.sessionId = null;
             this._agentState.sessionMeta = null;
+            this._agentSetLocked(null);
             this._agentRenderTranscript([]);
             this._agentRenderPlan([]);
             this._agentRenderGoal(null);
@@ -3501,6 +4075,258 @@
         this._agentLockHeld = false;
     }
 
+    // --- chats that keep running off screen ----------------------------------
+    //
+    // One chat is on screen: _agentState.harness. A chat that is still
+    // working when the user leaves it moves to _agentRuns with its harness
+    // and its lock, and comes back from there when it is opened again. Its
+    // callbacks stop drawing (they check `current()`), its questions wait
+    // here, and when its run ends it is let go: the transcript is stored.
+
+    _agentRunMap() {
+        if (!this._agentRuns) this._agentRuns = new Map();
+        return this._agentRuns;
+    }
+
+    // Outcomes of background runs the user has not looked at yet.
+    _agentFinishedMap() {
+        if (!this._agentFinished) this._agentFinished = new Map();
+        return this._agentFinished;
+    }
+
+    _agentLiveHarnesses() {
+        const current = this._agentCurrentHarness();
+        return [...(current ? [current] : []), ...[...this._agentRunMap().values()].map((run) => run.harness)];
+    }
+
+    _agentIsRunning(harness) {
+        return !!(harness && (harness._agentPanelTurnPromise || (harness.state && harness.state.running)));
+    }
+
+    _agentRunningCount() {
+        return this._agentLiveHarnesses().filter((harness) => this._agentIsRunning(harness)).length;
+    }
+
+    _agentParallelLimit() {
+        let n = 0;
+        try { n = Number(localStorage.getItem('omt_agent_max_parallel')) || 0; } catch (e) { /* default */ }
+        return n >= 1 && n <= 6 ? Math.floor(n) : 3;
+    }
+
+    // Take the chat off the screen: keep it if it is working, else let go.
+    async _agentDetachForeground() {
+        const harness = this._agentCurrentHarness();
+        if (!this._agentIsRunning(harness)) {
+            await this._agentStopCurrentHarness();
+            return;
+        }
+        const state = this._agentState;
+        this._agentRunMap().set(state.sessionId, {
+            id: state.sessionId,
+            harness,
+            meta: state.sessionMeta,
+            pendingAsks: [],
+            lock: { release: this._agentLockRelease, name: this._agentLockName, held: this._agentLockHeld },
+        });
+        this._agentLockRelease = null;
+        this._agentLockName = null;
+        this._agentLockHeld = false;
+        state.harness = null;
+        state.draftMeta = null;
+        state.running = false;
+        this._agentLeaveTranscript();
+    }
+
+    // What belongs to the transcript on screen, not to a chat.
+    _agentLeaveTranscript() {
+        if (this._agentActivityTools) this._agentActivityTools.clear();
+        this._agentSetActivity(null);
+        const ui = this._agentUi;
+        if (ui) {
+            if (ui.deltaTimer) clearTimeout(ui.deltaTimer);
+            ui.deltaTimer = null;
+            ui.deltaNode = null;
+            ui.deltaMsg = null;
+            ui.deltaRaw = '';
+        }
+        this._agentTurnTools = [];
+    }
+
+    // Bring a running chat back on screen, with whatever it is waiting for.
+    _agentAttachRun(run) {
+        this._agentRunMap().delete(run.id);
+        const state = this._agentState;
+        this._agentLockRelease = run.lock.release;
+        this._agentLockName = run.lock.name;
+        this._agentLockHeld = run.lock.held;
+        const harness = run.harness;
+        state.harness = harness;
+        state.sessionId = run.id;
+        state.sessionMeta = (state.sessions || []).find((m) => m.id === run.id) || run.meta;
+        state.activeProfileId = harness.profile ? harness.profile.id : state.activeProfileId;
+        this._agentShowActiveChat(harness, state.sessionMeta);
+        if (harness._partialText) this._agentAppendDelta(harness._partialText);
+        this._agentSetRunning(this._agentIsRunning(harness));
+        this._agentSetActivity('agent_activity_waiting');
+        for (const ask of run.pendingAsks.splice(0)) ask.show();
+        return true;
+    }
+
+    // A background run is over: its locks and plugins go, its result waits
+    // for the user.
+    _agentFinishRun(id, harness, outcome) {
+        const run = this._agentRunMap().get(id);
+        if (!run || run.harness !== harness) return;
+        const settle = async () => {
+            try { await harness._agentPanelTurnPromise; } catch (e) { /* the outcome says it */ }
+            // Opened again in the meantime: it is the chat on screen now.
+            if (this._agentRunMap().get(id) !== run) return;
+            this._agentDisposeRun(run);
+            this._agentFinishedMap().set(id, outcome || { status: 'done' });
+            this._agentRenderSessionList();
+            this._agentRenderAttention();
+            if (harness._agentScheduleId) return;   // says for itself what needs the user
+            const name = this._agentCurrentTitle((this._agentState.sessions || []).find((m) => m.id === id) || run.meta);
+            if (!outcome || outcome.status !== 'stopped') {
+                this._agentNotifyBackground(id, this._agentT(outcome && outcome.status !== 'done'
+                    ? 'agent_bg_failed' : 'agent_bg_done', { name }));
+            }
+        };
+        void settle();
+    }
+
+    _agentDisposeRun(run) {
+        run.harness._agentUiDetached = true;
+        for (const ask of run.pendingAsks.splice(0)) ask.cancel();
+        this._agentUnloadPlugins(run.harness, { retire: true });
+        if (run.lock.release) { try { run.lock.release(); } catch (e) { /* best effort */ } }
+        this._agentRunMap().delete(run.id);
+    }
+
+    async _agentStopRun(run) {
+        run.harness.requestStop();
+        await this._agentWaitForHarnessTurn(run.harness).catch(() => {});
+        if (this._agentRunMap().get(run.id) === run) this._agentDisposeRun(run);
+    }
+
+    // A question from a chat that is not on screen. It is neither answered
+    // nor refused for the user: it waits until the chat is opened, or until
+    // the run is stopped.
+    _agentParkAsk(id, harness, kind, info, open) {
+        const run = this._agentRunMap().get(id);
+        const signal = info && info.signal;
+        if (!run || run.harness !== harness || (signal && signal.aborted)) {
+            return Promise.reject(this._agentAbortError());
+        }
+        return new Promise((resolve, reject) => {
+            const drop = () => {
+                if (signal) signal.removeEventListener('abort', cancel);
+                run.pendingAsks = run.pendingAsks.filter((entry) => entry !== ask);
+                this._agentRenderSessionList();
+                this._agentRenderAttention();
+            };
+            const cancel = () => { drop(); reject(this._agentAbortError()); };
+            const ask = {
+                kind,
+                show: () => {
+                    if (signal) signal.removeEventListener('abort', cancel);
+                    this._agentRenderAttention();
+                    Promise.resolve().then(() => open(info)).then(resolve, reject);
+                },
+                cancel,
+            };
+            if (signal) signal.addEventListener('abort', cancel, { once: true });
+            run.pendingAsks.push(ask);
+            this._agentRenderSessionList();
+            this._agentRenderAttention();
+            this._agentNotifyBackground(id, this._agentT(kind === 'user' ? 'agent_bg_question' : 'agent_bg_approval',
+                { name: this._agentCurrentTitle((this._agentState.sessions || []).find((m) => m.id === id) || run.meta) }));
+        });
+    }
+
+    _agentNotifyBackground(id, text) {
+        if (typeof this.showTermToast === 'function') this.showTermToast(text, 6000);
+    }
+
+    // What a chat is doing, for the list. First match wins.
+    _agentChatStatus(id) {
+        const run = this._agentRunMap().get(id);
+        if (run && run.pendingAsks.some((ask) => ask.kind !== 'user')) return 'approval';
+        if (run && run.pendingAsks.length) return 'question';
+        if (run) return 'running';
+        if (this._agentState.sessionId === id && this._agentState.running) return 'running';
+        const outcome = this._agentFinishedMap().get(id);
+        if (!outcome) return '';
+        return outcome.status === 'done' || outcome.status === 'stopped' ? 'finished' : 'failed';
+    }
+
+    // How many chats want the user, on the Osan tab.
+    _agentRenderAttention() {
+        const tab = document.getElementById('viewTabAgent');
+        if (!tab) return;
+        const waiting = [...this._agentRunMap().values()].filter((run) => run.pendingAsks.length).length;
+        const n = waiting + this._agentFinishedMap().size;
+        let badge = tab.querySelector('.agent-tab-badge');
+        if (!n) { if (badge) badge.remove(); return; }
+        if (!badge) {
+            badge = document.createElement('span');
+            badge.className = 'agent-tab-badge';
+            tab.appendChild(badge);
+        }
+        badge.textContent = String(n);
+        badge.classList.toggle('is-waiting', waiting > 0);
+        badge.setAttribute('aria-label', this._agentT('agent_bg_attention', { n }));
+    }
+
+    // One chat works on a session at a time — in this window by the map, in
+    // others by a Web Lock of the session's own.
+    _agentSessionClaims() {
+        if (this._agentClaims) return this._agentClaims;
+        const held = new Map();     // session id → { owner, release, ready }
+        this._agentClaims = {
+            claim: async (sid, owner) => {
+                const now = held.get(sid);
+                if (now) return now.owner === owner ? await now.ready : false;
+                const entry = { owner, release: null, ready: null };
+                held.set(sid, entry);
+                const locks = typeof navigator !== 'undefined' && navigator.locks;
+                entry.ready = !locks || typeof locks.request !== 'function' ? Promise.resolve(true)
+                    : new Promise((resolve) => {
+                        Promise.resolve(locks.request('omt-agent-term-' + sid, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+                            if (!lock) { resolve(false); return undefined; }
+                            return new Promise((release) => {
+                                entry.release = release;
+                                resolve(true);
+                                // Let go while the lock was being asked for.
+                                if (held.get(sid) !== entry) release();
+                            });
+                        })).catch(() => resolve(false));
+                    });
+                const ok = await entry.ready;
+                if (!ok && held.get(sid) === entry) held.delete(sid);
+                return ok;
+            },
+            releaseAll: (owner) => {
+                for (const [sid, entry] of [...held]) {
+                    if (entry.owner !== owner) continue;
+                    held.delete(sid);
+                    if (entry.release) entry.release();
+                }
+            },
+        };
+        return this._agentClaims;
+    }
+
+    // The global mode, in every chat this page holds. A copy left behind in
+    // a background chat would go on approving after the user turned it off.
+    _agentSyncYolo(on) {
+        for (const harness of this._agentLiveHarnesses()) {
+            if (typeof harness.syncYolo === 'function') harness.syncYolo(on);
+            else harness.yolo = on === true;
+        }
+        this._agentRenderPermPill();
+    }
+
     // Stop an in-flight run and wait for its turn to end. Switching the shared
     // transcript before this promise resolves would let the old loop append
     // into the newly selected chat.
@@ -3522,6 +4348,7 @@
         // The identity guard on every callback makes this explicit before a
         // new harness is installed, including late provider/tool events.
         harness._agentUiDetached = true;
+        this._agentUnloadPlugins(harness, { retire: true });
         if (this._agentState && this._agentState.harness === harness) {
             this._agentState.harness = null;
             this._agentState.running = false;
@@ -3530,11 +4357,14 @@
     }
 
     async _agentNewSessionUnlocked() {
-        await this._agentStopCurrentHarness();
+        await this._agentDetachForeground();
+        this._agentSetLocked(null);
         const profile = this._agentActiveProfile();
         if (!profile) {
-            this.showMessageGuard(this._agentT('agent_need_profile'));
-            this.openSettingsTab('agent');
+            this._agentRenderTranscript([]);
+            const first = document.querySelector('#agentTranscript .agent-setup-card button');
+            if (first) first.focus();
+            else this.showMessageGuard(this._agentT('agent_need_profile'));
             return;
         }
         const mods = this._agentMods();
@@ -3557,15 +4387,22 @@
         return activated;
     }
 
-    async _agentSwitchSession(id) {
-        return await this._agentWithSessionOperation(() => this._agentSwitchSessionUnlocked(id));
+    async _agentSwitchSession(id, options) {
+        return await this._agentWithSessionOperation(() => this._agentSwitchSessionUnlocked(id, options));
     }
 
-    async _agentSwitchSessionUnlocked(id) {
+    async _agentSwitchSessionUnlocked(id, options = {}) {
         if (!id) {
             return await this._agentNewSessionUnlocked();
         }
-        await this._agentStopCurrentHarness();
+        // Clicking the chat that is on screen and working must not stop it.
+        if (id === this._agentState.sessionId && this._agentIsRunning(this._agentCurrentHarness())) {
+            if (this._agentCompactLayout()) this._agentToggleSessionSidebar(false);
+            return true;
+        }
+        await this._agentDetachForeground();
+        const run = this._agentRunMap().get(id);
+        if (run) return this._agentAttachRun(run);
         if (!this._agentStore) {
             const mods = this._agentMods();
             if (!this._agentDb) this._agentDb = await mods.store.openAgentDb();
@@ -3573,6 +4410,7 @@
         }
         const meta = await this._agentStore.getMeta(id);
         if (!meta) return false;
+        if (options.waitMs) await this._agentWaitForChatLock(id, options.waitMs);
         return await this._agentActivate(id, meta);
     }
 
@@ -3628,185 +4466,248 @@
         return await acquired;
     }
 
+    // The harness of one chat with its tools, plugins and callbacks. It is
+    // not on screen yet, and holds no lock of its own.
+    async _agentBuildHarness(id, meta, options = {}) {
+        const mods = this._agentMods();
+        // The chat's own provider AND model: the model used to come from
+        // whatever was last selected for that provider in any chat.
+        const profile = options.profile || this._agentProfileForMeta(meta) || this._agentActiveProfile();
+        const events = options.draft ? [] : await this._agentStore.listEvents(id);
+        const restored = mods.store.rebuildTranscript(events);
+        const defaultScope = { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        const sessionScope = (meta && meta.scope && mods.store && typeof mods.store.normalizeScope === 'function')
+            ? mods.store.normalizeScope(meta.scope)
+            : defaultScope;
+        const sharedState = {
+            // sid → approved device_id (issue #210 S2 binding) — see
+            // AgentHarness._isAgentCreatedSession.
+            createdSessions: new Map(),
+            plan: restored.plan || [],
+            scope: sessionScope,
+            running: false,
+            stopRequested: false,
+            workspaceCtx: null,
+        };
+        // m-7: awaited — the first sampling must see the workspace context
+        // (AGENTS.md / skills), not a race with it.
+        await this._agentLoadWorkspaceContext(sharedState);
+        const registry = mods.tools.createBuiltinTools({
+            app: this,
+            state: sharedState,
+        });
+        await this._agentLoadPlugins(registry, sharedState);
+        // Names only, for the prompt's environment section. Not awaited:
+        // a slow native bridge must not hold up opening the chat.
+        if (this._agentMcp && typeof this._agentMcp.listRegistry === 'function') {
+            Promise.resolve().then(() => this._agentMcp.listRegistry()).then((entries) => {
+                sharedState.mcpServers = (Array.isArray(entries) ? entries : [])
+                    .map((entry) => entry && entry.name).filter((name) => typeof name === 'string' && name);
+            }, () => {});
+        }
+        let harnessRef = null;
+        const current = () => harnessRef && !harnessRef._agentUiDetached
+            && this._agentState && this._agentState.harness === harnessRef;
+        const ui = {
+            onDelta: (detail) => {
+                if (!current()) return;
+                this._agentSetActivity('agent_activity_generating');
+                this._agentAppendDelta(detail && detail.text);
+            },
+            onUserMessage: (detail) => {
+                if (current()) this._agentAppendUserLive(detail && detail.text, detail && detail.blocks);
+            },
+            onThinking: () => { if (current()) this._agentSetActivity('agent_activity_thinking'); },
+            onUsage: () => { if (current()) this._agentRenderContextMeter(); },
+            onYoloChanged: () => {
+                if (!current()) return;
+                this._agentRenderPermPill();
+                this._agentUpdateStatus();
+            },
+            onImagesUnsupported: (detail) => {
+                this._agentRememberNoVision(detail && detail.profileId, detail && detail.model);
+            },
+            onOutputContinued: () => {
+                if (current()) this._agentSetActivity('agent_activity_continuing');
+            },
+            onPruned: (detail) => {
+                if (current()) {
+                    this._agentAppendNotice(this._agentT('agent_pruned_notice',
+                        { n: Number(detail && detail.results) || 0 }));
+                }
+            },
+            onAssistant: (detail) => {
+                if (!current()) return;
+                const blocks = detail && detail.blocks;
+                this._agentAppendAssistant(blocks);
+                if ((blocks || []).some((block) => block.type === 'tool_use')) {
+                    this._agentSetActivity('agent_activity_tool_prepare');
+                }
+            },
+            onToolStart: (detail) => {
+                if (!current()) return;
+                const call = detail && detail.call;
+                this._agentTrackActivityTool(call);
+                const name = call && call.name ? String(call.name) : this._agentT('agent_tool_unknown');
+                const decision = detail && detail.decision;
+                if (decision === 'ask') {
+                    this._agentSetActivity('agent_activity_tool_confirm', { tool: name });
+                } else if (decision === 'deny') {
+                    this._agentSetActivity('agent_activity_tool_denied', { tool: name });
+                } else {
+                    this._agentSetActivity('agent_activity_tool_prepare', { tool: name });
+                }
+                this._agentAppendToolStart(call);
+            },
+            onToolExecute: (detail) => {
+                if (!current()) return;
+                this._agentTrackActivityTool(detail && detail.call);
+                this._agentShowActiveToolActivity();
+            },
+            onToolEnd: (detail) => {
+                if (!current()) return;
+                this._agentUpdateToolEnd(detail && detail.call, detail && detail.block, detail && detail.code, detail);
+                this._agentUntrackActivityTool(detail && detail.call);
+                if (!this._agentShowActiveToolActivity()) {
+                    this._agentSetActivity('agent_activity_tool_done');
+                }
+            },
+            onTurnEnd: (outcome) => {
+                this._agentResolveHarnessTurn(harnessRef, outcome);
+                if (current()) {
+                    this._agentOnTurnEnd(outcome);
+                    if (harnessRef.unattended) this._agentAttendChat(id, harnessRef, outcome);
+                } else this._agentFinishRun(id, harnessRef, outcome);
+                this._agentPost({ type: 'turnEnd', chatId: id });
+            },
+            onModelRequest: (detail) => {
+                if (!current()) return;
+                const purpose = detail && detail.purpose;
+                this._agentSetActivity(purpose === 'compaction'
+                    ? 'agent_activity_compacting'
+                    : purpose === 'summary'
+                        ? 'agent_activity_summary'
+                        : 'agent_activity_waiting');
+            },
+            onRetryWait: (detail) => {
+                if (!current()) return;
+                const delayMs = Number(detail && detail.delay_ms) || 0;
+                this._agentSetActivity('agent_activity_retry', {
+                    seconds: Math.max(1, Math.ceil(delayMs / 1000)),
+                });
+            },
+            onCompactionStart: () => {
+                if (current()) this._agentSetActivity('agent_activity_compacting');
+            },
+            onToolResults: () => {
+                if (!current()) return;
+                if (this._agentActivityTools) this._agentActivityTools.clear();
+                this._agentSetActivity('agent_activity_waiting');
+            },
+            onCompacted: () => {
+                if (!current()) return;
+                this._agentSetActivity('agent_activity_waiting');
+                this._agentRenderContextMeter();
+            },
+            onTurnStart: () => {
+                if (!current()) return;
+                if (this._agentActivityTools) this._agentActivityTools.clear();
+                this._agentSetRunning(true);
+                this._agentSetActivity('agent_activity_preparing');
+            },
+            onSteer: (detail) => {
+                if (!current()) return;
+                this._agentFlashInput();
+                this._agentSetQueueStatus(detail && detail.queued);
+            },
+            onPlan: (detail) => { if (current()) this._agentRenderPlan(detail && detail.plan); },
+            onGoal: (detail) => { if (current()) this._agentRenderGoal(detail && detail.goal); },
+            askPermission: (info) => current()
+                ? this._agentAskPermission(info)
+                : this._agentParkAsk(id, harnessRef, 'permission', info, (i) => this._agentAskPermission(i)),
+            askScopeGrant: (info) => current()
+                ? this._agentAskScopeGrant(info)
+                : this._agentParkAsk(id, harnessRef, 'scope', info, (i) => this._agentAskScopeGrant(i)),
+            onScopeChanged: (detail) => {
+                if (!detail || !detail.scope) return;
+                if (!current()) {
+                    // A background chat's scope is stored like any other.
+                    if (this._agentRunMap().get(id)?.harness === harnessRef) {
+                        void this._agentUpdateMeta(id, { scope: detail.scope }).catch(() => {});
+                    }
+                    return;
+                }
+                const nextScope = detail.scope;
+                if (this._agentState.sessionMeta) this._agentState.sessionMeta.scope = nextScope;
+                if (this._agentState.draftMeta && this._agentState.draftMeta.id === this._agentState.sessionId) {
+                    this._agentState.draftMeta.scope = nextScope;
+                } else if (this._agentState.sessionId) {
+                    void this._agentUpdateMeta(this._agentState.sessionId, { scope: nextScope }).catch(() => {});
+                }
+                this._agentRenderScopeBadge(nextScope);
+                this._agentRenderSessionList();
+            },
+            askUser: (info) => current()
+                ? this._agentAskUser(info)
+                : this._agentParkAsk(id, harnessRef, 'user', info, (i) => this._agentAskUser(i)),
+            onPermSaveError: (detail) => {
+                if (current()) this._agentNoticePermAnswerNotSaved(detail);
+            },
+        };
+        const harness = new mods.core.AgentHarness({
+            app: this,
+            registry,
+            store: this._agentStore,
+            transportFor: (p) => this._agentTransportFor(p),
+            profile,
+            storage: localStorage,
+            config: {
+                sessionId: id,
+                scope: sessionScope,
+                state: sharedState,
+                directApiKey: this._agentDirectKeyFor(profile),
+                // Auto-approve for this chat only, kept with the chat.
+                sessionYolo: !!(meta && meta.yolo === true),
+                omitImages: !!(meta && meta.omit_images === true),
+                sessionClaims: this._agentSessionClaims(),
+                recallNotes: (scope) => this._agentRecallNotes(scope, sharedState),
+                unattended: options.unattended || null,
+                // Nobody to ask, and no run sets up further runs.
+                allowedTools: options.unattended ? registry.defs(null).map((d) => d.name)
+                    .filter((name) => name !== 'ask_user' && !/^schedule_/.test(name)) : null,
+                maxIterations: options.maxIterations || this._agentBehavior().maxIterations,
+                customPrompt: this._agentBehavior().customPrompt,
+            },
+            ui,
+            // What a remembered grant for an MCP server is bound to
+            // (issue #16, round 4 ①): the count of tool-set changes on
+            // record — raised by whichever page notices a change.
+            mcpRevision: (server) => (this._agentMcp && typeof this._agentMcp.serverRevision === 'function'
+                ? this._agentMcp.serverRevision(server) : undefined),
+        });
+        harnessRef = harness;
+        harness._agentPanelTurnWaiters = [];
+        this._agentRestoreTranscript(harness, restored);
+        harness.sessionId = id;
+        if (restored.goal) harness.goal = restored.goal;
+        return { harness, profile };
+    }
+
     async _agentActivate(id, meta, options = {}) {
         const lock = await this._agentAcquireSessionLock(id, options);
         if (!lock) {
             const unsupported = !!this._agentLockUnsupported;
             this._agentUpdateStatus(unsupported ? 'lock-unsupported' : 'lock-unavailable');
-            this.showMessageGuard(this._agentT(unsupported
-                ? 'agent_lock_existing_unsupported' : 'agent_lock_unavailable'));
+            if (unsupported) this.showMessageGuard(this._agentT('agent_lock_existing_unsupported'));
+            else await this._agentShowLockedChat(id, meta);
             return false;
         }
         if (this._agentActivityTools) this._agentActivityTools.clear();
         this._agentSetActivity(null);
         const mods = this._agentMods();
         try {
-            const profile = this._agentProfiles().find((p) => p.id === meta.provider) || this._agentActiveProfile();
+            const { harness, profile } = await this._agentBuildHarness(id, meta, options);
             this._agentState.activeProfileId = profile ? profile.id : null;
-            const events = options.draft ? [] : await this._agentStore.listEvents(id);
-            const restored = mods.store.rebuildTranscript(events);
-            const defaultScope = { mode: 'scoped', deviceIds: [], sessionIds: [] };
-            const sessionScope = (meta && meta.scope && mods.store && typeof mods.store.normalizeScope === 'function')
-                ? mods.store.normalizeScope(meta.scope)
-                : defaultScope;
-            const sharedState = {
-                // sid → approved device_id (issue #210 S2 binding) — see
-                // AgentHarness._isAgentCreatedSession.
-                createdSessions: new Map(),
-                plan: restored.plan || [],
-                scope: sessionScope,
-                running: false,
-                stopRequested: false,
-                workspaceCtx: null,
-            };
-            // m-7: awaited — the first sampling must see the workspace context
-            // (AGENTS.md / skills), not a race with it.
-            await this._agentLoadWorkspaceContext(sharedState);
-            const registry = mods.tools.createBuiltinTools({
-                app: this,
-                state: sharedState,
-            });
-            await this._agentLoadPlugins(registry, sharedState);
-            let harnessRef = null;
-            const current = () => harnessRef && !harnessRef._agentUiDetached
-                && this._agentState && this._agentState.harness === harnessRef;
-            const ui = {
-                onDelta: (detail) => {
-                    if (!current()) return;
-                    this._agentSetActivity('agent_activity_generating');
-                    this._agentAppendDelta(detail && detail.text);
-                },
-                onUserMessage: (detail) => { if (current()) this._agentAppendUserLive(detail && detail.text); },
-                onAssistant: (detail) => {
-                    if (!current()) return;
-                    const blocks = detail && detail.blocks;
-                    this._agentAppendAssistant(blocks);
-                    if ((blocks || []).some((block) => block.type === 'tool_use')) {
-                        this._agentSetActivity('agent_activity_tool_prepare');
-                    }
-                },
-                onToolStart: (detail) => {
-                    if (!current()) return;
-                    const call = detail && detail.call;
-                    this._agentTrackActivityTool(call);
-                    const name = call && call.name ? String(call.name) : this._agentT('agent_tool_unknown');
-                    const decision = detail && detail.decision;
-                    if (decision === 'ask') {
-                        this._agentSetActivity('agent_activity_tool_confirm', { tool: name });
-                    } else if (decision === 'deny') {
-                        this._agentSetActivity('agent_activity_tool_denied', { tool: name });
-                    } else {
-                        this._agentSetActivity('agent_activity_tool_prepare', { tool: name });
-                    }
-                    this._agentAppendToolStart(call);
-                },
-                onToolExecute: (detail) => {
-                    if (!current()) return;
-                    this._agentTrackActivityTool(detail && detail.call);
-                    this._agentShowActiveToolActivity();
-                },
-                onToolEnd: (detail) => {
-                    if (!current()) return;
-                    this._agentUpdateToolEnd(detail && detail.call, detail && detail.block, detail && detail.code, detail);
-                    this._agentUntrackActivityTool(detail && detail.call);
-                    if (!this._agentShowActiveToolActivity()) {
-                        this._agentSetActivity('agent_activity_tool_done');
-                    }
-                },
-                onTurnEnd: (outcome) => {
-                    this._agentResolveHarnessTurn(harnessRef, outcome);
-                    if (current()) this._agentOnTurnEnd(outcome);
-                },
-                onModelRequest: (detail) => {
-                    if (!current()) return;
-                    const purpose = detail && detail.purpose;
-                    this._agentSetActivity(purpose === 'compaction'
-                        ? 'agent_activity_compacting'
-                        : purpose === 'summary'
-                            ? 'agent_activity_summary'
-                            : 'agent_activity_waiting');
-                },
-                onRetryWait: (detail) => {
-                    if (!current()) return;
-                    const delayMs = Number(detail && detail.delay_ms) || 0;
-                    this._agentSetActivity('agent_activity_retry', {
-                        seconds: Math.max(1, Math.ceil(delayMs / 1000)),
-                    });
-                },
-                onCompactionStart: () => {
-                    if (current()) this._agentSetActivity('agent_activity_compacting');
-                },
-                onToolResults: () => {
-                    if (!current()) return;
-                    if (this._agentActivityTools) this._agentActivityTools.clear();
-                    this._agentSetActivity('agent_activity_waiting');
-                },
-                onCompacted: () => {
-                    if (current()) this._agentSetActivity('agent_activity_waiting');
-                },
-                onTurnStart: () => {
-                    if (!current()) return;
-                    if (this._agentActivityTools) this._agentActivityTools.clear();
-                    this._agentSetRunning(true);
-                    this._agentSetActivity('agent_activity_preparing');
-                },
-                onSteer: (detail) => {
-                    if (!current()) return;
-                    this._agentFlashInput();
-                    this._agentSetQueueStatus(detail && detail.queued);
-                },
-                onPlan: (detail) => { if (current()) this._agentRenderPlan(detail && detail.plan); },
-                onGoal: (detail) => { if (current()) this._agentRenderGoal(detail && detail.goal); },
-                askPermission: (info) => current()
-                    ? this._agentAskPermission(info)
-                    : Promise.reject(this._agentAbortError()),
-                askScopeGrant: (info) => current()
-                    ? this._agentAskScopeGrant(info)
-                    : Promise.reject(this._agentAbortError()),
-                onScopeChanged: (detail) => {
-                    if (!current() || !detail || !detail.scope) return;
-                    const nextScope = detail.scope;
-                    if (this._agentState.sessionMeta) this._agentState.sessionMeta.scope = nextScope;
-                    if (this._agentState.draftMeta && this._agentState.draftMeta.id === this._agentState.sessionId) {
-                        this._agentState.draftMeta.scope = nextScope;
-                    } else if (this._agentState.sessionId) {
-                        void this._agentUpdateMeta(this._agentState.sessionId, { scope: nextScope }).catch(() => {});
-                    }
-                    this._agentRenderScopeBadge(nextScope);
-                    this._agentRenderSessionList();
-                },
-                askUser: (info) => current()
-                    ? this._agentAskUser(info)
-                    : Promise.reject(this._agentAbortError()),
-                onPermSaveError: (detail) => {
-                    if (current()) this._agentNoticePermAnswerNotSaved(detail);
-                },
-            };
-            const harness = new mods.core.AgentHarness({
-                app: this,
-                registry,
-                store: this._agentStore,
-                transportFor: (p) => this._agentTransportFor(p),
-                profile,
-                storage: localStorage,
-                config: {
-                    sessionId: id,
-                    scope: sessionScope,
-                    state: sharedState,
-                    directApiKey: this._agentState.directKey || null,
-                },
-                ui,
-                // What a remembered grant for an MCP server is bound to
-                // (issue #16, round 4 ①): the count of tool-set changes on
-                // record — raised by whichever page notices a change.
-                mcpRevision: (server) => (this._agentMcp && typeof this._agentMcp.serverRevision === 'function'
-                    ? this._agentMcp.serverRevision(server) : undefined),
-            });
-            harnessRef = harness;
-            harness._agentPanelTurnWaiters = [];
-            this._agentRestoreTranscript(harness, restored);
-            harness.sessionId = id;
-            if (restored.goal) harness.goal = restored.goal;
             this._agentState.harness = harness;
             this._agentState.sessionId = id;
             this._agentState.sessionMeta = Object.assign({}, meta);
@@ -3816,15 +4717,7 @@
             if (this._agentState.draftMeta && this._agentState.draftMeta.id !== id) {
                 this._agentState.draftMeta = null;
             }
-            this._agentUpdateChatTitle(meta);
-            this._agentRenderScopeBadge(sessionScope);
-            this._agentRenderTranscript(harness.messages);
-            this._agentRenderPlan(harness.state ? harness.state.plan : restored.plan);
-            this._agentRenderGoal(harness.goal);
-            this._agentUpdateStatus();
-            const input = document.getElementById('agentInput');
-            if (input) input.focus();
-            if (this.isNarrowViewport()) this._agentToggleSessionSidebar(false);
+            this._agentShowActiveChat(harness, meta);
             return true;
         } catch (e) {
             if (this._agentActivityTools) this._agentActivityTools.clear();
@@ -3834,6 +4727,30 @@
             this.showMessageGuard(String((e && e.message) || e));
             return false;
         }
+    }
+
+    _agentShowActiveChat(harness, meta) {
+        this._agentSetLocked(null);
+        this._agentUpdateChatTitle(meta);
+        this._agentRenderScopeBadge(harness.scope);
+        this._agentRenderTranscript(harness.messages);
+        this._agentRenderPlan(harness.state ? harness.state.plan : []);
+        this._agentRenderGoal(harness.goal);
+        this._agentUpdateStatus();
+        this._agentRenderModels();
+        this._agentRenderPermPill();
+        this._agentRenderContextMeter();
+        // It ended while another chat was on screen: say how.
+        const finished = this._agentFinishedMap().get(harness.sessionId);
+        if (finished) {
+            this._agentFinishedMap().delete(harness.sessionId);
+            this._agentShowOutcome(finished);
+        }
+        this._agentRenderSessionList();
+        this._agentRenderAttention();
+        const input = document.getElementById('agentInput');
+        if (input) input.focus();
+        if (this._agentCompactLayout()) this._agentToggleSessionSidebar(false);
     }
 
     // The transcript a reopened chat starts from. Replay brings results
@@ -3871,9 +4788,17 @@
     // was withdrawn already ends the matter (core.js resetServerPermissions,
     // _agentWithdrawServerGrants).
     async _agentOnMcpFingerprintChanged(server, stillOwed = null, debtKey = null) {
-        const harness = this._agentCurrentHarness();
-        if (harness) {
-            try { return (await harness.resetServerPermissions(server, stillOwed, debtKey)) === true; } catch (e) { return false; }
+        // Every chat this page holds, not only the one on screen: a grant
+        // given for this chat alone lives in its harness.
+        const harnesses = this._agentLiveHarnesses();
+        if (harnesses.length) {
+            let done = true;
+            for (const harness of harnesses) {
+                try {
+                    if ((await harness.resetServerPermissions(server, stillOwed, debtKey)) !== true) done = false;
+                } catch (e) { done = false; }
+            }
+            return done;
         }
         return this._agentWithdrawServerGrants(server, stillOwed, debtKey);
     }
@@ -3957,9 +4882,15 @@
     // its own). `holds` says whether the reload is still the current load of
     // the current chat: a chat closed while its sources are read stops the
     // loading with it.
+    // The on-screen chat's plugin sandbox. Each chat has its own.
+    get _agentPluginSandbox() {
+        const harness = this._agentCurrentHarness();
+        return (harness && harness.state && harness.state.pluginSandbox) || null;
+    }
+
     async _agentLoadPlugins(registry, sharedState, via = null) {
-        const ticket = via ? via.ticket : (this._agentPluginLoadSeq = (this._agentPluginLoadSeq || 0) + 1);
-        const stale = () => this._agentPluginLoadSeq !== ticket || !!(via && via.holds && !via.holds());
+        const ticket = via ? via.ticket : (sharedState.pluginLoadSeq = (sharedState.pluginLoadSeq || 0) + 1);
+        const stale = () => sharedState.pluginLoadSeq !== ticket || !!(via && via.holds && !via.holds());
         sharedState.pluginPrompts = [];
         const wsMods = window.__omtAgentWorkspace;
         const sbMods = window.__omtAgentSandbox;
@@ -4095,12 +5026,13 @@
             // — a call reaches the code of the plugin the user enabled, and
             // no other's (issue #16, review round 7: every plugin shared one
             // worker and its table on `self`, so any of them could answer for
-            // another). sdk.call routes through the CURRENT harness so
-            // permissions stay per-chat.
-            if (this._agentPluginSandbox) this._agentPluginSandbox.terminate();
+            // another). The sandbox belongs to this chat, and sdk.call goes
+            // through this chat's harness — on screen or not — so that a
+            // plugin never acts under another chat's scope and permissions.
+            if (sharedState.pluginSandbox) sharedState.pluginSandbox.terminate();
             const sandbox = new sbMods.Sandbox({
                 onCall: (tool, args) => {
-                    const harness = this._agentCurrentHarness();
+                    const harness = this._agentLiveHarnesses().find((h) => h.state === sharedState);
                     if (!harness) throw new Error('no active agent chat');
                     // Only an omitted argument is {} (review round 3 ⑥): a bad one must reach the argument check as is.
                     return harness.executeSandboxCall({ name: String(tool), input: args === undefined ? {} : args });
@@ -4133,10 +5065,10 @@
             if (left()) return again(sandbox);
             if (sandbox.ended(frame)) {
                 console.warn('[agent] plugin load ran out of time: the sandbox ended, nothing of this load is registered');
-                this._agentPluginSandbox = null;
+                sharedState.pluginSandbox = null;
                 return;
             }
-            this._agentPluginSandbox = sandbox;
+            sharedState.pluginSandbox = sandbox;
             commit();
             // Register under the MANIFEST name the user enabled — and only
             // if the file defined exactly that name (M-1: a plugin must not
@@ -4177,7 +5109,7 @@
                             // whichever sandbox was installed by then.
                             // Routed by the grant id: to this plugin's worker.
                             run: async (args) => {
-                                if (this._agentPluginSandbox !== sandbox) throw new Error('plugin sandbox gone');
+                                if (sharedState.pluginSandbox !== sandbox) throw new Error('plugin sandbox gone');
                                 return await sandbox.callPlugin(manifest.name, safeTool, args || {}, 120000, entry.grantId);
                             },
                         });
@@ -4817,9 +5749,9 @@
     // grant change only with a chat open, while it can be used without one
     // (issue #16, review round 5).
     async _agentPluginsAfterGrantChange() {
-        const harness = this._agentCurrentHarness();
-        if (harness && harness.state) {
-            await this._agentWorkspaceReloaded(harness);
+        const harnesses = this._agentLiveHarnesses().filter((harness) => harness.state);
+        if (harnesses.length) {
+            await Promise.all(harnesses.map((harness) => this._agentWorkspaceReloaded(harness)));
             return;
         }
         const box = typeof document !== 'undefined' ? document.getElementById('agentPluginBox') : null;
@@ -4853,10 +5785,10 @@
         // the chat closed and none at all in between, stops it (it used to
         // go on with no chat open, and to unload and load for a chat that
         // was left).
-        const ticket = this._agentPluginLoadSeq = (this._agentPluginLoadSeq || 0) + 1;
+        const ticket = state.pluginLoadSeq = (state.pluginLoadSeq || 0) + 1;
         const holds = () => {
-            const current = this._agentCurrentHarness();
-            return this._agentPluginLoadSeq === ticket && !!current && current.state === state;
+            return state.pluginLoadSeq === ticket
+                && this._agentLiveHarnesses().some((live) => live.state === state);
         };
         if (!holds()) return false;
         const before = state.pluginsRoot === undefined ? null : state.pluginsRoot;
@@ -4902,14 +5834,18 @@
         return true;
     }
 
-    _agentUnloadPlugins(harness) {
+    // `retire`: the chat is let go, so a load still under way for it finds
+    // itself superseded. A reload unloads under its own number instead.
+    _agentUnloadPlugins(harness, { retire = false } = {}) {
+        if (!harness || !harness.registry || !harness.registry.tools || !harness.state) return;
+        if (retire) harness.state.pluginLoadSeq = (harness.state.pluginLoadSeq || 0) + 1;
         for (const name of [...harness.registry.tools.keys()]) {
             if (name.indexOf('plugin_') === 0) harness.registry.tools.delete(name);
         }
         harness.state.pluginPrompts = [];
         harness.state.pluginsRoot = null;
-        if (this._agentPluginSandbox) this._agentPluginSandbox.terminate();
-        this._agentPluginSandbox = null;
+        if (harness.state.pluginSandbox) harness.state.pluginSandbox.terminate();
+        harness.state.pluginSandbox = null;
     }
 
     // Prefetch the workspace context (AGENTS.md + skills layer 1) into the
@@ -4972,6 +5908,9 @@
             const updated = await this._agentUpdateMeta(id, {
                 preview: this._agentMetaPreview(initialText),
                 updated_at: now,
+                // The user goes on with a scheduled run: it is their chat
+                // now, and no longer cleared away with old runs.
+                ...(state.sessionMeta && state.sessionMeta.schedule_id ? { schedule_id: null } : {}),
             });
             if (!updated) return false;
             state.sessionMeta = updated;
@@ -5020,7 +5959,14 @@
         const input = document.getElementById('agentInput');
         if (!input) return;
         const text = input.value.trim();
-        if (!text || this._agentSendBusy) return;
+        const staged = (this._agentState && this._agentState.attachments) || [];
+        if ((!text && !staged.length) || this._agentSendBusy) return;
+        // A file still being read would be left out of the message silently.
+        if (staged.some((item) => item.reading)) {
+            this.showMessageGuard(this._agentT('agent_attach_reading'));
+            return;
+        }
+        this._agentCloseSlashMenu();
         this._agentSendBusy = true;
         try {
             return await this._agentWithSessionOperation(() => this._agentSendUnlocked(input, text));
@@ -5044,6 +5990,15 @@
 
     async _agentSendUnlocked(input, text) {
         let harness = this._agentCurrentHarness();
+        if (harness && harness.unattended) {
+            // Words typed now would be read by a run that cannot ask back.
+            this.showMessageGuard(this._agentT('agent_schedule_running_guard'));
+            return;
+        }
+        if (!harness && this._agentState.lockedId) {
+            this.showMessageGuard(this._agentT('agent_locked_banner'));
+            return;
+        }
         if (!harness) {
             const activated = await this._agentNewSessionUnlocked();
             if (!activated) return;
@@ -5060,12 +6015,42 @@
                 this._agentResizeInput(input);
             }
         };
+        // Attachments leave the composer together with the text, and come
+        // back with it when the message could not be handed over.
+        let attachments = null;
+        const takeAttachments = () => {
+            const staged = (this._agentState.attachments || []).filter((item) => !item.reading && !item.error);
+            attachments = staged.length ? staged.map((item) => (item.kind === 'image'
+                ? { kind: 'image', name: item.name, media_type: item.media_type, data: item.data }
+                : { kind: 'file', name: item.name, text: item.text })) : null;
+            this._agentTakenAttachments = this._agentState.attachments || [];
+            this._agentState.attachments = [];
+            this._agentRenderAttachments();
+        };
+        const restoreAttachments = () => {
+            const taken = this._agentTakenAttachments;
+            this._agentTakenAttachments = null;
+            if (taken && taken.length && !(this._agentState.attachments || []).length) {
+                this._agentState.attachments = taken;
+                this._agentRenderAttachments();
+            }
+        };
         const restoreInput = () => {
             if (!input.value.trim()) {
                 input.value = text;
                 this._agentResizeInput(input);
             }
+            restoreAttachments();
         };
+        // Composer commands that act on the chat instead of going to the
+        // model (/compact, /new, /status, /auto, /help).
+        if (await this._agentRunSlashCommand(text, harness, clearInput)) return;
+        // An ordinary message, written out: every note it leads to still
+        // asks for the user's approval.
+        if (text === '/memories suggest') {
+            input.value = this._agentT('agent_memory_suggest_prompt');
+            text = input.value.trim();
+        }
         // /goal slash commands (P1b): set + run, pause, or inspect.
         if (text === '/goal stop') {
             clearInput();
@@ -5114,19 +6099,42 @@
             goalStart = text.slice('/goal '.length).trim();
             if (!goalStart) return;
         }
+        // The model about to be used decides whether images may go out, so
+        // it is settled before anything leaves the composer.
+        const activeProfile = this._agentActiveProfile();
+        if (activeProfile && !harness.state.running) {
+            this._agentApplyProfile(harness, activeProfile);
+        }
+        const blocked = typeof harness.imageBlocker === 'function'
+            ? harness.imageBlocker(this._agentState.attachments || []) : null;
+        if (blocked) {
+            restoreInput();
+            this._agentShowImageRefusal(blocked);
+            return;
+        }
         if (harness.state.running) {
             clearInput();
-            harness.steer(text);
+            takeAttachments();
+            this._agentTakenAttachments = null;
+            if (attachments) harness.steer(text, attachments);
+            else harness.steer(text);
             this._agentSetQueueStatus((harness._steerQueue || []).length);
             return;
         }
+        if (this._agentRunningCount() >= this._agentParallelLimit()) {
+            restoreInput();
+            this.showMessageGuard(this._agentT('agent_parallel_limit', { n: this._agentParallelLimit() }));
+            return;
+        }
+        const seedText = goalStart || text
+            || ((this._agentState.attachments || [])[0] || {}).name || '';
         const firstMessage = !(harness.messages || []).some((message) => {
             return message && message.role === 'user'
                 && (message.blocks || []).some((block) => block.type === 'text'
                     && !this._agentSystemStripKind(block.text));
         });
         try {
-            const persisted = await this._agentEnsureSessionPersisted(harness, goalStart || text);
+            const persisted = await this._agentEnsureSessionPersisted(harness, seedText);
             if (!persisted) {
                 restoreInput();
                 this.showMessageGuard(this._agentT('agent_session_deleted'));
@@ -5140,9 +6148,7 @@
         // Clear only after the transcript metadata is safely persisted. This
         // leaves the original prompt recoverable on storage failure.
         clearInput();
-        // direct key applies to new turns (kept in page memory only)
-        harness._directApiKey = this._agentState.directKey || null;
-        harness.profile = this._agentActiveProfile() || harness.profile;
+        takeAttachments();
         if (goalStart && !goalResume) {
             await harness.setGoal(goalStart);
             this._agentRenderGoal(harness.goal);
@@ -5151,7 +6157,9 @@
         if (goalResume) this._agentRenderGoal(harness.goal);
         let turn;
         try {
-            turn = harness.sendUserMessage(turnText);
+            turn = attachments
+                ? harness.sendUserMessage(turnText, { attachments })
+                : harness.sendUserMessage(turnText);
         } catch (e) {
             restoreInput();
             throw e;
@@ -5159,27 +6167,32 @@
         harness._agentPanelTurnPromise = turn;
         Promise.resolve(turn).then((outcome) => {
             if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            this._agentTakenAttachments = null;
             if (firstMessage && outcome && outcome.status === 'done') {
-                void this._agentMaybeGenerateTitle(harness, goalStart || text);
+                void this._agentMaybeGenerateTitle(harness, seedText);
             }
         }, (e) => {
             if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
-            if (this._agentCurrentHarness() === harness) {
-                if (this._agentActivityTools) this._agentActivityTools.clear();
-                this._agentSetActivity(null);
-            }
+            if (this._agentCurrentHarness() !== harness) return;   // its chat is not on screen
+            if (this._agentActivityTools) this._agentActivityTools.clear();
+            this._agentSetActivity(null);
             restoreInput();
             this.showMessageGuard(String((e && e.message) || e));
         });
     }
 
     _retireAgentLocalData() {
+        this._agentTabKeyMap = {};
+        try { sessionStorage.removeItem('omt_agent_tab_keys'); } catch (e) { /* nothing kept */ }
         this._agentProviderApprovals = null;
-        const harness = this._agentCurrentHarness();
-        if (harness) {
+        for (const harness of this._agentLiveHarnesses()) {
             harness._agentUiDetached = true;
             harness.requestStop();
+            this._agentUnloadPlugins(harness, { retire: true });
         }
+        for (const run of [...this._agentRunMap().values()]) this._agentDisposeRun(run);
+        this._agentFinishedMap().clear();
+        this._agentRenderAttention();
         this._agentReleaseSessionLock();
         this._agentDb?.close();
         this._agentDb = null;
@@ -5193,8 +6206,8 @@
             draftMeta: null,
             plan: [],
             running: false,
-            directKey: '',
             renderLog: [],
+            attachments: [],
             activeProfileId: null,
         });
         this._agentRenderTranscript([]);
@@ -5226,6 +6239,9 @@
         const queue = this._agentCurrentHarness() && this._agentCurrentHarness()._steerQueue;
         this._agentSetQueueStatus(running ? ((queue && queue.length) || 0) : 0);
         this._agentUpdateStatus(running ? 'running' : null);
+        // The running mark in the chat list, and the meter after a turn.
+        if (document.getElementById('agentSessionList')) this._agentRenderSessionList();
+        this._agentRenderContextMeter();
     }
 
     _agentOnTurnEnd(outcome) {
@@ -5240,18 +6256,30 @@
         // same fold via its own batching in _agentRenderTranscript.
         this._agentFoldToolGroup(this._agentTurnTools);
         this._agentTurnTools = [];
+        this._agentShowOutcome(outcome);
+        this._agentSetQueueStatus(0);
+        this._agentUpdateStatus();
+    }
+
+    // How a run ended, when that is worth a word.
+    _agentShowOutcome(outcome) {
         if (outcome && (outcome.status === 'persistence_error'
             || outcome.error_class === 'persistence_error' || outcome.class === 'persistence_error')) {
             this._agentAppendNotice('⚠ ' + this._agentT('agent_persistence_error_notice'));
+        } else if (outcome && outcome.status === 'refused') {
+            this._agentOnRefused(outcome);
         } else if (outcome && outcome.status === 'iteration_limit') {
-            this._agentAppendNotice('⚠ ' + this._agentT('agent_iteration_limit_notice'));
+            this._agentAppendContinueNotice('agent_iteration_limit_notice');
+        } else if (outcome && outcome.status === 'goal_limit_reached') {
+            this._agentAppendContinueNotice('agent_goal_limit_notice');
+        } else if (outcome && outcome.status === 'loop_break') {
+            this._agentAppendNotice('⚠ ' + this._agentT('agent_loop_notice'));
         } else if (outcome && outcome.status === 'error') {
-            this._agentAppendNotice('⚠ ' + outcome.error);
+            const advice = this._agentProviderAdvice({ message: outcome.error });
+            this._agentAppendNotice('⚠ ' + outcome.error + (advice ? '\n' + advice : ''));
         } else if (outcome && outcome.status === 'stopped') {
             this._agentAppendNotice('⏹ ' + this._agentT('agent_stopped_notice'));
         }
-        this._agentSetQueueStatus(0);
-        this._agentUpdateStatus();
     }
 
     // Complete a still-open streaming node in place (meta line + buffer
@@ -5274,7 +6302,7 @@
 
     // A live user message stamps the turn's duration base (steering input
     // during a run restarts the base — it IS a new interaction).
-    _agentAppendUserLive(text) {
+    _agentAppendUserLive(text, blocks) {
         const transcript = document.getElementById('agentTranscript');
         const empty = transcript && transcript.firstElementChild;
         if (empty && (empty.classList.contains('agent-welcome')
@@ -5283,7 +6311,87 @@
         }
         const ts = Date.now();
         this._agentTurnUserTs = ts;
-        this._agentAppendMessage('user', text, { ts });
+        const hasAttachments = this._agentAppendUserAttachments(blocks, ts);
+        if (text || !hasAttachments) this._agentAppendMessage('user', text, { ts });
+    }
+
+    // The name of the file an attached-file text block carries (the form
+    // core.js attachedFileText writes), or null for any other text.
+    _agentAttachedFileName(text) {
+        const m = typeof text === 'string' ? /^\[attached file: ([^\]\n]*)\] /.exec(text) : null;
+        return m ? m[1] : null;
+    }
+
+    // One row of chips for what a user message carried besides its text:
+    // images as thumbnails, files by name. Returns whether there was any.
+    _agentAppendUserAttachments(blocks, ts) {
+        const items = [];
+        for (const block of blocks || []) {
+            if (!block) continue;
+            if (block.type === 'image') {
+                items.push({ kind: 'image', name: String(block.name || 'image'), media_type: block.media_type, data: block.data });
+            } else if (block.type === 'text') {
+                const name = this._agentAttachedFileName(block.text);
+                if (name !== null) items.push({ kind: 'file', name });
+            }
+        }
+        const transcript = document.getElementById('agentTranscript');
+        if (!items.length || !transcript) return false;
+        if (this._agentUi && this._agentUi.deltaNode) {
+            this._agentUi.deltaNode = null;
+            this._agentUi.deltaRaw = '';
+        }
+        const row = document.createElement('div');
+        row.className = 'agent-msg agent-msg-user agent-msg-attachments';
+        if (ts) row.dataset.ts = String(ts);
+        for (const item of items) {
+            const chip = document.createElement('span');
+            chip.className = 'agent-attach-chip is-sent is-' + item.kind;
+            if (item.kind === 'image' && item.data && /^image\/(png|jpeg|gif|webp)$/.test(String(item.media_type))
+                && !/[^A-Za-z0-9+/=]/.test(item.data)) {
+                const img = document.createElement('img');
+                img.className = 'agent-attach-thumb';
+                img.alt = item.name;
+                img.src = 'data:' + item.media_type + ';base64,' + item.data;
+                chip.appendChild(img);
+            } else {
+                const icon = document.createElement('span');
+                icon.className = 'agent-attach-icon';
+                icon.setAttribute('aria-hidden', 'true');
+                icon.textContent = item.kind === 'image' ? '🖼' : '📄';
+                chip.appendChild(icon);
+            }
+            const label = document.createElement('span');
+            label.className = 'agent-attach-name';
+            label.textContent = item.name;
+            chip.appendChild(label);
+            chip.title = item.name;
+            row.appendChild(chip);
+        }
+        this._agentAppendTranscriptNode(transcript, row);
+        this._agentScrollTranscript();
+        return true;
+    }
+
+    // The model's reasoning, folded: there for whoever wants to see how an
+    // answer came about, out of the way for everyone else. Plain text — it
+    // never goes through the markdown renderer.
+    _agentThinkingNode(text) {
+        const details = document.createElement('details');
+        details.className = 'agent-thinking';
+        const summary = document.createElement('summary');
+        summary.textContent = this._agentT('agent_thinking_label');
+        details.appendChild(summary);
+        const body = document.createElement('div');
+        body.className = 'agent-thinking-body';
+        body.textContent = text;
+        details.appendChild(body);
+        return details;
+    }
+
+    _agentThinkingText(blocks) {
+        return (blocks || []).filter((b) => b && b.type === 'thinking' && b.text)
+            .map((b) => b.text).join('\n').trim();
     }
 
     _agentFlashInput() {
@@ -5306,7 +6414,8 @@
         // to an idle chat header. Keep the status line for actionable state.
         let text = profile ? (running ? this._agentT('agent_running') : '')
             : this._agentT('agent_no_profile');
-        if (this._agentCurrentHarness() && this._agentCurrentHarness().yolo) {
+        if (this._agentCurrentHarness()
+            && (this._agentCurrentHarness().yolo || this._agentCurrentHarness().sessionYolo)) {
             text += (text ? ' · ' : '') + 'YOLO';
         }
         // §12 degradation notice: an omtn-managed secret cannot be used from
@@ -5373,6 +6482,40 @@
         this._agentTranscriptUserScrolledUp = false;
     }
 
+    // First run: nothing can be asked before there is a provider, so the
+    // empty chat starts with choosing one.
+    _agentSetupCard() {
+        const card = document.createElement('div');
+        card.className = 'agent-setup-card';
+        const title = document.createElement('strong');
+        title.textContent = this._agentT('agent_setup_title');
+        const body = document.createElement('p');
+        body.textContent = this._agentT('agent_setup_body');
+        const chips = document.createElement('div');
+        chips.className = 'osan-preset-bar';
+        const add = (label, name) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'osan-preset-chip';
+            btn.textContent = label;
+            btn.addEventListener('click', () => {
+                this._agentPendingPreset = name;
+                this.openSettingsTab('agent');
+            });
+            chips.appendChild(btn);
+        };
+        const zh = String(document.documentElement.lang || '').startsWith('zh');
+        const names = zh ? ['DeepSeek', '智谱', 'Kimi', '阿里云百炼', 'OpenRouter', 'Anthropic']
+            : ['DeepSeek', 'Anthropic', 'OpenAI', 'Google Gemini', 'OpenRouter', 'xAI Grok'];
+        const presets = this._agentProviderPresets().list;
+        for (const name of names) add(presets.find((p) => p.name === name).label, name);
+        add(this._agentT('agent_setup_other'), '__other__');
+        card.appendChild(title);
+        card.appendChild(body);
+        card.appendChild(chips);
+        return card;
+    }
+
     _agentRenderTranscript(messages) {
         this._agentClearTranscript();
         if (!(messages || []).length) {
@@ -5390,6 +6533,11 @@
             hint.className = 'agent-welcome-hint';
             hint.textContent = this._agentT('agent_welcome_body');
             empty.appendChild(hint);
+            if (!this._agentActiveProfile()) {
+                empty.appendChild(this._agentSetupCard());
+                this._agentAppendTranscriptNode(document.getElementById('agentTranscript'), empty);
+                return;
+            }
             const tasks = document.createElement('div');
             tasks.className = 'agent-welcome-tasks';
             for (const [key, promptKey] of [
@@ -5436,8 +6584,17 @@
             for (const m of messages || []) {
                 // Aggregate an assistant message's text blocks into ONE
                 // bubble (block-per-bubble duplicated the meta line; review).
+                if (m.role === 'user' && this._agentAppendUserAttachmentsReplay(m, flushTools)) {
+                    if (m._ts) lastUserTs = m._ts;
+                }
                 if (m.role === 'assistant') {
                     const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+                    const thinking = this._agentThinkingText(m.blocks);
+                    if (thinking) {
+                        flushTools();
+                        this._agentAppendTranscriptNode(document.getElementById('agentTranscript'),
+                            this._agentThinkingNode(thinking));
+                    }
                     if (text) {
                         flushTools();
                         const durMs = (m._ts && lastUserTs && m._ts > lastUserTs) ? m._ts - lastUserTs : 0;
@@ -5447,6 +6604,10 @@
                 }
                 for (const b of m.blocks || []) {
                     if (b.type === 'text' && m.role === 'user') {
+                        // Attached files were drawn as chips above; a message
+                        // that was attachments only has no text to show.
+                        if (this._agentAttachedFileName(b.text) !== null) continue;
+                        if (!b.text && (m.blocks || []).length > 1) continue;
                         flushTools();
                         const sysKind = this._agentSystemStripKind(b.text);
                         if (sysKind) {
@@ -5581,6 +6742,161 @@
         this._agentScrollTranscript();
     }
 
+    // A run that ended at its limit, with a button to go on from there.
+    _agentAppendContinueNotice(key) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        const box = document.createElement('div');
+        box.className = 'agent-notice agent-continue-notice';
+        const text = document.createElement('span');
+        text.textContent = '⚠ ' + this._agentT(key);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'agent-header-btn';
+        btn.textContent = this._agentT('agent_continue_button');
+        btn.addEventListener('click', () => { btn.disabled = true; void this._agentContinueRun(); });
+        box.appendChild(text);
+        box.appendChild(btn);
+        this._agentAppendTranscriptNode(transcript, box);
+        this._agentScrollTranscript();
+    }
+
+    // Sends the go-ahead without touching what is being drafted.
+    async _agentContinueRun() {
+        const harness = this._agentCurrentHarness();
+        const input = document.getElementById('agentInput');
+        if (!harness || !input || harness.state.running) return;
+        const draft = input.value;
+        const attachments = this._agentState.attachments || [];
+        this._agentState.attachments = [];
+        input.value = harness.goal && harness.goal.status === 'limit_reached'
+            ? '/goal resume' : this._agentT('agent_continue_message');
+        try {
+            await this._agentSend();
+        } finally {
+            input.value = draft;
+            this._agentState.attachments = attachments;
+            this._agentRenderAttachments();
+            this._agentResizeInput(input);
+        }
+    }
+
+    // --- images a model does not take --------------------------------------
+
+    // Kept on the model's own entry, where Settings shows it and the user
+    // can correct it.
+    _agentRememberNoVision(profileId, model) {
+        const mods = this._agentMods();
+        if (!mods.store || !profileId || !model) return;
+        try {
+            const profiles = mods.store.loadProfiles(localStorage);
+            const profile = profiles.find((p) => p.id === profileId);
+            const entry = profile && (profile.models || []).find((m) => m && m.id === model);
+            if (!entry || entry.vision === false) return;
+            entry.vision = false;
+            mods.store.saveProfiles(localStorage, profiles);
+        } catch (e) { /* the harness still remembers it for this chat */ }
+    }
+
+    // The provider refused a message over its images: what was typed and
+    // attached goes back to the composer, and the transcript shows the chat
+    // as the model has it.
+    _agentOnRefused(outcome) {
+        const harness = this._agentCurrentHarness();
+        const back = Array.isArray(outcome.withdrawn) ? outcome.withdrawn : [];
+        if (back.length) {
+            if (harness) this._agentRenderTranscript(harness.messages);
+            const input = document.getElementById('agentInput');
+            if (input) {
+                input.value = back.map((item) => item.text).concat(input.value)
+                    .filter((text) => String(text || '').trim()).join('\n');
+                this._agentResizeInput(input);
+            }
+            const staged = back.flatMap((item) => item.attachments || []).map((item) => ({
+                ...item, id: 'att-' + Math.random().toString(36).slice(2, 10), reading: false,
+                size: item.kind === 'image' ? Math.floor(String(item.data || '').length * 0.75) : String(item.text || '').length,
+            }));
+            this._agentTakenAttachments = null;
+            this._agentState.attachments = staged.concat(this._agentState.attachments || []);
+            this._agentRenderAttachments();
+            this._agentRenderContextMeter();
+        }
+        this._agentShowImageRefusal(outcome);
+    }
+
+    // Why the message was not sent, what can be done about it, and the
+    // buttons that do it.
+    _agentShowImageRefusal({ reason, where, model, error }) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        transcript.querySelectorAll('.agent-image-refusal').forEach((node) => node.remove());
+        const box = document.createElement('div');
+        box.className = 'agent-notice agent-image-refusal';
+        box.setAttribute('role', 'alert');
+        const line = (className, text) => {
+            const el = document.createElement('div');
+            el.className = className;
+            el.textContent = text;
+            box.appendChild(el);
+        };
+        const invalid = reason === 'image_invalid';
+        const history = where === 'history';
+        line('agent-image-refusal-title', '⚠ ' + this._agentT(invalid
+            ? 'agent_image_refused_invalid'
+            : history ? 'agent_image_refused_history' : 'agent_image_refused_message', { model }));
+        const vision = [];
+        if (!invalid) {
+            for (const profile of this._agentProfiles()) {
+                for (const entry of profile.models || []) {
+                    if (entry && entry.vision === true) vision.push(profile.name + '/' + entry.id);
+                }
+            }
+        }
+        line('agent-image-refusal-advice', this._agentT(invalid
+            ? 'agent_image_advice_invalid'
+            : history ? 'agent_image_advice_history' : 'agent_image_advice_message')
+            + (vision.length ? ' ' + this._agentT('agent_image_advice_models', { models: vision.slice(0, 4).join(', ') }) : ''));
+        if (error) line('agent-image-refusal-detail', this._agentT('agent_image_refused_detail', { error: String(error).slice(0, 300) }));
+        const actions = document.createElement('div');
+        actions.className = 'agent-image-refusal-actions';
+        const action = (name, labelKey, run) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'agent-header-btn';
+            btn.dataset.action = name;
+            btn.textContent = this._agentT(labelKey);
+            btn.addEventListener('click', run);
+            actions.appendChild(btn);
+        };
+        if (!invalid) {
+            action('model', 'agent_image_action_model', () => {
+                const select = document.getElementById('agentModelSelect');
+                const face = select && select.parentElement
+                    && select.parentElement.querySelector('button, [tabindex="0"]');
+                if (face || select) (face || select).focus();
+            });
+        }
+        if ((this._agentState.attachments || []).some((item) => item.kind === 'image')) {
+            action('remove', 'agent_image_action_remove', () => {
+                this._agentState.attachments = this._agentState.attachments.filter((item) => item.kind !== 'image');
+                this._agentRenderAttachments();
+                if (!history) box.remove();
+            });
+        }
+        if (history && !invalid) {
+            action('omit', 'agent_image_action_omit', () => {
+                const harness = this._agentCurrentHarness();
+                if (harness && typeof harness.setOmitImages === 'function') harness.setOmitImages(true);
+                void this._agentPatchCurrentMeta({ omit_images: true });
+                box.remove();
+                this._agentAppendNotice(this._agentT('agent_image_omitted_notice', { model }));
+            });
+        }
+        box.appendChild(actions);
+        this._agentAppendTranscriptNode(transcript, box);
+        this._agentScrollTranscript();
+    }
+
     // A permission answer that could not be remembered — the shared table
     // refused the write, or could not be read back after it (issue #16,
     // review round 5). The harness applied it to that call only; the user is
@@ -5633,6 +6949,16 @@
         const ui = this._agentUi;
         const delta = ui && ui.deltaNode;
         const ts = Date.now();
+        const thinking = this._agentThinkingText(blocks);
+        if (thinking) {
+            const transcript = document.getElementById('agentTranscript');
+            const streamed = delta && delta.isConnected ? delta.closest('.agent-msg') : null;
+            const node = this._agentThinkingNode(thinking);
+            // Reasoning comes before the reply it led to, also when the
+            // reply has already streamed in.
+            if (streamed && streamed.parentNode) streamed.parentNode.insertBefore(node, streamed);
+            else if (transcript) this._agentAppendTranscriptNode(transcript, node);
+        }
         if (delta && delta.isConnected) {
             // The streaming node already holds the text — finalize it (meta
             // line + buffer reset), then normalize the body to the final
@@ -6195,6 +7521,2024 @@
             const bottomBtn = document.getElementById('agentScrollBottom');
             if (bottomBtn) bottomBtn.hidden = false;
         }
+    }
+
+    // =====================================================================
+    // Composer toolbar, attachments, permission mode, context meter, slash
+    // commands and the docked (split) layout.
+    // =====================================================================
+
+    // The chat list collapses into a drawer on a narrow screen — and when
+    // Osan is docked beside the terminal, where it is as narrow as a phone.
+    _agentCompactLayout() {
+        return this._agentDocked === true
+            || (typeof this.isNarrowViewport === 'function' && this.isNarrowViewport());
+    }
+
+    // --- docked layout: Osan beside the terminal ---------------------------
+    //
+    // Orchestration is something to watch: the agent types into a terminal
+    // and the user wants to see that terminal. Full page hides it. Docked,
+    // #agentView becomes a column of #mainArea to the right of the terminal
+    // area, which keeps everything it had (sessions, files, split view).
+
+    _agentDockAllowed() {
+        if (typeof window === 'undefined' || this.isMobile) return false;
+        // Osan's own window is already a separate surface.
+        if (this._agentInOwnWindow()) return false;
+        return (window.innerWidth || 0) >= 900;
+    }
+
+    _agentDockWanted() {
+        if (!this._agentDockAllowed()) return false;
+        return this._agentDockOnce === true || this._agentPlacement() === 'dock';
+    }
+
+    // --- where Osan lives ------------------------------------------------------
+
+    _agentInOwnWindow() {
+        if (this._shellInfo && this._shellInfo.mobile_shell === true) return false;
+        try {
+            return new URLSearchParams(window.location.search).get('agent') === '1';
+        } catch (e) { return false; }
+    }
+
+    _agentPlacementAllowed(placement) {
+        if (placement === 'page') return true;
+        if (placement === 'dock') return this._agentDockAllowed();
+        if (placement !== 'window' || this.isMobile) return false;
+        const info = this._shellInfo || {};
+        if (info.mobile_shell === true) return false;
+        if (info.desktop_shell === true) return info.agent_window === true;
+        return typeof window !== 'undefined' && typeof window.open === 'function';
+    }
+
+    _agentPlacement() {
+        const info = this._shellInfo || {};
+        const nativeWindow = info.desktop_shell === true && info.agent_window === true;
+        let chosen = null;
+        try {
+            chosen = localStorage.getItem('omt_agent_placement');
+            // The earlier on/off switch. Shells with an Osan window never
+            // looked at it.
+            if (!chosen && !nativeWindow && localStorage.getItem('omt_agent_dock') === '1') chosen = 'dock';
+        } catch (e) { /* default */ }
+        if (!['dock', 'page', 'window'].includes(chosen)) chosen = nativeWindow ? 'window' : 'page';
+        return chosen === 'window' && !this._agentPlacementAllowed('window') ? 'page' : chosen;
+    }
+
+    _agentStorePlacement(placement) {
+        try {
+            localStorage.setItem('omt_agent_placement', placement);
+            localStorage.removeItem('omt_agent_dock');
+            return true;
+        } catch (e) { return false; }
+    }
+
+    async _agentSetPlacement(next) {
+        if (this._agentInOwnWindow()) {
+            if (next !== 'window') await this._agentMoveToMain(next);
+            return;
+        }
+        if (!this._agentPlacementAllowed(next)) {
+            this.showMessageGuard(this._agentT(next === 'dock' ? 'agent_dock_unavailable' : 'agent_window_unavailable'));
+            return;
+        }
+        if (next === 'window') {
+            // Before anything asynchronous: a browser opens a window only
+            // from the click itself.
+            if (!this._agentOpenOwnWindow()) return;
+            this._agentStorePlacement(next);
+            this._agentDockOnce = false;
+            this.switchAgentView(false);
+            return;
+        }
+        this._agentStorePlacement(next);
+        this._agentDockOnce = false;
+        // Close in the current layout, reopen in the other one.
+        this.switchAgentView(false);
+        this.switchAgentView(true);
+        this._agentRenderPlacement();
+    }
+
+    // The Osan tab, when Osan lives in its own window. False: show it here.
+    _agentOpenPreferredWindow() {
+        if (this._agentInOwnWindow() || this._agentPlacement() !== 'window') return false;
+        return this._agentOpenOwnWindow();
+    }
+
+    _agentOpenOwnWindow() {
+        this._agentOpenChannel();
+        if (this._shellInfo && this._shellInfo.desktop_shell === true) {
+            const sb = window.__omtShellBridge;
+            if (!sb || typeof sb.openAgentWindow !== 'function') return false;
+            Promise.resolve(sb.openAgentWindow(window, this._shellInfo)).catch((err) => {
+                console.warn('openAgentWindow failed:', err);
+                this.showMessageGuard(String((err && err.message) || err || this._agentT('agent_window_unavailable')));
+            });
+        } else {
+            let own = this._agentOwnWindowRef;
+            if (!own || own.closed) {
+                try {
+                    // An empty address finds a window left open by an earlier
+                    // page load without reloading it — and the chats in it.
+                    own = window.open('', 'omt-osan', 'popup,width=560,height=860');
+                    if (own && !/[?&]agent=1(&|$)/.test(own.location.search || '')) {
+                        own.location.replace(window.location.origin + window.location.pathname + '?agent=1');
+                    }
+                } catch (e) { own = null; }
+            }
+            if (!own) {
+                this.showMessageGuard(this._agentT('agent_window_blocked'));
+                return false;
+            }
+            this._agentOwnWindowRef = own;
+            try { own.focus(); } catch (e) { /* the browser decides */ }
+        }
+        this._agentHandOff();
+        return true;
+    }
+
+    // The idle chat on screen goes along to the other window. One that is
+    // working stays with the page that runs it.
+    _agentHandOff() {
+        const harness = this._agentCurrentHarness();
+        const state = this._agentState;
+        if (!harness || this._agentIsRunning(harness) || (state.draftMeta && state.draftMeta.id === state.sessionId)) return;
+        const id = state.sessionId;
+        void this._agentWithSessionOperation(async () => {
+            if (state.sessionId !== id || this._agentIsRunning(this._agentCurrentHarness())) return;
+            await this._agentStopCurrentHarness();
+            this._agentClearChat();
+            this._agentHandoffId = id;
+            this._agentPost({ type: 'open', to: 'window', chatId: id });
+        });
+    }
+
+    _agentClearChat() {
+        Object.assign(this._agentState, { harness: null, sessionId: null, sessionMeta: null, draftMeta: null });
+        this._agentSetLocked(null);
+        this._agentRenderTranscript([]);
+        this._agentRenderPlan([]);
+        this._agentRenderGoal(null);
+        this._agentUpdateChatTitle(null);
+        this._agentRenderScopeBadge({ mode: 'scoped', deviceIds: [], sessionIds: [] });
+        this._agentRenderSessionList();
+    }
+
+    // From Osan's own window back into a page with terminals.
+    async _agentMoveToMain(placement) {
+        if (this._agentRunningCount() > 0) {
+            this.showMessageGuard(this._agentT('agent_move_running'));
+            return false;
+        }
+        const target = await this._agentFindMain();
+        if (!target) {
+            this.showMessageGuard(this._agentT('agent_move_no_main'));
+            return false;
+        }
+        const state = this._agentState;
+        const draft = state.draftMeta && state.draftMeta.id === state.sessionId;
+        const id = draft ? null : state.sessionId;
+        await this._agentWithSessionOperation(async () => {
+            await this._agentStopCurrentHarness();
+            this._agentClearChat();
+        });
+        this._agentStorePlacement(placement);
+        this._agentPost({ type: 'open', to: target, chatId: id });
+        this.showMessageGuard(this._agentT('agent_move_done'));
+        try { window.close(); } catch (e) { /* the notice says it moved */ }
+        return true;
+    }
+
+    _agentFindMain() {
+        if (!this._agentOpenChannel()) return Promise.resolve(null);
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => { this._agentMainFound = null; resolve(null); }, 500);
+            this._agentMainFound = (from) => {
+                clearTimeout(timer);
+                this._agentMainFound = null;
+                resolve(from);
+            };
+            this._agentPost({ type: 'who' });
+        });
+    }
+
+    // --- between windows -------------------------------------------------------
+    //
+    // Messages are hints between pages of one origin. Which page may write a
+    // chat is decided by the chat's Web Lock alone.
+
+    _agentOpenChannel() {
+        if (this._agentChannel) return true;
+        if (typeof window === 'undefined' || typeof window.BroadcastChannel !== 'function') return false;
+        try {
+            this._agentWindowId = 'w' + Math.random().toString(36).slice(2, 12);
+            this._agentChannel = new window.BroadcastChannel('omt_agent_ui');
+            this._agentChannel.onmessage = (event) => {
+                Promise.resolve(this._agentOnMessage(event && event.data)).catch((e) => console.warn('Osan window message failed:', e));
+            };
+            return true;
+        } catch (e) { this._agentChannel = null; return false; }
+    }
+
+    _agentPost(message) {
+        if (!this._agentOpenChannel()) return false;
+        try {
+            this._agentChannel.postMessage({ ...message, from: this._agentWindowId });
+            return true;
+        } catch (e) { return false; }
+    }
+
+    async _agentOnMessage(message) {
+        if (!message || typeof message !== 'object' || !this._agentEnabled()) return;
+        const chatId = typeof message.chatId === 'string' ? message.chatId : '';
+        const own = this._agentInOwnWindow();
+        if (message.type === 'who') {
+            if (!own) this._agentPost({ type: 'here', to: message.from });
+        } else if (message.type === 'here') {
+            if (message.to === this._agentWindowId && this._agentMainFound) this._agentMainFound(message.from);
+        } else if (message.type === 'ready') {
+            if (this._agentHandoffId) this._agentPost({ type: 'open', to: 'window', chatId: this._agentHandoffId });
+        } else if (message.type === 'opened') {
+            if (chatId && chatId === this._agentHandoffId) this._agentHandoffId = null;
+        } else if (message.type === 'open') {
+            if (message.to !== this._agentWindowId && !(own && message.to === 'window')) return;
+            if (!this._agentEnsureInited()) return;
+            if (!own) {
+                this._agentDockOnce = false;
+                this.switchAgentView(true);
+                try { window.focus(); } catch (e) { /* the browser decides */ }
+            }
+            if (!chatId) return;
+            if (own) this._agentPost({ type: 'opened', chatId });
+            await this._agentSwitchSession(chatId, { waitMs: 5000 });
+        } else if (message.type === 'release') {
+            if (chatId && this._agentState) await this._agentYieldChat(chatId);
+        } else if (message.type === 'turnEnd') {
+            if (!this._agentState) return;
+            void this._agentRefreshSessionList();
+            if (chatId && this._agentState.lockedId === chatId) await this._agentShowLockedChat(chatId);
+        }
+    }
+
+    // Another window takes this chat over: the user confirmed it there.
+    async _agentYieldChat(id) {
+        await this._agentWithSessionOperation(async () => {
+            const run = this._agentRunMap().get(id);
+            if (run) {
+                await this._agentStopRun(run);
+                this._agentRenderSessionList();
+                this._agentRenderAttention();
+                return;
+            }
+            if (this._agentState.sessionId !== id || !this._agentCurrentHarness()) return;
+            await this._agentStopCurrentHarness();
+            await this._agentShowLockedChat(id);
+        });
+    }
+
+    // A chat another window has open: readable here, not writable.
+    async _agentShowLockedChat(id, known) {
+        const store = this._agentStore;
+        if (!store) return;
+        const meta = known || await store.getMeta(id);
+        const restored = this._agentMods().store.rebuildTranscript(await store.listEvents(id));
+        const state = this._agentState;
+        // Another chat was opened while this one was being read.
+        if (!meta || state.harness) return;
+        Object.assign(state, { sessionId: id, sessionMeta: Object.assign({}, meta), draftMeta: null, running: false });
+        this._agentSetRunning(false);
+        this._agentUpdateChatTitle(meta);
+        this._agentRenderScopeBadge(meta.scope || { mode: 'scoped', deviceIds: [], sessionIds: [] });
+        this._agentRenderTranscript(restored.messages);
+        this._agentRenderPlan(restored.plan || []);
+        this._agentRenderGoal(null);
+        this._agentSetLocked(id);
+        this._agentRenderSessionList();
+    }
+
+    _agentSetLocked(id) {
+        if (this._agentState) this._agentState.lockedId = id || null;
+        const root = document.getElementById('agentView');
+        if (root) root.classList.toggle('is-chat-locked', !!id);
+        let banner = document.getElementById('agentLockedBanner');
+        if (!id) { if (banner) banner.remove(); return; }
+        if (banner) return;
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return;
+        banner = document.createElement('div');
+        banner.id = 'agentLockedBanner';
+        banner.className = 'agent-locked-banner';
+        banner.setAttribute('role', 'status');
+        const text = document.createElement('span');
+        text.textContent = this._agentT('agent_locked_banner');
+        banner.appendChild(text);
+        const take = document.createElement('button');
+        take.type = 'button';
+        take.className = 'agent-header-btn';
+        take.textContent = this._agentT('agent_takeover');
+        take.addEventListener('click', async () => {
+            take.disabled = true;
+            try { await this._agentTakeOver(this._agentState.lockedId); } finally { take.disabled = false; }
+        });
+        banner.appendChild(take);
+        transcript.parentNode.insertBefore(banner, transcript);
+    }
+
+    async _agentTakeOver(id) {
+        if (!id) return false;
+        // The other window may have let go of it since.
+        if (await this._agentSwitchSession(id)) return true;
+        if (this._agentState.lockedId !== id) return false;
+        const p = document.createElement('p');
+        p.textContent = this._agentT('agent_takeover_body');
+        const confirmed = await this._agentModal(this._agentT('agent_takeover'), [p], [
+            { label: this._agentT('agent_takeover'), value: true, kind: 'primary' },
+            { label: this._agentT('agent_cancel'), value: false },
+        ]);
+        if (confirmed !== true || this._agentState.lockedId !== id) return false;
+        this._agentPost({ type: 'release', chatId: id });
+        const ok = await this._agentSwitchSession(id, { waitMs: 5000 });
+        if (!ok) this.showMessageGuard(this._agentT('agent_takeover_failed'));
+        return ok;
+    }
+
+    // A window that was asked to let go needs a moment to stop its run.
+    async _agentWaitForChatLock(id, waitMs) {
+        const until = Date.now() + waitMs;
+        while (!await this._agentAcquireSessionLock(id) && !this._agentLockUnsupported && Date.now() < until) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+    }
+
+    _agentApplyDockWidth(width) {
+        let px = Number(width);
+        if (!px) {
+            try { px = Number(localStorage.getItem('omt_agent_dock_width')) || 0; } catch (e) { px = 0; }
+        }
+        const max = Math.max(340, Math.floor((window.innerWidth || 1280) * 0.7));
+        px = Math.min(Math.max(px || 440, 340), max);
+        document.body.style.setProperty('--osan-dock-width', px + 'px');
+        return px;
+    }
+
+    _agentShowDocked() {
+        const view = document.getElementById('agentView');
+        const main = document.getElementById('mainArea');
+        if (!view) return;
+        // Coming from full page: put the terminal views back first.
+        if (document.body.classList.contains('agent-mode')) {
+            this._agentDocked = false;
+            this.switchAgentViewFullPage(false);
+        }
+        if (main && view.parentNode !== main) main.appendChild(view);
+        this._agentApplyDockWidth();
+        this._agentEnsureDockHandle(view);
+        document.body.classList.add('agent-docked');
+        view.style.display = 'flex';
+        this._agentDocked = true;
+        const tab = document.getElementById('viewTabAgent');
+        if (tab) {
+            tab.classList.add('is-docked');
+            tab.setAttribute('aria-pressed', 'true');
+        }
+        this._agentToggleSessionSidebar(false);
+        this._agentRenderPlacement();
+        if (this._agentState) this._agentRenderSessionList();
+        this._agentScrollTranscript(true);
+        this._agentNotifyLayoutChanged();
+    }
+
+    _agentHideDocked() {
+        const view = document.getElementById('agentView');
+        this._agentClosePopover();
+        document.body.classList.remove('agent-docked');
+        if (view) view.style.display = 'none';
+        this._agentDocked = false;
+        this._agentDockOnce = false;
+        const tab = document.getElementById('viewTabAgent');
+        if (tab) {
+            tab.classList.remove('is-docked');
+            tab.removeAttribute('aria-pressed');
+        }
+        this._agentNotifyLayoutChanged();
+    }
+
+    // The terminal area changed width: let the terminal refit its grid.
+    _agentNotifyLayoutChanged() {
+        try { window.dispatchEvent(new Event('resize')); } catch (e) { /* best-effort */ }
+    }
+
+    _agentRenderPlacement() {
+        const group = document.getElementById('agentPlacement');
+        if (!group) return;
+        const own = this._agentInOwnWindow();
+        const now = own ? 'window' : this._agentDocked ? 'dock' : 'page';
+        // On a phone there is only one place.
+        group.hidden = !own && !this._agentPlacementAllowed('window') && !this._agentPlacementAllowed('dock');
+        for (const btn of group.querySelectorAll('button')) {
+            const name = btn.dataset.placement;
+            const allowed = own || name === now || this._agentPlacementAllowed(name);
+            btn.disabled = !allowed;
+            btn.hidden = name === 'window' && !allowed;
+            btn.setAttribute('aria-pressed', name === now ? 'true' : 'false');
+            const label = this._agentT(!allowed ? 'agent_dock_unavailable' : 'agent_place_' + name);
+            btn.title = label;
+            btn.setAttribute('aria-label', label);
+        }
+        const back = document.getElementById('agentBackBtn');
+        if (back) {
+            back.hidden = own;
+            back.textContent = this._agentT(this._agentDocked ? 'agent_dock_close' : 'agent_back_omt');
+        }
+    }
+
+    _agentEnsureDockHandle(view) {
+        if (!view || view.querySelector('.agent-dock-resize')) return;
+        const handle = document.createElement('div');
+        handle.className = 'agent-dock-resize';
+        handle.setAttribute('role', 'separator');
+        handle.setAttribute('aria-orientation', 'vertical');
+        handle.setAttribute('aria-label', this._agentT('agent_dock_resize'));
+        handle.addEventListener('pointerdown', (down) => {
+            if (!this._agentDocked) return;
+            down.preventDefault();
+            let width = 0;
+            const move = (ev) => {
+                width = this._agentApplyDockWidth((window.innerWidth || 0) - ev.clientX);
+            };
+            const up = () => {
+                window.removeEventListener('pointermove', move);
+                window.removeEventListener('pointerup', up);
+                document.body.classList.remove('agent-dock-resizing');
+                if (width) {
+                    try { localStorage.setItem('omt_agent_dock_width', String(width)); } catch (e) { /* preference only */ }
+                }
+                this._agentNotifyLayoutChanged();
+            };
+            document.body.classList.add('agent-dock-resizing');
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+        });
+        view.appendChild(handle);
+    }
+
+    // Whether the session menu offers "Ask Osan": the agent is switched on
+    // and lives in this page (the desktop shell's separate Osan window has
+    // its own page, which this one cannot hand a session to).
+    _agentCanAskFromSession() {
+        if (!this._agentEnabled()) return false;
+        const info = this._shellInfo;
+        if (info && info.mobile_shell === true) return false;
+        // Osan's own window cannot show it beside the session.
+        return this._agentPlacement() !== 'window';
+    }
+
+    // Open Osan beside a session the user picked ("Ask Osan" in the session
+    // menu): the session joins the chat's scope — the user named it — and
+    // the composer is ready for the question.
+    async openAgentForSession(sessionId) {
+        const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+        if (!sid || !this._agentEnabled()) return false;
+        // Beside the session this once; the preference stays the user's.
+        if (this._agentDockAllowed()) this._agentDockOnce = true;
+        this.switchAgentView(true);
+        if (!this._agentState) return false;
+        if (!this._agentCurrentHarness()) {
+            await this._agentNewSession();
+        }
+        const harness = this._agentCurrentHarness();
+        if (!harness) return false;
+        const scope = harness.scope || { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        if (scope.mode === 'scoped' && !scope.sessionIds.includes(sid)) {
+            harness.setScope({
+                mode: 'scoped',
+                deviceIds: scope.deviceIds.slice(),
+                sessionIds: scope.sessionIds.concat([sid]),
+            });
+        }
+        const record = (this.sessions || []).find((s) => s && s.id === sid);
+        const input = document.getElementById('agentInput');
+        if (input && !input.value.trim()) {
+            const name = record && record.name ? String(record.name).replace(/\s+/g, ' ').slice(0, 80) : '';
+            input.value = this._agentT('agent_ask_session_prefill', { name: name || sid, id: sid });
+            this._agentResizeInput(input);
+        }
+        if (input) input.focus();
+        return true;
+    }
+
+    // --- composer toolbar ----------------------------------------------------
+
+    _agentBuildComposerTools() {
+        const tools = document.createElement('div');
+        tools.className = 'agent-composer-tools';
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.id = 'agentFileInput';
+        fileInput.multiple = true;
+        fileInput.hidden = true;
+        fileInput.addEventListener('change', () => {
+            const files = Array.from(fileInput.files || []);
+            fileInput.value = '';
+            void this._agentAddFiles(files);
+        });
+        tools.appendChild(fileInput);
+
+        const attach = document.createElement('button');
+        attach.type = 'button';
+        attach.id = 'agentAttachBtn';
+        attach.className = 'agent-tool-btn agent-attach-btn';
+        attach.title = this._agentT('agent_attach_title');
+        attach.setAttribute('aria-label', this._agentT('agent_attach_title'));
+        attach.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>');
+        attach.addEventListener('click', () => fileInput.click());
+        tools.appendChild(attach);
+
+        const perm = document.createElement('button');
+        perm.type = 'button';
+        perm.id = 'agentPermBtn';
+        perm.className = 'agent-tool-btn agent-perm-pill';
+        perm.setAttribute('aria-haspopup', 'menu');
+        perm.addEventListener('click', () => this._agentOpenPermMenu(perm));
+        tools.appendChild(perm);
+
+        const ctx = document.createElement('button');
+        ctx.type = 'button';
+        ctx.id = 'agentCtxBtn';
+        ctx.className = 'agent-tool-btn agent-ctx-btn';
+        ctx.setAttribute('aria-haspopup', 'dialog');
+        const bar = document.createElement('span');
+        bar.className = 'agent-ctx-bar';
+        bar.setAttribute('aria-hidden', 'true');
+        const fill = document.createElement('span');
+        fill.className = 'agent-ctx-fill';
+        bar.appendChild(fill);
+        ctx.appendChild(bar);
+        const ctxText = document.createElement('span');
+        ctxText.className = 'agent-ctx-text';
+        ctx.appendChild(ctxText);
+        ctx.addEventListener('click', () => this._agentOpenContextPopover(ctx));
+        tools.appendChild(ctx);
+        return tools;
+    }
+
+    // --- attachments -------------------------------------------------------------
+
+    _agentFmtBytes(n) {
+        const bytes = Number(n) || 0;
+        if (bytes < 1024) return bytes + ' B';
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(bytes < 10240 ? 1 : 0) + ' KB';
+        return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    _agentReadBlob(file, how) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error || new Error('read failed'));
+            if (how === 'dataUrl') reader.readAsDataURL(file);
+            else reader.readAsArrayBuffer(file);
+        });
+    }
+
+    // Re-encode a large image at no more than `maxEdge` on its long side.
+    // Providers scale images down to about this size themselves; sending
+    // the original only costs upload time and room in the stored chat.
+    _agentDownscaleImage(dataUrl, maxEdge = 1568) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            const timer = setTimeout(() => reject(new Error('image decode timed out')), 8000);
+            img.onload = () => {
+                clearTimeout(timer);
+                try {
+                    const longest = Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
+                    if (!longest) throw new Error('empty image');
+                    const scale = Math.min(1, maxEdge / longest);
+                    const canvas = document.createElement('canvas');
+                    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+                    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+                    const ctx = canvas.getContext('2d');
+                    if (!ctx) throw new Error('no canvas');
+                    // JPEG has no alpha: transparent areas go white, not black.
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    resolve(canvas.toDataURL('image/jpeg', 0.85));
+                } catch (e) { reject(e); }
+            };
+            img.onerror = () => { clearTimeout(timer); reject(new Error('image decode failed')); };
+            img.src = dataUrl;
+        });
+    }
+
+    // One picked file → what the harness takes: an image as base64, anything
+    // that decodes as UTF-8 text as text. Throws with a message for the user.
+    async _agentReadAttachment(file) {
+        const core = this._agentMods().core || {};
+        const type = String(file.type || '').toLowerCase();
+        if (type.indexOf('image/') === 0) {
+            if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(type)) {
+                throw new Error(this._agentT('agent_attach_image_type'));
+            }
+            if (file.size > 20 * 1024 * 1024) throw new Error(this._agentT('agent_attach_too_large'));
+            let dataUrl = String(await this._agentReadBlob(file, 'dataUrl'));
+            // Animated GIFs would lose their frames in a canvas; they go as they are.
+            if (file.size > 1200 * 1024 && type !== 'image/gif') {
+                try { dataUrl = await this._agentDownscaleImage(dataUrl); } catch (e) { /* send the original */ }
+            }
+            const comma = dataUrl.indexOf(',');
+            const head = /^data:([^;,]+)/.exec(dataUrl.slice(0, Math.max(comma, 0)));
+            const data = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+            if (!head || !data) throw new Error(this._agentT('agent_attach_unreadable'));
+            if (data.length > (core.ATTACHED_IMAGE_MAX_B64 || 5 * 1024 * 1024)) {
+                throw new Error(this._agentT('agent_attach_too_large'));
+            }
+            return { kind: 'image', media_type: head[1].toLowerCase(), data };
+        }
+        if (file.size > 1024 * 1024) throw new Error(this._agentT('agent_attach_too_large'));
+        const bytes = new Uint8Array(await this._agentReadBlob(file, 'buffer'));
+        if (bytes.subarray(0, 8192).indexOf(0) !== -1) throw new Error(this._agentT('agent_attach_binary'));
+        let text;
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+        catch (e) { throw new Error(this._agentT('agent_attach_binary')); }
+        return { kind: 'file', text };
+    }
+
+    async _agentAddFiles(fileList) {
+        const state = this._agentState;
+        if (!state) return;
+        const core = this._agentMods().core || {};
+        const max = core.MAX_USER_ATTACHMENTS || 8;
+        for (const file of Array.from(fileList || [])) {
+            if (!file) continue;
+            if ((state.attachments || []).length >= max) {
+                this.showMessageGuard(this._agentT('agent_attach_too_many', { n: max }));
+                break;
+            }
+            this._agentAttachSeq = (this._agentAttachSeq || 0) + 1;
+            const item = {
+                id: 'att-' + this._agentAttachSeq,
+                name: String(file.name || 'file').slice(0, 200),
+                size: Number(file.size) || 0,
+                kind: String(file.type || '').indexOf('image/') === 0 ? 'image' : 'file',
+                reading: true,
+            };
+            state.attachments = (state.attachments || []).concat([item]);
+            this._agentRenderAttachments();
+            try {
+                Object.assign(item, await this._agentReadAttachment(file));
+                item.reading = false;
+            } catch (e) {
+                state.attachments = (state.attachments || []).filter((other) => other !== item);
+                this.showMessageGuard(this._agentT('agent_attach_failed', {
+                    name: item.name, reason: String((e && e.message) || e),
+                }));
+            }
+            this._agentRenderAttachments();
+        }
+        const input = document.getElementById('agentInput');
+        if (input) input.focus();
+    }
+
+    _agentRenderAttachments() {
+        const row = document.getElementById('agentAttachments');
+        if (!row) return;
+        const items = (this._agentState && this._agentState.attachments) || [];
+        row.textContent = '';
+        row.hidden = !items.length;
+        for (const item of items) {
+            const chip = document.createElement('span');
+            chip.className = 'agent-attach-chip is-' + item.kind + (item.reading ? ' is-reading' : '');
+            chip.dataset.attachId = item.id;
+            if (item.kind === 'image' && item.data) {
+                const img = document.createElement('img');
+                img.className = 'agent-attach-thumb';
+                img.alt = '';
+                img.src = 'data:' + item.media_type + ';base64,' + item.data;
+                chip.appendChild(img);
+            } else {
+                const icon = document.createElement('span');
+                icon.className = 'agent-attach-icon';
+                icon.setAttribute('aria-hidden', 'true');
+                icon.textContent = item.kind === 'image' ? '🖼' : '📄';
+                chip.appendChild(icon);
+            }
+            const name = document.createElement('span');
+            name.className = 'agent-attach-name';
+            name.textContent = item.name;
+            chip.appendChild(name);
+            const size = document.createElement('span');
+            size.className = 'agent-attach-size';
+            size.textContent = item.reading ? this._agentT('agent_attach_reading_short') : this._agentFmtBytes(item.size);
+            chip.appendChild(size);
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'agent-attach-remove';
+            remove.textContent = '×';
+            remove.title = this._agentT('agent_attach_remove', { name: item.name });
+            remove.setAttribute('aria-label', remove.title);
+            remove.addEventListener('click', () => {
+                this._agentState.attachments = (this._agentState.attachments || [])
+                    .filter((other) => other.id !== item.id);
+                this._agentRenderAttachments();
+            });
+            chip.appendChild(remove);
+            row.appendChild(chip);
+        }
+    }
+
+    _agentAppendUserAttachmentsReplay(message, flushTools) {
+        const has = (message.blocks || []).some((b) => b && (b.type === 'image'
+            || (b.type === 'text' && this._agentAttachedFileName(b.text) !== null)));
+        if (!has) return false;
+        if (typeof flushTools === 'function') flushTools();
+        return this._agentAppendUserAttachments(message.blocks, message._ts);
+    }
+
+    // --- popover (permission menu, context details) -----------------------------
+
+    _agentOpenPopover(anchor, build) {
+        const host = document.getElementById('agentComposerBox');
+        if (!host || !anchor) return null;
+        const wasOpenFor = this._agentPopoverAnchor;
+        this._agentClosePopover();
+        if (wasOpenFor === anchor) return null;   // the button toggles
+        const pop = document.createElement('div');
+        pop.id = 'agentPopover';
+        pop.className = 'agent-popover';
+        build(pop);
+        host.appendChild(pop);
+        const hostRect = host.getBoundingClientRect();
+        const anchorRect = anchor.getBoundingClientRect();
+        pop.style.left = Math.max(0, Math.round(anchorRect.left - hostRect.left)) + 'px';
+        anchor.setAttribute('aria-expanded', 'true');
+        this._agentPopoverAnchor = anchor;
+        this._agentPopoverOutside = (ev) => {
+            if (pop.contains(ev.target) || anchor.contains(ev.target)) return;
+            this._agentClosePopover();
+        };
+        setTimeout(() => {
+            if (this._agentPopoverOutside) document.addEventListener('mousedown', this._agentPopoverOutside, true);
+        }, 0);
+        return pop;
+    }
+
+    _agentClosePopover() {
+        const pop = document.getElementById('agentPopover');
+        if (this._agentPopoverOutside) {
+            document.removeEventListener('mousedown', this._agentPopoverOutside, true);
+            this._agentPopoverOutside = null;
+        }
+        if (this._agentPopoverAnchor) {
+            this._agentPopoverAnchor.setAttribute('aria-expanded', 'false');
+            this._agentPopoverAnchor = null;
+        }
+        if (!pop) return false;
+        pop.remove();
+        return true;
+    }
+
+    // --- permission mode: ask / auto for this chat / auto for all chats ------------
+
+    _agentPermMode() {
+        const harness = this._agentCurrentHarness();
+        const perm = this._agentMods().perm;
+        const global = harness ? harness.yolo === true
+            : !!(perm && perm.loadYolo && perm.loadYolo(localStorage));
+        if (global) return 'all';
+        return harness && harness.sessionYolo === true ? 'chat' : 'ask';
+    }
+
+    _agentRenderPermPill() {
+        const btn = document.getElementById('agentPermBtn');
+        if (!btn) return;
+        const mode = this._agentPermMode();
+        btn.textContent = this._agentT('agent_perm_mode_' + mode);
+        btn.title = this._agentT('agent_perm_mode_' + mode + '_desc');
+        btn.setAttribute('aria-label', this._agentT('agent_perm_mode_title') + ': ' + btn.textContent);
+        btn.classList.toggle('is-auto', mode !== 'ask');
+        btn.classList.toggle('is-auto-all', mode === 'all');
+        btn.dataset.mode = mode;
+    }
+
+    _agentOpenPermMenu(anchor) {
+        const current = this._agentPermMode();
+        this._agentOpenPopover(anchor, (pop) => {
+            pop.setAttribute('role', 'menu');
+            pop.classList.add('agent-perm-menu');
+            const head = document.createElement('div');
+            head.className = 'agent-popover-title';
+            head.textContent = this._agentT('agent_perm_mode_title');
+            pop.appendChild(head);
+            for (const mode of ['ask', 'chat', 'all']) {
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.className = 'agent-popover-item' + (mode === current ? ' is-active' : '');
+                item.setAttribute('role', 'menuitemradio');
+                item.setAttribute('aria-checked', mode === current ? 'true' : 'false');
+                item.dataset.mode = mode;
+                const label = document.createElement('strong');
+                label.textContent = this._agentT('agent_perm_mode_' + mode);
+                item.appendChild(label);
+                const desc = document.createElement('span');
+                desc.textContent = this._agentT('agent_perm_mode_' + mode + '_desc');
+                item.appendChild(desc);
+                item.addEventListener('click', () => {
+                    this._agentClosePopover();
+                    void this._agentSetPermMode(mode);
+                });
+                pop.appendChild(item);
+            }
+        });
+    }
+
+    async _agentSetPermMode(mode) {
+        const perm = this._agentMods().perm;
+        if (!perm || !['ask', 'chat', 'all'].includes(mode)) return false;
+        if (mode === this._agentPermMode()) return true;
+        if (mode !== 'ask') {
+            // Turning asks off is confirmed every time, for one chat as for all.
+            const all = mode === 'all';
+            const ok = await this._agentModal(
+                this._agentT(all ? 'agent_yolo_confirm_title' : 'agent_yolo_chat_confirm_title'),
+                [Object.assign(document.createElement('p'), {
+                    textContent: this._agentT(all ? 'agent_yolo_confirm_body' : 'agent_yolo_chat_confirm_body'),
+                })],
+                [
+                    { label: this._agentT('agent_yolo_confirm_yes'), value: true, kind: 'danger' },
+                    { label: this._agentT('agent_yolo_confirm_no'), value: false, kind: 'primary' },
+                ],
+            );
+            if (!ok) return false;
+        }
+        let harness = this._agentCurrentHarness();
+        if (mode === 'chat' && !harness) {
+            // "This chat" needs a chat to belong to.
+            await this._agentNewSession();
+            harness = this._agentCurrentHarness();
+            if (!harness) return false;
+        }
+        const wantGlobal = mode === 'all';
+        const hadGlobal = !!(perm.loadYolo && perm.loadYolo(localStorage));
+        if (hadGlobal !== wantGlobal && perm.saveYolo) perm.saveYolo(localStorage, wantGlobal);
+        if (harness) {
+            if (harness.yolo !== wantGlobal && typeof harness.setYolo === 'function') harness.setYolo(wantGlobal);
+            this._agentSyncYolo(wantGlobal);
+            if (typeof harness.setSessionYolo === 'function') harness.setSessionYolo(mode === 'chat');
+        }
+        await this._agentPatchCurrentMeta({ yolo: mode === 'chat' });
+        const check = document.getElementById('agentYoloCheck');
+        if (check) check.checked = wantGlobal;
+        this._agentRenderPermPill();
+        this._agentUpdateStatus();
+        return true;
+    }
+
+    // A change to the open chat's metadata row — or to the draft that
+    // becomes the row with the first message.
+    async _agentPatchCurrentMeta(patch) {
+        const state = this._agentState;
+        const id = state && state.sessionId;
+        if (!id) return null;
+        if (state.draftMeta && state.draftMeta.id === id) {
+            Object.assign(state.draftMeta, patch);
+            if (state.sessionMeta && state.sessionMeta.id === id) Object.assign(state.sessionMeta, patch);
+            this._agentRenderSessionList();
+            return state.draftMeta;
+        }
+        try {
+            const updated = await this._agentUpdateMeta(id, patch);
+            this._agentRenderSessionList();
+            return updated;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // --- context meter -----------------------------------------------------------
+
+    _agentFmtTokens(n) {
+        const v = Number(n) || 0;
+        if (v < 1000) return String(v);
+        if (v < 1000000) return (v / 1000).toFixed(v < 10000 ? 1 : 0) + 'k';
+        return (v / 1000000).toFixed(2) + 'M';
+    }
+
+    _agentContextUsage() {
+        const harness = this._agentCurrentHarness();
+        if (!harness || typeof harness.contextUsage !== 'function') return null;
+        try { return harness.contextUsage(); } catch (e) { return null; }
+    }
+
+    _agentRenderContextMeter() {
+        const btn = document.getElementById('agentCtxBtn');
+        if (!btn) return;
+        const usage = this._agentContextUsage();
+        const pct = usage ? usage.percent : 0;
+        const fill = btn.querySelector('.agent-ctx-fill');
+        const text = btn.querySelector('.agent-ctx-text');
+        if (fill) fill.style.width = pct + '%';
+        if (text) text.textContent = pct + '%';
+        btn.classList.toggle('is-warn', pct >= 70 && pct < 90);
+        btn.classList.toggle('is-danger', pct >= 90);
+        const label = usage
+            ? this._agentT('agent_ctx_title', {
+                used: this._agentFmtTokens(usage.used), limit: this._agentFmtTokens(usage.limit), pct,
+            })
+            : this._agentT('agent_ctx_title_empty');
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+    }
+
+    _agentOpenContextPopover(anchor) {
+        const usage = this._agentContextUsage();
+        const harness = this._agentCurrentHarness();
+        this._agentOpenPopover(anchor, (pop) => {
+            pop.setAttribute('role', 'dialog');
+            pop.classList.add('agent-ctx-popover');
+            const head = document.createElement('div');
+            head.className = 'agent-popover-title';
+            head.textContent = this._agentT('agent_ctx_heading');
+            pop.appendChild(head);
+            const row = (label, value) => {
+                const line = document.createElement('div');
+                line.className = 'agent-ctx-row';
+                const k = document.createElement('span');
+                k.textContent = label;
+                const v = document.createElement('strong');
+                v.textContent = value;
+                line.appendChild(k);
+                line.appendChild(v);
+                pop.appendChild(line);
+            };
+            if (!usage) {
+                const none = document.createElement('p');
+                none.className = 'agent-popover-note';
+                none.textContent = this._agentT('agent_ctx_title_empty');
+                pop.appendChild(none);
+                return;
+            }
+            row(this._agentT('agent_ctx_used'), this._agentFmtTokens(usage.used) + ' / '
+                + this._agentFmtTokens(usage.limit) + ' (' + usage.percent + '%)');
+            row(this._agentT('agent_ctx_source'), this._agentT(usage.measured
+                ? 'agent_ctx_source_measured' : 'agent_ctx_source_estimate'));
+            const totals = usage.totals || {};
+            row(this._agentT('agent_ctx_requests'), String(totals.requests || 0));
+            row(this._agentT('agent_ctx_tokens_in'), this._agentFmtTokens(totals.input_tokens));
+            row(this._agentT('agent_ctx_tokens_out'), this._agentFmtTokens(totals.output_tokens));
+            if (totals.cache_read_tokens) {
+                row(this._agentT('agent_ctx_tokens_cached'), this._agentFmtTokens(totals.cache_read_tokens));
+            }
+            const notes = harness && harness._notes;
+            if (notes && notes.count) row(this._agentT('agent_memory_title'), String(notes.count));
+            const note = document.createElement('p');
+            note.className = 'agent-popover-note';
+            note.textContent = this._agentT('agent_ctx_note');
+            pop.appendChild(note);
+            const compact = document.createElement('button');
+            compact.type = 'button';
+            compact.id = 'agentCompactBtn';
+            compact.className = 'modal-btn';
+            compact.textContent = this._agentT('agent_compact_now');
+            compact.disabled = !!(harness && harness.state && harness.state.running);
+            compact.addEventListener('click', () => { void this._agentCompactNow(); });
+            pop.appendChild(compact);
+        });
+    }
+
+    async _agentCompactNow() {
+        const harness = this._agentCurrentHarness();
+        this._agentClosePopover();
+        if (!harness || typeof harness.compactNow !== 'function') return false;
+        this._agentSetActivity('agent_activity_compacting');
+        let result;
+        try { result = await harness.compactNow(); }
+        catch (e) { result = { ok: false, reason: 'failed', error: String((e && e.message) || e) }; }
+        if (this._agentCurrentHarness() !== harness) return false;
+        if (!(harness.state && harness.state.running)) this._agentSetActivity(null);
+        if (result && result.ok) {
+            // The summary replaced the older part of the conversation: show
+            // what the model now has.
+            this._agentRenderTranscript(harness.messages);
+            this._agentAppendNotice(this._agentT('agent_compact_done'));
+        } else if (result && result.reason === 'running') {
+            this._agentAppendNotice(this._agentT('agent_compact_running'));
+        } else if (result && result.reason === 'nothing') {
+            this._agentAppendNotice(this._agentT('agent_compact_nothing'));
+        } else {
+            this._agentAppendNotice('⚠ ' + this._agentT('agent_compact_failed',
+                { reason: String((result && result.error) || '') }));
+        }
+        this._agentRenderContextMeter();
+        return !!(result && result.ok);
+    }
+
+    // --- slash commands ------------------------------------------------------------
+
+    _agentSlashCommands() {
+        return [
+            { name: '/compact', desc: 'agent_slash_compact' },
+            { name: '/new', desc: 'agent_slash_new' },
+            { name: '/status', desc: 'agent_slash_status' },
+            { name: '/auto', desc: 'agent_slash_auto' },
+            { name: '/remember ', desc: 'agent_slash_remember', takesText: true },
+            { name: '/memories', desc: 'agent_slash_memories' },
+            { name: '/memories suggest', desc: 'agent_slash_memories_suggest' },
+            { name: '/goal ', desc: 'agent_slash_goal', takesText: true },
+            { name: '/goal status', desc: 'agent_slash_goal_status' },
+            { name: '/goal pause', desc: 'agent_slash_goal_pause' },
+            { name: '/goal resume', desc: 'agent_slash_goal_resume' },
+            { name: '/goal stop', desc: 'agent_slash_goal_stop' },
+            { name: '/help', desc: 'agent_slash_help' },
+        ];
+    }
+
+    _agentSlashMatches() {
+        const input = document.getElementById('agentInput');
+        const value = input ? String(input.value) : '';
+        if (!/^\/[a-z]*( [a-z]*)?$/i.test(value)) return [];
+        const typed = value.toLowerCase();
+        const all = this._agentSlashCommands();
+        // A finished command needs no menu.
+        if (all.some((c) => !c.takesText && c.name === typed)) return [];
+        return all.filter((c) => c.name.indexOf(typed) === 0 && c.name !== typed);
+    }
+
+    _agentUpdateSlashMenu() {
+        const menu = document.getElementById('agentSlashMenu');
+        if (!menu) return;
+        const matches = this._agentSlashMatches();
+        menu.textContent = '';
+        menu.hidden = !matches.length;
+        if (!matches.length) { this._agentSlashIndex = 0; return; }
+        this._agentSlashIndex = Math.min(this._agentSlashIndex || 0, matches.length - 1);
+        matches.forEach((cmd, index) => {
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.className = 'agent-slash-item' + (index === this._agentSlashIndex ? ' is-active' : '');
+            item.setAttribute('role', 'option');
+            item.setAttribute('aria-selected', index === this._agentSlashIndex ? 'true' : 'false');
+            const name = document.createElement('code');
+            name.textContent = cmd.takesText ? cmd.name + '…' : cmd.name;
+            item.appendChild(name);
+            const desc = document.createElement('span');
+            desc.textContent = this._agentT(cmd.desc);
+            item.appendChild(desc);
+            // mousedown, not click: the textarea must keep its focus.
+            item.addEventListener('mousedown', (ev) => {
+                ev.preventDefault();
+                this._agentApplySlashCommand(cmd);
+            });
+            menu.appendChild(item);
+        });
+    }
+
+    _agentCloseSlashMenu() {
+        const menu = document.getElementById('agentSlashMenu');
+        if (menu) { menu.hidden = true; menu.textContent = ''; }
+        this._agentSlashIndex = 0;
+    }
+
+    _agentApplySlashCommand(cmd) {
+        const input = document.getElementById('agentInput');
+        if (!input || !cmd) return;
+        input.value = cmd.name;
+        this._agentResizeInput(input);
+        this._agentCloseSlashMenu();
+        input.focus();
+        if (!cmd.takesText) void this._agentSend();
+    }
+
+    // Keys the open menu takes before the composer sees them. True = handled.
+    _agentSlashMenuKey(ev) {
+        const menu = document.getElementById('agentSlashMenu');
+        if (!menu || menu.hidden || ev.isComposing || ev.keyCode === 229) return false;
+        const matches = this._agentSlashMatches();
+        if (!matches.length) return false;
+        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            const step = ev.key === 'ArrowDown' ? 1 : -1;
+            this._agentSlashIndex = ((this._agentSlashIndex || 0) + step + matches.length) % matches.length;
+            this._agentUpdateSlashMenu();
+            return true;
+        }
+        if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this._agentCloseSlashMenu();
+            return true;
+        }
+        if (ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey)) {
+            ev.preventDefault();
+            this._agentApplySlashCommand(matches[this._agentSlashIndex || 0]);
+            return true;
+        }
+        return false;
+    }
+
+    // Commands that act on the chat itself. True = handled, nothing is sent
+    // to the model. (/goal … stays with _agentSendUnlocked.)
+    async _agentRunSlashCommand(text, harness, clearInput) {
+        if (text === '/compact') {
+            clearInput();
+            await this._agentCompactNow();
+            return true;
+        }
+        if (text === '/new') {
+            clearInput();
+            await this._agentNewSessionUnlocked();
+            return true;
+        }
+        if (text === '/status') {
+            clearInput();
+            const usage = this._agentContextUsage();
+            const profile = harness.profile || {};
+            this._agentAppendNotice(this._agentT('agent_status_notice', {
+                model: String(profile.name || profile.id || '') + '/' + String(profile.model || ''),
+                used: usage ? this._agentFmtTokens(usage.used) : '0',
+                limit: usage ? this._agentFmtTokens(usage.limit) : '0',
+                pct: usage ? usage.percent : 0,
+                mode: this._agentT('agent_perm_mode_' + this._agentPermMode()),
+            }));
+            return true;
+        }
+        if (text === '/auto') {
+            clearInput();
+            // Not awaited: the confirmation must not hold the chat lock.
+            void this._agentSetPermMode(this._agentPermMode() === 'ask' ? 'chat' : 'ask');
+            return true;
+        }
+        if (text.startsWith('/remember ')) {
+            const memory = this._agentMods().memory;
+            try {
+                await memory.addMemory(localStorage, { text: text.slice(10), status: 'active', source: 'user', chatId: harness.sessionId });
+                clearInput();
+                this._agentAppendNotice(this._agentT(memory.memoryEnabled(localStorage) ? 'agent_memory_saved' : 'agent_memory_saved_off'));
+            } catch (e) {
+                this.showMessageGuard(this._agentMemoryError(e));
+            }
+            return true;
+        }
+        if (text === '/memories') {
+            clearInput();
+            const notes = this._agentMods().memory;
+            let lines;
+            try {
+                lines = notes.loadMemory(localStorage).map((e) => '- ' + e.text
+                    + (e.status === 'active' ? '' : ' (' + this._agentT('agent_memory_proposed') + ')'));
+            } catch (e) { lines = [this._agentMemoryError(e)]; }
+            this._agentAppendNotice((lines.length ? lines.join('\n') : this._agentT('agent_memory_empty'))
+                + '\n' + this._agentT('agent_memory_where'));
+            return true;
+        }
+        if (text === '/help') {
+            clearInput();
+            this._agentAppendNotice(this._agentSlashCommands()
+                .map((c) => (c.takesText ? c.name + '…' : c.name) + ' — ' + this._agentT(c.desc)).join('\n'));
+            return true;
+        }
+        return false;
+    }
+
+    // --- behaviour settings (Settings → Osan → Behaviour) ----------------------------
+
+    _agentBehavior() {
+        let steps = 0;
+        let instructions = '';
+        try {
+            steps = Number(localStorage.getItem('omt_agent_max_steps')) || 0;
+            instructions = String(localStorage.getItem('omt_agent_instructions') || '').trim().slice(0, 4000);
+        } catch (e) { /* defaults */ }
+        return {
+            maxIterations: steps >= 8 && steps <= 1000 ? Math.floor(steps) : 0,
+            instructions,
+            customPrompt: instructions
+                ? 'Standing instructions from the user (Settings → Osan; they apply to every chat):\n' + instructions
+                : null,
+        };
+    }
+
+    _agentSaveBehavior({ steps, instructions }) {
+        try {
+            const n = Number(steps);
+            if (n >= 8 && n <= 1000) localStorage.setItem('omt_agent_max_steps', String(Math.floor(n)));
+            else localStorage.removeItem('omt_agent_max_steps');
+            const text = String(instructions || '').trim().slice(0, 4000);
+            if (text) localStorage.setItem('omt_agent_instructions', text);
+            else localStorage.removeItem('omt_agent_instructions');
+        } catch (e) {
+            return false;
+        }
+        // Chats already open follow without being reopened.
+        for (const harness of this._agentLiveHarnesses()) {
+            if (!harness.config) continue;
+            const behavior = this._agentBehavior();
+            const core = this._agentMods().core || {};
+            harness.config.maxIterations = behavior.maxIterations || core.MAX_ITERATIONS || harness.config.maxIterations;
+            harness.config.customPrompt = behavior.customPrompt;
+        }
+        return true;
+    }
+
+    // --- schedules ---------------------------------------------------------------
+    //
+    // One page of the browser is the scheduler (a Web Lock says which); the
+    // others wait for the lock. A run is an ordinary chat in the background,
+    // with a harness that refuses whatever it would have to ask for.
+
+    // Whose schedules may run: the account signed in now. Empty: none.
+    _agentScheduleAccount() {
+        try { return (typeof this._splitLayoutKey === 'function' && this._splitLayoutKey()) || ''; } catch (e) { return ''; }
+    }
+
+    _agentSchedulesSupported() {
+        const locks = typeof navigator !== 'undefined' && navigator.locks;
+        return !!(this._agentMods().schedule && locks && typeof locks.request === 'function');
+    }
+
+    _agentStartScheduler() {
+        if (this._agentScheduler || !this._agentSchedulesSupported()) return;
+        const abort = new AbortController();
+        const me = { abort, timer: null };
+        this._agentScheduler = me;
+        Promise.resolve(navigator.locks.request('omt-agent-scheduler', { mode: 'exclusive', signal: abort.signal }, (lock) => {
+            if (!lock || abort.signal.aborted) return undefined;
+            const tick = () => { void this._agentScheduleTick().catch((e) => console.warn('Osan schedules:', e)); };
+            me.timer = setInterval(tick, 30000);
+            tick();
+            return new Promise((resolve) => { abort.signal.addEventListener('abort', resolve, { once: true }); });
+        })).catch(() => { /* stopped while waiting for the lock */ });
+    }
+
+    _agentStopScheduler() {
+        const me = this._agentScheduler;
+        if (!me) return;
+        this._agentScheduler = null;
+        if (me.timer) clearInterval(me.timer);
+        me.abort.abort();
+        for (const harness of this._agentScheduledRuns()) harness.requestStop();
+    }
+
+    // Scheduled runs at work, on screen or not.
+    _agentScheduledRuns() {
+        return this._agentLiveHarnesses().filter((harness) => harness._agentScheduleId && this._agentIsRunning(harness));
+    }
+
+    async _agentScheduleTick(now = Date.now()) {
+        if (this._agentScheduleTicking) return;
+        const account = this._agentScheduleAccount();
+        if (!account || !this._agentEnabled()) return;
+        this._agentScheduleTicking = true;
+        try {
+            const mod = this._agentMods().schedule;
+            for (const schedule of mod.loadSchedules(localStorage)) {
+                if (schedule.account !== account) continue;
+                const due = mod.dueSlot(schedule, now);
+                if (!due) continue;
+                const busy = this._agentScheduledRuns().some((harness) => harness._agentScheduleId === schedule.id);
+                // No room yet: the slot stays open and is looked at again.
+                if (due.run && !busy && !this._agentScheduleRoom()) continue;
+                const claimed = await mod.claimSlot(localStorage, schedule.id, due.slot);
+                if (claimed && due.run && !busy) await this._agentRunSchedule(claimed);
+            }
+        } finally { this._agentScheduleTicking = false; }
+    }
+
+    // One place is kept for the user, unless there is only one.
+    _agentScheduleRoom() {
+        const limit = this._agentParallelLimit();
+        return this._agentRunningCount() < limit && this._agentScheduledRuns().length < Math.max(1, limit - 1);
+    }
+
+    async _agentRunSchedule(schedule) {
+        const mod = this._agentMods().schedule;
+        const id = 'agent-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+        let release = null;
+        try {
+            if (!this._agentEnsureInited()) throw new Error('Osan is not available on this page');
+            // Its own provider and model or none: the task is not sent to
+            // whichever other provider happens to be selected.
+            const entry = this._agentProfiles().find((p) => p.id === schedule.provider);
+            if (!entry) throw new Error(this._agentT('agent_schedule_no_provider'));
+            const profile = Object.assign({}, entry, schedule.model ? { model: schedule.model } : {});
+            release = await new Promise((resolve, reject) => {
+                Promise.resolve(navigator.locks.request('omt-agent-session-' + id, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+                    if (!lock) { reject(new Error('chat lock unavailable')); return undefined; }
+                    return new Promise((done) => resolve(done));
+                })).catch(reject);
+            });
+            if (!this._agentStore) await this._agentRefreshSessionList();
+            const now = Date.now();
+            const meta = {
+                id, provider: profile.id, model: profile.model, created_at: now, updated_at: now,
+                title: schedule.name, title_source: 'manual', preview: this._agentMetaPreview(schedule.prompt),
+                scope: schedule.scope, origin: 'schedule', schedule_id: schedule.id,
+            };
+            const { harness } = await this._agentBuildHarness(id, meta, {
+                draft: true, profile, maxIterations: 60, unattended: { approval: schedule.approval },
+            });
+            harness._agentScheduleId = schedule.id;
+            this._agentRunMap().set(id, {
+                id, harness, meta, pendingAsks: [], lock: { release, name: 'omt-agent-session-' + id, held: true },
+            });
+            await this._agentStore.putMeta(meta);
+            await harness.startSession(id);
+            harness._agentSessionPersisted = true;
+            this._agentState.sessions = (this._agentState.sessions || []).concat([meta]);
+            let timedOut = false;
+            const timer = setTimeout(() => { timedOut = true; harness.requestStop(); }, 15 * 60000);
+            const turn = harness.sendUserMessage(schedule.prompt);
+            harness._agentPanelTurnPromise = turn;
+            this._agentRenderSessionList();
+            void (async () => {
+                let outcome;
+                try { outcome = await turn; } catch (e) { outcome = { status: 'error', error: String((e && e.message) || e) }; }
+                clearTimeout(timer);
+                harness._agentPanelTurnPromise = null;
+                await this._agentScheduleDone(schedule, id, timedOut ? { status: 'timeout' } : outcome, harness.unattendedDenied);
+            })().catch((e) => console.warn('Osan schedule record failed:', e));
+            return id;
+        } catch (e) {
+            const run = this._agentRunMap().get(id);
+            if (run) this._agentDisposeRun(run);
+            else if (release) release();
+            await this._agentScheduleDone(schedule, '', { status: 'error', error: String((e && e.message) || e) }, 0);
+            return null;
+        }
+    }
+
+    // Speaks up only when a person has to do something.
+    async _agentScheduleDone(schedule, chatId, outcome, denied) {
+        const mod = this._agentMods().schedule;
+        const status = (outcome && outcome.status) || 'error';
+        // Stopped by the user is neither a success nor a failure to count.
+        const failed = status !== 'done' && status !== 'stopped';
+        const saved = await mod.recordRun(localStorage, schedule.id, {
+            at: Date.now(), chat_id: chatId, status, denied, error: (outcome && outcome.error) || '',
+        }, { failed });
+        const key = saved && saved.paused ? 'agent_schedule_paused' : failed ? 'agent_schedule_failed'
+            : denied ? 'agent_schedule_denied' : null;
+        if (key) this._agentNotifyBackground(chatId, this._agentT(key, { name: schedule.name, n: denied }));
+        await this._agentPruneScheduleChats(schedule.id);
+    }
+
+    async _agentPruneScheduleChats(scheduleId, keep = 20) {
+        const store = this._agentStore;
+        if (!store) return;
+        const old = (await store.listMetas()).filter((m) => m.schedule_id === scheduleId && !m.pinned)
+            .sort((a, b) => b.created_at - a.created_at).slice(keep);
+        for (const meta of old) {
+            if (this._agentState.sessionId === meta.id || this._agentRunMap().has(meta.id)) continue;
+            await navigator.locks.request('omt-agent-session-' + meta.id, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+                if (lock) await store.deleteSession(meta.id);
+            });
+            this._agentFinishedMap().delete(meta.id);
+        }
+        if (old.length) await this._agentRefreshSessionList();
+    }
+
+    // A scheduled run ended while it was on screen: from here on it is a
+    // chat with a user, with the ordinary questions.
+    _agentAttendChat(id, harness, outcome) {
+        void (async () => {
+            try { await harness._agentPanelTurnPromise; } catch (e) { /* the outcome says it */ }
+            await this._agentWithSessionOperation(async () => {
+                if (this._agentState.harness !== harness) return;
+                this._agentFinishedMap().set(id, outcome || { status: 'done' });
+                await this._agentStopCurrentHarness();
+                const meta = await this._agentStore.getMeta(id);
+                if (meta) await this._agentActivate(id, meta);
+            });
+        })().catch((e) => console.warn('Osan schedule chat failed:', e));
+    }
+
+    _agentScheduleError(e) {
+        const known = ['interval', 'time', 'days', 'at', 'name', 'prompt', 'prompt_long', 'past', 'full', 'unreadable', 'missing'];
+        return known.includes(e && e.code) ? this._agentT('agent_schedule_err_' + e.code) : String((e && e.message) || e);
+    }
+
+    _agentScheduleWhen(spec) {
+        if (spec.kind === 'interval') {
+            return spec.minutes % 60 ? this._agentT('agent_schedule_every_minutes', { n: spec.minutes })
+                : this._agentT('agent_schedule_every_hours', { n: spec.minutes / 60 });
+        }
+        if (spec.kind === 'once') return new Date(spec.at).toLocaleString();
+        return (spec.days.length === 7 ? this._agentT('agent_schedule_every_day') : spec.days.map((d) => this._agentDayName(d)).join(', '))
+            + ' ' + spec.time;
+    }
+
+    _agentDayName(day) {
+        const lang = document.documentElement.lang || undefined;
+        try { return new Date(2023, 0, 1 + day).toLocaleDateString(lang, { weekday: 'short' }); } catch (e) { return String(day); }
+    }
+
+    _agentRenderScheduleSection(el) {
+        const mod = this._agentMods().schedule;
+        if (!mod) return;
+        const make = (tag, className, text) => {
+            const node = document.createElement(tag);
+            if (className) node.className = className;
+            if (text) node.textContent = text;
+            return node;
+        };
+        const button = (label, fn, kind) => {
+            const btn = make('button', 'modal-btn' + (kind ? ' ' + kind : ''), this._agentT(label));
+            btn.type = 'button';
+            btn.addEventListener('click', fn);
+            return btn;
+        };
+        const section = make('section', 'agent-settings-section agent-schedule-section');
+        section.id = 'agentScheduleSection';
+        section.appendChild(make('h4', '', this._agentT('agent_schedule_title')));
+        section.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_schedule_desc')));
+        el.appendChild(section);
+        if (!this._agentSchedulesSupported()) {
+            section.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_schedule_unsupported')));
+            return;
+        }
+        const list = make('div', 'agent-memory-list');
+        section.appendChild(list);
+        const status = make('span', 'agent-settings-inline-status');
+        status.id = 'agentScheduleStatus';
+        status.setAttribute('role', 'status');
+        const form = make('div', 'agent-schedule-form');
+        const addBtn = button('agent_schedule_add', () => openForm(null));
+        addBtn.id = 'agentScheduleAdd';
+        section.appendChild(addBtn);
+        section.appendChild(form);
+        section.appendChild(status);
+
+        const act = async (fn, done) => {
+            try {
+                const result = await fn();
+                status.textContent = done ? this._agentT(done) : '';
+                draw();
+                return result === undefined ? true : result;
+            } catch (e) {
+                status.textContent = this._agentScheduleError(e);
+                return false;
+            }
+        };
+        const confirmAuto = () => this._agentModal(this._agentT('agent_schedule_auto_title'),
+            [make('p', '', this._agentT('agent_schedule_auto_body'))], [
+                { label: this._agentT('agent_schedule_auto_yes'), value: true, kind: 'danger' },
+                { label: this._agentT('agent_cancel'), value: false, kind: 'primary' },
+            ]);
+        const draw = () => {
+            list.textContent = '';
+            let all;
+            try { all = mod.loadSchedules(localStorage); } catch (e) {
+                list.appendChild(make('p', 'agent-settings-section-description', this._agentScheduleError(e)));
+                return;
+            }
+            const account = this._agentScheduleAccount();
+            if (!all.length) list.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_schedule_empty')));
+            for (const s of all) {
+                const row = make('div', 'agent-memory-row');
+                row.dataset.scheduleId = s.id;
+                row.appendChild(make('strong', '', s.name));
+                row.appendChild(make('p', 'agent-memory-text agent-schedule-task', s.prompt));
+                const other = s.account !== account;
+                const next = s.enabled && !other ? mod.nextFireAfter(s.spec, s.since, Date.now()) : null;
+                row.appendChild(make('div', 'agent-memory-meta', [
+                    this._agentScheduleWhen(s.spec),
+                    s.paused ? this._agentT('agent_schedule_is_paused') : s.enabled ? '' : this._agentT('agent_schedule_is_off'),
+                    other ? this._agentT('agent_schedule_other_account') : '',
+                    next ? this._agentT('agent_schedule_next', { when: new Date(next).toLocaleString() }) : '',
+                    s.scope.mode === 'all' ? this._agentT('agent_schedule_all_devices')
+                        : this._agentT('agent_schedule_n_devices', { n: s.scope.deviceIds.length + s.scope.sessionIds.length }),
+                    s.approval === 'auto' ? this._agentT('agent_schedule_approval_auto') : '',
+                ].filter(Boolean).join(' · ')));
+                if (s.last_run) {
+                    row.appendChild(make('div', 'agent-memory-meta', this._agentT('agent_schedule_last', {
+                        when: new Date(s.last_run.at).toLocaleString(),
+                        status: this._agentT(s.last_run.status === 'done' ? 'agent_schedule_ok'
+                            : s.last_run.status === 'stopped' ? 'agent_schedule_stopped' : 'agent_schedule_not_ok'),
+                    }) + (s.last_run.denied ? ' · ' + this._agentT('agent_schedule_n_denied', { n: s.last_run.denied }) : '')
+                        + (s.last_run.error ? ' · ' + s.last_run.error : '')));
+                }
+                const actions = make('div', 'agent-memory-actions');
+                if (!other) {
+                    actions.appendChild(button(s.enabled ? 'agent_schedule_turn_off' : 'agent_schedule_turn_on', async () => {
+                        if (!s.enabled && s.approval === 'auto' && await confirmAuto() !== true) return;
+                        await act(() => mod.saveSchedule(localStorage, { ...s, enabled: !s.enabled }));
+                    }, s.enabled ? '' : 'primary'));
+                    actions.appendChild(button('agent_schedule_run_now', async () => {
+                        if (!this._agentScheduleRoom()) {
+                            status.textContent = this._agentT('agent_parallel_limit', { n: this._agentParallelLimit() });
+                            return;
+                        }
+                        if (s.approval === 'auto' && await confirmAuto() !== true) return;
+                        await act(() => this._agentRunSchedule(s), 'agent_schedule_started');
+                    }));
+                }
+                if (s.last_run && s.last_run.chat_id) {
+                    actions.appendChild(button('agent_schedule_open_run', () => {
+                        this.switchAgentView(true);
+                        void this._agentSwitchSession(s.last_run.chat_id);
+                    }));
+                }
+                actions.appendChild(button('agent_memory_edit', () => openForm(s)));
+                actions.appendChild(button('agent_memory_delete', () => act(() => mod.removeSchedule(localStorage, s.id), 'agent_memory_deleted')));
+                row.appendChild(actions);
+                list.appendChild(row);
+            }
+        };
+
+        const field = (label, node, id) => {
+            const wrap = make('label', 'agent-field agent-behavior-field');
+            wrap.appendChild(make('span', '', this._agentT(label)));
+            node.id = id;
+            wrap.appendChild(node);
+            form.appendChild(wrap);
+            return node;
+        };
+        const select = (options, value) => {
+            const node = make('select', 'agent-select');
+            for (const [v, text] of options) {
+                const option = make('option', '', text);
+                option.value = v;
+                node.appendChild(option);
+            }
+            node.value = value;
+            return node;
+        };
+        const localStamp = (ms) => {
+            const d = new Date(ms);
+            return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+        };
+        const openForm = (s) => {
+            form.textContent = '';
+            status.textContent = '';
+            const spec = s ? s.spec : { kind: 'daily', time: '09:00', days: [1, 2, 3, 4, 5] };
+            const name = field('agent_schedule_name', make('input'), 'agentScheduleName');
+            name.maxLength = mod.SCHEDULE_LIMITS.name;
+            name.value = s ? s.name : '';
+            const task = field('agent_schedule_task', make('textarea'), 'agentScheduleTask');
+            task.rows = 4;
+            task.maxLength = mod.SCHEDULE_LIMITS.prompt;
+            task.placeholder = this._agentT('agent_schedule_task_placeholder');
+            task.value = s ? s.prompt : '';
+            const kind = field('agent_schedule_kind', select(['daily', 'interval', 'once']
+                .map((k) => [k, this._agentT('agent_schedule_kind_' + k)]), spec.kind), 'agentScheduleKind');
+            const time = field('agent_schedule_time', make('input'), 'agentScheduleTime');
+            time.type = 'time';
+            time.value = spec.time || '09:00';
+            const days = make('div', 'agent-schedule-checks');
+            days.setAttribute('role', 'group');
+            days.setAttribute('aria-label', this._agentT('agent_schedule_days'));
+            const check = (parent, text, value, checked) => {
+                const label = make('label');
+                const box = make('input');
+                box.type = 'checkbox';
+                box.value = value;
+                box.checked = checked;
+                label.appendChild(box);
+                label.appendChild(document.createTextNode(' ' + text));
+                parent.appendChild(label);
+                return box;
+            };
+            const dayBoxes = [1, 2, 3, 4, 5, 6, 0].map((d) => check(days, this._agentDayName(d), String(d), (spec.days || [1, 2, 3, 4, 5]).includes(d)));
+            form.appendChild(days);
+            const minutes = field('agent_schedule_minutes', make('input'), 'agentScheduleMinutes');
+            minutes.type = 'number';
+            minutes.min = String(mod.SCHEDULE_LIMITS.minMinutes);
+            minutes.max = String(mod.SCHEDULE_LIMITS.maxMinutes);
+            minutes.value = String(spec.minutes || 60);
+            const at = field('agent_schedule_at', make('input'), 'agentScheduleAt');
+            at.type = 'datetime-local';
+            at.value = localStamp(spec.at || Date.now() + 3600000);
+            const showKind = () => {
+                time.parentNode.hidden = days.hidden = kind.value !== 'daily';
+                minutes.parentNode.hidden = kind.value !== 'interval';
+                at.parentNode.hidden = kind.value !== 'once';
+            };
+            kind.addEventListener('change', showKind);
+            showKind();
+            const models = [];
+            for (const p of this._agentProfiles()) {
+                const ids = (p.models || []).map((m) => (typeof m === 'string' ? m : m && m.id)).filter(Boolean);
+                for (const m of new Set([p.model, ...ids].filter(Boolean))) models.push([JSON.stringify([p.id, m]), (p.name || p.id) + ' / ' + m]);
+            }
+            const active = this._agentState ? this._agentActiveProfile() : this._agentProfiles()[0];
+            const model = field('agent_schedule_model', select(models, JSON.stringify(s ? [s.provider, s.model]
+                : [active && active.id, active && active.model])), 'agentScheduleModel');
+            const scope = s ? s.scope : { mode: 'scoped', deviceIds: [], sessionIds: [] };
+            const devices = make('div', 'agent-schedule-checks');
+            devices.setAttribute('role', 'group');
+            devices.setAttribute('aria-label', this._agentT('agent_schedule_devices'));
+            devices.appendChild(make('span', '', this._agentT('agent_schedule_devices')));
+            const allBox = check(devices, this._agentT('agent_schedule_all_devices'), '*', scope.mode === 'all');
+            const known = new Map((this.devices || []).map((d) => [d.device_id || d.id, d.name || d.hostname || d.device_id || d.id]));
+            for (const id of scope.deviceIds) if (!known.has(id)) known.set(id, id);
+            const deviceBoxes = [...known].filter(([id]) => id).map(([id, label]) => check(devices, label, id, scope.deviceIds.includes(id)));
+            const syncAll = () => { for (const box of deviceBoxes) box.disabled = allBox.checked; };
+            allBox.addEventListener('change', syncAll);
+            syncAll();
+            form.appendChild(devices);
+            const approval = field('agent_schedule_approval', select(['deny', 'auto']
+                .map((v) => [v, this._agentT('agent_schedule_approval_' + v)]), s ? s.approval : 'deny'), 'agentScheduleApproval');
+            form.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_schedule_approval_hint')));
+            const missed = field('agent_schedule_missed', select(['skip', 'run_once']
+                .map((v) => [v, this._agentT('agent_schedule_missed_' + v)]), s ? s.missed : 'skip'), 'agentScheduleMissed');
+            const actions = make('div', 'agent-memory-actions');
+            const save = button('agent_schedule_save', async () => {
+                if (approval.value === 'auto' && await confirmAuto() !== true) return;
+                const [provider, modelId] = model.value ? JSON.parse(model.value) : ['', ''];
+                const saved = await act(() => {
+                    if (!provider) throw new Error(this._agentT('agent_schedule_no_provider'));
+                    if (!this._agentScheduleAccount()) throw new Error(this._agentT('agent_schedule_signed_out'));
+                    return mod.saveSchedule(localStorage, {
+                        ...(s || {}),
+                        name: name.value, prompt: task.value,
+                        spec: kind.value === 'interval' ? { kind: 'interval', minutes: Number(minutes.value) }
+                            : kind.value === 'once' ? { kind: 'once', at: new Date(at.value).getTime() }
+                                : { kind: 'daily', time: time.value, days: dayBoxes.filter((b) => b.checked).map((b) => Number(b.value)) },
+                        scope: allBox.checked ? { mode: 'all' } : {
+                            mode: 'scoped', deviceIds: deviceBoxes.filter((b) => b.checked).map((b) => b.value), sessionIds: scope.sessionIds,
+                        },
+                        provider, model: modelId, approval: approval.value, missed: missed.value,
+                        account: this._agentScheduleAccount(), source: 'user', enabled: true,
+                    });
+                }, 'agent_schedule_saved');
+                if (saved) form.textContent = '';
+            }, 'primary');
+            save.id = 'agentScheduleSave';
+            actions.appendChild(save);
+            actions.appendChild(button('agent_cancel', () => { form.textContent = ''; }));
+            form.appendChild(actions);
+            name.focus();
+        };
+        draw();
+    }
+
+    // --- long-term memory ------------------------------------------------------
+
+    _agentRecallNotes(scope, sharedState) {
+        const memory = this._agentMods().memory;
+        if (!memory || !memory.memoryEnabled(localStorage)) return null;
+        return memory.recallMemory(memory.loadMemory(localStorage), memory.memoryScopeFor({
+            scope,
+            sessions: this.sessions || [],
+            workspace: sharedState && sharedState.workspaceCtx && sharedState.workspaceCtx.workspace,
+        }));
+    }
+
+    _agentMemoryError(e) {
+        const known = ['empty', 'too_long', 'control_chars', 'markup', 'secret', 'full', 'unreadable', 'missing'];
+        return known.includes(e && e.code) ? this._agentT('agent_memory_err_' + e.code) : String((e && e.message) || e);
+    }
+
+    _agentMemoryScopeLabel(scope) {
+        if (scope === 'global') return this._agentT('agent_memory_scope_global');
+        const id = scope.slice(scope.indexOf(':') + 1);
+        if (scope.startsWith('workspace:')) return this._agentT('agent_memory_scope_workspace');
+        const device = (this.devices || []).find((d) => d && (d.device_id || d.id) === id);
+        return this._agentT('agent_memory_scope_device', { name: (device && (device.name || device.hostname)) || id });
+    }
+
+    _agentRenderMemorySection(el) {
+        const memory = this._agentMods().memory;
+        if (!memory) return;
+        const make = (tag, className, text) => {
+            const node = document.createElement(tag);
+            if (className) node.className = className;
+            if (text) node.textContent = text;
+            return node;
+        };
+        const section = make('section', 'agent-settings-section agent-memory-section');
+        section.id = 'agentMemorySection';
+        section.appendChild(make('h4', '', this._agentT('agent_memory_title')));
+        section.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_memory_desc')));
+        const onLabel = make('label', 'agent-yolo-row');
+        const on = make('input');
+        on.type = 'checkbox';
+        on.id = 'agentMemoryOn';
+        on.checked = memory.memoryEnabled(localStorage);
+        onLabel.appendChild(on);
+        onLabel.appendChild(make('span', '', this._agentT('agent_memory_on')));
+        section.appendChild(onLabel);
+
+        const add = make('div', 'agent-memory-add');
+        const input = make('input');
+        input.type = 'text';
+        input.id = 'agentMemoryInput';
+        input.maxLength = memory.MEMORY_LIMITS.text;
+        input.placeholder = this._agentT('agent_memory_add_placeholder');
+        input.setAttribute('aria-label', this._agentT('agent_memory_add_placeholder'));
+        const addBtn = make('button', 'modal-btn', this._agentT('agent_memory_add'));
+        addBtn.type = 'button';
+        addBtn.id = 'agentMemoryAdd';
+        add.appendChild(input);
+        add.appendChild(addBtn);
+        section.appendChild(add);
+        const filter = make('select', 'agent-select');
+        filter.id = 'agentMemoryFilter';
+        filter.setAttribute('aria-label', this._agentT('agent_memory_filter'));
+        section.appendChild(filter);
+        const list = make('div', 'agent-memory-list');
+        section.appendChild(list);
+        const status = make('span', 'agent-settings-inline-status');
+        status.id = 'agentMemoryStatus';
+        status.setAttribute('role', 'status');
+        section.appendChild(status);
+
+        const act = async (fn, done) => {
+            try {
+                await fn();
+                status.textContent = done || '';
+                draw();
+                return true;
+            } catch (e) {
+                status.textContent = this._agentMemoryError(e);
+                return false;
+            }
+        };
+        const button = (label, fn, kind) => {
+            const btn = make('button', 'modal-btn' + (kind ? ' ' + kind : ''), this._agentT(label));
+            btn.type = 'button';
+            btn.addEventListener('click', fn);
+            return btn;
+        };
+        const edit = (row, entry) => {
+            row.textContent = '';
+            const area = make('textarea');
+            area.rows = 3;
+            area.maxLength = memory.MEMORY_LIMITS.text;
+            area.value = entry.text;
+            area.setAttribute('aria-label', this._agentT('agent_memory_edit'));
+            row.appendChild(area);
+            const actions = make('div', 'agent-memory-actions');
+            actions.appendChild(button('agent_memory_save', () => act(() => memory.updateMemory(localStorage, entry.id, { text: area.value }))));
+            actions.appendChild(button('agent_cancel', () => draw()));
+            row.appendChild(actions);
+            area.focus();
+        };
+        const draw = () => {
+            list.textContent = '';
+            let entries;
+            try { entries = memory.loadMemory(localStorage); } catch (e) {
+                filter.hidden = true;
+                list.appendChild(make('p', 'agent-settings-section-description', this._agentMemoryError(e)));
+                return;
+            }
+            const scopes = [...new Set(entries.map((e) => e.scope))].sort();
+            const chosen = scopes.includes(filter.value) ? filter.value : '';
+            filter.textContent = '';
+            for (const scope of ['', ...scopes]) {
+                const option = make('option', '', scope ? this._agentMemoryScopeLabel(scope) : this._agentT('agent_memory_all'));
+                option.value = scope;
+                filter.appendChild(option);
+            }
+            filter.value = chosen;
+            filter.hidden = scopes.length < 2;
+            const shown = entries.filter((e) => !chosen || e.scope === chosen)
+                .sort((a, b) => (Number(a.status === 'active') - Number(b.status === 'active'))
+                    || (Number(b.pinned) - Number(a.pinned)) || (b.updated_at - a.updated_at));
+            if (!shown.length) list.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_memory_empty')));
+            for (const entry of shown) {
+                const proposed = entry.status !== 'active';
+                const row = make('div', 'agent-memory-row' + (proposed ? ' is-proposed' : ''));
+                row.dataset.memoryId = entry.id;
+                row.appendChild(make('p', 'agent-memory-text', entry.text));
+                row.appendChild(make('span', 'agent-memory-meta', [
+                    proposed ? this._agentT('agent_memory_proposed') : '',
+                    entry.pinned ? this._agentT('agent_memory_pinned') : '',
+                    this._agentMemoryScopeLabel(entry.scope),
+                    entry.updated_at ? new Date(entry.updated_at).toLocaleDateString() : '',
+                ].filter(Boolean).join(' · ')));
+                const actions = make('div', 'agent-memory-actions');
+                if (proposed) {
+                    actions.appendChild(button('agent_memory_approve', () => act(() => memory.updateMemory(localStorage, entry.id, { status: 'active' })), 'primary'));
+                } else {
+                    actions.appendChild(button(entry.pinned ? 'agent_memory_unpin' : 'agent_memory_pin',
+                        () => act(() => memory.updateMemory(localStorage, entry.id, { pinned: !entry.pinned }))));
+                }
+                actions.appendChild(button('agent_memory_edit', () => edit(row, entry)));
+                actions.appendChild(button(proposed ? 'agent_memory_discard' : 'agent_memory_delete',
+                    () => act(() => memory.removeMemory(localStorage, entry.id), this._agentT('agent_memory_deleted'))));
+                row.appendChild(actions);
+                list.appendChild(row);
+            }
+        };
+        filter.addEventListener('change', draw);
+        on.addEventListener('change', () => {
+            try {
+                if (on.checked) localStorage.removeItem('omt_agent_memory_off');
+                else localStorage.setItem('omt_agent_memory_off', '1');
+                status.textContent = this._agentT('agent_behavior_saved');
+            } catch (e) { status.textContent = this._agentT('agent_storage_error'); }
+        });
+        const submit = async () => {
+            if (await act(() => memory.addMemory(localStorage, { text: input.value, status: 'active', source: 'user' }),
+                this._agentT('agent_behavior_saved'))) input.value = '';
+        };
+        addBtn.addEventListener('click', submit);
+        input.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); void submit(); }
+        });
+        draw();
+        el.appendChild(section);
+    }
+
+    _agentRenderBehaviorSection(el) {
+        const section = document.createElement('section');
+        section.className = 'agent-settings-section agent-behavior-section';
+        const title = document.createElement('h4');
+        title.textContent = this._agentT('agent_behavior_title');
+        section.appendChild(title);
+        const description = document.createElement('p');
+        description.className = 'agent-settings-section-description';
+        description.textContent = this._agentT('agent_behavior_desc');
+        section.appendChild(description);
+        const behavior = this._agentBehavior();
+        const core = this._agentMods().core || {};
+
+        const stepsField = document.createElement('label');
+        stepsField.className = 'agent-field agent-behavior-field';
+        const stepsLabel = document.createElement('span');
+        stepsLabel.textContent = this._agentT('agent_behavior_steps');
+        stepsField.appendChild(stepsLabel);
+        const steps = document.createElement('input');
+        steps.type = 'number';
+        steps.id = 'agentMaxSteps';
+        steps.min = '8';
+        steps.max = '1000';
+        steps.step = '1';
+        steps.placeholder = String(core.MAX_ITERATIONS || 200);
+        steps.value = behavior.maxIterations ? String(behavior.maxIterations) : '';
+        stepsField.appendChild(steps);
+        section.appendChild(stepsField);
+        const stepsHint = document.createElement('p');
+        stepsHint.className = 'agent-settings-section-description';
+        stepsHint.textContent = this._agentT('agent_behavior_steps_hint', { n: core.MAX_ITERATIONS || 200 });
+        section.appendChild(stepsHint);
+
+        const parallelField = document.createElement('label');
+        parallelField.className = 'agent-field agent-behavior-field';
+        const parallelLabel = document.createElement('span');
+        parallelLabel.textContent = this._agentT('agent_behavior_parallel');
+        parallelField.appendChild(parallelLabel);
+        const parallel = document.createElement('input');
+        parallel.type = 'number';
+        parallel.id = 'agentMaxParallel';
+        parallel.min = '1';
+        parallel.max = '6';
+        parallel.step = '1';
+        parallel.value = String(this._agentParallelLimit());
+        parallelField.appendChild(parallel);
+        section.appendChild(parallelField);
+        parallel.addEventListener('change', () => {
+            const n = Math.min(6, Math.max(1, Math.floor(Number(parallel.value)) || 3));
+            parallel.value = String(n);
+            let ok = true;
+            try { localStorage.setItem('omt_agent_max_parallel', String(n)); } catch (e) { ok = false; }
+            status.textContent = this._agentT(ok ? 'agent_behavior_saved' : 'agent_storage_error');
+        });
+
+        const placeField = document.createElement('label');
+        placeField.className = 'agent-field agent-behavior-field';
+        const placeLabel = document.createElement('span');
+        placeLabel.textContent = this._agentT('agent_placement');
+        placeField.appendChild(placeLabel);
+        const place = document.createElement('select');
+        place.id = 'agentPlacementSelect';
+        place.className = 'agent-select';
+        for (const name of ['dock', 'page', 'window']) {
+            if (name === 'window' && !this._agentPlacementAllowed(name)) continue;
+            const option = document.createElement('option');
+            option.value = name;
+            option.textContent = this._agentT('agent_place_' + name);
+            place.appendChild(option);
+        }
+        place.value = this._agentPlacement();
+        placeField.appendChild(place);
+        if (!this.isMobile) section.appendChild(placeField);
+        place.addEventListener('change', () => {
+            const ok = this._agentStorePlacement(place.value);
+            status.textContent = this._agentT(ok ? 'agent_place_saved' : 'agent_storage_error');
+        });
+
+        const instrField = document.createElement('label');
+        instrField.className = 'agent-field agent-behavior-field';
+        const instrLabel = document.createElement('span');
+        instrLabel.textContent = this._agentT('agent_behavior_instructions');
+        instrField.appendChild(instrLabel);
+        const instructions = document.createElement('textarea');
+        instructions.id = 'agentInstructions';
+        instructions.rows = 4;
+        instructions.maxLength = 4000;
+        instructions.placeholder = this._agentT('agent_behavior_instructions_placeholder');
+        instructions.value = behavior.instructions;
+        instrField.appendChild(instructions);
+        section.appendChild(instrField);
+
+        const status = document.createElement('span');
+        status.id = 'agentBehaviorStatus';
+        status.className = 'agent-settings-inline-status';
+        status.setAttribute('role', 'status');
+        section.appendChild(status);
+        // Applied when a field is left — like the switches above, these are
+        // not part of the provider form's unsaved draft.
+        const save = () => {
+            const ok = this._agentSaveBehavior({ steps: steps.value, instructions: instructions.value });
+            status.textContent = this._agentT(ok ? 'agent_behavior_saved' : 'agent_storage_error');
+        };
+        steps.addEventListener('change', save);
+        instructions.addEventListener('change', save);
+        el.appendChild(section);
+    }
+
+    // --- export ------------------------------------------------------------------------
+
+    // The whole stored conversation as Markdown — including what a
+    // compaction has since replaced with a summary in the model's context.
+    _agentTranscriptMarkdown(meta, events) {
+        const lines = ['# ' + this._agentCurrentTitle(meta), ''];
+        const fence = (text) => {
+            const body = String(text == null ? '' : text);
+            const ticks = '`'.repeat(Math.max(3, ((body.match(/`+/g) || []).reduce((m, s) => Math.max(m, s.length), 0)) + 1));
+            return ticks + '\n' + body + '\n' + ticks;
+        };
+        const withdrawn = new Set((events || []).filter((ev) => ev && ev.kind === 'withdrawn')
+            .flatMap((ev) => (ev.payload && ev.payload.seqs) || []));
+        for (const ev of events || []) {
+            if (!ev || ev.kind !== 'message' || !ev.payload || withdrawn.has(ev.seq)) continue;
+            const role = ev.payload.role;
+            for (const block of ev.payload.blocks || []) {
+                if (!block) continue;
+                if (block.type === 'text' && block.text) {
+                    const fileName = role === 'user' ? this._agentAttachedFileName(block.text) : null;
+                    if (fileName !== null) {
+                        lines.push('*' + this._agentT('agent_export_attached', { name: fileName }) + '*', '');
+                    } else if (role === 'user' && this._agentSystemStripKind(block.text)) {
+                        lines.push('> ' + block.text.split('\n')[0].slice(0, 200), '');
+                    } else {
+                        lines.push('## ' + (role === 'user' ? this._agentT('agent_export_you') : 'Osan')
+                            + (ev.ts ? ' · ' + this._agentFmtTs(ev.ts) : ''), '', block.text, '');
+                    }
+                } else if (block.type === 'image') {
+                    lines.push('*' + this._agentT('agent_export_attached', { name: String(block.name || 'image') }) + '*', '');
+                } else if (block.type === 'tool_use') {
+                    lines.push('**' + String(block.name) + '**', '', fence(JSON.stringify(block.input || {}, null, 2)), '');
+                } else if (block.type === 'tool_result') {
+                    const content = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
+                    lines.push(fence(content.length > 4000 ? content.slice(0, 4000) + '\n…' : content), '');
+                }
+            }
+        }
+        return lines.join('\n');
+    }
+
+    async _agentExportCurrentSession() {
+        const state = this._agentState;
+        const id = state && state.sessionId;
+        if (!id || !this._agentStore || (state.draftMeta && state.draftMeta.id === id)) {
+            this.showMessageGuard(this._agentT('agent_export_empty'));
+            return false;
+        }
+        try {
+            const events = await this._agentStore.listEvents(id);
+            const meta = state.sessionMeta || (await this._agentStore.getMeta(id));
+            const text = this._agentTranscriptMarkdown(meta, events);
+            const stem = this._agentCurrentTitle(meta).replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'osan-chat';
+            const blob = new Blob([text], { type: 'text/markdown' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = stem + '.md';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+            return true;
+        } catch (e) {
+            this.showMessageGuard(String((e && e.message) || e));
+            return false;
+        }
+    }
+
+    // --- chat list: search inside conversations -----------------------------------------
+
+    _agentQueueTranscriptSearch() {
+        const state = this._agentState;
+        if (!state) return;
+        const query = String((document.getElementById('agentSessionSearch') || {}).value || '').trim();
+        clearTimeout(this._agentSearchTimer);
+        if (query.length < 2 || !this._agentStore || typeof this._agentStore.searchMessages !== 'function') {
+            state.searchHits = null;
+            return;
+        }
+        this._agentSearchTimer = setTimeout(async () => {
+            let hits = [];
+            try { hits = await this._agentStore.searchMessages(query); } catch (e) { hits = []; }
+            const now = String((document.getElementById('agentSessionSearch') || {}).value || '').trim();
+            if (now !== query) return;   // the user kept typing
+            state.searchHits = { query, byId: new Map(hits.map((h) => [h.session_id, h.snippet])) };
+            this._agentRenderSessionList();
+        }, 250);
     }
 
     _dataActAgent() {

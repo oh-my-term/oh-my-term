@@ -270,7 +270,7 @@ assemble: proto-js
 	printf '\n<script>\n(function(){\n'; \
 	printf 'const buildProviderHeaders = (...args) => window.__omtAgentStore.buildProviderHeaders(...args);\n'; \
 	sed '/^import /d; s/^export //' $(JS_DIR)/agent/provider.js; \
-		printf '\nwindow.__omtAgentProvider = { streamCompletion, createDirectTransport, createOmtnTransport, estimateTokens, estimateMessageTokens, truncateMiddle, classifyProviderError, providerHeaders, joinEndpoint, blocksToOpenAIMessages, openaiToolDefs, openaiAggregateToolCalls, openaiAggToBlocks, anthropicRequestBody, createAnthropicAggregator, createSSEParser, b64encode, b64decode };\n'; \
+		printf '\nwindow.__omtAgentProvider = { streamCompletion, createDirectTransport, createOmtnTransport, estimateTokens, estimateMessageTokens, truncateMiddle, classifyProviderError, isRetriableProviderError, imageRejection, listModels, parseModelList, messagesHaveImages, IMAGE_BLOCK_TOKENS, providerHeaders, joinEndpoint, blocksToOpenAIMessages, openaiToolDefs, openaiAggregateToolCalls, openaiAggToBlocks, anthropicRequestBody, createAnthropicAggregator, createSSEParser, b64encode, b64decode };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/markdown.js; \
@@ -279,6 +279,18 @@ assemble: proto-js
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/perm.js; \
 		printf '\nwindow.__omtAgentPerm = { RISK_READONLY, RISK_MUTATING, RISK_DANGEROUS, PERM_RULES_KEY, YOLO_KEY, REMEMBER_ONCE, REMEMBER_SESSION, REMEMBER_ALWAYS, loadRules, readRules, saveRules, updateRules, readWithdrawn, noteWithdrawn, loadYolo, saveYolo, matchesPattern, decide, defaultDecisions, recordDecision, recordDeny };\n'; \
+		printf '})();\n</script>\n'; \
+	printf '\n<script>\n(function(){\n'; \
+	sed 's/^export //' $(JS_DIR)/agent/skills.js; \
+		printf '\nwindow.__omtAgentSkills = { BUILTIN_SKILLS, listBuiltinSkills, readBuiltinSkill };\n'; \
+		printf '})();\n</script>\n'; \
+	printf '\n<script>\n(function(){\n'; \
+	sed 's/^export //' $(JS_DIR)/agent/memory.js; \
+		printf '\nwindow.__omtAgentMemory = { MEMORY_KEY, MEMORY_LIMITS, cleanMemoryText, loadMemory, memoryEnabled, addMemory, updateMemory, removeMemory, memoryInScope, memoryScopeFor, recallMemory, searchMemory };\n'; \
+		printf '})();\n</script>\n'; \
+	printf '\n<script>\n(function(){\n'; \
+	sed 's/^export //' $(JS_DIR)/agent/schedule.js; \
+		printf '\nwindow.__omtAgentSchedule = { SCHEDULES_KEY, SCHEDULE_LIMITS, normalizeSpec, normalizeSchedule, nextFireAfter, dueSlot, loadSchedules, saveSchedule, removeSchedule, claimSlot, recordRun };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/tools.js; \
@@ -302,7 +314,7 @@ assemble: proto-js
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/core.js; \
-		printf '\nwindow.__omtAgentCore = { AgentHarness, MAX_ITERATIONS };\n'; \
+		printf '\nwindow.__omtAgentCore = { AgentHarness, MAX_ITERATIONS, MAX_USER_ATTACHMENTS, ATTACHED_FILE_MAX_BYTES, ATTACHED_IMAGE_MAX_B64, attachedFileName };\n'; \
 		printf '})();\n</script>\n'; \
 		printf '\n<script>\n(function(){\n'; \
 	printf 'const KB_CONFIG = '; \

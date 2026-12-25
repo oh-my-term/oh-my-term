@@ -9,7 +9,7 @@
 export const AGENT_DB_NAME = 'omt_agent';
 export const AGENT_DB_VERSION = 1;
 
-export const EVENT_KINDS = ['session_meta', 'message', 'compact', 'goal', 'interrupted', 'turn_context'];
+export const EVENT_KINDS = ['session_meta', 'message', 'compact', 'goal', 'interrupted', 'turn_context', 'withdrawn'];
 
 function reqToPromise(req) {
     return new Promise((resolve, reject) => {
@@ -181,6 +181,43 @@ export class AgentStore {
         return await reqToPromise(tx.objectStore('meta').getAll());
     }
 
+    // Chats whose messages contain `query` (case-insensitive), with a short
+    // excerpt around the first match — the chat list's search looks inside
+    // conversations with this, not only at titles. Only what was said is
+    // searched (user and assistant text): tool output is bulk the user never
+    // wrote, and a match in it would point at nothing they remember.
+    // Bounded: at most `maxRows` stored events are read, `maxSessions` kept.
+    async searchMessages(query, { maxSessions = 30, maxRows = 20000 } = {}) {
+        const needle = String(query || '').trim().toLocaleLowerCase();
+        if (needle.length < 2) return [];
+        const tx = this.db.transaction('transcripts', 'readonly');
+        const hits = new Map();
+        let scanned = 0;
+        await new Promise((resolve, reject) => {
+            const req = tx.objectStore('transcripts').openCursor();
+            req.onsuccess = () => {
+                const cursor = req.result;
+                if (!cursor || scanned >= maxRows || hits.size >= maxSessions) { resolve(); return; }
+                scanned += 1;
+                const row = cursor.value;
+                if (row && row.kind === 'message' && !hits.has(row.session_id)) {
+                    for (const block of (row.payload && row.payload.blocks) || []) {
+                        if (!block || block.type !== 'text' || typeof block.text !== 'string') continue;
+                        const at = block.text.toLocaleLowerCase().indexOf(needle);
+                        if (at < 0) continue;
+                        const start = Math.max(0, at - 30);
+                        const excerpt = block.text.slice(start, at + needle.length + 60).replace(/\s+/g, ' ').trim();
+                        hits.set(row.session_id, (start > 0 ? '…' : '') + excerpt);
+                        break;
+                    }
+                }
+                cursor.continue();
+            };
+            req.onerror = () => reject(req.error || new Error('idb error'));
+        });
+        return Array.from(hits, ([session_id, snippet]) => ({ session_id, snippet }));
+    }
+
     async deleteSession(sessionId) {
         // Both stores participate in one transaction so a failure cannot
         // leave a transcript without its list metadata (or vice versa).
@@ -255,6 +292,9 @@ export function rebuildTranscript(events) {
     let compaction = null;
     let firstKeptSeq = 0;
     const collected = [];
+    // Messages taken back out: the provider refused them and the user got
+    // them back in the composer. The record stays; the history skips it.
+    const withdrawn = new Set();
     for (const ev of events || []) {
         switch (ev.kind) {
             case 'session_meta':
@@ -278,6 +318,9 @@ export function rebuildTranscript(events) {
                     compaction = ev.payload;
                     firstKeptSeq = ev.payload.first_kept_seq || ev.seq;
                 }
+                break;
+            case 'withdrawn':
+                for (const seq of (ev.payload && ev.payload.seqs) || []) withdrawn.add(seq);
                 break;
             case 'interrupted':
                 // Contextual fragment so the resumed model knows why the
@@ -309,7 +352,7 @@ export function rebuildTranscript(events) {
     }
     // Filter AFTER the loop: the compaction pointer can only be known once
     // every event has been seen. `>=` keeps the first kept message itself.
-    const kept = collected.filter((c) => c.seq >= firstKeptSeq).map((c) => {
+    const kept = collected.filter((c) => c.seq >= firstKeptSeq && !withdrawn.has(c.seq)).map((c) => {
         // The event payload is the persisted record. Clone the message before
         // adding the render-only timestamp so replay never mutates that record.
         const message = c.message && typeof c.message === 'object'
@@ -358,7 +401,8 @@ export function repairUnpairedToolUse(messages) {
         blocks: pending.map((id) => ({
             type: 'tool_result',
             tool_use_id: id,
-            content: '[interrupted before execution — the run stopped after this tool call was recorded]',
+            content: '[interrupted — the run stopped after this tool call was recorded. It may or may not have run:'
+                + ' check the current state before repeating anything with a side effect.]',
             is_error: true,
         })),
     };
@@ -542,7 +586,7 @@ export function normalizeModelEntry(entry) {
     if (entry == null) return null;
     if (typeof entry === 'string') {
         const id = entry.trim();
-        return id ? { id, display_name: id, max_context: 0, max_output: 0 } : null;
+        return id ? { id, display_name: id, max_context: 0, max_output: 0 } : null; // vision: unknown
     }
     if (typeof entry === 'object') {
         const id = String(entry.id || entry.name || '').trim();
@@ -552,6 +596,8 @@ export function normalizeModelEntry(entry) {
             display_name: String(entry.display_name || id).trim() || id,
             max_context: Math.max(0, Number(entry.max_context) || 0),
             max_output: Math.max(0, Number(entry.max_output) || 0),
+            // Image input: true / false when known, left out when not.
+            ...(typeof entry.vision === 'boolean' ? { vision: entry.vision } : {}),
         };
     }
     return null;
@@ -659,7 +705,12 @@ export function effectiveMaxContext(profile) {
 // then profile, then global default (65536).
 export function effectiveMaxOutput(profile) {
     const perModel = selectedModelEntry(profile);
+    // The Anthropic format must name a cap, and a model refuses one above
+    // its own: unknown stays under what current models allow. A reply cut
+    // there is continued by the loop.
     return (perModel && perModel.max_output)
+        || (profile && profile.protocol === 'anthropic'
+            && (profile.max_output_tokens || DEFAULT_MAX_OUTPUT) === DEFAULT_MAX_OUTPUT ? 32000 : 0)
         || (profile && profile.max_output_tokens)
         || DEFAULT_MAX_OUTPUT;
 }

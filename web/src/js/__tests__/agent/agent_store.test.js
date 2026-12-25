@@ -265,7 +265,10 @@ describe('profiles — model list (unified provider form)', () => {
         expect(effectiveMaxOutput(p)).toBe(32000);
         p.model = 'small';
         expect(effectiveMaxContext(p)).toBe(262144);
-        expect(effectiveMaxOutput(p)).toBe(65536);
+        // The Anthropic format must name a cap; unknown stays below what
+        // current models refuse.
+        expect(effectiveMaxOutput(p)).toBe(32000);
+        expect(effectiveMaxOutput({ ...p, protocol: 'openai' })).toBe(65536);
     });
 
     it('model tracks the first entry when unset, and overrides when set', () => {
