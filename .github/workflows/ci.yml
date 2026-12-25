@@ -4,6 +4,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
@@ -13,9 +16,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: go install github.com/zricethezav/gitleaks/v8@v8.24.3
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: gitleaks-cache
+        with:
+          path: ~/go/bin/gitleaks
+          key: ${{ runner.os }}-gitleaks-v8.24.3
+      - if: steps.gitleaks-cache.outputs.cache-hit != 'true'
+        run: go install github.com/zricethezav/gitleaks/v8@v8.24.3
       - run: PATH="$(go env GOPATH)/bin:$PATH" make check-secrets
-  linux:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install web and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler python3-cryptography openssh-client
+          echo "$RUNNER_TOOL_CACHE/node/$(ls "$RUNNER_TOOL_CACHE/node" | grep '^24[.]' | sort -V | tail -1)/x64/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+      - run: node --version && npm ci --prefix web
+      - run: make check && npm run test:run --prefix web
+      - run: make test-packaging
+      - run: bash tests/e2e_lease_helper.sh
+  rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -27,17 +58,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install build dependencies
+      - name: Install Rust and desktop build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev python3-cryptography openssh-client
           rustup update stable
           rustup default stable
           echo "$RUNNER_TOOL_CACHE/node/$(ls "$RUNNER_TOOL_CACHE/node" | grep '^24[.]' | sort -V | tail -1)/x64/bin" >> "$GITHUB_PATH"
-      - run: node --version && npm ci --prefix web
-      - run: make check && npm run test:run --prefix web
-      - run: make test-packaging
-      - run: bash tests/e2e_lease_helper.sh
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('web/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Assemble embedded web assets for omtn crates
+        run: npm ci --prefix web && make assemble
       - run: cargo build --locked --workspace
       - name: Run Rust tests with disposable MySQL
         run: |

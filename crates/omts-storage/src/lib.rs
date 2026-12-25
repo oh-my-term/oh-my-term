@@ -245,7 +245,29 @@ impl Store {
     /// (used by the test helper and the importer to avoid string-DSN quoting).
     pub async fn connect_with(mut options: MySqlConnectOptions) -> Result<Self, StorageError> {
         options = options.charset("utf8mb4");
-        let pool = MySqlPoolOptions::new()
+        let pool = Self::connect_pool(&options).await?;
+        Self::migrate(&options).await?;
+        Ok(Self {
+            pool,
+            list_by_device_fault: None,
+        })
+    }
+
+    /// Connect to an already-migrated schema (used by pooled test databases
+    /// in `test_support` to avoid re-running full DDL/metadata probes per test).
+    pub(crate) async fn connect_without_migrate(
+        mut options: MySqlConnectOptions,
+    ) -> Result<Self, StorageError> {
+        options = options.charset("utf8mb4");
+        let pool = Self::connect_pool(&options).await?;
+        Ok(Self {
+            pool,
+            list_by_device_fault: None,
+        })
+    }
+
+    async fn connect_pool(options: &MySqlConnectOptions) -> Result<MySqlPool, StorageError> {
+        MySqlPoolOptions::new()
             .max_connections(10)
             .acquire_timeout(Duration::from_secs(5))
             .after_connect(|conn, _meta| {
@@ -257,12 +279,8 @@ impl Store {
                 })
             })
             .connect_with(options.clone())
-            .await?;
-        Self::migrate(&options).await?;
-        Ok(Self {
-            pool,
-            list_by_device_fault: None,
-        })
+            .await
+            .map_err(Into::into)
     }
 
     /// Direct pool access for the one-time importer and admin tooling.

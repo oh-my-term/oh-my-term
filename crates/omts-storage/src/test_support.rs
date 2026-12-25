@@ -31,8 +31,12 @@ use omt_common::models::{Device, OAuthProvider, OAuthRedirectUris, TerminalSessi
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+static IDLE_DBS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SCHEMA_TABLES: OnceLock<Vec<String>> = OnceLock::new();
+const MAX_POOLED_DBS: usize = 16;
 
 fn admin_options_dsn() -> String {
     std::env::var("OMT_TEST_MYSQL_URL")
@@ -121,6 +125,7 @@ pub struct TestDb {
     // A dedicated connection keeps the named lock even while the Store pool
     // is idle. A crashed process closes the socket and releases it in MySQL.
     lease: Option<MySqlConnection>,
+    reusable: bool,
 }
 
 impl TestDb {
@@ -161,7 +166,18 @@ impl TestDb {
 impl Drop for TestDb {
     fn drop(&mut self) {
         let name = self.name.clone();
-        let lease = self.lease.take();
+        let mut lease = self.lease.take();
+        if self.reusable && lease.is_some() {
+            if let Ok(mut pool) = IDLE_DBS.lock()
+                && pool.len() < MAX_POOLED_DBS
+            {
+                // Closing the socket releases MySQL's connection-scoped advisory lock;
+                // the next checkout re-acquires `GET_LOCK(..., 2)` before resetting tables.
+                drop(lease.take());
+                pool.push(name);
+                return;
+            }
+        }
         std::thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -340,8 +356,52 @@ impl AdminTx {
     }
 }
 
-/// Create a fresh, migrated database and keep its lease until TestDb drops.
-pub async fn test_store() -> (Store, TestDb) {
+async fn reset_test_database(
+    conn: &mut MySqlConnection,
+    schema: &str,
+    tables: &[String],
+) -> Result<(), sqlx::Error> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    // Single round-trip probe to find only tables that actually have rows.
+    // Every identifier comes from information_schema (base tables of our own
+    // process-generated schema), never user input.
+    let probe = tables
+        .iter()
+        .map(|t| format!("(SELECT '{t}' AS tbl FROM `{schema}`.`{t}` LIMIT 1)"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let dirty: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(probe))
+        .fetch_all(&mut *conn)
+        .await?;
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
+        .execute(&mut *conn)
+        .await?;
+    let mut first_err = None;
+    for table in dirty {
+        let sql = format!("TRUNCATE TABLE `{schema}`.`{table}`");
+        if let Err(err) = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *conn)
+            .await
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    let _ = sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut *conn)
+        .await;
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn create_migrated_db(reusable: bool) -> (Store, TestDb) {
     static SWEPT: AtomicBool = AtomicBool::new(false);
     if !SWEPT.swap(true, Ordering::SeqCst)
         && let Err(error) = sweep_stale_databases().await
@@ -371,13 +431,64 @@ pub async fn test_store() -> (Store, TestDb) {
 
     // Keep the guard even if migration fails partway through.
     let db = TestDb {
-        name,
+        name: name.clone(),
         lease: Some(conn),
+        reusable,
     };
     let store = Store::connect_with(db.connect_options())
         .await
         .expect("migrate per-test database");
+    if reusable && SCHEMA_TABLES.get().is_none() {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = ? AND table_type = 'BASE TABLE' \
+             ORDER BY table_name",
+        )
+        .bind(&name)
+        .fetch_all(store.pool())
+        .await
+        .expect("discover migrated test tables");
+        let _ = SCHEMA_TABLES.set(tables);
+    }
     (store, db)
+}
+
+/// Create an isolated, freshly-migrated database that is always dropped on
+/// drop (never returned to the reusable test DB pool). Use for tests that
+/// mutate schema (DROP COLUMN / DROP INDEX) or test lease/cleanup mechanics.
+pub async fn test_store_fresh() -> (Store, TestDb) {
+    create_migrated_db(false).await
+}
+
+/// Obtain a clean, migrated database for a test. Reuses a pre-migrated
+/// schema from this process's idle pool (truncating only dirty tables in one
+/// pass) when available, falling back to creating a fresh migrated database.
+pub async fn test_store() -> (Store, TestDb) {
+    let pooled = IDLE_DBS
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop());
+    if let (Some(name), Some(tables)) = (pooled, SCHEMA_TABLES.get())
+        && let Ok(mut conn) = admin_conn().await
+    {
+        let lease: Result<Option<i32>, _> = sqlx::query_scalar("SELECT GET_LOCK(?, 2)")
+            .bind(format!("omt-test-db:{name}"))
+            .fetch_one(&mut conn)
+            .await;
+        if matches!(lease, Ok(Some(1)))
+            && reset_test_database(&mut conn, &name, tables).await.is_ok()
+        {
+            let db = TestDb {
+                name,
+                lease: Some(conn),
+                reusable: true,
+            };
+            if let Ok(store) = Store::connect_without_migrate(db.connect_options()).await {
+                return (store, db);
+            }
+        }
+    }
+    create_migrated_db(true).await
 }
 
 /// Fault injected into [`Store::list_terminal_sessions_by_device`] by
@@ -418,7 +529,7 @@ mod lease_tests {
 
     #[tokio::test]
     async fn issue11_live_database_lease_blocks_cleanup_even_after_age_gate() {
-        let (_store, mut db) = test_store().await;
+        let (_store, mut db) = test_store_fresh().await;
         let mut sweeper = admin_conn().await.unwrap();
         let fresh = stale_test_databases(&mut sweeper, SWEEP_GRACE_SECS)
             .await

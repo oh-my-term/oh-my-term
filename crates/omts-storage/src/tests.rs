@@ -33,7 +33,7 @@ async fn fresh_schema_does_not_create_endpoints_table() {
 
 #[tokio::test]
 async fn migration_adds_terminal_session_activity_columns_idempotently() {
-    let (store, db) = new_test_store().await;
+    let (store, db) = crate::test_support::test_store_fresh().await;
 
     sqlx::query(
         "ALTER TABLE terminal_sessions DROP COLUMN activity_updated_at, \
@@ -70,7 +70,7 @@ async fn migration_adds_terminal_session_activity_columns_idempotently() {
 
 #[tokio::test]
 async fn simultaneous_connects_serialize_on_the_schema_lock() {
-    let (store, db) = new_test_store().await;
+    let (store, db) = crate::test_support::test_store_fresh().await;
     store
         .create_user(&make_user("existing", "alice"))
         .await
@@ -108,7 +108,7 @@ async fn simultaneous_connects_serialize_on_the_schema_lock() {
 
 #[tokio::test]
 async fn migration_backfills_activity_acknowledged_at_only_when_added() {
-    let (store, db) = new_test_store().await;
+    let (store, db) = crate::test_support::test_store_fresh().await;
     let n = now();
     let activity_at = n - Duration::seconds(1);
 
