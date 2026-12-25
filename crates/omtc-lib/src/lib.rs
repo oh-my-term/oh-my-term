@@ -4504,7 +4504,11 @@ pub mod ws {
                 while stale.try_recv().is_ok() {}
             }
 
-            let ws_stream = self.connect_relay_websocket(directed_node, None).await?;
+            let ws_stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                res = self.connect_relay_websocket(directed_node, None) => res?,
+            };
 
             // A completed handshake starts a NEW generation: anything
             // collected while the handshake was in flight still carries the
