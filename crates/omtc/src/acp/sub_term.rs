@@ -329,6 +329,7 @@ impl AcpSession {
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("OMT_COMPANION_TERM".into(), "1".into());
+        #[cfg(unix)]
         if let Some(loc) = omtc_lib::pty::utf8_locale_override() {
             env.insert("LANG".into(), loc.into());
         }
