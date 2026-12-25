@@ -426,4 +426,41 @@ describe('v5.0.2 DeviceMux, offline startup recovery, and TOFU reject UX', () =>
         expect(await promise).toBe(false);
         expect(document.querySelector('[data-dialog="tofu-ceremony"]')).toBeNull();
     });
+
+    it('refreshes catalog cache timestamp at idle_catalog close and applies 180s quiet TTL for remote DERP devices', async () => {
+        vi.useFakeTimers();
+        const sockets = [];
+        vi.stubGlobal('window', { __omtNewWebSocket: () => {
+            const ws = { readyState: 1, send: vi.fn(), close: vi.fn() };
+            sockets.push(ws);
+            return ws;
+        } });
+        vi.stubGlobal('document', { hidden: false });
+        const app = new (fragmentClass(sessionsSrc))();
+        app.t = key => key;
+        app._shellInfo = { shared_device_mux: true };
+        const target = { deviceId: 'dev-derp', name: 'mbp-aniu', wsUrl: 'ws://localhost/ws/device', derp: true, lan: false };
+        const mux = app._getOrCreateDeviceMux(target);
+        sockets[0].onopen();
+        const now = Date.now();
+        const sampleSessions = [{ id: 's1', name: 'shell', created_ms: now, updated_ms: now }];
+        mux.lastCatalogRaw = { sessions: sampleSessions, device_name: 'mbp-aniu' };
+        mux.lastCatalogAt = now;
+        app._deviceCatalogCache = new Map([['dev-derp', { target, sessions: sampleSessions, device_name: 'mbp-aniu', at: now }]]);
+        mux.scheduleIdleClose();
+
+        // Advance 60s so idle_catalog closes the catalog-only mux.
+        await vi.advanceTimersByTimeAsync(60000);
+        expect(mux.state).toBe('closed');
+
+        // 70s after idle close (130s total): cache was refreshed at idle_catalog close and honors 180s quiet TTL for remote DERP.
+        await vi.advanceTimersByTimeAsync(70000);
+        const fresh = app._getFreshMuxCatalog(target);
+        expect(fresh).not.toBeNull();
+        expect(fresh).toHaveLength(1);
+
+        // After 180s from idle close: cache expires normally.
+        await vi.advanceTimersByTimeAsync(111000);
+        expect(app._getFreshMuxCatalog(target)).toBeNull();
+    });
 });

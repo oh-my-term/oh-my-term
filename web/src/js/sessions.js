@@ -483,10 +483,12 @@
             return null;
         }
         // When an idle catalog-only DeviceMux closed cleanly with no open
-        // terminals, serve the recently cached snapshot for up to 60s so the
-        // 5-second background session poll does not immediately reopen a WS.
+        // terminals, serve the recently cached snapshot so the 5-second
+        // background session poll does not immediately reopen a WS (and for
+        // remote Tailscale DERP links, avoid a 66s DERP + P2P punch loop).
         const cached = this._deviceCatalogCache?.get(target.deviceId);
-        if (cached && (Date.now() - cached.at < 60000)) {
+        const idleTtl = (cached?.idleClosed && target?.derp && !target?.lan) ? 180000 : 60000;
+        if (cached && (Date.now() - cached.at < idleTtl)) {
             return this._mapDeviceCatalogSessions(target, cached.sessions, cached.device_name);
         }
         return null;
@@ -902,6 +904,19 @@
                     if (mux.state !== 'closed' && !mux.hasTerminalChannels()
                         && mux.catalogPendingRpc.size === 0
                         && !(mux.catalogAuthPromise && !mux.catalogAuthed)) {
+                        // Refresh cache timestamp at idle-close time: while the
+                        // mux stayed open (with pushActive updates), lastCatalogRaw
+                        // remained current until now; leaving `at` at initial fetch
+                        // caused an immediate reconnect 5s later (66s churn loop).
+                        if (mux.lastCatalogRaw) {
+                            (app._deviceCatalogCache ||= new Map()).set(mux.deviceId, {
+                                target: mux.target,
+                                sessions: mux.lastCatalogRaw.sessions,
+                                device_name: mux.lastCatalogRaw.device_name || '',
+                                at: Date.now(),
+                                idleClosed: true,
+                            });
+                        }
                         mux.destroy(null, { code: 1000, reason: 'idle_catalog', wasClean: true });
                     }
                 }, delayMs);

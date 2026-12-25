@@ -931,7 +931,7 @@ async fn drive_client_derp_tunnel(
                     transport = kind.as_str(),
                     "Tailscale DERP seamlessly cut over to direct P2P; DERP socket closed"
                 );
-                bridge_p2p_direct(reunited_pipe, endpoint, path).await;
+                bridge_p2p_direct(reunited_pipe, endpoint, path, stream_id, kind).await;
                 return;
             }
             Ok(Err(err)) => {
