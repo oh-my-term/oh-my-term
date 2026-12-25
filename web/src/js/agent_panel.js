@@ -648,12 +648,12 @@
         controls.appendChild(composerActions);
         footer.appendChild(controls);
         composerBox.appendChild(footer);
-        composer.appendChild(composerBox);
         const queueStatus = document.createElement('div');
         queueStatus.id = 'agentQueueStatus';
-        queueStatus.className = 'agent-queue-status';
+        queueStatus.className = 'acp-queue-bar agent-queue-bar';
         queueStatus.hidden = true;
         composer.appendChild(queueStatus);
+        composer.appendChild(composerBox);
         chat.appendChild(composer);
         layout.appendChild(chat);
         root.appendChild(layout);
@@ -1238,11 +1238,165 @@
     }
 
     _agentSetQueueStatus(count) {
-        const status = document.getElementById('agentQueueStatus');
-        if (!status) return;
-        const n = Number(count) || 0;
-        status.hidden = !n;
-        status.textContent = n ? this._agentT('agent_queue_status', { n }) : '';
+        const bar = document.getElementById('agentQueueStatus');
+        if (!bar) return;
+        const harness = this._agentCurrentHarness ? this._agentCurrentHarness() : null;
+        let items = [];
+        if (harness && typeof harness.listSteerQueue === 'function') {
+            items = harness.listSteerQueue();
+        } else if (harness && Array.isArray(harness._steerQueue)) {
+            items = harness._steerQueue.map((entry, idx) => {
+                const full = typeof entry === 'object' && entry ? String(entry.text || '') : String(entry || '');
+                const atts = typeof entry === 'object' && entry && Array.isArray(entry.attachments) ? entry.attachments.length : 0;
+                return {
+                    queue_id: (entry && entry.queue_id) || ('sq-idx-' + idx),
+                    text: full.replace(/\s+/g, ' ').trim() || (atts ? `[${atts} attachment(s)]` : ''),
+                    full_text: full,
+                    attachments: (entry && entry.attachments) || null,
+                    attachments_count: atts,
+                    prioritized: !!(entry && entry.prioritized),
+                };
+            });
+        }
+        const n = items.length || Number(count) || 0;
+        if (!n) {
+            bar.hidden = true;
+            bar.textContent = '';
+            return;
+        }
+        bar.hidden = false;
+        bar.textContent = '';
+        bar.classList.add('acp-queue-bar', 'agent-queue-bar');
+
+        if (!items.length) {
+            // Fallback when tests invoke _agentSetQueueStatus(n) directly without a populated _steerQueue.
+            const row = document.createElement('div');
+            row.className = 'acp-queue-row';
+            const main = document.createElement('div');
+            main.className = 'acp-queue-main';
+            const badge = document.createElement('span');
+            badge.className = 'acp-queue-badge';
+            badge.textContent = this._agentT('acp_queued_badge');
+            const txt = document.createElement('span');
+            txt.className = 'acp-queue-text';
+            txt.textContent = this._agentT('agent_queue_status', { n });
+            main.append(badge, txt);
+            row.appendChild(main);
+            bar.appendChild(row);
+            return;
+        }
+
+        if (items.length >= 2) {
+            const hdr = document.createElement('div');
+            hdr.className = 'acp-queue-header';
+            const title = document.createElement('span');
+            title.className = 'acp-queue-header-title';
+            title.textContent = this._agentT('acp_queue_header', { n: items.length });
+            const mergeBtn = document.createElement('button');
+            mergeBtn.type = 'button';
+            mergeBtn.className = 'acp-queue-insert-all-btn';
+            mergeBtn.textContent = this._agentT('acp_queue_insert_all');
+            mergeBtn.addEventListener('click', () => {
+                harness?.prioritizeSteerItem?.(null, { mergeAll: true });
+                this._agentSetQueueStatus();
+            });
+            hdr.append(title, mergeBtn);
+            bar.appendChild(hdr);
+        }
+
+        if (!this._agentExpandedQueueIds) this._agentExpandedQueueIds = new Set();
+        const activeIds = new Set(items.map((q) => q.queue_id));
+        for (const id of Array.from(this._agentExpandedQueueIds)) {
+            if (!activeIds.has(id)) this._agentExpandedQueueIds.delete(id);
+        }
+
+        for (const q of items) {
+            const row = document.createElement('div');
+            row.className = 'acp-queue-row';
+            row.dataset.queueId = q.queue_id;
+            const main = document.createElement('div');
+            main.className = 'acp-queue-main';
+
+            const badge = document.createElement('span');
+            badge.className = 'acp-queue-badge';
+            badge.textContent = q.prioritized
+                ? this._agentT('acp_prioritized')
+                : this._agentT('acp_queued_badge');
+
+            const displayText = q.text || `[${q.attachments_count || 1} attachment(s)]`;
+            const fullText = String(q.full_text || displayText);
+            const isExpanded = this._agentExpandedQueueIds.has(q.queue_id);
+            const canExpand = fullText.length > 36 || fullText.includes('\n') || fullText !== displayText;
+
+            const txt = document.createElement('span');
+            txt.className = 'acp-queue-text';
+            txt.textContent = displayText;
+            txt.title = fullText;
+
+            const expandBtn = canExpand ? document.createElement('button') : null;
+            if (expandBtn) {
+                expandBtn.type = 'button';
+                expandBtn.className = 'acp-queue-expand-btn';
+                expandBtn.textContent = this._agentT(isExpanded ? 'acp_queue_collapse' : 'acp_queue_expand');
+                expandBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+                expandBtn.addEventListener('click', () => {
+                    if (this._agentExpandedQueueIds.has(q.queue_id)) this._agentExpandedQueueIds.delete(q.queue_id);
+                    else this._agentExpandedQueueIds.add(q.queue_id);
+                    this._agentSetQueueStatus();
+                });
+            }
+
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'acp-queue-edit-btn';
+            editBtn.textContent = this._agentT('acp_queue_edit');
+            editBtn.title = this._agentT('acp_queue_edit_hint');
+            editBtn.addEventListener('click', () => {
+                const removed = harness?.removeSteerItem?.(q.queue_id);
+                this._agentExpandedQueueIds.delete(q.queue_id);
+                const recalled = (removed && typeof removed === 'object') ? removed.text : (removed || fullText);
+                this._agentRecallMessageToComposer(recalled);
+                if (removed && typeof removed === 'object' && Array.isArray(removed.attachments) && removed.attachments.length && this._agentState) {
+                    this._agentState.attachments = (this._agentState.attachments || []).concat(removed.attachments);
+                    this._agentRenderAttachments?.();
+                }
+                this._agentSetQueueStatus();
+            });
+
+            const nowBtn = document.createElement('button');
+            nowBtn.type = 'button';
+            nowBtn.className = 'acp-queue-now-btn';
+            nowBtn.textContent = this._agentT('acp_send_now');
+            nowBtn.hidden = !!q.prioritized;
+            nowBtn.addEventListener('click', () => {
+                harness?.prioritizeSteerItem?.(q.queue_id);
+                this._agentSetQueueStatus();
+            });
+
+            const rmBtn = document.createElement('button');
+            rmBtn.type = 'button';
+            rmBtn.className = 'acp-queue-cancel-btn';
+            rmBtn.textContent = '×';
+            rmBtn.setAttribute('aria-label', this._agentT('cancel'));
+            rmBtn.addEventListener('click', () => {
+                harness?.removeSteerItem?.(q.queue_id);
+                this._agentExpandedQueueIds.delete(q.queue_id);
+                this._agentSetQueueStatus();
+            });
+
+            main.append(badge, txt);
+            if (expandBtn) main.appendChild(expandBtn);
+            main.append(editBtn, nowBtn, rmBtn);
+            row.appendChild(main);
+            if (isExpanded && canExpand) {
+                row.classList.add('is-expanded');
+                const detail = document.createElement('pre');
+                detail.className = 'acp-queue-detail';
+                detail.textContent = fullText;
+                row.appendChild(detail);
+            }
+            bar.appendChild(row);
+        }
     }
 
     // Keep the activity indicator driven by harness lifecycle events. The
@@ -1370,6 +1524,9 @@
                 model: read('agentProfileModel'),
                 secret_scheme: read('agentProfileScheme'),
                 extra_headers: read('agentProfileExtraHeaders'),
+                prompt_cache: document.getElementById('agentProfilePromptCache')
+                    ? document.getElementById('agentProfilePromptCache').checked !== false
+                    : true,
                 // Keep the draft guard aware of a typed key without ever
                 // retaining the key itself in the snapshot.
                 api_key_pending: !!read('agentProfileApiKey'),
@@ -1799,6 +1956,198 @@
         intro.appendChild(status);
         el.appendChild(intro);
 
+        // --- Tabbed Osan Settings Shell + Cross-Tab Search -------------------
+        const TAB_DEFS = [
+            { id: 'basic', labelKey: 'osan_settings_tab_basic' },
+            { id: 'tools', labelKey: 'osan_settings_tab_tools' },
+            { id: 'workspace', labelKey: 'osan_settings_tab_workspace' },
+            { id: 'automation', labelKey: 'osan_settings_tab_automation' },
+            { id: 'appearance', labelKey: 'osan_settings_tab_appearance' },
+            { id: 'diagnostics', labelKey: 'osan_settings_tab_diagnostics' },
+        ];
+        const validTabIds = new Set(TAB_DEFS.map((t) => t.id));
+        const readInitialTab = () => {
+            if (this._agentSettingsActiveTab && validTabIds.has(this._agentSettingsActiveTab)) {
+                return this._agentSettingsActiveTab;
+            }
+            try {
+                const stored = sessionStorage.getItem('omt_agent_settings_tab');
+                if (stored && validTabIds.has(stored)) return stored;
+            } catch (_) { /* ignore */ }
+            return 'basic';
+        };
+        let activeTabId = readInitialTab();
+        this._agentSettingsActiveTab = activeTabId;
+
+        const navWrap = document.createElement('div');
+        navWrap.className = 'osan-settings-nav-wrap';
+
+        const searchWrap = document.createElement('div');
+        searchWrap.className = 'osan-settings-search-wrap';
+        const searchInput = document.createElement('input');
+        searchInput.type = 'search';
+        searchInput.id = 'agentSettingsSearch';
+        searchInput.className = 'agent-text-input osan-settings-search-input';
+        searchInput.placeholder = this._agentT('osan_settings_search_placeholder');
+        searchInput.setAttribute('aria-label', this._agentT('osan_settings_search_placeholder'));
+        const searchClear = document.createElement('button');
+        searchClear.type = 'button';
+        searchClear.className = 'osan-settings-search-clear';
+        searchClear.textContent = '×';
+        searchClear.title = this._agentT('clear');
+        searchClear.setAttribute('aria-label', this._agentT('clear'));
+        searchClear.hidden = true;
+        const searchMeta = document.createElement('div');
+        searchMeta.id = 'agentSettingsSearchMeta';
+        searchMeta.className = 'osan-settings-search-meta';
+        searchMeta.setAttribute('role', 'status');
+        searchMeta.hidden = true;
+        searchWrap.append(searchInput, searchClear);
+
+        const tabBar = document.createElement('div');
+        tabBar.className = 'osan-settings-tabs';
+        tabBar.setAttribute('role', 'tablist');
+        tabBar.setAttribute('aria-label', this._agentT('agent_settings_title'));
+
+        const panesHost = document.createElement('div');
+        panesHost.className = 'osan-settings-panes';
+        const tabButtons = new Map();
+        const tabPanes = new Map();
+        for (const def of TAB_DEFS) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'osan-settings-tab-btn';
+            btn.setAttribute('role', 'tab');
+            btn.dataset.osanSettingsTab = def.id;
+            btn.setAttribute('aria-controls', 'osan-settings-tab-' + def.id);
+            btn.textContent = this._agentT(def.labelKey);
+            tabBar.appendChild(btn);
+            tabButtons.set(def.id, btn);
+
+            const pane = document.createElement('div');
+            pane.className = 'agent-settings-tab-pane';
+            pane.id = 'osan-settings-tab-' + def.id;
+            pane.dataset.osanTabPane = def.id;
+            pane.setAttribute('role', 'tabpanel');
+            panesHost.appendChild(pane);
+            tabPanes.set(def.id, pane);
+        }
+        navWrap.append(searchWrap, searchMeta, tabBar);
+        el.appendChild(navWrap);
+        el.appendChild(panesHost);
+
+        const paneBasic = tabPanes.get('basic');
+        const paneTools = tabPanes.get('tools');
+        const paneWorkspace = tabPanes.get('workspace');
+        const paneAutomation = tabPanes.get('automation');
+        const paneAppearance = tabPanes.get('appearance');
+        const paneDiagnostics = tabPanes.get('diagnostics');
+
+        const activateSettingsTab = (tabId, { focus = false } = {}) => {
+            if (!validTabIds.has(tabId)) return;
+            activeTabId = tabId;
+            this._agentSettingsActiveTab = tabId;
+            try { sessionStorage.setItem('omt_agent_settings_tab', tabId); } catch (_) { /* ignore */ }
+            const harvesting = !!this._settingsHarvestMode;
+            const searching = !harvesting && searchInput.value.trim().length > 0;
+            for (const [id, btn] of tabButtons) {
+                const selected = id === tabId;
+                btn.classList.toggle('is-active', selected && !searching);
+                btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+            }
+            if (!searching) {
+                for (const [id, pane] of tabPanes) {
+                    pane.hidden = !harvesting && id !== tabId;
+                    pane.querySelectorAll('.agent-settings-section').forEach((sec) => { sec.hidden = false; });
+                }
+            }
+            if (focus) tabButtons.get(tabId)?.focus();
+        };
+
+        for (const [id, btn] of tabButtons) {
+            btn.addEventListener('click', () => {
+                if (searchInput.value.trim()) {
+                    searchInput.value = '';
+                    applySettingsSearch();
+                }
+                activateSettingsTab(id);
+            });
+        }
+
+        const applySettingsSearch = () => {
+            const q = searchInput.value.trim().toLowerCase();
+            searchClear.hidden = !q;
+            if (!q) {
+                searchMeta.hidden = true;
+                searchMeta.textContent = '';
+                panesHost.querySelectorAll('.agent-tool-item-row.is-search-hit').forEach((r) => r.classList.remove('is-search-hit'));
+                panesHost.querySelectorAll('.agent-tool-item-row').forEach((r) => { r.hidden = false; });
+                panesHost.querySelectorAll('.agent-tool-group').forEach((d) => { d.hidden = false; });
+                activateSettingsTab(activeTabId);
+                return;
+            }
+            let matchedSections = 0;
+            for (const [, btn] of tabButtons) btn.classList.remove('is-active');
+            for (const [, pane] of tabPanes) {
+                let paneHits = 0;
+                const sections = pane.querySelectorAll(':scope > .agent-settings-section');
+                for (const sec of sections) {
+                    let secHit = (sec.textContent || '').toLowerCase().includes(q);
+                    if (!secHit) {
+                        for (const inp of sec.querySelectorAll('input, textarea, select')) {
+                            if ((inp.placeholder || '').toLowerCase().includes(q)
+                                || (inp.id || '').toLowerCase().includes(q)) {
+                                secHit = true;
+                                break;
+                            }
+                        }
+                    }
+                    // Narrow individual tool rows inside the tools section when searching.
+                    if (sec.classList.contains('agent-tools-section')) {
+                        let anyToolHit = false;
+                        sec.querySelectorAll('.agent-tool-group').forEach((grp) => {
+                            let grpHit = false;
+                            grp.querySelectorAll('.agent-tool-item-row').forEach((row) => {
+                                const rowHit = (row.textContent || '').toLowerCase().includes(q);
+                                row.hidden = !rowHit;
+                                row.classList.toggle('is-search-hit', rowHit);
+                                if (rowHit) grpHit = true;
+                            });
+                            const headHit = (grp.querySelector('summary')?.textContent || '').toLowerCase().includes(q);
+                            if (headHit && !grpHit) {
+                                grp.querySelectorAll('.agent-tool-item-row').forEach((row) => { row.hidden = false; });
+                                grpHit = true;
+                            }
+                            grp.hidden = !grpHit;
+                            if (grpHit) { grp.open = true; anyToolHit = true; }
+                        });
+                        secHit = anyToolHit || secHit;
+                    }
+                    sec.hidden = !secHit;
+                    if (secHit) { paneHits += 1; matchedSections += 1; }
+                }
+                pane.hidden = paneHits === 0;
+            }
+            searchMeta.hidden = false;
+            searchMeta.textContent = matchedSections > 0
+                ? this._agentT('osan_settings_search_matches', { count: matchedSections })
+                : this._agentT('osan_settings_search_empty');
+        };
+        searchInput.addEventListener('input', applySettingsSearch);
+        searchClear.addEventListener('click', () => {
+            searchInput.value = '';
+            applySettingsSearch();
+            searchInput.focus();
+        });
+
+        const addRiskBadge = (headingEl, labelKey) => {
+            if (!headingEl) return;
+            const badge = document.createElement('span');
+            badge.className = 'osan-risk-badge';
+            badge.textContent = this._agentT(labelKey);
+            headingEl.appendChild(badge);
+        };
+
         // Master switch — experimental opt-in, applies immediately and is
         // deliberately NOT part of the unsaved-changes draft (the rest of the
         // form must stay reachable so the user can configure providers before
@@ -1823,7 +2172,7 @@
         switchHint.className = 'agent-field-hint';
         switchHint.textContent = this._agentT('agent_enable_hint');
         switchSection.appendChild(switchHint);
-        el.appendChild(switchSection);
+        paneBasic.appendChild(switchSection);
 
         const profileSection = document.createElement('section');
         profileSection.className = 'agent-settings-section agent-provider-section';
@@ -2266,6 +2615,25 @@
             spellcheck: false,
         });
 
+        const cacheField = document.createElement('div');
+        cacheField.className = 'agent-field';
+        const cacheLabel = document.createElement('label');
+        cacheLabel.className = 'agent-enable-toggle';
+        const cacheBox = document.createElement('input');
+        cacheBox.type = 'checkbox';
+        cacheBox.id = 'agentProfilePromptCache';
+        cacheBox.checked = true;
+        cacheBox.setAttribute('data-agent-settings-control', 'true');
+        const cacheText = document.createElement('span');
+        cacheText.textContent = this._agentT('agent_profile_prompt_cache');
+        cacheLabel.append(cacheBox, cacheText);
+        cacheField.appendChild(cacheLabel);
+        const cacheHint = document.createElement('div');
+        cacheHint.className = 'agent-field-hint';
+        cacheHint.textContent = this._agentT('agent_profile_prompt_cache_hint');
+        cacheField.appendChild(cacheHint);
+        advanced.appendChild(cacheField);
+
         const actions = document.createElement('div');
         actions.className = 'agent-settings-actions';
         const saveBtn = document.createElement('button');
@@ -2331,7 +2699,7 @@
             this._agentLoadProfileForm();
         };
         profileSection.appendChild(form);
-        el.appendChild(profileSection);
+        paneBasic.appendChild(profileSection);
         this._agentLoadProfileForm();
         this._agentSettingsRenderProfileCards(profiles);
         this._agentRefreshKeyState();
@@ -2349,9 +2717,10 @@
         // persisted flag directly (a harness only exists once a chat is
         // activated); an active harness is synced best-effort.
         const yoloSection = document.createElement('section');
-        yoloSection.className = 'agent-settings-section agent-permission-section';
+        yoloSection.className = 'agent-settings-section agent-permission-section osan-danger-section';
         const yoloTitle = document.createElement('h4');
         yoloTitle.textContent = this._agentT('agent_yolo_title');
+        addRiskBadge(yoloTitle, 'osan_risk_high_auto_approve');
         yoloSection.appendChild(yoloTitle);
         const yoloDescription = document.createElement('p');
         yoloDescription.className = 'agent-settings-section-description';
@@ -2397,11 +2766,37 @@
         yoloText.textContent = this._agentT('agent_yolo_label');
         yoloLabel.appendChild(yoloText);
         yoloSection.appendChild(yoloLabel);
-        el.appendChild(yoloSection);
+        paneBasic.appendChild(yoloSection);
 
-        this._agentRenderBehaviorSection(el);
-        this._agentRenderToolsSection(el);
-        this._agentRenderMemorySection(el);
+        this._agentRenderBehaviorSection(paneAutomation);
+        this._agentRenderToolsSection(paneTools);
+        this._agentRenderMemorySection(paneAutomation);
+
+        // Schedules shortcut card inside Automation tab (actual schedules live
+        // in the sidebar Schedules tab so session history stays uncluttered).
+        const schedCard = document.createElement('section');
+        schedCard.className = 'agent-settings-section agent-schedule-link-section';
+        const schedTitle = document.createElement('h4');
+        schedTitle.textContent = this._agentT('agent_schedule_title');
+        schedCard.appendChild(schedTitle);
+        const schedDesc = document.createElement('p');
+        schedDesc.className = 'agent-settings-section-description';
+        schedDesc.textContent = this._agentT('osan_settings_schedules_card_desc');
+        schedCard.appendChild(schedDesc);
+        const schedActions = document.createElement('div');
+        schedActions.className = 'agent-settings-actions';
+        const openSchedBtn = document.createElement('button');
+        openSchedBtn.type = 'button';
+        openSchedBtn.className = 'modal-btn';
+        openSchedBtn.textContent = this._agentT('osan_settings_open_schedules');
+        openSchedBtn.addEventListener('click', () => {
+            if (this._settingsActive) this.toggleSettings(true);
+            this.switchAgentView?.(true);
+            this._agentSwitchSidebarTab?.('schedules');
+        });
+        schedActions.appendChild(openSchedBtn);
+        schedCard.appendChild(schedActions);
+        paneAutomation.appendChild(schedCard);
 
         // workspace grants (P2): desktop shells expose list + add + remove,
         // while mobile shells expose only their built-in app-private grant.
@@ -2409,9 +2804,10 @@
         const caps = this._agentCaps();
         const mobileShell = !!(this._shellInfo && this._shellInfo.mobile_shell === true);
         const wsSection = document.createElement('section');
-        wsSection.className = 'agent-settings-section';
+        wsSection.className = 'agent-settings-section osan-danger-section';
         const wsTitle = document.createElement('h4');
         wsTitle.textContent = this._agentT('agent_ws_title');
+        addRiskBadge(wsTitle, 'osan_risk_high_fs_access');
         wsSection.appendChild(wsTitle);
         const wsDescription = document.createElement('p');
         wsDescription.className = 'agent-settings-section-description';
@@ -2446,7 +2842,7 @@
             wsRow.appendChild(wsAddBtn);
             wsSection.appendChild(wsRow);
         }
-        el.appendChild(wsSection);
+        paneWorkspace.appendChild(wsSection);
         void this._agentRenderGrants();
 
         // MCP servers (P4): registry entries the NATIVE side confirms before
@@ -2554,7 +2950,7 @@
         createServer.onclick = () => mcpBox.openEditor(null);
         mcpForm.closeEditor = () => { fillServer(null); mcpLevel(null); };
         mcpSection.appendChild(mcpForm);
-        el.appendChild(mcpSection);
+        paneTools.appendChild(mcpSection);
         void this._agentRenderMcpServers();
 
         // Plugins (P3 §10.3): enable/disable per name; source viewing before
@@ -2568,8 +2964,179 @@
         pluginBox.id = 'agentPluginBox';
         pluginBox.className = 'agent-caps agent-settings-list';
         pluginSection.appendChild(pluginBox);
-        el.appendChild(pluginSection);
+        paneTools.appendChild(pluginSection);
         void this._agentRenderPlugins(pluginBox);
+
+        // --- Appearance & Interaction Tab ------------------------------------
+        const appearSection = document.createElement('section');
+        appearSection.className = 'agent-settings-section';
+        const appearTitle = document.createElement('h4');
+        appearTitle.textContent = this._agentT('osan_settings_appearance_title');
+        appearSection.appendChild(appearTitle);
+        const appearDesc = document.createElement('p');
+        appearDesc.className = 'agent-settings-section-description';
+        appearDesc.textContent = this._agentT('osan_settings_appearance_desc');
+        appearSection.appendChild(appearDesc);
+
+        const placeField = document.createElement('div');
+        placeField.className = 'agent-field';
+        const placeLabel = document.createElement('label');
+        placeLabel.className = 'agent-field-label';
+        placeLabel.setAttribute('for', 'agentDefaultPlacement');
+        placeLabel.textContent = this._agentT('osan_settings_default_placement');
+        const placeSelect = document.createElement('select');
+        placeSelect.id = 'agentDefaultPlacement';
+        placeSelect.className = 'agent-select agent-settings-select omt-dd';
+        for (const [val, key] of [
+            ['window', 'agent_place_window'],
+            ['dock', 'agent_place_dock'],
+            ['page', 'agent_place_page'],
+        ]) {
+            const opt = document.createElement('option');
+            opt.value = val;
+            opt.textContent = this._agentT(key);
+            if (!this._agentPlacementAllowed(val)) opt.disabled = true;
+            placeSelect.appendChild(opt);
+        }
+        placeSelect.value = this._agentPlacement();
+        placeSelect.addEventListener('change', () => {
+            this._agentStorePlacement(placeSelect.value);
+            this._agentSettingsUpdateStatus(this._agentT('agent_settings_saved'), 'success');
+        });
+        placeField.append(placeLabel, placeSelect);
+        appearSection.appendChild(placeField);
+
+        const dockWidthField = document.createElement('div');
+        dockWidthField.className = 'agent-field';
+        const dockWidthLabel = document.createElement('label');
+        dockWidthLabel.className = 'agent-field-label';
+        dockWidthLabel.setAttribute('for', 'agentSettingsDockWidth');
+        dockWidthLabel.textContent = this._agentT('osan_settings_dock_width');
+        const dockWidthInput = document.createElement('input');
+        dockWidthInput.type = 'number';
+        dockWidthInput.id = 'agentSettingsDockWidth';
+        dockWidthInput.className = 'agent-text-input';
+        dockWidthInput.min = '340';
+        dockWidthInput.max = '1200';
+        dockWidthInput.step = '20';
+        dockWidthInput.value = String((() => {
+            try { return Number(localStorage.getItem('omt_agent_dock_width')) || 440; } catch (_) { return 440; }
+        })());
+        dockWidthInput.addEventListener('change', () => {
+            const px = Math.min(1200, Math.max(340, Math.floor(Number(dockWidthInput.value)) || 440));
+            dockWidthInput.value = String(px);
+            try { localStorage.setItem('omt_agent_dock_width', String(px)); } catch (_) { /* ignore */ }
+            if (this._agentDocked) this._agentApplyDockWidth(px);
+            this._agentSettingsUpdateStatus(this._agentT('agent_settings_saved'), 'success');
+        });
+        dockWidthField.append(dockWidthLabel, dockWidthInput);
+        appearSection.appendChild(dockWidthField);
+
+        const interactHint = document.createElement('p');
+        interactHint.className = 'agent-settings-section-description';
+        interactHint.textContent = this._agentT('osan_settings_interaction_hint');
+        appearSection.appendChild(interactHint);
+        paneAppearance.appendChild(appearSection);
+
+        // --- Advanced & Diagnostics Tab --------------------------------------
+        const diagSection = document.createElement('section');
+        diagSection.className = 'agent-settings-section osan-diag-section';
+        const diagTitle = document.createElement('h4');
+        diagTitle.textContent = this._agentT('osan_settings_diag_title');
+        diagSection.appendChild(diagTitle);
+        const diagDesc = document.createElement('p');
+        diagDesc.className = 'agent-settings-section-description';
+        diagDesc.textContent = this._agentT('osan_settings_diag_desc');
+        diagSection.appendChild(diagDesc);
+
+        const shell = this._shellInfo || {};
+        const baselineVer = (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || '—';
+        const omtnVer = shell.omtn_version || '—';
+        const omtaVer = this._omtaCurrentVersion || '—';
+        const ringCount = (typeof window !== 'undefined' && window.__omtDebugLog && typeof window.__omtDebugLog.getRecent === 'function')
+            ? (window.__omtDebugLog.getRecent(1000)?.totalEntries || 0)
+            : 0;
+        const diagGrid = document.createElement('div');
+        diagGrid.className = 'osan-diag-grid';
+        const addDiagRow = (label, value, note = '') => {
+            const row = document.createElement('div');
+            row.className = 'osan-diag-row';
+            const k = document.createElement('span');
+            k.className = 'osan-diag-key';
+            k.textContent = label;
+            const v = document.createElement('code');
+            v.className = 'osan-diag-val';
+            v.textContent = String(value);
+            row.append(k, v);
+            if (note) {
+                const n = document.createElement('span');
+                n.className = 'osan-diag-note';
+                n.textContent = note;
+                row.appendChild(n);
+            }
+            diagGrid.appendChild(row);
+        };
+        addDiagRow('omtn_version', omtnVer, shell.platform ? `(${shell.platform})` : '');
+        addDiagRow('web_assets_baseline', baselineVer, this._agentT('osan_settings_baseline_note'));
+        if (omtaVer && omtaVer !== '—') addDiagRow('omta_version', omtaVer);
+        addDiagRow(
+            this._agentT('osan_settings_diag_caps'),
+            Object.entries({
+                secrets: !!caps.secrets,
+                http: !!caps.http,
+                fs: !!caps.fs,
+                mcp: !!caps.mcp,
+                bash: !!caps.bash,
+                page_sessions: !!(shell.page_sessions === true),
+            }).map(([k, v]) => `${k}:${v ? '✓' : '✗'}`).join('  '),
+        );
+        addDiagRow(this._agentT('osan_settings_diag_ring_buffer'), String(ringCount));
+        addDiagRow(this._agentT('osan_settings_diag_window_key'), this._agentWindowStateKey());
+        diagSection.appendChild(diagGrid);
+
+        const diagActions = document.createElement('div');
+        diagActions.className = 'agent-settings-actions';
+        const copyDiagBtn = document.createElement('button');
+        copyDiagBtn.type = 'button';
+        copyDiagBtn.className = 'modal-btn';
+        copyDiagBtn.textContent = this._agentT('osan_settings_diag_copy');
+        copyDiagBtn.addEventListener('click', async () => {
+            const summary = JSON.stringify({
+                omtn_version: omtnVer,
+                web_assets_baseline: baselineVer,
+                omta_version: omtaVer,
+                platform: shell.platform || null,
+                window_key: this._agentWindowStateKey(),
+                capabilities: {
+                    secrets: !!caps.secrets,
+                    http: !!caps.http,
+                    fs: !!caps.fs,
+                    mcp: !!caps.mcp,
+                    bash: !!caps.bash,
+                    page_sessions: !!(shell.page_sessions === true),
+                },
+                ring_buffer_entries: ringCount,
+            }, null, 2);
+            try {
+                await navigator.clipboard.writeText(summary);
+                this._agentSettingsUpdateStatus(this._agentT('copied'), 'success');
+            } catch (_) {
+                this._agentSettingsUpdateStatus(summary, 'info');
+            }
+        });
+        diagActions.appendChild(copyDiagBtn);
+        if (typeof this.settingsTab === 'function') {
+            const otaBtn = document.createElement('button');
+            otaBtn.type = 'button';
+            otaBtn.className = 'modal-btn';
+            otaBtn.textContent = this._agentT('osan_settings_open_ota');
+            otaBtn.addEventListener('click', () => { this.settingsTab('updates'); });
+            diagActions.appendChild(otaBtn);
+        }
+        diagSection.appendChild(diagActions);
+        paneDiagnostics.appendChild(diagSection);
+
+        activateSettingsTab(activeTabId);
 
         // Settings is layered above the hidden agent view, so confirmations
         // opened from this page need a host inside the visible settings tree.
@@ -2988,6 +3555,8 @@
             scheme.value = value;
         }
         set('agentProfileExtraHeaders', mods.store.formatExtraHeaders(profile?.extra_headers));
+        const cacheEl = document.getElementById('agentProfilePromptCache');
+        if (cacheEl) cacheEl.checked = profile?.prompt_cache !== false;
         if (profile && !document.getElementById('agentProfilePicker')?.dataset.editId) this._agentState.activeProfileId = profile.id;
         this._agentSettingsSyncProfilePicker();
         this._agentSettingsUpdateProfileActions();
@@ -3217,6 +3786,9 @@
                 model: (modelEl && modelEl.value) || undefined,
                 secret_scheme: (document.getElementById('agentProfileScheme') || {}).value || null,
                 extra_headers: (document.getElementById('agentProfileExtraHeaders') || {}).value || '',
+                prompt_cache: document.getElementById('agentProfilePromptCache')
+                    ? document.getElementById('agentProfilePromptCache').checked !== false
+                    : true,
             }, { transportKind: this._agentCanUseNativeProvider() ? 'omtn' : 'direct' });
         } catch (e) {
             this._agentReportProfileError(e);
@@ -8956,6 +9528,10 @@
     _agentApplyDockWidth(width) {
         let px = Number(width);
         if (!px) {
+            const winState = this._agentReadUiState?.();
+            if (winState && Number(winState.dockWidth) > 0) px = Number(winState.dockWidth);
+        }
+        if (!px) {
             try { px = Number(localStorage.getItem('omt_agent_dock_width')) || 0; } catch (e) { px = 0; }
         }
         const max = Math.max(340, Math.floor((window.innerWidth || 1280) * 0.7));
@@ -9074,7 +9650,9 @@
                 window.removeEventListener('pointerup', up);
                 document.body.classList.remove('agent-dock-resizing');
                 if (width) {
+                    this._agentDockWidthPx = width;
                     try { localStorage.setItem('omt_agent_dock_width', String(width)); } catch (e) { /* preference only */ }
+                    this._agentSaveUiState?.();
                 }
                 this._agentNotifyLayoutChanged();
             };
@@ -12388,9 +12966,13 @@
 
                 const list = document.createElement('div');
                 list.className = 'agent-tool-group-list';
+                const HIGH_RISK_TOOLS = new Set([
+                    'bash', 'file_write', 'page_inject_script', 'page_click', 'page_session_control',
+                ]);
                 for (const toolName of group.tools) {
                     const row = document.createElement('label');
-                    row.className = 'agent-tool-item-row';
+                    row.className = 'agent-tool-item-row'
+                        + (HIGH_RISK_TOOLS.has(toolName) ? ' is-danger-tool' : '');
                     const meta = dummyReg && dummyReg.get(toolName);
                     const info = document.createElement('div');
                     info.className = 'agent-tool-item-info';
@@ -12610,28 +13192,100 @@
 
     // --- Window exit state persistence & interrupted session recovery ----------
 
+    // Stable per-window identity key so multi-window desktop sessions persist
+    // and restore Osan state independently per window (never leaking one
+    // window's docked/full-page Osan or session binding into every other window).
+    _agentWindowStateKey() {
+        if (this._agentInOwnWindow()) {
+            const pid = (this._shellInfo && this._shellInfo.profile && this._shellInfo.profile.id) || 'default';
+            return 'agent:' + String(pid);
+        }
+        if (this._splitView && this._splitView.layoutId) {
+            return 'split:' + String(this._splitView.layoutId);
+        }
+        try {
+            const params = new URLSearchParams(window.location.search || '');
+            if (params.get('split') === '1') {
+                return 'split:' + String(params.get('splitLayout') || 'legacy');
+            }
+        } catch (_) { /* ignore */ }
+        if (typeof window !== 'undefined' && typeof window.__OMT_WINDOW_LABEL__ === 'string' && window.__OMT_WINDOW_LABEL__) {
+            return 'win:' + window.__OMT_WINDOW_LABEL__;
+        }
+        if (typeof window !== 'undefined' && typeof window.__OMT_NORMAL_WINDOW__ === 'string' && window.__OMT_NORMAL_WINDOW__) {
+            return 'win:' + window.__OMT_NORMAL_WINDOW__;
+        }
+        return 'win:main';
+    }
+
+    _agentReadWindowStatesMap() {
+        try {
+            const raw = localStorage.getItem('omt_agent_window_states_v1');
+            const parsed = raw ? JSON.parse(raw) : null;
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        } catch (_) {
+            return {};
+        }
+    }
+
     _agentSaveUiState() {
         if (!this._agentState) return;
         try {
             const isOpen = this._agentInOwnWindow()
                 || this._agentDocked === true
                 || document.body.classList.contains('agent-mode');
+            const key = this._agentWindowStateKey();
+            const map = this._agentReadWindowStatesMap();
+            const activeMeta = this._agentState.sessionId
+                ? (this._agentState.sessions || []).find((m) => m && m.id === this._agentState.sessionId)
+                : null;
+            const dockPx = Number(this._agentDockWidthPx)
+                || Number(parseInt(document.body.style.getPropertyValue('--osan-dock-width') || '', 10))
+                || (map[key] && Number(map[key].dockWidth))
+                || null;
             const payload = {
                 open: isOpen,
                 placement: this._agentInOwnWindow() ? 'window' : (this._agentDocked ? 'dock' : (document.body.classList.contains('agent-mode') ? 'page' : this._agentPlacement())),
                 lastSessionId: this._agentState.sessionId || null,
+                lastSessionTitle: activeMeta && activeMeta.title ? String(activeMeta.title).slice(0, 120) : (map[key]?.lastSessionTitle || null),
                 sidebarTab: this._agentState.sidebarTab || 'sessions',
+                dockWidth: dockPx,
                 updatedAt: Date.now(),
             };
-            localStorage.setItem('omt_agent_ui_state', JSON.stringify(payload));
+            map[key] = payload;
+            // Prune stale window entries (>30d or >32 windows) to keep localStorage bounded.
+            const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+            const entries = Object.entries(map)
+                .filter(([, v]) => v && typeof v === 'object' && (!v.updatedAt || v.updatedAt >= cutoff))
+                .sort((a, b) => (Number(b[1].updatedAt) || 0) - (Number(a[1].updatedAt) || 0))
+                .slice(0, 32);
+            const compact = Object.fromEntries(entries);
+            localStorage.setItem('omt_agent_window_states_v1', JSON.stringify(compact));
+            // Keep legacy key in sync only for the primary main window so older
+            // tooling/tests reading it still see a well-formed object.
+            if (key === 'win:main' || key.startsWith('agent:')) {
+                localStorage.setItem('omt_agent_ui_state', JSON.stringify(payload));
+            }
         } catch (_) { /* best effort */ }
     }
 
     _agentReadUiState() {
         try {
-            const raw = localStorage.getItem('omt_agent_ui_state');
-            const parsed = raw ? JSON.parse(raw) : null;
-            return parsed && typeof parsed === 'object' ? parsed : null;
+            const key = this._agentWindowStateKey();
+            const map = this._agentReadWindowStatesMap();
+            if (Object.prototype.hasOwnProperty.call(map, key) && map[key] && typeof map[key] === 'object') {
+                return map[key];
+            }
+            // Legacy migration fallback: ONLY apply the old global key to the
+            // primary window (`win:main`) or standalone Osan window (`agent:*`)
+            // when the per-window map has never been populated yet. Never leak
+            // a global open state into secondary/split windows.
+            if (Object.keys(map).length === 0 && (key === 'win:main' || key.startsWith('agent:'))) {
+                const raw = localStorage.getItem('omt_agent_ui_state');
+                const parsed = raw ? JSON.parse(raw) : null;
+                return parsed && typeof parsed === 'object' ? parsed : null;
+            }
+            return null;
         } catch (_) {
             return null;
         }
@@ -12645,6 +13299,7 @@
         if (!ui || !ui.open) return;
         if (ui.placement === 'dock' || ui.placement === 'page') {
             this._agentLocalPlacement = ui.placement;
+            if (ui.dockWidth) this._agentDockWidthPx = Number(ui.dockWidth);
             this.switchAgentView(true);
         }
     }
@@ -12741,8 +13396,21 @@
             this._agentSwitchSidebarTab('schedules');
         }
         const lastId = ui && ui.lastSessionId;
-        if (lastId && !this._agentState.sessionId && (this._agentState.sessions || []).some((m) => m.id === lastId)) {
-            await this._agentSwitchSession(lastId);
+        if (lastId && !this._agentState.sessionId) {
+            if ((this._agentState.sessions || []).some((m) => m.id === lastId)) {
+                await this._agentSwitchSession(lastId);
+            } else {
+                // Graceful fallback when the previously bound Osan session no
+                // longer exists: keep the window clean instead of hijacking an
+                // unrelated session, and tell the user clearly.
+                await this._agentRestoreDraftFor('__new__');
+                const missingLabel = (ui && ui.lastSessionTitle) || lastId;
+                this._agentSaveUiState();
+                this.showToast?.(
+                    this._agentT('agent_session_restore_missing', { name: missingLabel }),
+                    5000,
+                );
+            }
         } else if (!this._agentState.sessionId) {
             await this._agentRestoreDraftFor('__new__');
         }

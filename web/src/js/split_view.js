@@ -769,8 +769,17 @@
     _splitSaveLayout(view = this._splitView, { opening = false } = {}) {
         if (view?.swap || !view?.storageKey || view.storageKey !== this._splitLayoutKey(view.layoutId)) return;
         const { columns, rows, columnWeights, rowWeights, panes, name, createdAt } = view;
-        const positions = Array.from(panes.values(), ({ sid, col, row, width, height, minimized }) =>
-            ({ sid, col, row, width, height, minimized }));
+        const positions = Array.from(panes.values(), ({ sid, col, row, width, height, minimized }) => {
+            const sess = Array.isArray(this.sessions) ? this._splitSession(sid) : null;
+            const entry = { sid, col, row, width, height, minimized };
+            const paneName = (sess && typeof this._splitName === 'function' && typeof this._sessionBaseName === 'function')
+                ? this._splitName(sid)
+                : (sess?.name || '');
+            if (paneName) entry.name = paneName;
+            if (sess?.session_kind) entry.kind = sess.session_kind;
+            if (sess?.session_kind === 'page' && sess?.url) entry.url = sess.url;
+            return entry;
+        });
         for (const [sid, position] of view.pendingPositions || []) {
             if (panes.has(sid) || (!position.minimized && (this._splitOccupant(view, position)
                 || !this._splitWithinGrid(position, columns, rows)))) {
@@ -2099,6 +2108,10 @@
                 }
                 const previous = !view.cellPick && view.resumeSlots?.get(row + ':' + col);
                 const previousSession = previous && this._splitSession(previous.sid);
+                const stalePending = !view.cellPick && !previousSession
+                    ? Array.from(view.pendingPositions?.values() || []).find(p =>
+                        p && !p.minimized && p.col === col && p.row === row && !this._splitSession(p.sid))
+                    : null;
                 let cell = empty;
                 if (previousSession && !this._splitViewForSession(previous.sid)) {
                     const name = this._splitName(previous.sid);
@@ -2116,6 +2129,33 @@
                     resume.title = resumeLabel;
                     cell = this._splitElement('div', 'split-empty-actions');
                     cell.append(empty, resume);
+                } else if (stalePending) {
+                    cell = this._splitElement('div', 'split-empty-actions split-cell-stale');
+                    const staleTitle = this._splitElement(
+                        'div',
+                        'split-cell-stale-note',
+                        this.t('split_stale_session_notice', { name: stalePending.name || stalePending.sid }),
+                    );
+                    cell.append(staleTitle);
+                    if (stalePending.kind === 'page' && stalePending.url && typeof this.createPageSession === 'function') {
+                        const reopenBtn = this._splitButton(this.t('split_stale_reopen_page'), async () => {
+                            const url = stalePending.url;
+                            const name = stalePending.name || '';
+                            view.pendingPositions?.delete(stalePending.sid);
+                            const created = await this.createPageSession({ url, name, visible: true });
+                            if (created?.id && this._splitView === view) {
+                                const target = this._splitValidPlacement(stalePending) ? stalePending : slot;
+                                this._splitAddPane(created.id, target);
+                                this._splitRenderGrid();
+                            }
+                        }, 'split-cell-resume');
+                        cell.append(reopenBtn);
+                    }
+                    const dismissBtn = this._splitButton(this.t('split_stale_dismiss'), () => {
+                        view.pendingPositions?.delete(stalePending.sid);
+                        this._splitRenderGrid();
+                    }, 'split-cell-dismiss');
+                    cell.append(empty, dismissBtn);
                 }
                 this._splitPlace(cell, slot);
                 view.grid.append(cell);
@@ -2179,7 +2219,8 @@
             if (pane.nav) pane.nav.hidden = isPage;
             if (pane.fontToggle) pane.fontToggle.hidden = isPage;
             if (pane.font) pane.font.hidden = isPage;
-            pane.freeze.hidden = isAcp || isPage;
+            pane.freeze.hidden = isAcp;
+            if (isPage) pane.freeze.hidden = true;
             pane.freeze.disabled = isAcp || isPage || preview || conflict || !entry;
             if (!isAcp && !isPage) this._syncFreezeButton(pane.freeze, !!entry?.splitFrozen);
             const cached = entry?.frozenView?.state === 'done';

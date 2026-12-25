@@ -15,10 +15,15 @@ export function invokeCommand(win = globalThis.window) {
     return typeof invoke === 'function' ? invoke : null;
 }
 
+const SHELL_INFO_DENYLIST = new Set([
+    '__proto__', 'constructor', 'prototype', 'toString', 'valueOf',
+    'secret', 'secrets_raw', 'token', 'api_key', 'password',
+]);
+
 export function readShellInfo(win = globalThis.window) {
     const raw = win && win.__OMT_SHELL__;
     if (!raw || typeof raw !== 'object') return null;
-    return {
+    const out = {
         contract_version: Number(raw.contract_version || 0),
         omtn_version: typeof raw.omtn_version === 'string' ? raw.omtn_version : '',
         platform: typeof raw.platform === 'string' ? raw.platform : '',
@@ -48,7 +53,7 @@ export function readShellInfo(win = globalThis.window) {
         // (the v2 event plugin is not installed). Absent on older omtn —
         // the download modal falls back to its legacy path.
         installer_channel: raw.installer_channel === true,
-    ssh_install: raw.ssh_install === true,
+        ssh_install: raw.ssh_install === true,
         // Wizard v2 revision of the SSH install channel (platform-free
         // probe, wizard sessions with credential reuse, key-file picking).
         // Absent on older omtn reads 0 — the v2 wizard UI hides itself.
@@ -105,6 +110,8 @@ export function readShellInfo(win = globalThis.window) {
         local_omtc_setup: raw.local_omtc_setup === true,
         ephemeral_shell: raw.ephemeral_shell === true,
         page_sessions: raw.page_sessions === true,
+        p2p: raw.p2p === true,
+        directed_events: raw.directed_events === true,
         admin_profile_picker: raw.admin_profile_picker === true,
         proxy_restart_reporting: raw.proxy_restart_reporting === true,
         profile: raw.profile && typeof raw.profile === 'object' ? {
@@ -122,33 +129,18 @@ export function readShellInfo(win = globalThis.window) {
         // omta_update_channel_validate — the side-effect-free custom-mirror
         // verify probe (mobile shells ship it from the 4.2.35 train; desktop
         // has it from contract 6 and the add form gates on that instead).
-        // Absent on older omtn: the Sources & Updates add form hides itself
-        // and Apply keeps the direct-save path. Capability-bit pattern, no
-        // OMTN_CONTRACT bump. NOTE (4.2.35 miss): a bit is INERT until it
-        // is listed HERE — readShellInfo is a whitelist, and 4.2.35 shipped
-        // the shell bit + the gate without this line, so the entry never
-        // rendered on real devices.
         omta_channel_validate: raw.omta_channel_validate === true,
         official_mirror_auto: raw.official_mirror_auto === true,
         // Files tab save bridge (save_file_begin/write/commit/abort/open/
-        // reveal, oh-my-term#30) — the shell places already-fetched download
-        // bytes natively (Android: MediaStore Downloads; desktop: the user's
-        // Downloads directory). Absent on older omtn and iOS (no placement
-        // yet): fileDownload degrades to an explicit error on mobile shells
-        // instead of a silently dropped blob download. Capability-bit
-        // feature detection, no OMTN_CONTRACT bump.
+        // reveal, oh-my-term#30).
         files_save: raw.files_save === true,
         files_save_as: raw.files_save_as === true,
-        // omtn↔omtn direct transfer (peer_*, gitea #19). Absent on older
-        // shells — the peers tab stays hidden.
+        // omtn↔omtn direct transfer (peer_*, gitea #19).
         peer_transfer: raw.peer_transfer === true,
         peer_local: raw.peer_local === true,
         // omt agent capability bits (agent_secret_*/agent_http_*/agent_fs_*/
-        // agent_mcp_*). Absent on older omtn — every consumer feature-detects
-        // per bit. Keep this list field-identical to AgentCaps in both
-        // omtn-android and omtn-desktop shell_config.rs: a bit missing here
-        // reads undefined (== false) in every consumer (http_cancel was
-        // dropped once and the desktop cancel button never rendered).
+        // agent_mcp_*/agent_local_bash). Kept in lockstep with Rust AgentCaps
+        // AND forward-compatible via the safe boolean pass-through below.
         agent: raw.agent && typeof raw.agent === 'object' ? {
             secrets: raw.agent.secrets === true,
             http: raw.agent.http === true,
@@ -158,6 +150,24 @@ export function readShellInfo(win = globalThis.window) {
             bash: raw.agent.bash === true,
         } : null,
     };
+    // Safe default pass-through + explicit denylist for forward-compatible
+    // primitive capability flags injected by newer shells so newly added
+    // Rust capability bits are never silently stripped to undefined.
+    for (const key of Object.keys(raw)) {
+        if (Object.prototype.hasOwnProperty.call(out, key) || SHELL_INFO_DENYLIST.has(key)) continue;
+        if (!/^[a-z][a-z0-9_]{0,63}$/.test(key)) continue;
+        const val = raw[key];
+        if (typeof val === 'boolean') out[key] = val;
+        else if (typeof val === 'number' && Number.isFinite(val)) out[key] = val;
+    }
+    if (out.agent && raw.agent && typeof raw.agent === 'object') {
+        for (const key of Object.keys(raw.agent)) {
+            if (Object.prototype.hasOwnProperty.call(out.agent, key) || SHELL_INFO_DENYLIST.has(key)) continue;
+            if (!/^[a-z][a-z0-9_]{0,63}$/.test(key)) continue;
+            if (typeof raw.agent[key] === 'boolean') out.agent[key] = raw.agent[key];
+        }
+    }
+    return out;
 }
 
 const OMTA_POLICY_CONTRACT = 4;

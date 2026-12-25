@@ -608,7 +608,7 @@ fn profile_id_for_label(app: &tauri::AppHandle, label: &str) -> Option<String> {
         .map(|b| b.profile_id)
 }
 
-fn require_profile_for_label(
+pub(crate) fn require_profile_for_label(
     app: &tauri::AppHandle,
     label: &str,
 ) -> Result<Profile, String> {
@@ -1026,7 +1026,7 @@ fn recreate_main_workspace_window(
         .disable_drag_drop_handler()
         .inner_size(initial_width, initial_height)
         .min_inner_size(800.0, 600.0)
-        .initialization_script("window.__OMT_NORMAL_WINDOW__ = 'main';")
+        .initialization_script("window.__OMT_NORMAL_WINDOW__ = 'main'; window.__OMT_WINDOW_LABEL__ = 'main';")
         .initialization_script(desktop_shell_init_script(Some(&profile)))
         .on_navigation(|nav_url| {
             if !allows_local_app_navigation(nav_url) {
@@ -9091,6 +9091,10 @@ fn create_terminal_window(
     if pending {
         wb = wb.initialization_script("window.__OMT_NEW_PROFILE__ = true;");
     }
+    wb = wb.initialization_script(format!(
+        "window.__OMT_WINDOW_LABEL__ = {};",
+        serde_json::json!(label)
+    ));
     if !split {
         wb = wb.initialization_script(format!(
             "window.__OMT_NORMAL_WINDOW__ = {};",
@@ -9786,7 +9790,7 @@ fn main() {
                     .disable_drag_drop_handler()
                     .inner_size(initial_width, initial_height)
                     .min_inner_size(800.0, 600.0)
-                    .initialization_script("window.__OMT_NORMAL_WINDOW__ = 'main';")
+                    .initialization_script("window.__OMT_NORMAL_WINDOW__ = 'main'; window.__OMT_WINDOW_LABEL__ = 'main';")
                     .initialization_script(desktop_shell_init_script(startup_profile.as_ref()))
                     .on_navigation(|nav_url| {
                         if !allows_local_app_navigation(nav_url) {

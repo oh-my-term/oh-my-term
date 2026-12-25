@@ -1848,8 +1848,9 @@
         }
         if (details?.kind !== 'authorized_keys_missing' || !details.pubkey) return;
 
-        const host = (!overrideDetails && this._splitView)
-            ? (this._splitPane?.(effectiveSessionId) || this._splitView.panes.get(effectiveSessionId))?.terminal
+        const isSyntheticSid = typeof effectiveSessionId === 'string' && effectiveSessionId.startsWith('@device/');
+        const host = (!overrideDetails && !isSyntheticSid && this._splitView)
+            ? (this._splitPane?.(effectiveSessionId) || this._splitView.panes.get(effectiveSessionId))?.terminal || document.body
             : document.body;
         if (!host) return;
         host.querySelectorAll('[data-e2e-authorize-pubkey-modal]').forEach(el => el.remove());
@@ -1861,10 +1862,19 @@
         overlay.style.display = 'flex';
 
         const qrHtml = this._e2eAuthorizePubkeyQrHtml(details.pubkey);
+        const authCtx = details.actionContext || this._pendingTrustContext || null;
+        const authCtxHtml = authCtx && authCtx.actionLabel
+            ? `<div class="tofu-action-context" data-tofu-action-context="true">`
+                + `<div><strong>${this.escHtml(this._e2eT('tofu_ctx_action_label'))}</strong> ${this.escHtml(authCtx.actionLabel)}</div>`
+                + `<div><strong>${this.escHtml(this._e2eT('tofu_ctx_why_label'))}</strong> ${this.escHtml(authCtx.reason || this._e2eT('tofu_ctx_why_pubkey'))}</div>`
+                + `<div><strong>${this.escHtml(this._e2eT('tofu_ctx_scope_label'))}</strong> ${this.escHtml(authCtx.scopeSummary || this._e2eT('tofu_ctx_scope_default'))}</div>`
+                + `</div>`
+            : '';
         overlay.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <div class="modal-content e2e-authorize-pubkey-modal e2e-key-dialog" role="dialog" aria-label="${this.escAttr(details.title)}">
                 <div class="e2e-key-scroll">
                     <h3>${this.escHtml(details.title)}</h3>
+                    ${authCtxHtml}
                     <div class="e2e-options" data-auth-tabs>
                         <button type="button" data-auth-key aria-pressed="true">${this.escHtml(this._e2eT('e2e_auth_key_tab'))}</button>
                         <button type="button" data-auth-password aria-pressed="false">${this.escHtml(this._e2eT('e2e_auth_password_tab'))}</button>
@@ -2171,8 +2181,9 @@
     // section only — the QR/add-key ceremony is not the relevant remedy here.
     _showE2ePasswordAuthModal(sessionId, details, onRetry = null) {
         if (typeof document === 'undefined') return;
-        const host = (!onRetry && this._splitView)
-            ? (this._splitPane?.(sessionId) || this._splitView.panes.get(sessionId))?.terminal
+        const isSyntheticSid = typeof sessionId === 'string' && sessionId.startsWith('@device/');
+        const host = (!onRetry && !isSyntheticSid && this._splitView)
+            ? (this._splitPane?.(sessionId) || this._splitView.panes.get(sessionId))?.terminal || document.body
             : document.body;
         if (!host) return;
         host.querySelectorAll('[data-e2e-authorize-pubkey-modal]').forEach(el => el.remove());
@@ -2521,7 +2532,9 @@
         }
 
         const hosts = this._knownHostsLoad();
-        const known = hosts[deviceId];
+        const sessionTrust = this._e2eSessionOnlyTrust?.get(deviceId) || null;
+        const known = hosts[deviceId] || sessionTrust;
+        const knownFromSessionOnly = !hosts[deviceId] && !!sessionTrust;
         if (known?.auth_version === 2 && opts?.authVersion === 1) return false;
         const writeHandshakePin = (record) => {
             if (opts?.authVersion === 2) {
@@ -2572,6 +2585,12 @@
         }
 
         if (decision.action === 'match') {
+            if (knownFromSessionOnly) {
+                const updated = { ...decision.entry, pubkey_raw_b64: verifiedPubkeyRawB64 ?? sessionTrust.pubkey_raw_b64 ?? null };
+                writeHandshakePin(updated);
+                (this._e2eSessionOnlyTrust ||= new Map()).set(deviceId, updated);
+                return true;
+            }
             hosts[deviceId] = decision.entry;
             hosts[deviceId].pubkey_raw_b64 =
                 verifiedPubkeyRawB64 ?? hosts[deviceId].pubkey_raw_b64 ?? null;
@@ -2629,6 +2648,10 @@
             const ceremonyIsValid = () => !(opts && typeof opts.isValid === 'function') || !!opts.isValid();
             this._e2eActiveTofuCeremony = ceremony;
             let result;
+            let trustScope = 'persistent';
+            const pendingCtx = this._pendingTrustContext && this._pendingTrustContext.deviceId === deviceId
+                ? this._pendingTrustContext
+                : null;
             try {
                 if (!ceremonyIsValid()) {
                     console.warn('E2E: trust decision for', deviceId, 'stale before modal — auth attempt replaced');
@@ -2638,6 +2661,10 @@
                     sessionId: opts?.owner?.sessionId,
                     gate: { ok: true, reason: 'bootstrap' },
                     ephemeral,
+                    actionContext: pendingCtx,
+                    onTrustScopeSelected: (scope) => {
+                        trustScope = scope === 'once' ? 'once' : 'persistent';
+                    },
                     onOpened: (handle) => { ceremony.invalidate = handle.invalidate; },
                     userWait: opts?.onUserWait || null,
                     onSubmitBootstrapCommit: async (commitHex) => {
@@ -2698,6 +2725,29 @@
                 if (!ceremonyIsValid()) {
                     console.warn('E2E: trust verdict for', deviceId, 'discarded before pin write — auth attempt replaced');
                     return false;
+                }
+                if (trustScope === 'once') {
+                    // One-time trust: keep the accepted entry in memory for
+                    // this window only without persisting to known_hosts.
+                    const entry = result === 'skipped'
+                        ? this.applySkipVerification(decision.entry)
+                        : this.applyBootstrapVerification(decision.entry, now, 'bootstrap');
+                    entry.pubkey_raw_b64 = verifiedPubkeyRawB64 ?? entry.pubkey_raw_b64 ?? null;
+                    entry.trust_scope = 'once';
+                    writeHandshakePin(entry);
+                    (this._e2eSessionOnlyTrust ||= new Map()).set(deviceId, entry);
+                    this._postTrustEvent(
+                        deviceId,
+                        result === 'skipped' ? 'skipped_once' : 'bootstrap_once',
+                        fingerprint,
+                        opts?.signatureAlgorithm,
+                    );
+                    if (sidAtPromptOpen
+                            && sidAtPromptOpen === this.currentSessionId
+                            && typeof this.connectTerminal === 'function') {
+                        try { this.connectTerminal(sidAtPromptOpen); } catch { /* best-effort UX */ }
+                    }
+                    return true;
                 }
                 const freshHosts = this._knownHostsLoad();
                 if (freshHosts[deviceId]?.auth_version === 2 && opts?.authVersion === 1) return false;
@@ -2852,7 +2902,11 @@
             const tofu = window.__omtTofu;
             const esc = (s) => this._escHtml(s);
             const sid = ctx.sessionId;
-            const host = sid && this._splitView ? (this._splitPane?.(sid) || this._splitView.panes.get(sid))?.terminal : document.body;
+            const isSyntheticSid = typeof sid === 'string' && sid.startsWith('@device/');
+            const host = (sid && !isSyntheticSid && this._splitView)
+                ? ((this._splitPane?.(sid) || this._splitView.panes.get(sid))?.terminal
+                    || (ctx.actionContext ? document.body : null))
+                : document.body;
             if (!host) {
                 resolve(false);
                 return;
@@ -2995,10 +3049,37 @@
                     + 'style="min-height:44px;padding:10px 18px;flex:1 1 auto;max-width:100%" disabled>' + this._escHtml(this.t('tofu_modal_accept')) + '</button>'
                     + '</div>';
 
+            const actionContext = ctx.actionContext || null;
+            const actionContextHtml = actionContext
+                ? '<div class="tofu-action-context" data-tofu-action-context="true">'
+                    + (actionContext.actionLabel
+                        ? '<div><strong>' + this._escHtml(this.t('tofu_ctx_action_label')) + '</strong> '
+                            + this._escHtml(actionContext.actionLabel) + '</div>'
+                        : '')
+                    + '<div><strong>' + this._escHtml(this.t('tofu_ctx_why_label')) + '</strong> '
+                        + this._escHtml(actionContext.reason || this.t('tofu_ctx_why_default')) + '</div>'
+                    + '<div><strong>' + this._escHtml(this.t('tofu_ctx_scope_label')) + '</strong> '
+                        + this._escHtml(actionContext.scopeSummary || this.t('tofu_ctx_scope_default')) + '</div>'
+                    + '</div>'
+                : '';
+
+            const trustScopeHtml = model.bootstrap
+                ? '<div class="tofu-trust-scope" data-tofu-trust-scope="true">'
+                    + '<div class="tofu-section-title">' + this._escHtml(this.t('tofu_trust_scope_title')) + '</div>'
+                    + '<label class="tofu-radio-row" for="tofuScopePersistent">'
+                    + '<input id="tofuScopePersistent" name="tofuTrustScope" type="radio" value="persistent" checked>'
+                    + '<span>' + this._escHtml(this.t('tofu_trust_scope_persistent')) + '</span></label>'
+                    + '<label class="tofu-radio-row" for="tofuScopeOnce">'
+                    + '<input id="tofuScopeOnce" name="tofuTrustScope" type="radio" value="once">'
+                    + '<span>' + this._escHtml(this.t('tofu_trust_scope_once')) + '</span></label>'
+                    + '</div>'
+                : '';
+
             const title = this.t(model.bootstrap ? 'tofu_modal_title_bootstrap' : 'tofu_modal_title_rotation');
             overlay.innerHTML =
                 (globalThis.__omtTrustedHtml || ((v) => v))('<div class="modal-content tofu-modal" role="dialog" aria-label="'
                 + esc(title) + '"><h3>' + esc(title) + '</h3>'
+                + actionContextHtml
                 + ephemeralBanner
                 + gateBanner
                 + '<div class="tofu-summary">'
@@ -3010,11 +3091,12 @@
                 + '<div class="tofu-fingerprint">'
                 + this._escHtml(this.t('tofu_modal_new', { fp: model.newFp })) + '</div>'
                 + bodyHtml
+                + trustScopeHtml
                 + '<div id="tofuCodeMsg" class="tofu-code-msg"></div>'
                 + buttonRow
                 + '</div>');
             this._placeSessionDialog(overlay, host);
-            const focusInput = !this._splitView || this.currentSessionId === sid;
+            const focusInput = !this._splitView || host === document.body || this.currentSessionId === sid;
 
             const msg       = overlay.querySelector('#tofuCodeMsg');
             const input     = overlay.querySelector('#tofuCodeInput');
@@ -3099,6 +3181,16 @@
             const commitBlock = overlay.querySelector('#tofuCommitBlock');
             const skipBlock   = overlay.querySelector('#tofuSkipBlock');
             const skipAck     = overlay.querySelector('#tofuSkipAck');
+            const scopeWrap   = overlay.querySelector('[data-tofu-trust-scope]');
+            const readTrustScope = () => {
+                const checked = scopeWrap?.querySelector('input[name="tofuTrustScope"]:checked');
+                return checked && checked.value === 'once' ? 'once' : 'persistent';
+            };
+            if (scopeWrap) {
+                scopeWrap.addEventListener('change', () => {
+                    ctx.onTrustScopeSelected?.(readTrustScope());
+                });
+            }
 
             if (rejectBtn) {
                 rejectBtn.addEventListener('click', () => {
@@ -3160,6 +3252,7 @@
                             continueBtn.disabled = false;
                             return;
                         }
+                        ctx.onTrustScopeSelected?.(readTrustScope());
                         msg.textContent = this.t('tofu_accepting_without_verification');
                         stopInputWaitNow(); // skip-accept processing is machine work
                         const ok = await ctx.onSubmitSkipVerification();
@@ -3182,6 +3275,7 @@
                         refreshContinue();
                         return;
                     }
+                    ctx.onTrustScopeSelected?.(readTrustScope());
                     msg.textContent = this.t('tofu_verifying');
                     stopInputWaitNow(); // verification is machine work — back on the clock
                     const result = commit

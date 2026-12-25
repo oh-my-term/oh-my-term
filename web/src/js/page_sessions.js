@@ -52,82 +52,183 @@
 
     _isPageSession(sessionId) {
         if (!sessionId) return false;
-        const local = this._pageSessionsById?.get(sessionId);
-        if (local) return true;
+        if (this._pageSessionsById?.get(sessionId)) return true;
+        // Re-sync from localStorage in case another window (e.g. Osan window vs
+        // Split View / main window) created this page session after startup.
+        this._syncLocalPageSessionsFromStorage?.();
+        if (this._pageSessionsById?.get(sessionId)) return true;
         const row = (this.sessions || []).find(s => s && s.id === sessionId);
-        return row?.session_kind === 'page';
+        return row?.session_kind === 'page' || row?.is_local_page === true;
+    }
+
+    _getPageSessionRec(sessionId) {
+        if (!sessionId) return null;
+        let rec = this._pageSessionsById?.get(sessionId) || null;
+        if (!rec) {
+            this._syncLocalPageSessionsFromStorage?.();
+            rec = this._pageSessionsById?.get(sessionId) || null;
+        }
+        return rec;
+    }
+
+    _normalizeStoredPageRecord(item, { fromStartup = false } = {}) {
+        if (!item || typeof item.id !== 'string' || !item.id.startsWith('page_')) return null;
+        const partition = String(item.partition || 'default');
+        const isEphemeral = partition === 'ephemeral';
+        const defaultState = fromStartup
+            ? (isEphemeral ? 'expired_after_restart' : 'hibernated')
+            : String(item.page_state || 'idle');
+        const defaultStatus = fromStartup
+            ? (isEphemeral ? 'expired' : 'hibernated')
+            : String(item.status || 'running');
+        return {
+            id: item.id,
+            name: String(item.name || 'Page Session'),
+            url: String(item.url || 'https://gemini.google.com/app'),
+            preset: String(item.preset || 'custom'),
+            yolo: item.yolo === true,
+            rules: (item.rules && typeof item.rules === 'object') ? item.rules : {},
+            group_name: String(item.group_name || 'Web Pages'),
+            tags: Array.isArray(item.tags) ? item.tags.map(String).slice(0, 12) : [],
+            partition,
+            viewport: (item.viewport && typeof item.viewport === 'object') ? item.viewport : { width: 1280, height: 800 },
+            background: item.background === true,
+            close_policy: String(item.close_policy || 'manual'),
+            created_at: item.created_at || new Date().toISOString(),
+            updated_at: item.updated_at || item.created_at || new Date().toISOString(),
+            last_title: String(item.last_title || ''),
+            status: defaultStatus,
+            page_state: defaultState,
+            recoverable: fromStartup ? true : Boolean(item.recoverable),
+            model_label: String(item.model_label || ''),
+            steps: '',
+            auto_approved_count: 0,
+            downloads_count: 0,
+        };
+    }
+
+    _readStoredPageSessionsRaw() {
+        try {
+            const raw = localStorage.getItem('omt_page_sessions_v1');
+            const parsed = raw ? JSON.parse(raw) : [];
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            return [];
+        }
+    }
+
+    _serializePageRecord(p) {
+        return {
+            id: p.id,
+            name: p.name,
+            url: p.url,
+            preset: p.preset,
+            yolo: !!p.yolo,
+            rules: p.rules || {},
+            group_name: p.group_name || 'Web Pages',
+            tags: Array.isArray(p.tags) ? p.tags : [],
+            partition: p.partition || 'default',
+            viewport: p.viewport || { width: 1280, height: 800 },
+            background: !!p.background,
+            close_policy: p.close_policy || 'manual',
+            created_at: p.created_at,
+            updated_at: p.updated_at,
+            last_title: p.last_title || '',
+            model_label: p.model_label || '',
+        };
     }
 
     _loadLocalPageSessions() {
         const map = new Map();
-        try {
-            const raw = localStorage.getItem('omt_page_sessions_v1');
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                if (Array.isArray(parsed)) {
-                    for (const item of parsed) {
-                        if (!item || typeof item.id !== 'string' || !item.id.startsWith('page_')) continue;
-                        map.set(item.id, {
-                            id: item.id,
-                            name: String(item.name || 'Page Session'),
-                            url: String(item.url || 'https://gemini.google.com/app'),
-                            preset: String(item.preset || 'custom'),
-                            yolo: item.yolo === true,
-                            rules: (item.rules && typeof item.rules === 'object') ? item.rules : {},
-                            group_name: String(item.group_name || 'Web Pages'),
-                            tags: Array.isArray(item.tags) ? item.tags.map(String).slice(0, 12) : [],
-                            partition: String(item.partition || 'default'),
-                            viewport: (item.viewport && typeof item.viewport === 'object') ? item.viewport : { width: 1280, height: 800 },
-                            background: item.background === true,
-                            close_policy: String(item.close_policy || 'manual'),
-                            created_at: item.created_at || new Date().toISOString(),
-                            updated_at: item.updated_at || item.created_at || new Date().toISOString(),
-                            last_title: String(item.last_title || ''),
-                            page_state: 'idle',
-                            model_label: String(item.model_label || ''),
-                            steps: '',
-                            auto_approved_count: 0,
-                            downloads_count: 0,
-                        });
-                    }
-                }
-            }
-        } catch (_) { /* ignore corrupt storage */ }
+        for (const item of this._readStoredPageSessionsRaw()) {
+            const rec = this._normalizeStoredPageRecord(item, { fromStartup: true });
+            if (rec) map.set(rec.id, rec);
+        }
         this._pageSessionsById = map;
         return map;
     }
 
+    _syncLocalPageSessionsFromStorage() {
+        if (!this._pageSessionsById) this._pageSessionsById = new Map();
+        const stored = this._readStoredPageSessionsRaw();
+        const seen = new Set();
+        for (const item of stored) {
+            if (!item || typeof item.id !== 'string' || !item.id.startsWith('page_')) continue;
+            seen.add(item.id);
+            const existing = this._pageSessionsById.get(item.id);
+            if (!existing) {
+                const rec = this._normalizeStoredPageRecord(item, { fromStartup: false });
+                if (rec) this._pageSessionsById.set(rec.id, rec);
+            } else {
+                existing.name = String(item.name || existing.name);
+                existing.url = String(item.url || existing.url);
+                existing.yolo = item.yolo === true;
+                existing.rules = (item.rules && typeof item.rules === 'object') ? item.rules : existing.rules;
+                existing.group_name = String(item.group_name || existing.group_name);
+                existing.tags = Array.isArray(item.tags) ? item.tags.map(String).slice(0, 12) : existing.tags;
+                existing.updated_at = item.updated_at || existing.updated_at;
+            }
+        }
+        for (const id of Array.from(this._pageSessionsById.keys())) {
+            if (!seen.has(id) && !this._pageNativeOpen?.has(id)) {
+                this._pageSessionsById.delete(id);
+            }
+        }
+        return this._pageSessionsById;
+    }
+
+    // Atomic per-record upsert/delete against localStorage so concurrent windows
+    // (main, Split View, standalone Osan) NEVER overwrite each other's page sessions.
+    _upsertLocalPageSession(rec) {
+        if (!rec || !rec.id) return;
+        if (!this._pageSessionsById) this._pageSessionsById = new Map();
+        this._pageSessionsById.set(rec.id, rec);
+        try {
+            const stored = this._readStoredPageSessionsRaw();
+            const serialized = this._serializePageRecord(rec);
+            const idx = stored.findIndex(item => item && item.id === rec.id);
+            if (idx >= 0) stored[idx] = serialized;
+            else stored.push(serialized);
+            localStorage.setItem('omt_page_sessions_v1', JSON.stringify(stored));
+        } catch (_) { /* ignore quota errors */ }
+    }
+
+    _removeLocalPageSession(sessionId) {
+        if (!sessionId) return;
+        this._pageSessionsById?.delete(sessionId);
+        try {
+            const stored = this._readStoredPageSessionsRaw().filter(item => item && item.id !== sessionId);
+            localStorage.setItem('omt_page_sessions_v1', JSON.stringify(stored));
+        } catch (_) { /* ignore quota errors */ }
+    }
+
     _saveLocalPageSessions() {
         try {
-            const arr = Array.from((this._pageSessionsById || new Map()).values()).map(p => ({
-                id: p.id,
-                name: p.name,
-                url: p.url,
-                preset: p.preset,
-                yolo: !!p.yolo,
-                rules: p.rules || {},
-                group_name: p.group_name || 'Web Pages',
-                tags: Array.isArray(p.tags) ? p.tags : [],
-                partition: p.partition || 'default',
-                viewport: p.viewport || { width: 1280, height: 800 },
-                background: !!p.background,
-                close_policy: p.close_policy || 'manual',
-                created_at: p.created_at,
-                updated_at: p.updated_at,
-                last_title: p.last_title || '',
-                model_label: p.model_label || '',
-            }));
-            localStorage.setItem('omt_page_sessions_v1', JSON.stringify(arr));
+            // Merge into latest storage instead of blind overwrite so another
+            // window's newly created page session is never clobbered.
+            const merged = new Map();
+            for (const item of this._readStoredPageSessionsRaw()) {
+                if (item && typeof item.id === 'string' && item.id.startsWith('page_')) {
+                    merged.set(item.id, item);
+                }
+            }
+            for (const [id, rec] of (this._pageSessionsById || new Map()).entries()) {
+                merged.set(id, this._serializePageRecord(rec));
+            }
+            localStorage.setItem('omt_page_sessions_v1', JSON.stringify(Array.from(merged.values())));
         } catch (_) { /* ignore quota errors */ }
     }
 
     _pageSessionRow(rec) {
+        const isNativeOpen = !!(this._pageNativeOpen && this._pageNativeOpen.has(rec.id));
+        const effectiveStatus = isNativeOpen ? 'running' : (rec.status || 'running');
         return {
             id: rec.id,
             name: rec.name,
             session_kind: 'page',
             is_local_page: true,
-            status: 'running',
+            status: effectiveStatus,
+            recoverable: !isNativeOpen && (rec.recoverable === true || effectiveStatus === 'expired' || effectiveStatus === 'hibernated'),
             device_id: '',
             group_name: rec.group_name || 'Web Pages',
             tags: Array.isArray(rec.tags) ? rec.tags : [],
@@ -153,6 +254,7 @@
 
     _mergeLocalPageSessions() {
         if (!this._pageSessionsById) this._loadLocalPageSessions();
+        else this._syncLocalPageSessionsFromStorage();
         const remote = (Array.isArray(this.sessions) ? this.sessions : []).filter(
             s => s && s.session_kind !== 'page' && !s.is_local_page,
         );
@@ -169,6 +271,15 @@
         this._pageEventCallbacks = new Set();
         this._loadLocalPageSessions();
         this._mergeLocalPageSessions();
+
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('storage', (ev) => {
+                if (ev.key !== null && ev.key !== 'omt_page_sessions_v1') return;
+                this._syncLocalPageSessionsFromStorage();
+                this._mergeLocalPageSessions();
+                this.renderSessionList?.();
+            });
+        }
 
         if (typeof window !== 'undefined' && typeof window.__omtListenEvent === 'function') {
             this._pageEventUnlisten = window.__omtListenEvent('omt-page-event', (payload) => {
@@ -371,8 +482,7 @@
             auto_approved_count: 0,
             downloads_count: 0,
         };
-        this._pageSessionsById.set(id, rec);
-        this._saveLocalPageSessions();
+        this._upsertLocalPageSession(rec);
         const row = this._syncPageRowInSessions(rec);
         this.renderSessionList?.();
 
@@ -388,9 +498,12 @@
 
         if (isBackground) {
             if (this._pageSessionsSupported()) {
-                await this._ensureNativePageOpen(id, {
+                const opened = await this._ensureNativePageOpen(id, {
                     x: 0, y: 0, width: vp.width, height: vp.height, visible: false,
                 });
+                if (!opened && this._pageLastOpenError?.get(id)) {
+                    row.native_open_error = this._pageLastOpenError.get(id);
+                }
             }
         } else if (open) {
             if (openInSplit && this._splitView) {
@@ -412,8 +525,7 @@
         const timer = this._pageTimeoutTimers?.get(sessionId);
         if (timer) { clearTimeout(timer); this._pageTimeoutTimers.delete(sessionId); }
         await this._closeNativePageSession(sessionId);
-        this._pageSessionsById?.delete(sessionId);
-        this._saveLocalPageSessions();
+        this._removeLocalPageSession(sessionId);
         if (this._splitViewForSession?.(sessionId)) {
             this._splitRemovePane(sessionId);
         } else if (this.currentSessionId === sessionId) {
@@ -448,13 +560,14 @@
     }
 
     async _ensureNativePageOpen(sessionId, bounds) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec || !this._pageSessionsSupported()) return false;
         if (this._pageNativeOpen?.has(sessionId)) return true;
         if (this._pageOpeningPromises?.has(sessionId)) {
             return this._pageOpeningPromises.get(sessionId);
         }
         this._pageOpeningPromises ||= new Map();
+        this._pageLastOpenError ||= new Map();
         const vp = rec.viewport || { width: 1280, height: 800 };
         const safeBounds = bounds || { x: 0, y: 0, width: vp.width || 1280, height: vp.height || 800, visible: false };
         const p = this._pageInvoke('page_session_open', {
@@ -465,12 +578,21 @@
             rules: rec.rules || {},
             partition: rec.partition || 'default',
         }).then(() => {
+            this._pageLastOpenError.delete(sessionId);
             this._pageNativeOpen.add(sessionId);
             this._pageLastBounds.set(sessionId, safeBounds);
+            rec.status = 'running';
+            rec.recoverable = false;
+            if (rec.page_state === 'hibernated' || rec.page_state === 'expired_after_restart') {
+                rec.page_state = 'idle';
+            }
+            this._syncPageRowInSessions(rec);
             this.renderSessionList?.();
             return true;
         }).catch((err) => {
-            this._setPageFallbackError(sessionId, String((err && err.message) || err));
+            const errMsg = String((err && err.message) || err);
+            this._pageLastOpenError.set(sessionId, errMsg);
+            this._setPageFallbackError(sessionId, errMsg);
             return false;
         }).finally(() => {
             this._pageOpeningPromises.delete(sessionId);
@@ -816,13 +938,17 @@
     }
 
     async _pageRunAction(sessionId, action, payload = {}, timeoutMs = 15000) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         if (!this._pageSessionsSupported()) {
             throw new Error('Embedded Page Session actions require the desktop native shell (omtn-desktop)');
         }
         if (!this._pageNativeOpen?.has(sessionId)) {
-            await this._ensureNativePageOpen(sessionId);
+            const opened = await this._ensureNativePageOpen(sessionId);
+            if (!opened) {
+                const detail = this._pageLastOpenError?.get(sessionId);
+                throw new Error(`Failed to open native page session "${sessionId}"${detail ? `: ${detail}` : ''}`);
+            }
             // Allow newly opened webview a moment to boot its bridge.
             await new Promise(r => setTimeout(r, 400));
         }
@@ -835,13 +961,17 @@
     }
 
     async _pageInjectScript(sessionId, { code, name = '', world = 'isolated', persist = false, origin = '' } = {}) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         if (!this._pageSessionsSupported()) {
             throw new Error('Embedded Page Session script injection requires desktop native shell (omtn-desktop)');
         }
         if (!this._pageNativeOpen?.has(sessionId)) {
-            await this._ensureNativePageOpen(sessionId);
+            const opened = await this._ensureNativePageOpen(sessionId);
+            if (!opened) {
+                const detail = this._pageLastOpenError?.get(sessionId);
+                throw new Error(`Failed to open native page session "${sessionId}"${detail ? `: ${detail}` : ''}`);
+            }
             await new Promise(r => setTimeout(r, 400));
         }
         const res = await this._pageInvoke('page_session_inject_script', {
@@ -864,7 +994,7 @@
     }
 
     async _pageEjectScript(sessionId, injectionId) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         if (!this._pageSessionsSupported()) {
             throw new Error('Embedded Page Session script ejection requires desktop native shell (omtn-desktop)');
@@ -884,20 +1014,24 @@
     }
 
     async _pageListScripts(sessionId) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         if (!this._pageSessionsSupported()) {
             throw new Error('Embedded Page Session script listing requires desktop native shell (omtn-desktop)');
         }
         if (!this._pageNativeOpen?.has(sessionId)) {
-            await this._ensureNativePageOpen(sessionId);
+            const opened = await this._ensureNativePageOpen(sessionId);
+            if (!opened) {
+                const detail = this._pageLastOpenError?.get(sessionId);
+                throw new Error(`Failed to open native page session "${sessionId}"${detail ? `: ${detail}` : ''}`);
+            }
             await new Promise(r => setTimeout(r, 400));
         }
         return this._pageInvoke('page_session_list_scripts', { pageId: sessionId });
     }
 
     async _pageListDownloads(sessionId) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         if (!this._pageSessionsSupported()) {
             throw new Error('Embedded Page Session downloads require desktop native shell (omtn-desktop)');
@@ -907,7 +1041,7 @@
     }
 
     async _pageReadDownload(sessionId, downloadId, maxBytes = 2 * 1024 * 1024) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         if (!this._pageSessionsSupported()) {
             throw new Error('Embedded Page Session downloads require desktop native shell (omtn-desktop)');

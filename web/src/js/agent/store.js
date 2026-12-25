@@ -673,6 +673,9 @@ export function normalizeProfile(input, { transportKind } = {}) {
         // (e.g. volcano ark).
         secret_scheme: secretScheme,
         extra_headers: normalizeExtraHeaders(input.extra_headers, { protocol, secretScheme, transportKind }),
+        // Explicit opt-out for Anthropic-compatible relays that reject
+        // `cache_control`. Undefined / true defaults to ON for Anthropic.
+        prompt_cache: input.prompt_cache === false ? false : true,
     };
     if (!profile.base_url) throw new Error('base_url required');
     if (!profile.model) throw new Error('model required');

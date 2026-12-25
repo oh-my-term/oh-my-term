@@ -1512,9 +1512,12 @@
             const state = this._newSessionTrustState(deviceId);
             const loading = !state && hasCatalogTarget && !hasCachedAgents && !skipProbe;
             noticeEl.hidden = !deviceId || (!state && hasCatalogTarget && hasCachedAgents);
-            noticeEl.classList.toggle('is-error', !loading && !noticeEl.hidden);
-            noticeEl.textContent = noticeEl.hidden ? '' : state ? this.t(state) : loading
-                ? tr('acp_agent_loading', 'Loading available agents from device…')
+            // Untrusted device is an informational inline-trust cue, not a hard blocker.
+            noticeEl.classList.toggle('is-error', !loading && !state && !noticeEl.hidden);
+            noticeEl.textContent = noticeEl.hidden ? '' : state === 'device_state_untrusted'
+                ? tr('new_session_inline_trust_hint', 'This device is not trusted yet. Clicking Create will open an inline trust check and continue automatically.')
+                : state ? this.t(state)
+                : loading ? tr('acp_agent_loading', 'Loading available agents from device…')
                 : tr('acp_requires_device_catalog', 'ACP agents require omtc 5.3+ with device catalog enabled.');
             if (loading) void this._refreshAcpAgentsIfNeeded(deviceId);
         }
@@ -6078,14 +6081,40 @@
         const blocked = this._cachedSessionReason?.(deviceId);
         if (blocked) return this.showModalError(blocked);
         const preProbeGen = this._newSessionDialogGen;
+        const trustActionLabel = () => {
+            let devLabel = deviceId;
+            try { devLabel = (Array.isArray(this.devices) && this.getDeviceName?.(deviceId)) || deviceId; } catch (_) {}
+            return this.t(isAcp ? 'tofu_action_create_acp' : 'tofu_action_create_terminal', { name: devLabel });
+        };
         if (this._newSessionTrustState(deviceId)) {
             this._setNewSessionCreatingUi(true, 'acp_history_connecting');
+            let trusted = false;
             try {
-                await this._trustAndLoadDeviceCatalog(deviceId);
+                trusted = Boolean(await this._trustAndLoadDeviceCatalog(deviceId, {
+                    actionLabel: trustActionLabel(),
+                    onAuthorized: () => {
+                        const modalEl = document.getElementById('newSessionModal');
+                        if (modalEl && modalEl.style.display !== 'none'
+                            && this._newSessionDialogGen === preProbeGen) {
+                            void this.createSession(triggerBtn);
+                        }
+                    },
+                }));
             } finally {
                 if (this._newSessionDialogGen === preProbeGen) this._setNewSessionCreatingUi(false);
             }
-            return;
+            if (!trusted) return;
+            const modalEl = document.getElementById('newSessionModal');
+            if (!modalEl || modalEl.style.display === 'none'
+                || this._newSessionDialogGen !== preProbeGen
+                || document.getElementById('newDeviceId')?.value !== selectedVal) {
+                return;
+            }
+            // Trust succeeded inline — continue straight into creating the
+            // requested session instead of making the user click Create again.
+            if (isAcp) {
+                this._renderNewSessionAcpAgents({ skipProbe: true });
+            }
         }
         if (isAcp && !this._deviceSupportsAcp(deviceId)) {
             if (typeof this._deviceViewerTarget === 'function' && this._deviceViewerTarget(deviceId)) {
@@ -6103,7 +6132,20 @@
                     return;
                 }
             }
-            if (this._newSessionTrustState(deviceId)) return this._trustAndLoadDeviceCatalog(deviceId);
+            if (this._newSessionTrustState(deviceId)) {
+                const trusted = Boolean(await this._trustAndLoadDeviceCatalog(deviceId, {
+                    actionLabel: trustActionLabel(),
+                    onAuthorized: () => {
+                        const modalEl = document.getElementById('newSessionModal');
+                        if (modalEl && modalEl.style.display !== 'none'
+                            && this._newSessionDialogGen === preProbeGen) {
+                            void this.createSession(triggerBtn);
+                        }
+                    },
+                }));
+                if (!trusted) return;
+                this._renderNewSessionAcpAgents({ skipProbe: true });
+            }
             if (!this._deviceSupportsAcp(deviceId)) {
                 this.showModalError(this.t('acp_requires_device_catalog'));
                 return;

@@ -1240,32 +1240,62 @@ describe('capability-bit whitelist (4.2.35 regression)', () => {
     expect(missing).toEqual([]);
   });
 
-  it('readShellInfo preserves every Rust AgentCaps bit and page_sessions from omtn-desktop shell_config.rs', async () => {
+  it('readShellInfo preserves EVERY Rust ShellInfo and AgentCaps field from omtn-desktop shell_config.rs and passes through future bool bits safely', async () => {
     const { readFileSync } = await import('fs');
     const { join, dirname } = await import('path');
     const { fileURLToPath } = await import('url');
     const base = dirname(fileURLToPath(import.meta.url));
     const rustSrc = readFileSync(join(base, '..', '..', '..', '..', 'crates', 'omtn-desktop', 'src', 'shell_config.rs'), 'utf-8');
+
     const agentBlock = rustSrc.match(/pub struct AgentCaps\s*\{([\s\S]*?)\}/);
     expect(agentBlock).toBeTruthy();
     const rustAgentBits = [...agentBlock[1].matchAll(/pub\s+([a-z_]+)\s*:\s*bool/g)].map((m) => m[1]);
     expect(rustAgentBits.length).toBeGreaterThanOrEqual(6);
 
+    const shellBlock = rustSrc.match(/pub struct ShellInfo\s*\{([\s\S]*?)^\}/m);
+    expect(shellBlock).toBeTruthy();
+    const rustShellFields = [...shellBlock[1].matchAll(/pub\s+([a-z_]+)\s*:\s*([^,\n]+)/g)]
+      .map((m) => ({ name: m[1], ty: m[2].trim() }));
+    expect(rustShellFields.length).toBeGreaterThanOrEqual(30);
+
     const rawAgent = Object.fromEntries(rustAgentBits.map((k) => [k, true]));
-    const parsed = readShellInfo({
-      __OMT_SHELL__: {
-        contract_version: 7,
-        omtn_version: '5.12.2-beta.2',
-        platform: 'macos',
-        desktop_shell: true,
-        page_sessions: true,
-        agent: rawAgent,
-      },
-    });
-    expect(parsed.page_sessions).toBe(true);
-    expect(parsed.omtn_version).toBe('5.12.2-beta.2');
+    const rawShell = {
+      contract_version: 7,
+      omtn_version: '5.12.2-beta.4',
+      platform: 'macos',
+      desktop_shell: true,
+      agent: rawAgent,
+      profile: { id: 'default', name: 'Local', color: '#0ea5e9', host: '127.0.0.1:8080', direct: null },
+      // Forward-compatible future bool capability bit + denylisted secret key
+      future_native_feature: true,
+      token: 'should-never-pass',
+      secret: true,
+    };
+    for (const f of rustShellFields) {
+      if (f.name in rawShell) continue;
+      if (f.ty === 'bool') rawShell[f.name] = true;
+      else if (f.ty === 'u32') rawShell[f.name] = 2;
+      else if (f.ty === 'String') rawShell[f.name] = 'test';
+    }
+
+    const parsed = readShellInfo({ __OMT_SHELL__: rawShell });
+    expect(parsed.omtn_version).toBe('5.12.2-beta.4');
+    for (const f of rustShellFields) {
+      if (f.ty === 'bool') {
+        expect(parsed[f.name], `readShellInfo dropped ShellInfo.${f.name}`).toBe(true);
+      } else if (f.ty === 'u32') {
+        expect(parsed[f.name], `readShellInfo dropped ShellInfo.${f.name}`).toBeGreaterThan(0);
+      } else if (f.ty === 'String') {
+        expect(typeof parsed[f.name], `readShellInfo dropped ShellInfo.${f.name}`).toBe('string');
+      } else {
+        expect(parsed[f.name], `readShellInfo dropped ShellInfo.${f.name}`).toBeTruthy();
+      }
+    }
     for (const bit of rustAgentBits) {
       expect(parsed.agent[bit], `readShellInfo dropped AgentCaps.${bit}`).toBe(true);
     }
+    expect(parsed.future_native_feature).toBe(true);
+    expect(parsed.token).toBeUndefined();
+    expect(parsed.secret).toBeUndefined();
   });
 });

@@ -353,29 +353,52 @@ export function anthropicRequestBody({ model, system, messages, tools, maxTokens
             : system;
     }
     if (tools && tools.length) {
-        body.tools = tools.map((t) => ({
-            name: t.name,
-            description: t.description || '',
-            input_schema: t.input_schema || { type: 'object', properties: {} },
-        }));
+        // Canonical alphabetical order guarantees byte-identical tool prefixes
+        // across turns, restarts, and dynamic MCP tool refreshes.
+        body.tools = tools.slice()
+            .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')))
+            .map((t) => ({
+                name: t.name,
+                description: t.description || '',
+                input_schema: t.input_schema || { type: 'object', properties: {} },
+            }));
         if (cache) {
             const last = body.tools.length - 1;
             body.tools[last] = { ...body.tools[last], cache_control: { type: 'ephemeral' } };
         }
     }
     if (cache && body.messages.length) {
-        const lastMessage = body.messages[body.messages.length - 1];
-        const lastIndex = lastMessage.content.length - 1;
-        lastMessage.content = lastMessage.content.slice();
-        lastMessage.content[lastIndex] = { ...lastMessage.content[lastIndex], cache_control: { type: 'ephemeral' } };
+        // Place the conversation cache breakpoint on the last PERSISTENT
+        // content block (skipping any trailing ephemeral `[runtime clock]`
+        // block injected for this turn only), so the entire persistent history
+        // including the latest tool_result stays inside the cached KV prefix.
+        const isEphemeralClock = (blk) => !!(
+            blk && blk.type === 'text' && typeof blk.text === 'string'
+            && blk.text.startsWith('[runtime clock] ')
+        );
+        let placed = false;
+        for (let mIdx = body.messages.length - 1; mIdx >= 0 && !placed; mIdx -= 1) {
+            const msg = body.messages[mIdx];
+            if (!msg || !Array.isArray(msg.content) || !msg.content.length) continue;
+            for (let bIdx = msg.content.length - 1; bIdx >= 0; bIdx -= 1) {
+                if (isEphemeralClock(msg.content[bIdx])) continue;
+                msg.content = msg.content.slice();
+                msg.content[bIdx] = { ...msg.content[bIdx], cache_control: { type: 'ephemeral' } };
+                placed = true;
+                break;
+            }
+        }
     }
     return body;
 }
 
-// Prompt caching is requested from the official Anthropic endpoint only.
+// Prompt caching is enabled by default for ALL Anthropic-protocol endpoints
+// (official Anthropic API AND third-party Anthropic-compatible relays/gateways),
+// unless explicitly disabled via `profile.prompt_cache === false`.
 export function supportsPromptCacheMarkers(profile) {
     if (!profile || profile.protocol !== 'anthropic') return false;
-    try { return new URL(profile.base_url).hostname === 'api.anthropic.com'; } catch (e) { return false; }
+    if (profile.prompt_cache === false) return false;
+    return true;
 }
 
 // Anthropic SSE stream assembler. Feed it parsed event objects

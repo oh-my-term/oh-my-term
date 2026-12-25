@@ -89,6 +89,27 @@ fn normal_window_number(label: &str) -> Option<u64> {
     (number >= 2 && number <= i32::MAX as u64 && suffix == number.to_string()).then_some(number)
 }
 
+/// True when a saved window entry from `mac-window-layout.json` is valid to
+/// restore on startup. Includes `main`, numbered normal windows (`terminal-N`),
+/// Split View windows (`terminal-split-*` with a valid layout ID), and
+/// standalone Osan windows (`terminal-agent-<profile_id>`).
+fn retain_saved_window(entry: &SavedWindow) -> bool {
+    let layout_valid = entry
+        .split_layout
+        .as_deref()
+        .is_none_or(crate::valid_split_layout_id);
+    let is_agent = entry
+        .label
+        .strip_prefix("terminal-agent-")
+        .is_some_and(|rest| !rest.is_empty());
+    layout_valid
+        && (entry.label == "main"
+            || normal_window_number(&entry.label).is_some()
+            || (is_agent && entry.split_layout.is_none())
+            || (crate::split_window_layout(&entry.label).is_some()
+                && entry.split_layout.is_some()))
+}
+
 /// True when the saved Mac window layout contains at least one window and
 /// `"main"` is NOT among them (for example the user manually closed `"main"`
 /// and kept only Split View windows or another terminal window open at quit).
@@ -413,17 +434,7 @@ mod platform {
             let value = crate::read_config_at(state_path().as_deref());
             let mut saved = serde_json::from_value::<Vec<SavedWindow>>(value["windows"].clone())
                 .unwrap_or_default();
-            saved.retain(|entry| {
-                let layout_valid = entry
-                    .split_layout
-                    .as_deref()
-                    .is_none_or(crate::valid_split_layout_id);
-                layout_valid
-                    && (entry.label == "main"
-                        || normal_window_number(&entry.label).is_some()
-                        || crate::split_window_layout(&entry.label).is_some()
-                            && entry.split_layout.is_some())
-            });
+            saved.retain(retain_saved_window);
             Self {
                 saved: Mutex::new(saved),
                 normal_frames: Mutex::default(),
@@ -1212,5 +1223,29 @@ mod tests {
         let all_hidden = filter_windows_for_save(vec![(main, true)]);
         assert_eq!(all_hidden.len(), 1);
         assert_eq!(all_hidden[0].label, "main");
+    }
+
+    #[test]
+    fn retain_saved_window_keeps_standalone_agent_windows() {
+        let mk = |label: &str, split_layout: Option<&str>| SavedWindow {
+            label: label.to_string(),
+            profile_id: "default".to_string(),
+            split_layout: split_layout.map(str::to_string),
+            frame: None,
+            fullscreen: false,
+            fullscreen_display: None,
+        };
+        assert!(retain_saved_window(&mk("main", None)));
+        assert!(retain_saved_window(&mk("terminal-2", None)));
+        assert!(retain_saved_window(&mk("terminal-agent-default", None)));
+        assert!(!retain_saved_window(&mk("terminal-agent-", None)));
+        assert!(!retain_saved_window(&mk(
+            "terminal-agent-default",
+            Some("legacy")
+        )));
+        assert!(retain_saved_window(&mk(
+            "terminal-split-3-0123456789abcdef0123456789abcdef",
+            Some("0123456789abcdef0123456789abcdef")
+        )));
     }
 }

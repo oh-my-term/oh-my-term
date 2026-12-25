@@ -1,0 +1,545 @@
+// @vitest-environment jsdom
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { readFileSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+import * as providerMod from '../../agent/provider.js';
+import * as coreMod from '../../agent/core.js';
+import * as toolsMod from '../../agent/tools.js';
+import * as storeMod from '../../agent/store.js';
+import * as permMod from '../../agent/perm.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const JS_DIR = join(__dirname, '..', '..');
+
+function loadMixinClass(filename) {
+    const src = readFileSync(join(JS_DIR, filename), 'utf-8');
+    const Ctor = new Function(`return class Mixin {\n${src}\n};`)();
+    return Ctor;
+}
+
+describe('B1: per-window Osan state persistence & graceful stale session fallback', () => {
+    const AgentPanelMixin = loadMixinClass('agent_panel.js');
+
+    beforeEach(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+        document.body.className = '';
+        delete window.__OMT_WINDOW_LABEL__;
+        delete window.__OMT_NORMAL_WINDOW__;
+    });
+
+    function makeWinApp({ label = 'main', splitLayout = null, ownWindow = false, profileId = 'default' } = {}) {
+        const app = new AgentPanelMixin();
+        app._shellInfo = { desktop_shell: true, agent_window: true, profile: { id: profileId } };
+        app._agentEnabled = () => true;
+        app._agentInOwnWindow = () => ownWindow;
+        app._agentPlacement = () => 'dock';
+        app._agentDocked = false;
+        app._agentState = {
+            sessionId: null,
+            sessions: [],
+            sidebarTab: 'sessions',
+        };
+        app._splitView = splitLayout ? { layoutId: splitLayout } : null;
+        app.switchAgentView = vi.fn((show) => { app._switchedTo = show; });
+        app._agentSwitchSession = vi.fn(async (id) => { app._agentState.sessionId = id; return true; });
+        app._agentRestoreDraftFor = vi.fn(async () => {});
+        app._agentRecoverInterruptedSessions = vi.fn(async () => {});
+        app._agentSwitchSidebarTab = vi.fn();
+        app.showToast = vi.fn();
+        app._agentT = (k, vars) => (vars && vars.name ? `${k}:${vars.name}` : k);
+        window.__OMT_WINDOW_LABEL__ = label;
+        return app;
+    }
+
+    it('isolates Osan open/session/dockWidth per window so one window never opens Osan in all windows', () => {
+        // Window 1 (main) opens Osan docked on chat-A with 520px width.
+        const winMain = makeWinApp({ label: 'main' });
+        winMain._agentDocked = true;
+        winMain._agentDockWidthPx = 520;
+        winMain._agentState.sessionId = 'chat-A';
+        winMain._agentState.sessions = [{ id: 'chat-A', title: 'Alpha Chat' }];
+        winMain._agentSaveUiState();
+
+        // Window 2 (split layout S1) never opened Osan.
+        const winSplit = makeWinApp({ label: 'terminal-split-2-s1', splitLayout: 's1' });
+        winSplit._agentMaybeRestoreOpenOnStartup();
+        expect(winSplit.switchAgentView).not.toHaveBeenCalled();
+
+        // Window 3 (terminal-2) had Osan open in page mode on chat-B.
+        const win2 = makeWinApp({ label: 'terminal-2' });
+        document.body.classList.add('agent-mode');
+        win2._agentState.sessionId = 'chat-B';
+        win2._agentState.sessions = [{ id: 'chat-B', title: 'Beta Chat' }];
+        win2._agentSaveUiState();
+        document.body.classList.remove('agent-mode');
+
+        // On restart, main restores dock + 520px + chat-A; terminal-2 restores page + chat-B; split S1 stays closed!
+        const mainRestart = makeWinApp({ label: 'main' });
+        mainRestart._agentMaybeRestoreOpenOnStartup();
+        expect(mainRestart.switchAgentView).toHaveBeenCalledWith(true);
+        expect(mainRestart._agentLocalPlacement).toBe('dock');
+        expect(mainRestart._agentDockWidthPx).toBe(520);
+        expect(mainRestart._agentReadUiState().lastSessionId).toBe('chat-A');
+
+        const win2Restart = makeWinApp({ label: 'terminal-2' });
+        win2Restart._agentMaybeRestoreOpenOnStartup();
+        expect(win2Restart.switchAgentView).toHaveBeenCalledWith(true);
+        expect(win2Restart._agentLocalPlacement).toBe('page');
+        expect(win2Restart._agentReadUiState().lastSessionId).toBe('chat-B');
+
+        const splitRestart = makeWinApp({ label: 'terminal-split-2-s1', splitLayout: 's1' });
+        splitRestart._agentMaybeRestoreOpenOnStartup();
+        expect(splitRestart.switchAgentView).not.toHaveBeenCalled();
+    });
+
+    it('gracefully notifies instead of hijacking another session when the previously bound Osan session is gone', async () => {
+        const win = makeWinApp({ label: 'terminal-3' });
+        win._agentDocked = true;
+        win._agentState.sessionId = 'chat-deleted';
+        win._agentState.sessions = [{ id: 'chat-deleted', title: 'Old Deleted Task' }];
+        win._agentSaveUiState();
+
+        const restarted = makeWinApp({ label: 'terminal-3' });
+        restarted._agentState.sessions = [{ id: 'chat-unrelated', title: 'Unrelated' }];
+        await restarted._agentRestoreSessionOnInit();
+
+        expect(restarted._agentSwitchSession).not.toHaveBeenCalled();
+        expect(restarted._agentRestoreDraftFor).toHaveBeenCalledWith('__new__');
+        expect(restarted.showToast).toHaveBeenCalledWith('agent_session_restore_missing:Old Deleted Task', 5000);
+    });
+});
+
+describe('B2: Osan settings tabbed layout, cross-tab search, danger emphasis & diagnostics baseline', () => {
+    const AgentPanelMixin = loadMixinClass('agent_panel.js');
+
+    beforeEach(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+        document.body.innerHTML = '<div id="settingsContent" class="agent-settings"></div>';
+        window.__omtAgentTools = toolsMod;
+        window.__omtAgentStore = storeMod;
+        window.__omtAgentPerm = { loadYolo: () => false, saveYolo: () => {} };
+        window.__omtAgentCore = coreMod;
+        window.__OMT_WEB_ASSETS_VERSION__ = '5.12.1';
+    });
+
+    function mountSettingsApp() {
+        const app = new AgentPanelMixin();
+        app._shellInfo = {
+            desktop_shell: true,
+            platform: 'macos',
+            omtn_version: '5.12.2-beta.4',
+            page_sessions: true,
+            agent_window: true,
+            agent: { secrets: true, http: true, http_cancel: true, fs: true, mcp: true, bash: true },
+        };
+        app._omtaCurrentVersion = '5.12.2-beta.4';
+        app._agentState = { inited: true, sessionId: null, sessions: [], sidebarTab: 'sessions' };
+        app._agentT = (k, vars) => (vars && vars.count !== undefined ? `${k}:${vars.count}` : k);
+        app._agentEnsureInited = () => true;
+        app._agentRenderGrants = async () => {};
+        app._agentRenderMcpServers = async () => {};
+        app._agentRenderPlugins = async () => {};
+        app._agentRefreshKeyState = async () => {};
+        app._agentRenderMemorySection = (host) => {
+            const s = document.createElement('section');
+            s.className = 'agent-settings-section agent-memory-section';
+            s.innerHTML = '<h4>Memory</h4>';
+            host.appendChild(s);
+        };
+        const host = document.getElementById('settingsContent');
+        app._agentRenderAgentSettingsInto(host);
+        return { app, host };
+    }
+
+    it('renders all 6 tabs, preserves active tab across re-renders, marks dangerous sections, and searches across tabs', () => {
+        const { app, host } = mountSettingsApp();
+        const tabs = [...host.querySelectorAll('[data-osan-settings-tab]')].map((b) => b.dataset.osanSettingsTab);
+        expect(tabs).toEqual(['basic', 'tools', 'workspace', 'automation', 'appearance', 'diagnostics']);
+
+        // Basic active by default, others hidden.
+        expect(host.querySelector('#osan-settings-tab-basic').hidden).toBe(false);
+        expect(host.querySelector('#osan-settings-tab-tools').hidden).toBe(true);
+        expect(host.querySelector('#osan-settings-tab-diagnostics').hidden).toBe(true);
+
+        // Dangerous items have visual danger emphasis + risk badge.
+        expect(host.querySelector('.agent-permission-section').classList.contains('osan-danger-section')).toBe(true);
+        expect(host.querySelectorAll('.osan-risk-badge').length).toBeGreaterThanOrEqual(2);
+        expect(host.querySelector('.agent-tool-item-row.is-danger-tool')).toBeTruthy();
+
+        // Diagnostics tab shows omtn_version and web_assets_baseline clearly.
+        host.querySelector('[data-osan-settings-tab="diagnostics"]').click();
+        expect(host.querySelector('#osan-settings-tab-diagnostics').hidden).toBe(false);
+        expect(host.querySelector('#osan-settings-tab-diagnostics').textContent).toContain('5.12.2-beta.4');
+        expect(host.querySelector('#osan-settings-tab-diagnostics').textContent).toContain('web_assets_baseline');
+
+        // Re-rendering preserves the remembered tab instead of jumping back to basic.
+        host.innerHTML = '';
+        app._agentRenderAgentSettingsInto(host);
+        expect(host.querySelector('#osan-settings-tab-diagnostics').hidden).toBe(false);
+        expect(host.querySelector('#osan-settings-tab-basic').hidden).toBe(true);
+
+        // Cross-tab search finds `page_dom_snapshot` inside Tools tab even while on Diagnostics.
+        const search = host.querySelector('#agentSettingsSearch');
+        search.value = 'page_dom_snapshot';
+        search.dispatchEvent(new Event('input'));
+        expect(host.querySelector('#osan-settings-tab-tools').hidden).toBe(false);
+        expect(host.querySelector('#osan-settings-tab-diagnostics').hidden).toBe(true);
+        expect(host.querySelector('.agent-tool-item-row.is-search-hit')?.textContent).toContain('page_dom_snapshot');
+
+        // Clearing search returns to the remembered tab (`diagnostics`).
+        search.value = '';
+        search.dispatchEvent(new Event('input'));
+        expect(host.querySelector('#osan-settings-tab-diagnostics').hidden).toBe(false);
+        expect(host.querySelector('#osan-settings-tab-tools').hidden).toBe(true);
+    });
+});
+
+describe('B3: reproducible 10-turn cache telemetry & web_assets_baseline clarity', () => {
+    it('tracks 10-turn cache_read_tokens / input_tokens and verifies prefix stability with 0 prefix changes', () => {
+        const reg = toolsMod.createBuiltinTools({
+            app: {
+                _shellInfo: { omtn_version: '5.12.2-beta.4', platform: 'macos', desktop_shell: true, page_sessions: true, agent: { bash: true } },
+                _omtaCurrentVersion: '5.12.2-beta.4',
+            },
+            state: { createdSessions: new Map(), plan: [] },
+        });
+        const harness = new coreMod.AgentHarness({
+            profile: { id: 'p1', name: 'Relay Claude', protocol: 'anthropic', base_url: 'https://relay.example.com/v1', model: 'claude-sonnet-4-5' },
+            registry: reg,
+            deps: { provider: providerMod, store: storeMod, perm: permMod },
+            app: { _shellInfo: { desktop_shell: true, platform: 'macos', omtn_version: '5.12.2-beta.4' } },
+            state: { createdSessions: new Map(), plan: [] },
+        });
+        const sys = harness._systemPrompt();
+        const defs = reg.defs(harness._effectiveAllowedTools());
+        // Tools are sorted alphabetically for deterministic prefix serialization.
+        const names = defs.map((d) => d.name);
+        expect(names).toEqual(names.slice().sort((a, b) => a.localeCompare(b)));
+
+        // Simulate 10 consecutive turns (turn 1 warms cache, turns 2..10 hit 98% cache).
+        for (let i = 0; i < 10; i += 1) {
+            harness._noteRequestPrefix(sys, defs);
+            harness._noteUsage({
+                input_tokens: 10000 + i * 200,
+                output_tokens: 150,
+                cache_read_tokens: i === 0 ? 0 : Math.round((10000 + i * 200) * 0.98),
+            });
+        }
+        const status = harness.selfStatus();
+        expect(status.cache_stats.prompt_cache_markers).toBe(true);
+        expect(status.cache_stats.prefix_changes).toBe(0);
+        expect(status.cache_stats.prefix_fingerprint).toMatch(/^[0-9a-f]{8}$/);
+        expect(status.cache_stats.recent_turns.length).toBe(10);
+        expect(status.cache_stats.recent_10_hit_rate_pct).toBeGreaterThan(85);
+    });
+
+    it('exposes web_assets_baseline, note, omtn_version, and omta_version in osan_status and omt_diagnose', async () => {
+        globalThis.__OMT_WEB_ASSETS_VERSION__ = '5.12.1';
+        const app = {
+            _shellInfo: { omtn_version: '5.12.2-beta.4', platform: 'macos', desktop_shell: true, page_sessions: true, agent: { bash: true } },
+            _omtaCurrentVersion: '5.12.2-beta.4',
+            allDevices: [],
+            sessions: [],
+        };
+        const reg = toolsMod.createBuiltinTools({ app, state: { createdSessions: new Map(), plan: [] } });
+        const st = await reg.execute('osan_status', {}, { scope: { mode: 'all', deviceIds: [], sessionIds: [] } });
+        expect(st.ok).toBe(true);
+        expect(st.result.host.web_assets_baseline).toBe('5.12.1');
+        expect(st.result.host.omtn_version).toBe('5.12.2-beta.4');
+        expect(st.result.host.omta_version).toBe('5.12.2-beta.4');
+        expect(st.result.host.web_assets_baseline_note).toContain('baseline');
+
+        const diag = await reg.execute('omt_diagnose', {}, { scope: { mode: 'all', deviceIds: [], sessionIds: [] } });
+        expect(diag.ok).toBe(true);
+        expect(diag.result.app.web_assets_baseline).toBe('5.12.1');
+        expect(diag.result.app.omtn_version).toBe('5.12.2-beta.4');
+        expect(diag.result.app.omta_version).toBe('5.12.2-beta.4');
+    });
+});
+
+describe('Bug 1 & Bug 2: Page Session create -> session_list -> page_dom_snapshot, cross-window isolation & restart recovery', () => {
+    const PageSessionsMixin = loadMixinClass('page_sessions.js');
+
+    beforeEach(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+    });
+
+    function makePageApp(invokeImpl) {
+        const app = new PageSessionsMixin();
+        app._shellInfo = { desktop_shell: true, page_sessions: true, profile: { id: 'default' } };
+        app.sessions = [];
+        app.terminals = {};
+        app.renderSessionList = vi.fn();
+        app._renderSplitChrome = vi.fn();
+        window.__omtShellBridge = {
+            invokeCommand: () => invokeImpl,
+        };
+        app._initPageSessions();
+        return app;
+    }
+
+    it('contract: immediately after page_session_create, session_list sees it and page_dom_snapshot succeeds without cross-window clobber', async () => {
+        const opened = new Set();
+        const invoke = vi.fn(async (cmd, args) => {
+            if (cmd === 'page_session_open') {
+                opened.add(args.pageId);
+                return { page_id: args.pageId, visible: !!args.bounds?.visible };
+            }
+            if (cmd === 'page_session_action' && args.action === 'dom_snapshot') {
+                return {
+                    ok: true,
+                    snapshot_id: 'snap_1',
+                    url: 'https://example.com',
+                    title: 'Example Domain',
+                    nodes: [{ tag: 'h1', text: 'Example Domain', selector: 'h1', visible: true }],
+                    interactive: [],
+                };
+            }
+            if (cmd === 'page_session_close') {
+                opened.delete(args.pageId);
+                return {};
+            }
+            return { ok: true };
+        });
+
+        const app1 = makePageApp(invoke);
+        const state1 = {
+            createdSessions: new Map(),
+            plan: [],
+            scope: { mode: 'scoped', deviceIds: [], sessionIds: ['acp-1'] },
+        };
+        const reg1 = toolsMod.createBuiltinTools({ app: app1, state: state1 });
+        const ctx1 = { scope: state1.scope };
+
+        // 1) Create hidden ephemeral page session
+        const cr = await reg1.execute('page_session_create', {
+            url: 'https://example.com',
+            name: 'probe-bg',
+            visible: false,
+            partition: 'ephemeral',
+            viewport: { width: 1024, height: 720 },
+        }, ctx1);
+        expect(cr.ok).toBe(true);
+        const sid = cr.result.session_id;
+        expect(sid).toMatch(/^page_/);
+        expect(cr.result.native_webview_supported).toBe(true);
+        expect(opened.has(sid)).toBe(true);
+
+        // 2) Immediately check session_list() -> MUST contain sid!
+        const listed = await reg1.execute('session_list', {}, ctx1);
+        expect(listed.ok).toBe(true);
+        const found = listed.result.sessions.find((s) => s.id === sid);
+        expect(found).toBeTruthy();
+        expect(found.session_kind).toBe('page');
+        expect(found.visible).toBe(false);
+        expect(found.partition).toBe('ephemeral');
+
+        // 3) Immediately call page_dom_snapshot() -> MUST succeed!
+        const dom = await reg1.execute('page_dom_snapshot', { session_id: sid }, ctx1);
+        expect(dom.ok).toBe(true);
+        expect(dom.result.title).toBe('Example Domain');
+
+        // 4) Simulate a second concurrent window creating & closing another page session
+        const app2 = makePageApp(invoke);
+        // Simulate stale pre-creation state in Window 2 before atomic upsert fix
+        app2._pageSessionsById = new Map();
+        const other = await app2.createPageSession({ url: 'https://example.org', visible: false, partition: 'ephemeral' });
+        await app2.deletePageSession(other.id);
+
+        // Window 1's page session MUST still exist in localStorage and remain accessible!
+        const storedAfter = JSON.parse(localStorage.getItem('omt_page_sessions_v1') || '[]');
+        expect(storedAfter.some((p) => p.id === sid)).toBe(true);
+        expect(app1._isPageSession(sid)).toBe(true);
+    });
+
+    it('Bug 2: after restart, ephemeral page sessions surface as expired+recoverable and persistent hidden pages as hibernated+recoverable', async () => {
+        const invoke = vi.fn(async (cmd, args) => {
+            if (cmd === 'page_session_open') return { page_id: args.pageId };
+            if (cmd === 'page_session_action') return { ok: true, snapshot_id: 's2', title: 'Restored', nodes: [] };
+            return {};
+        });
+        const appBefore = makePageApp(invoke);
+        const ephem = await appBefore.createPageSession({
+            url: 'https://example.com', name: 'ephem-worker', visible: false, partition: 'ephemeral',
+        });
+        const persist = await appBefore.createPageSession({
+            url: 'https://gemini.google.com/app', name: 'gemini-bg', visible: false, partition: 'default',
+        });
+
+        // Simulate full app restart (new instance, fresh in-memory state, persisted localStorage)
+        const appAfter = makePageApp(invoke);
+        const stateAfter = {
+            createdSessions: new Map(),
+            plan: [],
+            scope: { mode: 'all', deviceIds: [], sessionIds: [] },
+        };
+        const regAfter = toolsMod.createBuiltinTools({ app: appAfter, state: stateAfter });
+        const listed = await regAfter.execute('session_list', {}, { scope: stateAfter.scope });
+        expect(listed.ok).toBe(true);
+
+        const ephemRow = listed.result.sessions.find((s) => s.id === ephem.id);
+        expect(ephemRow).toBeTruthy();
+        expect(ephemRow.status).toBe('expired');
+        expect(ephemRow.page_state).toBe('expired_after_restart');
+        expect(ephemRow.recoverable).toBe(true);
+
+        const persistRow = listed.result.sessions.find((s) => s.id === persist.id);
+        expect(persistRow).toBeTruthy();
+        expect(persistRow.status).toBe('hibernated');
+        expect(persistRow.page_state).toBe('hibernated');
+        expect(persistRow.recoverable).toBe(true);
+
+        // Calling page_dom_snapshot wakes the hibernated session seamlessly
+        const woken = await regAfter.execute('page_dom_snapshot', { session_id: persist.id }, { scope: stateAfter.scope });
+        expect(woken.ok).toBe(true);
+        expect(woken.result.title).toBe('Restored');
+    });
+});
+
+describe('Bug 3: omt_console_logs relaxed scope filter preserves unattributed logs and reports dropped_by_scope', () => {
+    it('keeps matched-scope and unattributed logs (with attribution_unknown:true) while dropping foreign-session logs', async () => {
+        globalThis.__omtDebug = {
+            entries: [
+                { level: 'error', text: '[acp] dragon-ball screenshot tool failed' },
+                { level: 'error', sessionId: 'foreign-sess-1', text: 'secret error on unauthorized session' },
+                { level: 'error', text: 'crash on foreign-sess-1 in background' },
+                { level: 'error', text: '[omt-page-error] TypeError: Cannot read properties of null' },
+            ],
+        };
+        const app = {
+            sessions: [
+                { id: 'auth-sess-1', name: 'dragon-ball', device_id: 'dev-auth-1', session_kind: 'acp' },
+                { id: 'foreign-sess-1', name: 'other-secret', device_id: 'dev-foreign-1', session_kind: 'acp' },
+            ],
+            allDevices: [
+                { id: 'dev-auth-1', name: 'mbp-aniu' },
+                { id: 'dev-foreign-1', name: 'prod-box' },
+            ],
+        };
+        const scope = { mode: 'scoped', deviceIds: [], sessionIds: ['auth-sess-1'] };
+        const reg = toolsMod.createBuiltinTools({ app, state: { createdSessions: new Map(), plan: [], scope } });
+        const res = await reg.execute('omt_console_logs', { level: 'error' }, { scope });
+        expect(res.ok).toBe(true);
+        expect(res.result.total_buffered_unfiltered).toBe(4);
+        expect(res.result.dropped_by_scope).toBe(2);
+        expect(res.result.returned).toBe(2);
+        expect(res.result.entries[0].text).toContain('dragon-ball');
+        expect(res.result.entries[0].attribution_unknown).toBeUndefined();
+        expect(res.result.entries[1].text).toContain('[omt-page-error]');
+        expect(res.result.entries[1].attribution_unknown).toBe(true);
+        delete globalThis.__omtDebug;
+    });
+});
+
+describe('Bug 4: Osan panel queue UI reuses ACP queue card UI with expand, edit, insert, merge, and cancel', () => {
+    const AgentPanelMixin = loadMixinClass('agent_panel.js');
+
+    beforeEach(() => {
+        document.body.innerHTML = `
+            <div id="agentQueueStatus" class="acp-queue-bar agent-queue-bar" hidden></div>
+            <textarea id="agentInput"></textarea>
+        `;
+    });
+
+    it('renders ACP-aligned queue cards with expand, prioritize, merge, edit-recall, and cancel', () => {
+        const harness = new coreMod.AgentHarness({
+            profile: { id: 'p1', name: 'Test', protocol: 'anthropic', base_url: 'https://api.anthropic.com', model: 'claude' },
+            registry: new toolsMod.ToolRegistry(),
+            deps: { provider: providerMod, store: storeMod, perm: permMod },
+            app: {},
+            state: { createdSessions: new Map(), plan: [] },
+        });
+        harness.steer('First long queued instruction that definitely exceeds thirty-six characters\nwith a second line');
+        harness.steer('Second urgent note');
+
+        const app = new AgentPanelMixin();
+        app._agentCurrentHarness = () => harness;
+        app._agentState = { attachments: [] };
+        app._agentResizeInput = vi.fn();
+        app._agentScheduleSaveDraft = vi.fn();
+        app._agentRenderAttachments = vi.fn();
+        app._agentT = (k, vars) => (vars && vars.n !== undefined ? `${k}:${vars.n}` : k);
+
+        app._agentSetQueueStatus();
+        const bar = document.getElementById('agentQueueStatus');
+        expect(bar.hidden).toBe(false);
+        expect(bar.querySelector('.acp-queue-header')).toBeTruthy();
+        expect(bar.querySelector('.acp-queue-insert-all-btn')).toBeTruthy();
+        expect(bar.querySelectorAll('.acp-queue-row').length).toBe(2);
+
+        // Expand long item
+        bar.querySelector('.acp-queue-expand-btn').click();
+        expect(bar.querySelector('pre.acp-queue-detail')?.textContent).toContain('with a second line');
+
+        // Prioritize 2nd item -> moves to front & marks prioritized
+        bar.querySelectorAll('.acp-queue-row')[1].querySelector('.acp-queue-now-btn').click();
+        expect(harness.listSteerQueue()[0].full_text).toBe('Second urgent note');
+        expect(harness.listSteerQueue()[0].prioritized).toBe(true);
+
+        // Merge all -> combines into 1 prioritized item
+        bar.querySelector('.acp-queue-insert-all-btn').click();
+        expect(harness.listSteerQueue().length).toBe(1);
+        expect(harness.listSteerQueue()[0].full_text).toContain('Second urgent note');
+        expect(harness.listSteerQueue()[0].full_text).toContain('First long queued instruction');
+
+        // Edit recalls text to #agentInput and empties queue
+        bar.querySelector('.acp-queue-edit-btn').click();
+        expect(document.getElementById('agentInput').value).toContain('Second urgent note');
+        expect(harness.listSteerQueue().length).toBe(0);
+        expect(bar.hidden).toBe(true);
+    });
+});
+
+describe('Split View synthetic @device/* TOFU modal & non-silent rejection', () => {
+    const E2EMixin = loadMixinClass('e2e.js');
+    const SessionsMixin = loadMixinClass('sessions.js');
+
+    beforeEach(() => {
+        document.body.innerHTML = '';
+        window.__omtTofu = {
+            tofuContinueEnabled: ({ action, input, skipAcked }) =>
+                action === 'skip' ? !!skipAcked : String(input || '').trim().length >= 8,
+            validateBootstrapCommitInput: (v) => String(v || '').trim(),
+            validateBootstrapTrustCodeInput: () => null,
+        };
+    });
+
+    it('mounts TOFU modal on document.body in Split View for synthetic @device/* sessionId instead of silently resolving false', async () => {
+        const app = new E2EMixin();
+        app.t = (k) => k;
+        app._escHtml = (s) => String(s || '');
+        app._placeSessionDialog = (overlay, host) => host.appendChild(overlay);
+        app._splitView = { panes: new Map([['real-pane-1', { terminal: document.createElement('div') }]]) };
+        app.currentSessionId = 'real-pane-1';
+
+        const p = app._showTofuModal(
+            { bootstrap: true, deviceName: 'pirten', hostname: 'pirten', newFp: 'SHA256:test', oldFp: null, skipAllowed: true },
+            { sessionId: '@device/d7026e02aa84c2f9', onSubmitBootstrapCommit: async () => true, onSubmitSkipVerification: async () => true },
+        );
+        const modal = document.body.querySelector('[data-dialog="tofu-ceremony"]');
+        expect(modal).toBeTruthy();
+        expect(modal.parentElement).toBe(document.body);
+        modal.querySelector('#tofuRejectBtn').click();
+        await expect(p).resolves.toBe(false);
+    });
+
+    it('shows a visible toast when _trustAndLoadDeviceCatalog fails with tofu_rejected instead of failing silently', async () => {
+        const app = new SessionsMixin();
+        app._sessionT = (k) => k;
+        app.showToast = vi.fn();
+        app.renderDeviceList = vi.fn();
+        app.renderSessionList = vi.fn();
+        app._deviceViewerTarget = () => ({ deviceId: 'dev-1', name: 'pirten' });
+        app._requestDeviceCatalog = vi.fn(async () => {
+            throw Object.assign(new Error('rejected'), { e2eRejectDetails: { kind: 'tofu_rejected' } });
+        });
+
+        const ok = await app._trustAndLoadDeviceCatalog('dev-1');
+        expect(ok).toBe(false);
+        expect(app.showToast).toHaveBeenCalledWith('tofu_trust_cancelled');
+    });
+});

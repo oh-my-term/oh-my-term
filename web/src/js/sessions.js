@@ -1618,11 +1618,12 @@
     _isDeviceTrustedInKnownHosts(target) {
         if (!target || !target.deviceId) return false;
         if (target.fingerprint && !target.fingerprintFromServer) return true;
+        if (this._e2eSessionOnlyTrust?.has(target.deviceId)) return true;
         const hosts = typeof this._knownHostsLoad === 'function' ? this._knownHostsLoad() : null;
         return Boolean(hosts && hosts[target.deviceId]?.fingerprint);
     }
 
-    _promptCatalogAuthorization(target, details, passive) {
+    _promptCatalogAuthorization(target, details, passive, onAuthorized = null) {
         const { deviceId, name } = target;
         if (details?.kind === 'authorized_keys_missing') {
             const pending = this._catalogNeedsAuthorization ||= new Set();
@@ -1636,18 +1637,31 @@
             return;
         }
         if (this._setupOnlineDeviceId === deviceId) this.closeSetupSuccess?.();
-        this._showE2eAuthorizePubkeyModal(details.sessionId, details,
-            () => this._trustAndLoadDeviceCatalog(deviceId));
+        const resumeAfterAuth = async () => {
+            const ok = await this._trustAndLoadDeviceCatalog(deviceId);
+            if (ok && typeof onAuthorized === 'function') {
+                await onAuthorized();
+            }
+        };
+        this._showE2eAuthorizePubkeyModal(details.sessionId, details, resumeAfterAuth);
     }
 
-    async _trustAndLoadDeviceCatalog(deviceId) {
+    async _trustAndLoadDeviceCatalog(deviceId, opts = {}) {
         const target = this._deviceViewerTarget?.(deviceId);
         if (!target) {
             this.openTerminalForDevice?.(deviceId);
-            return;
+            return false;
         }
         this._clearDeviceTofuRejected?.(deviceId);
         this._deviceCatalogBackoff?.delete?.(deviceId);
+        const prevCtx = this._pendingTrustContext || null;
+        const devLabel = target.name || deviceId;
+        this._pendingTrustContext = {
+            deviceId,
+            actionLabel: opts?.actionLabel || this._sessionT('tofu_action_connect_device', { name: devLabel }),
+            reason: opts?.reason || this._sessionT('tofu_ctx_why_default'),
+            scopeSummary: opts?.scopeSummary || this._sessionT('tofu_ctx_scope_default'),
+        };
         try {
             this._deviceCatalogPassiveNext = false;
             await this._requestDeviceCatalog(target, null);
@@ -1658,18 +1672,29 @@
             }
             this.renderDeviceList?.();
             void this.fetchSessions?.();
+            return true;
         } catch (err) {
             const details = err?.e2eRejectDetails;
             if (details?.kind === 'authorized_keys_missing' || details?.kind === 'password_rejected') {
-                this._promptCatalogAuthorization(target, details, false);
-                return;
+                const enriched = { ...details, actionContext: this._pendingTrustContext };
+                this._promptCatalogAuthorization(target, enriched, false, opts?.onAuthorized || null);
+                return false;
             }
             if (details?.kind === 'tofu_rejected') {
                 this.renderDeviceList?.();
                 this.renderSessionList?.();
-                return;
+                const toastMsg = details.cooldownSuppressed
+                    ? this._sessionT('tofu_rejected_cooldown_toast')
+                    : (details.reason ? this._sessionT('tofu_rejected_reason_toast', { reason: details.reason }) : this._sessionT('tofu_trust_cancelled'));
+                this.showToast?.(toastMsg);
+                return false;
             }
             this.showToast?.(err?.message || this._sessionT('direct_device_unavailable'));
+            return false;
+        } finally {
+            if (this._pendingTrustContext?.deviceId === deviceId) {
+                this._pendingTrustContext = prevCtx;
+            }
         }
     }
 
@@ -1677,6 +1702,15 @@
         const target = this._deviceViewerTarget?.(deviceId);
         if (!target) {
             throw new Error(this._sessionT('cwd_browser_requires_catalog'));
+        }
+        if (this._newSessionTrustState?.(deviceId)) {
+            const devLabel = target.name || deviceId;
+            const trusted = await this._trustAndLoadDeviceCatalog(deviceId, {
+                actionLabel: this._sessionT('tofu_action_browse_dir', { name: devLabel }),
+            });
+            if (!trusted) {
+                throw new Error(this._sessionT('tofu_trust_cancelled'));
+            }
         }
         // Run ListDir on an independent RPC path (never coalesced into
         // `_deviceCatalogRequests`) so concurrent `fetchSessions()` refreshes

@@ -22952,7 +22952,7 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 .page-yolo-btn.is-active {
     background: var(--omt-accent);
     border-color: var(--omt-accent);
-    color: #fff;
+    color: var(--omt-accent-ink);
 }
 .page-session-viewport {
     position: relative;
@@ -23008,3 +23008,164 @@ body.agent-docked .agent-msg-user .agent-msg-body { max-width: 92%; }
 }
 .page-field-label { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--omt-muted); }
 .page-yolo-checkbox { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0 12px; font-size: 12px; color: var(--omt-text); cursor: pointer; }
+
+/* --- Inline Trust Context & One-Time Scope -------------------------------- */
+.tofu-action-context {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--omt-accent) 32%, var(--omt-border-soft));
+    background: color-mix(in srgb, var(--omt-accent-soft) 55%, var(--omt-surface-raised));
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--omt-text);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.tofu-trust-scope {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--omt-border-soft);
+}
+
+/* --- Split View Stale Session Graceful Fallback --------------------------- */
+.split-cell-stale {
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    text-align: center;
+}
+.split-cell-stale-note {
+    font-size: 12px;
+    color: var(--omt-muted);
+    max-width: 280px;
+    line-height: 1.45;
+}
+.split-cell-dismiss {
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--omt-border-soft);
+    background: transparent;
+    color: var(--omt-muted);
+    cursor: pointer;
+}
+.split-cell-dismiss:hover { color: var(--omt-text); border-color: var(--omt-border); }
+
+/* --- Osan Tabbed Settings + Search + Danger Emphasis ---------------------- */
+.osan-settings-nav-wrap {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    background: var(--omt-bg);
+    padding: 6px 0 10px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--omt-border-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.osan-settings-search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+.osan-settings-search-input {
+    width: 100%;
+    padding-right: 30px;
+}
+.osan-settings-search-clear {
+    position: absolute;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--omt-muted);
+    cursor: pointer;
+    font-size: 15px;
+    line-height: 1;
+}
+.osan-settings-search-clear:hover { background: var(--omt-surface-hover); color: var(--omt-text); }
+.osan-settings-search-meta {
+    font-size: 12px;
+    color: var(--omt-muted);
+}
+.osan-settings-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.osan-settings-tab-btn {
+    padding: 6px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--omt-border-soft);
+    background: var(--omt-surface);
+    color: var(--omt-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background .14s ease, border-color .14s ease, color .14s ease;
+}
+.osan-settings-tab-btn:hover {
+    background: var(--omt-surface-hover);
+    color: var(--omt-text);
+}
+.osan-settings-tab-btn.is-active {
+    background: var(--omt-accent-soft);
+    border-color: color-mix(in srgb, var(--omt-accent) 45%, var(--omt-border));
+    color: var(--omt-accent);
+    font-weight: 600;
+}
+.agent-settings-section.osan-danger-section {
+    border: 1px solid color-mix(in srgb, var(--omt-danger) 42%, var(--omt-border-soft));
+    background: color-mix(in srgb, var(--omt-danger-soft) 35%, var(--omt-surface));
+    border-radius: 10px;
+    padding: 14px;
+}
+.osan-risk-badge {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 8px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--omt-danger);
+    background: color-mix(in srgb, var(--omt-danger-soft) 80%, transparent);
+    border: 1px solid color-mix(in srgb, var(--omt-danger) 35%, transparent);
+    vertical-align: middle;
+}
+.agent-tool-item-row.is-danger-tool {
+    border-left: 3px solid color-mix(in srgb, var(--omt-danger) 65%, transparent);
+    padding-left: 8px;
+    background: color-mix(in srgb, var(--omt-danger-soft) 22%, transparent);
+    border-radius: 6px;
+}
+.agent-tool-item-row.is-search-hit {
+    outline: 1px solid color-mix(in srgb, var(--omt-accent) 55%, transparent);
+    border-radius: 6px;
+}
+.osan-diag-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 10px 0 12px;
+}
+.osan-diag-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--omt-surface);
+    border: 1px solid var(--omt-border-soft);
+    font-size: 12px;
+}
+.osan-diag-key { color: var(--omt-muted); min-width: 150px; }
+.osan-diag-val { font-family: var(--omt-mono-font); color: var(--omt-text); word-break: break-all; }
+.osan-diag-note { font-size: 11px; color: var(--omt-subtle); }

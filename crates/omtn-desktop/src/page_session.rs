@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl};
+use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
 use url::Url;
 
@@ -369,7 +369,7 @@ pub fn page_session_user_agent() -> &'static str {
     }
 }
 
-fn require_business_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+fn require_business_window(window: &tauri::Webview) -> Result<(), String> {
     let label = window.label();
     if label == "main" || label.starts_with("terminal-") {
         Ok(())
@@ -2221,21 +2221,45 @@ pub fn build_bridge_init_script(
     )
 }
 
-fn apply_bounds(webview: &tauri::Webview, bounds: &PageBounds) -> Result<(), String> {
+fn compute_overlay_screen_pos(
+    app: &tauri::AppHandle,
+    parent_label: &str,
+    bounds: &PageBounds,
+) -> (f64, f64) {
+    if let Some(parent) = app.get_window(parent_label) {
+        if let (Ok(pos), Ok(scale)) = (parent.inner_position(), parent.scale_factor()) {
+            if scale.is_finite() && scale > 0.0 {
+                return (
+                    f64::from(pos.x) / scale + bounds.x.max(0.0),
+                    f64::from(pos.y) / scale + bounds.y.max(0.0),
+                );
+            }
+        }
+    }
+    (bounds.x.max(0.0), bounds.y.max(0.0))
+}
+
+fn apply_bounds(
+    app: &tauri::AppHandle,
+    parent_label: &str,
+    child_win: &tauri::WebviewWindow,
+    bounds: &PageBounds,
+) -> Result<(), String> {
     if !bounds.visible || bounds.width < 4.0 || bounds.height < 4.0 {
-        webview.hide().map_err(|e| format!("hide failed: {e}"))?;
+        child_win.hide().map_err(|e| format!("hide failed: {e}"))?;
         return Ok(());
     }
-    webview
-        .set_position(LogicalPosition::new(bounds.x, bounds.y))
+    let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
+    child_win
+        .set_position(LogicalPosition::new(abs_x, abs_y))
         .map_err(|e| format!("set_position failed: {e}"))?;
-    webview
+    child_win
         .set_size(LogicalSize::new(
             bounds.width.max(1.0),
             bounds.height.max(1.0),
         ))
         .map_err(|e| format!("set_size failed: {e}"))?;
-    webview.show().map_err(|e| format!("show failed: {e}"))?;
+    child_win.show().map_err(|e| format!("show failed: {e}"))?;
     Ok(())
 }
 
@@ -2258,7 +2282,7 @@ fn dispatch_eval_action(
 
 #[tauri::command]
 pub async fn page_session_open(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     url: String,
@@ -2271,14 +2295,14 @@ pub async fn page_session_open(
     let page_id = sanitize_page_id(&page_id)?;
     let parsed_url = validate_page_url(&url)?;
     let partition_norm = sanitize_partition(partition.as_deref())?;
-    let profile = crate::require_window_profile(&window)?;
     let parent_label = window.label().to_string();
+    let profile = crate::require_profile_for_label(window.app_handle(), &parent_label)?;
     let child_label = make_child_webview_label(&parent_label, &page_id);
     let yolo_flag = yolo.unwrap_or(false);
     let rules_val = rules.unwrap_or_else(|| serde_json::json!({}));
 
-    if let Some(existing) = window.app_handle().get_webview(&child_label) {
-        apply_bounds(&existing, &bounds)?;
+    if let Some(existing_win) = window.app_handle().get_webview_window(&child_label) {
+        apply_bounds(window.app_handle(), &parent_label, &existing_win, &bounds)?;
         let (nonce, needs_nav) = {
             let mut entries = state.entries.lock().unwrap();
             if let Some(entry) = entries.get_mut(&child_label) {
@@ -2295,23 +2319,25 @@ pub async fn page_session_open(
             }
         };
         if needs_nav {
-            let _ = existing.navigate(parsed_url.clone());
+            let _ = existing_win.navigate(parsed_url.clone());
         }
         if !nonce.is_empty() {
-            let _ = dispatch_eval_action(
-                &existing,
-                &nonce,
-                "",
-                "set_yolo",
-                &serde_json::json!({ "enabled": yolo_flag }),
-            );
-            let _ = dispatch_eval_action(
-                &existing,
-                &nonce,
-                "",
-                "set_rules",
-                &serde_json::json!({ "rules": rules_val }),
-            );
+            if let Some(existing_wv) = window.app_handle().get_webview(&child_label) {
+                let _ = dispatch_eval_action(
+                    &existing_wv,
+                    &nonce,
+                    "",
+                    "set_yolo",
+                    &serde_json::json!({ "enabled": yolo_flag }),
+                );
+                let _ = dispatch_eval_action(
+                    &existing_wv,
+                    &nonce,
+                    "",
+                    "set_rules",
+                    &serde_json::json!({ "rules": rules_val }),
+                );
+            }
         }
         let entries = state.entries.lock().unwrap();
         if let Some(e) = entries.get(&child_label) {
@@ -2350,11 +2376,37 @@ pub async fn page_session_open(
     let dl_parent_label = parent_label.clone();
     let dl_page_id = page_id.clone();
 
-    let mut builder = WebviewBuilder::new(&child_label, WebviewUrl::External(parsed_url.clone()))
-        .user_agent(page_session_user_agent())
-        .initialization_script(&init_script)
-        .on_navigation(|target_url| allows_page_session_url(target_url))
-        .on_download(move |wv, event| {
+    let is_visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
+    // Keep a full desktop viewport even when opened hidden (`visible: false`)
+    // so responsive layouts, bounding rects, and <canvas> work accurately in background mode.
+    let init_w = if bounds.width >= 16.0 { bounds.width } else { 1280.0 };
+    let init_h = if bounds.height >= 16.0 { bounds.height } else { 800.0 };
+    let (init_x, init_y) = compute_overlay_screen_pos(window.app_handle(), &parent_label, &bounds);
+
+    // IMPORTANT (Tauri v2 multi-webview trap): calling `parent_win.add_child(...)`
+    // makes `parent_win.is_webview_window()` return `false`, causing EVERY command
+    // in omtn-desktop taking `tauri::WebviewWindow` (agent_http_fetch, ws_proxy,
+    // bash, etc.) to fail with `"current webview is not a WebviewWindow"`.
+    // Hosting each Page Session in its own dedicated `WebviewWindow` keeps the
+    // parent window a clean single-webview `WebviewWindow` forever.
+    let mut builder = WebviewWindowBuilder::new(
+        window.app_handle(),
+        &child_label,
+        WebviewUrl::External(parsed_url.clone()),
+    )
+    .title(parsed_url.host_str().unwrap_or("Page Session"))
+    .decorations(false)
+    .shadow(false)
+    .skip_taskbar(true)
+    .resizable(false)
+    .visible(is_visible)
+    .focused(false)
+    .inner_size(init_w, init_h)
+    .position(init_x, init_y)
+    .user_agent(page_session_user_agent())
+    .initialization_script(&init_script)
+    .on_navigation(|target_url| allows_page_session_url(target_url))
+    .on_download(move |wv, event| {
             match event {
                 tauri::webview::DownloadEvent::Requested { url, destination } => {
                     let raw_name = destination
@@ -2445,26 +2497,10 @@ pub async fn page_session_open(
         cleanup
     };
 
-    let init_x = bounds.x.max(0.0);
-    let init_y = bounds.y.max(0.0);
-    // Keep a full desktop viewport even when opened hidden (`visible: false`)
-    // so responsive layouts, bounding rects, and <canvas> work accurately in background mode.
-    let init_w = if bounds.width >= 16.0 { bounds.width } else { 1280.0 };
-    let init_h = if bounds.height >= 16.0 { bounds.height } else { 800.0 };
+    let child = builder
+        .build()
+        .map_err(|e| format!("failed to create page session webview window: {e}"))?;
 
-    let parent_win = window
-        .app_handle()
-        .get_window(&parent_label)
-        .ok_or_else(|| format!("parent window `{parent_label}` not found"))?;
-    let child = parent_win
-        .add_child(
-            builder,
-            LogicalPosition::new(init_x, init_y),
-            LogicalSize::new(init_w, init_h),
-        )
-        .map_err(|e| format!("failed to create page session webview: {e}"))?;
-
-    let is_visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
     if !is_visible {
         let _ = child.hide();
     }
@@ -2518,25 +2554,26 @@ pub async fn page_session_open(
 
 #[tauri::command]
 pub async fn page_session_set_bounds(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     bounds: PageBounds,
 ) -> Result<(), String> {
     require_business_window(&window)?;
     let page_id = sanitize_page_id(&page_id)?;
+    let parent_label = window.label().to_string();
     let child_label = {
         let idx = state.by_owner_and_page.lock().unwrap();
-        idx.get(&(window.label().to_string(), page_id)).cloned()
+        idx.get(&(parent_label.clone(), page_id)).cloned()
     }
     .ok_or_else(|| "page session not open in this window".to_string())?;
 
-    let child = window
+    let child_win = window
         .app_handle()
-        .get_webview(&child_label)
-        .ok_or_else(|| "page session webview not found".to_string())?;
+        .get_webview_window(&child_label)
+        .ok_or_else(|| "page session webview window not found".to_string())?;
 
-    apply_bounds(&child, &bounds)?;
+    apply_bounds(window.app_handle(), &parent_label, &child_win, &bounds)?;
     if let Some(entry) = state.entries.lock().unwrap().get_mut(&child_label) {
         entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
     }
@@ -2545,7 +2582,7 @@ pub async fn page_session_set_bounds(
 
 #[tauri::command]
 pub async fn page_session_navigate(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     url: String,
@@ -2575,7 +2612,7 @@ pub async fn page_session_navigate(
 
 #[tauri::command]
 pub async fn page_session_reload(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
 ) -> Result<(), String> {
@@ -2599,7 +2636,7 @@ pub async fn page_session_reload(
 
 #[tauri::command]
 pub async fn page_session_history(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     direction: String,
@@ -2629,7 +2666,7 @@ pub async fn page_session_history(
 
 #[tauri::command]
 pub async fn page_session_set_yolo(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     enabled: bool,
@@ -2662,7 +2699,7 @@ pub async fn page_session_set_yolo(
 
 #[tauri::command]
 pub async fn page_session_set_rules(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     rules: serde_json::Value,
@@ -2699,7 +2736,7 @@ pub async fn page_session_set_rules(
 ///   loads matching the bound origin.
 #[tauri::command]
 pub async fn page_session_inject_script(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     code: String,
@@ -2840,7 +2877,7 @@ pub async fn page_session_inject_script(
 
 #[tauri::command]
 pub async fn page_session_eject_script(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     injection_id: String,
@@ -2899,7 +2936,7 @@ pub async fn page_session_eject_script(
 
 #[tauri::command]
 pub async fn page_session_list_scripts(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
 ) -> Result<serde_json::Value, String> {
@@ -3004,7 +3041,7 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
 
 #[tauri::command]
 pub async fn page_session_action(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     action: String,
@@ -3092,7 +3129,7 @@ pub async fn page_session_action(
 
 #[tauri::command]
 pub async fn page_session_close(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
 ) -> Result<(), String> {
@@ -3111,7 +3148,7 @@ pub async fn page_session_close(
 
 #[tauri::command]
 pub async fn page_session_list(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
 ) -> Result<Vec<PageSessionSummary>, String> {
     require_business_window(&window)?;
@@ -3138,7 +3175,7 @@ pub async fn page_session_list(
 
 #[tauri::command]
 pub async fn page_session_downloads(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
 ) -> Result<Vec<PageDownloadRecord>, String> {
@@ -3158,7 +3195,7 @@ pub async fn page_session_downloads(
 
 #[tauri::command]
 pub async fn page_session_read_download(
-    window: tauri::WebviewWindow,
+    window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
     download_id: String,
@@ -3303,7 +3340,9 @@ fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label:
         let mut pending = state.pending.lock().unwrap();
         pending.retain(|(l, _), _| l != label);
     }
-    if let Some(wv) = app.get_webview(label) {
+    if let Some(win) = app.get_webview_window(label) {
+        let _ = win.close();
+    } else if let Some(wv) = app.get_webview(label) {
         let _ = wv.close();
     }
     if let Some(dir) = removed.and_then(|e| e.ephemeral_dir) {

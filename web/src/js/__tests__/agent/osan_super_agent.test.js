@@ -163,10 +163,34 @@ describe('provider: prompt caching and usage', () => {
         expect(args.messages[0].blocks[1]).toEqual({ type: 'text', text: 'b' });
     });
 
-    it('asks for cache markers on the official endpoint only', () => {
+    it('enables Anthropic prompt cache markers by default (including third-party relays) with explicit opt-out', () => {
         expect(providerMod.supportsPromptCacheMarkers({ protocol: 'anthropic', base_url: 'https://api.anthropic.com' })).toBe(true);
-        expect(providerMod.supportsPromptCacheMarkers({ protocol: 'anthropic', base_url: 'https://gateway.example.com/anthropic' })).toBe(false);
+        expect(providerMod.supportsPromptCacheMarkers({ protocol: 'anthropic', base_url: 'https://gateway.example.com/anthropic' })).toBe(true);
+        expect(providerMod.supportsPromptCacheMarkers({ protocol: 'anthropic', base_url: 'https://gateway.example.com/anthropic', prompt_cache: false })).toBe(false);
         expect(providerMod.supportsPromptCacheMarkers({ protocol: 'openai', base_url: 'https://api.anthropic.com' })).toBe(false);
+    });
+
+    it('places conversation cache_control BEFORE trailing ephemeral [runtime clock] blocks and sorts tools deterministically', () => {
+        const body = providerMod.anthropicRequestBody({
+            model: 'claude-sonnet-4-5',
+            system: 'sys',
+            tools: [
+                { name: 'z_tool', description: 'z', input_schema: { type: 'object' } },
+                { name: 'a_tool', description: 'a', input_schema: { type: 'object' } },
+            ],
+            messages: [{
+                role: 'user',
+                blocks: [
+                    { type: 'text', text: 'persistent tool result' },
+                    { type: 'text', text: '[runtime clock] now=2026-12-26T03:50:00 | run_elapsed=12s | round=2/200' },
+                ],
+            }],
+            cache: true,
+        });
+        expect(body.tools.map((t) => t.name)).toEqual(['a_tool', 'z_tool']);
+        expect(body.tools[1].cache_control).toEqual({ type: 'ephemeral' });
+        expect(body.messages[0].content[0].cache_control).toEqual({ type: 'ephemeral' });
+        expect(body.messages[0].content[1]).not.toHaveProperty('cache_control');
     });
 
     it('adds cached tokens back into the prompt size', () => {

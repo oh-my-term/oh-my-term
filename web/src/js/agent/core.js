@@ -636,6 +636,9 @@ export class AgentHarness {
         // to the user when the provider refuses its images.
         this._unansweredInputs = [];
         this._usageTotals = { requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0 };
+        this._recentTurnUsage = [];
+        this._lastPrefixFingerprint = null;
+        this._prefixChanges = 0;
         this._lastOutcome = null;
         this._compactPromise = null;
 
@@ -1048,9 +1051,88 @@ export class AgentHarness {
     // (steer = queue injection, not interruption).
     steer(text, attachments = null) {
         const typed = String(text || '');
-        this._steerQueue.push(Array.isArray(attachments) && attachments.length
-            ? { text: typed, attachments } : typed);
+        this._steerSeq = (this._steerSeq || 0) + 1;
+        const item = {
+            queue_id: 'sq-' + this._steerSeq,
+            text: typed,
+            attachments: Array.isArray(attachments) && attachments.length ? attachments : null,
+            prioritized: false,
+        };
+        this._steerQueue.push(item);
         this._emitEvent('steer', { queued: this._steerQueue.length });
+        return item.queue_id;
+    }
+
+    listSteerQueue() {
+        if (!Array.isArray(this._steerQueue)) return [];
+        return this._steerQueue.map((entry, idx) => {
+            if (entry && typeof entry === 'object') {
+                const qid = entry.queue_id || ('sq-idx-' + idx);
+                if (!entry.queue_id) entry.queue_id = qid;
+                const full = String(entry.text || '');
+                const atts = Array.isArray(entry.attachments) ? entry.attachments.length : 0;
+                const single = full.replace(/\s+/g, ' ').trim();
+                return {
+                    queue_id: qid,
+                    text: single || (atts ? `[${atts} attachment(s)]` : ''),
+                    full_text: full,
+                    attachments: entry.attachments || null,
+                    attachments_count: atts,
+                    prioritized: !!entry.prioritized,
+                };
+            }
+            const full = String(entry || '');
+            return {
+                queue_id: 'sq-idx-' + idx,
+                text: full.replace(/\s+/g, ' ').trim(),
+                full_text: full,
+                attachments: null,
+                attachments_count: 0,
+                prioritized: false,
+            };
+        });
+    }
+
+    removeSteerItem(queueId) {
+        if (!Array.isArray(this._steerQueue) || !this._steerQueue.length) return null;
+        const idx = this._steerQueue.findIndex((entry, i) => {
+            const id = (entry && typeof entry === 'object' && entry.queue_id) || ('sq-idx-' + i);
+            return id === queueId;
+        });
+        if (idx < 0) return null;
+        const [removed] = this._steerQueue.splice(idx, 1);
+        this._emitEvent('steer', { queued: this._steerQueue.length });
+        return removed;
+    }
+
+    prioritizeSteerItem(queueId, { mergeAll = false } = {}) {
+        if (!Array.isArray(this._steerQueue) || !this._steerQueue.length) return false;
+        if (mergeAll && this._steerQueue.length >= 2) {
+            const items = this.listSteerQueue();
+            const mergedText = items.map((i) => i.full_text).filter(Boolean).join('\n\n');
+            const mergedAtts = items.flatMap((i) => Array.isArray(i.attachments) ? i.attachments : []);
+            this._steerSeq = (this._steerSeq || 0) + 1;
+            this._steerQueue = [{
+                queue_id: 'sq-' + this._steerSeq,
+                text: mergedText,
+                attachments: mergedAtts.length ? mergedAtts : null,
+                prioritized: true,
+            }];
+            this._emitEvent('steer', { queued: this._steerQueue.length });
+            return true;
+        }
+        const idx = this._steerQueue.findIndex((entry, i) => {
+            const id = (entry && typeof entry === 'object' && entry.queue_id) || ('sq-idx-' + i);
+            return id === queueId;
+        });
+        if (idx < 0) return false;
+        const [item] = this._steerQueue.splice(idx, 1);
+        const normalized = (item && typeof item === 'object')
+            ? { ...item, prioritized: true }
+            : { queue_id: queueId, text: String(item || ''), attachments: null, prioritized: true };
+        this._steerQueue.unshift(normalized);
+        this._emitEvent('steer', { queued: this._steerQueue.length });
+        return true;
     }
 
     requestStop() {
@@ -1314,13 +1396,16 @@ export class AgentHarness {
                     };
                     break;
                 }
-                while (this._steerQueue.length) {
-                    const queued = this._steerQueue.shift();
-                    if (queued && typeof queued === 'object') {
-                        await this._ingestUserMessage(queued.text, { steer: true, attachments: queued.attachments });
-                    } else {
-                        await this._ingestUserMessage(queued, { steer: true });
+                if (this._steerQueue.length) {
+                    while (this._steerQueue.length) {
+                        const queued = this._steerQueue.shift();
+                        if (queued && typeof queued === 'object') {
+                            await this._ingestUserMessage(queued.text, { steer: true, attachments: queued.attachments });
+                        } else {
+                            await this._ingestUserMessage(queued, { steer: true });
+                        }
                     }
+                    this._emitEvent('steer', { queued: 0 });
                 }
 
                 // Old tool output goes first: cutting it costs no model call
@@ -1518,9 +1603,41 @@ export class AgentHarness {
         if (!usage) return;
         const totals = this._usageTotals;
         totals.requests += 1;
-        totals.input_tokens += usage.input_tokens || 0;
-        totals.output_tokens += usage.output_tokens || 0;
-        totals.cache_read_tokens += usage.cache_read_tokens || 0;
+        const inp = Number(usage.input_tokens || 0);
+        const out = Number(usage.output_tokens || 0);
+        const cacheRead = Number(usage.cache_read_tokens || 0);
+        totals.input_tokens += inp;
+        totals.output_tokens += out;
+        totals.cache_read_tokens += cacheRead;
+        if (!Array.isArray(this._recentTurnUsage)) this._recentTurnUsage = [];
+        this._recentTurnUsage.push({
+            req: totals.requests,
+            input_tokens: inp,
+            output_tokens: out,
+            cache_read_tokens: cacheRead,
+            hit_rate_pct: inp > 0 ? Math.round((cacheRead / inp) * 1000) / 10 : null,
+            prefix_fingerprint: this._lastPrefixFingerprint || null,
+        });
+        if (this._recentTurnUsage.length > 10) {
+            this._recentTurnUsage = this._recentTurnUsage.slice(-10);
+        }
+    }
+
+    _noteRequestPrefix(system, tools) {
+        try {
+            const payload = String(system || '') + '\n---\n' + JSON.stringify(tools || []);
+            // Deterministic FNV-1a 32-bit hash for prefix stability tracking.
+            let h = 0x811c9dc5;
+            for (let i = 0; i < payload.length; i += 1) {
+                h ^= payload.charCodeAt(i);
+                h = Math.imul(h, 0x01000193);
+            }
+            const fp = (h >>> 0).toString(16).padStart(8, '0');
+            if (this._lastPrefixFingerprint && this._lastPrefixFingerprint !== fp) {
+                this._prefixChanges = (this._prefixChanges || 0) + 1;
+            }
+            this._lastPrefixFingerprint = fp;
+        } catch (_) { /* best effort */ }
     }
 
     // 契约 §4 breaker exit: when every tool round keeps failing, make one
@@ -1630,6 +1747,8 @@ export class AgentHarness {
 
     async _streamWithRetry() {
         const system = this._systemPrompt();
+        const tools = this.registry.defs(this._effectiveAllowedTools());
+        this._noteRequestPrefix(system, tools);
         let lastErr = null;
         let deltaEmitted = false; // 契约 §3.2: never retry after emitting deltas
         for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
@@ -1640,7 +1759,7 @@ export class AgentHarness {
                     transport: this.transportFor(this.profile),
                     system,
                     messages: this._messagesWithRuntimeClock(),
-                    tools: this.registry.defs(this._effectiveAllowedTools()),
+                    tools,
                     signal: this._abort ? this._abort.signal : undefined,
                     directApiKey: this._directApiKey,
                     sessionId: this.sessionId,
@@ -1772,11 +1891,13 @@ export class AgentHarness {
                 + builtinSkills.map((s) => '- ' + s.name + ': ' + s.description).join('\n'));
         }
         if (this.scope && this.scope.mode === 'scoped') {
-            const hasTargets = this.scope.deviceIds.length > 0 || this.scope.sessionIds.length > 0;
+            const devIds = this.scope.deviceIds.slice().sort();
+            const sesIds = this.scope.sessionIds.slice().sort();
+            const hasTargets = devIds.length > 0 || sesIds.length > 0;
             parts.push([
                 'Session Scope Isolation is ACTIVE (strictly enforced by the harness):',
-                `- Authorized devices (${this.scope.deviceIds.length}): ${this.scope.deviceIds.join(', ') || '(none yet)'}`,
-                `- Authorized individual sessions (${this.scope.sessionIds.length}): ${this.scope.sessionIds.join(', ') || '(none yet)'}`,
+                `- Authorized devices (${devIds.length}): ${devIds.join(', ') || '(none yet)'}`,
+                `- Authorized individual sessions (${sesIds.length}): ${sesIds.join(', ') || '(none yet)'}`,
                 hasTargets
                     ? 'Other devices and sessions are not yet authorized. If the task requires accessing an unauthorized device or session, invoke the relevant tool and the harness will ask the user on demand.'
                     : 'No devices or sessions are pre-authorized. When the user asks to inspect or operate on devices/sessions, call the relevant tool and the harness will ask the user to authorize scope on demand.',
@@ -1896,6 +2017,25 @@ export class AgentHarness {
                 compaction_threshold_tokens: Math.max(0, Math.floor(usage.limit * 0.9) - this.config.compactReserveTokens),
             },
             usage_this_chat: usage.totals,
+            cache_stats: (() => {
+                const recent = Array.isArray(this._recentTurnUsage) ? this._recentTurnUsage : [];
+                const recentIn = recent.reduce((acc, r) => acc + (r.input_tokens || 0), 0);
+                const recentRead = recent.reduce((acc, r) => acc + (r.cache_read_tokens || 0), 0);
+                const totalIn = Number(usage.totals?.input_tokens || 0);
+                const totalRead = Number(usage.totals?.cache_read_tokens || 0);
+                const supportsMarkers = this.deps?.provider?.supportsPromptCacheMarkers
+                    ? this.deps.provider.supportsPromptCacheMarkers(this.profile)
+                    : false;
+                return {
+                    prompt_cache_markers: !!supportsMarkers,
+                    prefix_fingerprint: this._lastPrefixFingerprint || null,
+                    prefix_changes: this._prefixChanges || 0,
+                    total_requests: Number(usage.totals?.requests || 0),
+                    overall_hit_rate_pct: totalIn > 0 ? Math.round((totalRead / totalIn) * 1000) / 10 : null,
+                    recent_10_hit_rate_pct: recentIn > 0 ? Math.round((recentRead / recentIn) * 1000) / 10 : null,
+                    recent_turns: recent.slice(-10),
+                };
+            })(),
             permission_mode: this.yoloSource() === 'global' ? 'auto-approve (all chats)'
                 : this.yoloSource() === 'session' ? 'auto-approve (this chat only)' : 'ask',
             permission_rules_readable: !this._rulesError,

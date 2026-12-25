@@ -635,6 +635,8 @@ export class ToolRegistry {
                 input_schema: tool.input_schema || { type: 'object', properties: {} },
             });
         }
+        // Canonical name ordering keeps tool schema prefixes byte-stable for KV prompt caching.
+        out.sort((a, b) => a.name.localeCompare(b.name));
         return out;
     }
 
@@ -1622,6 +1624,7 @@ export function createBuiltinTools({ app, state }) {
             }
             const localById = new Map();
             const listedIds = new Set(list.map((s) => s && s.id).filter(Boolean));
+            app?._mergeLocalPageSessions?.();
             if (Array.isArray(app && app.sessions)) {
                 for (const s of app.sessions) {
                     if (s && s.id) {
@@ -1671,6 +1674,7 @@ export function createBuiltinTools({ app, state }) {
                         item.close_policy = s.close_policy || local.close_policy || 'manual';
                         item.yolo = !!(s.yolo ?? local.yolo);
                         item.page_state = s.page_state || local.page_state || 'idle';
+                        item.recoverable = !!(s.recoverable ?? local.recoverable);
                         item.model_label = s.model_label || local.model_label || undefined;
                         item.auto_approved_count = Number(s.auto_approved_count ?? local.auto_approved_count ?? 0);
                         item.downloads_count = Number(s.downloads_count ?? local.downloads_count ?? 0);
@@ -2605,7 +2609,11 @@ export function createBuiltinTools({ app, state }) {
                     ? { mode: 'scoped', devices: scope.deviceIds.length, sessions: scope.sessionIds.length }
                     : { mode: 'all' },
                 app: {
+                    web_assets_baseline: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
                     web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
+                    web_assets_baseline_note: 'Compile-time release baseline (beta OTA mirrors do not bump this constant; inspect omta_version / omtn_version)',
+                    omtn_version: (app && app._shellInfo && app._shellInfo.omtn_version) || null,
+                    omta_version: (app && app._omtaCurrentVersion) || null,
                     shell_platform: (app && app._shellInfo && app._shellInfo.platform) || null,
                     desktop_shell: !!(app && app._shellInfo && app._shellInfo.desktop_shell),
                     mobile_shell: !!(app && app._shellInfo && app._shellInfo.mobile_shell),
@@ -2678,10 +2686,13 @@ export function createBuiltinTools({ app, state }) {
             const levelFilter = args && typeof args.level === 'string' ? args.level.toLowerCase() : '';
             const textFilter = args && typeof args.filter === 'string' ? args.filter.toLowerCase() : '';
             let entries = Array.isArray(raw.entries) ? raw.entries : [];
+            let droppedByScope = 0;
             if (scope.mode === 'scoped') {
-                // Filter to entries related to authorized sessions or devices (either via
-                // structured metadata or text mentions of authorized IDs) so scoped runs
-                // can diagnose authorized targets without leaking unrelated sessions.
+                // Scope-aware filtering that stays diagnostic-usable:
+                // 1) Structured sessionId/deviceId → enforce exact scope match (drop foreign).
+                // 2) Text mentions authorized session_id / device_id / name → keep (matched_scope).
+                // 3) Text explicitly mentions a known UNAUTHORIZED session_id / device_id → drop.
+                // 4) Unattributed app/webview/runtime logs → keep with `attribution_unknown: true`.
                 const allowedSids = new Set(Array.from(scope.sessionIds || []).map(String));
                 const allowedDids = new Set(Array.from(scope.deviceIds || []).map(String));
                 if (state && state.createdSessions && typeof state.createdSessions.entries === 'function') {
@@ -2690,10 +2701,39 @@ export function createBuiltinTools({ app, state }) {
                         if (info && info.deviceId) allowedDids.add(String(info.deviceId));
                     }
                 }
+                const allowedNames = new Set();
                 for (const sid of allowedSids) {
                     const rec = findSessionRecord(app, sid);
                     if (rec && rec.device_id) allowedDids.add(String(rec.device_id));
                     else if (sid.includes('~')) allowedDids.add(sid.split('~')[0]);
+                    if (rec && rec.name && String(rec.name).trim().length >= 3) {
+                        allowedNames.add(String(rec.name).trim().toLowerCase());
+                    }
+                }
+                const allDevices = Array.isArray(app && (app.allDevices || app.devices))
+                    ? (app.allDevices || app.devices) : [];
+                const foreignDidNeedles = [];
+                for (const d of allDevices) {
+                    const did = String((d && (d.id || d.device_id)) || '').trim();
+                    if (!did) continue;
+                    if (allowedDids.has(did)) {
+                        const dname = String(d.name || d.device_name || '').trim().toLowerCase();
+                        if (dname.length >= 3) allowedNames.add(dname);
+                    } else if (did.length >= 6) {
+                        foreignDidNeedles.push(did.toLowerCase());
+                    }
+                }
+                const foreignSidNeedles = [];
+                const allSessions = Array.isArray(app && app.sessions) ? app.sessions : [];
+                for (const s of allSessions) {
+                    const sid = String((s && (s.id || s.session_id)) || '').trim();
+                    if (!sid) continue;
+                    const inScope = isSessionInScope(scope, sid, (s && s.device_id) || '', state && state.createdSessions, app);
+                    if (!inScope) {
+                        foreignSidNeedles.push(sid.toLowerCase());
+                        const tail = sid.includes('~') ? sid.split('~').pop() : '';
+                        if (tail && tail.length >= 8) foreignSidNeedles.push(tail.toLowerCase());
+                    }
                 }
                 const sidNeedles = [];
                 for (const sid of allowedSids) {
@@ -2702,21 +2742,63 @@ export function createBuiltinTools({ app, state }) {
                     if (tail && tail.length >= 8) sidNeedles.push(tail.toLowerCase());
                 }
                 const didNeedles = Array.from(allowedDids).filter((d) => d.length >= 6).map((d) => d.toLowerCase());
-                entries = entries.filter((e) => {
-                    if (!e || typeof e !== 'object') return false;
+                const nameNeedles = Array.from(allowedNames);
+
+                const kept = [];
+                for (const e of entries) {
+                    if (!e || typeof e !== 'object') { droppedByScope += 1; continue; }
                     const esid = String(e.sessionId || e.session_id || '').trim();
                     if (esid) {
                         const rec = findSessionRecord(app, esid);
-                        return isSessionInScope(scope, esid, rec && rec.device_id || '', state && state.createdSessions, app);
+                        if (isSessionInScope(scope, esid, rec && rec.device_id || '', state && state.createdSessions, app)) {
+                            kept.push(e);
+                        } else {
+                            droppedByScope += 1;
+                        }
+                        continue;
                     }
                     const edid = String(e.deviceId || e.device_id || '').trim();
                     if (edid) {
-                        return allowedDids.has(edid);
+                        if (allowedDids.has(edid)) kept.push(e);
+                        else droppedByScope += 1;
+                        continue;
                     }
                     const hay = String(e.text || '').toLowerCase();
-                    if (!hay) return false;
-                    return sidNeedles.some((n) => hay.includes(n)) || didNeedles.some((n) => hay.includes(n));
-                });
+                    if (hay && (
+                        sidNeedles.some((n) => hay.includes(n))
+                        || didNeedles.some((n) => hay.includes(n))
+                        || nameNeedles.some((n) => hay.includes(n))
+                    )) {
+                        kept.push(e);
+                        continue;
+                    }
+                    if (hay && (
+                        foreignSidNeedles.some((n) => hay.includes(n))
+                        || foreignDidNeedles.some((n) => hay.includes(n))
+                    )) {
+                        droppedByScope += 1;
+                        continue;
+                    }
+                    // Also drop logs mentioning a composite `<dev>~<sid>` token
+                    // belonging to an unknown/unlisted foreign session outside scope.
+                    if (hay) {
+                        const compositeTokens = hay.match(/[a-z0-9_-]{3,}~[a-z0-9_-]{4,}/g);
+                        if (compositeTokens && compositeTokens.length) {
+                            const anyUnauthorized = compositeTokens.some((tok) => {
+                                const devPart = tok.split('~')[0];
+                                return !sidNeedles.some((n) => tok.includes(n) || n.includes(tok))
+                                    && !didNeedles.some((d) => devPart === d);
+                            });
+                            if (anyUnauthorized) {
+                                droppedByScope += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    // Attribution cannot be determined: keep by default and tag explicitly.
+                    kept.push({ ...e, attribution_unknown: true });
+                }
+                entries = kept;
             }
             if (levelFilter) {
                 entries = entries.filter((e) => String((e && e.level) || '').toLowerCase() === levelFilter);
@@ -2735,6 +2817,7 @@ export function createBuiltinTools({ app, state }) {
                         device_ids: Array.from(scope.deviceIds || []),
                     }
                     : null,
+                dropped_by_scope: droppedByScope,
                 total_buffered: scope.mode === 'scoped' ? entries.length : (raw.totalEntries || 0),
                 total_buffered_unfiltered: raw.totalEntries || 0,
                 matched: entries.length,
@@ -4079,8 +4162,11 @@ function registerSelfTools(registry, { app, state }) {
             out.host = {
                 native_shell: !!shell,
                 omtn_version: (shell && shell.omtn_version) || null,
+                omta_version: (app && app._omtaCurrentVersion) || null,
                 platform: (shell && shell.platform) || null,
+                web_assets_baseline: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
                 web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
+                web_assets_baseline_note: 'Compile-time release baseline (beta OTA mirrors do not bump this constant; inspect omta_version / omtn_version)',
                 capabilities: {
                     secrets: !!caps.secrets, http: !!caps.http, fs: !!caps.fs, mcp: !!caps.mcp, bash: !!caps.bash,
                     page_sessions: !!(shell && shell.page_sessions),
@@ -4990,6 +5076,7 @@ function registerPageSessionTools(registry, { app, state }) {
                 close_policy: created.close_policy || 'manual',
                 yolo: !!created.yolo,
                 native_webview_supported: !!(app._pageSessionsSupported && app._pageSessionsSupported()),
+                native_open_error: created.native_open_error || undefined,
             };
         },
     });
