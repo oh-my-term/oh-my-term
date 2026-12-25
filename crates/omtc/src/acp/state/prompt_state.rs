@@ -122,7 +122,7 @@ impl SessionState {
         queue: &VecDeque<QueuedPrompt>,
         turn_id: String,
     ) -> Option<(QueuedPrompt, ClaimedPrompt)> {
-        if !self.running || self.sleeping || self.agent_state == "starting"
+        if !self.running || self.sleeping || matches!(self.agent_state.as_str(), "starting" | "error")
             || self.turn_active || self.prompt_dispatch.is_some() || self.provider_switching
             || self.child_settings.pending_write.is_some() || self.prompt_permission_blocked(agent_id)
             || self.check_prompt_model(agent_id).is_err()
@@ -143,7 +143,7 @@ impl SessionState {
     pub(in crate::acp) fn idle_prompt_block_reason(&self, agent_id: &str) -> Option<String> {
         if !self.running
             || self.sleeping
-            || self.agent_state == "starting"
+            || matches!(self.agent_state.as_str(), "starting" | "error")
             || self.turn_active
             || self.prompt_dispatch.is_some()
             || self.provider_switching

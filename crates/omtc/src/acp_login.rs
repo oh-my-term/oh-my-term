@@ -73,8 +73,22 @@ mod macos_keychain {
             }
             match status {
                 ERR_SEC_SUCCESS => Ok(()),
-                ERR_SEC_AUTH_FAILED => Err(super::UnlockKeychainError::WrongPassword),
-                _ => Err(super::UnlockKeychainError::Failed),
+                ERR_SEC_AUTH_FAILED => {
+                    tracing::warn!(
+                        status,
+                        keychain_path = ?keychain_path,
+                        "macOS SecKeychainUnlock rejected password (errSecAuthFailed)"
+                    );
+                    Err(super::UnlockKeychainError::WrongPassword)
+                }
+                _ => {
+                    tracing::warn!(
+                        status,
+                        keychain_path = ?keychain_path,
+                        "macOS SecKeychainUnlock failed with OSStatus"
+                    );
+                    Err(super::UnlockKeychainError::Failed)
+                }
             }
         })();
         password.zeroize();
@@ -748,12 +762,21 @@ impl AcpSession {
                 return false;
             }
             *login = Some(tx);
-            st.agent_state = "starting".into();
             if manual {
+                st.agent_state = "starting".into();
                 st.emit_event(json!({"type":"agent_status","state":"starting"}));
             } else {
+                let prev_state = st.agent_state.clone();
+                st.agent_state = "error".into();
+                if prev_state != "error" {
+                    st.emit_event(json!({"type":"agent_status","state":"error"}));
+                }
                 st.emit_event(json!({"type":"turn_error","auth_issue":effective_issue,"inline_login":true,"login_resume":true,"message":"Sign-in required"}));
             }
+        }
+        if !manual {
+            let _ = self.persist_to_disk();
+            self.notify_catalog();
         }
         // No login process until the user explicitly asks for it.
         while let Some(req) = rx.recv().await {
@@ -765,6 +788,15 @@ impl AcpSession {
                     let _ = send(&req.viewer, &self.id, "unavailable", "").await;
                 }
                 continue;
+            }
+            if !manual {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.child_gen == expected_gen && !st.explicit_kill && st.running {
+                    st.agent_state = "starting".into();
+                    st.emit_event(json!({"type":"agent_status","state":"starting"}));
+                }
+                drop(st);
+                self.notify_catalog();
             }
             let mut viewer = req.viewer;
             let mut reply = req.reply;
@@ -884,6 +916,14 @@ impl AcpSession {
                     if manual {
                         break;
                     }
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.child_gen == expected_gen && !st.explicit_kill && st.running {
+                            st.agent_state = "error".into();
+                            st.emit_event(json!({"type":"agent_status","state":"error"}));
+                        }
+                    }
+                    self.notify_catalog();
                     continue;
                 }
             }
@@ -941,8 +981,10 @@ impl AcpSession {
                             break;
                         }
                         st.sleeping = false;
-                        st.agent_state = "starting".into();
+                        st.agent_state = "error".into();
+                        st.emit_event(json!({"type":"agent_status","state":"error"}));
                     }
+                    self.notify_catalog();
                 }
             }
         }

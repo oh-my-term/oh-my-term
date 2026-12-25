@@ -496,8 +496,10 @@ for line in sys.stdin:
             ev["event"]["auth_issue"] == "claude_macos_keychain_locked"
                 && ev["event"]["inline_login"] == true
         }));
+        assert_eq!(sess.state.lock().unwrap().agent_state, "error");
 
-        // Wrong password reports keychain_wrong_password and keeps login flow open.
+        // Wrong password reports keychain_wrong_password, returns to error (not stuck in starting),
+        // and keeps login flow open.
         let (viewer, mut viewer_rx) = mpsc::channel(16);
         mgr.handle_input(
             "kc-locked-test",
@@ -510,6 +512,7 @@ for line in sys.stdin:
         })
         .await;
         assert!(lock_marker.exists());
+        assert_eq!(sess.state.lock().unwrap().agent_state, "error");
 
         // Correct password unlocks Keychain via stdin (never argv), restarts adapter, and finishes the turn.
         mgr.handle_input(

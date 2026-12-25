@@ -101,7 +101,7 @@ impl SessionState {
         let next_state = if !self.running {
             "exited"
         } else if awaiting_login {
-            "starting"
+            "error"
         } else if self.sleeping {
             "sleeping"
         } else if !self.pending_permissions.is_empty() {
