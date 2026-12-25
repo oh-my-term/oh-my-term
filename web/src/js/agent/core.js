@@ -1134,8 +1134,17 @@ export class AgentHarness {
     }
 
     _activeWatchCount() {
-        if (!this.app || typeof this.app._agentListWatchers !== 'function' || !this.sessionId) return 0;
-        try { return this.app._agentListWatchers(this.sessionId).length; } catch (_) { return 0; }
+        if (!this.app || !this.sessionId) return 0;
+        let count = 0;
+        try {
+            if (typeof this.app._agentListWatchers === 'function') {
+                count += this.app._agentListWatchers(this.sessionId).length;
+            }
+            if (typeof this.app._agentListSessionCrons === 'function') {
+                count += this.app._agentListSessionCrons(this.sessionId).length;
+            }
+        } catch (_) { /* ignore */ }
+        return count;
     }
 
     _isTimeLimitReached() {
@@ -1656,12 +1665,15 @@ export class AgentHarness {
             '  Commands can affect the real device: inspect the target and command',
             "  before execution and honor the user's stated scope.",
             '- Prefer terminal_exec or terminal_wait over repeated terminal_read polling.',
-            '- For long-running tasks (waiting for an ACP agent to finish its turn or a long PTY command to complete), NEVER poll in a loop with sleep/read, and NEVER use schedule_create as a task watchdog (schedules start disabled and run in detached sessions). Instead call watch_subscribe (e.g. events: ["acp_turn_done", "acp_permission_needed", "acp_error", "session_ended"] for ACP, or ["pty_pattern", "pty_idle", "session_ended"] for PTY) AND decide check_interval_ms + timeout_ms based on task complexity so a stalled or silently stuck session is never left waiting indefinitely:\n'
-                + '  * Quick/trivial wait (< 2 min): omit check_interval_ms and set a short timeout_ms (120000–300000).\n'
-                + '  * Small task (single-file edit, quick test/build): check_interval_ms 180000–300000 (3–5 min), timeout_ms 900000–1800000 (15–30 min).\n'
-                + '  * Medium coding/debug/PR task: check_interval_ms 300000–600000 (5–10 min), timeout_ms 3600000 (1 h).\n'
-                + '  * Heavy multi-step refactor / long build / multi-session orchestration: check_interval_ms 900000–1800000 (15–30 min), timeout_ms 7200000–14400000 (2–4 h).\n'
-                + '  After subscribing, end your turn concisely stating what you are watching and your watchdog interval. On watch_checkin or watch_timeout, inspect the session (acp_session_read / terminal_read): nudge or recover if stuck/errored, or report briefly and keep waiting (re-subscribing after watch_timeout if still healthy).',
+            '- NEVER poll in a loop with sleep/read for long-running work. Choose among the three distinct async mechanisms:\n'
+                + '  1. watch_subscribe (event-driven + timeout wakeup): watch concrete ACP/PTY session events (["acp_turn_done", "acp_permission_needed", "acp_error", "session_ended"] or ["pty_pattern", "pty_idle", "session_ended"]). Always set a complexity-appropriate timeout_ms (and optional check_interval_ms) so watch_timeout ALWAYS wakes you to inspect and decide whether to recover or re-subscribe (never hangs indefinitely):\n'
+                + '     * Quick wait (< 2 min): timeout_ms 120000–300000.\n'
+                + '     * Small task (single-file edit, quick test/build): check_interval_ms 180000–300000 (3–5m), timeout_ms 900000–1800000 (15–30m).\n'
+                + '     * Medium coding/debug/PR task: check_interval_ms 300000–600000 (5–10m), timeout_ms 3600000 (1h).\n'
+                + '     * Heavy multi-step / multi-session task: check_interval_ms 900000–1800000 (15–30m), timeout_ms 7200000–14400000 (2–4h).\n'
+                + '  2. cron_create / cron_list / cron_delete (in-session timer/cron): schedule a delayed (delay_ms), repeating (interval_ms), or 5-field cron wakeup inside THIS conversation (keeps full chat context & scope) for periodic progress checks, delayed follow-ups, or safety-net nudges.\n'
+                + '  3. schedule_create (standalone Schedules): ONLY for ongoing independent recurring jobs that spawn a fresh chat each run (managed in sidebar → Schedules). NEVER use schedule_create to monitor an active task in this conversation.\n'
+                + '  After subscribing or creating a session cron, end your turn concisely stating what you set up. On watch_checkin / watch_timeout / cron_tick, inspect the target session (acp_session_read / terminal_read): nudge/recover if stuck, or report briefly and keep waiting (re-subscribing after watch_timeout if still healthy).',
             '',
             'Tool usage:',
             '- For oh-my-term self-diagnosis, call omt_diagnose, omt_console_logs, and omt_network_probe first to gather concrete evidence.',

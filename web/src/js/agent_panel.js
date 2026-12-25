@@ -384,9 +384,35 @@
         sidebar.className = 'agent-session-sidebar';
         const sidebarHead = document.createElement('div');
         sidebarHead.className = 'agent-session-sidebar-head';
-        const sidebarTitle = document.createElement('h2');
-        sidebarTitle.textContent = this._agentT('agent_chats');
-        sidebarHead.appendChild(sidebarTitle);
+        const sidebarTabs = document.createElement('div');
+        sidebarTabs.className = 'agent-sidebar-tabs';
+        sidebarTabs.setAttribute('role', 'tablist');
+        const tabSessions = document.createElement('button');
+        tabSessions.type = 'button';
+        tabSessions.id = 'agentSidebarTabSessions';
+        tabSessions.className = 'agent-sidebar-tab is-active';
+        tabSessions.dataset.sidebarTab = 'sessions';
+        tabSessions.setAttribute('role', 'tab');
+        tabSessions.setAttribute('aria-selected', 'true');
+        tabSessions.textContent = this._agentT('agent_sidebar_tab_chats');
+        const tabSchedules = document.createElement('button');
+        tabSchedules.type = 'button';
+        tabSchedules.id = 'agentSidebarTabSchedules';
+        tabSchedules.className = 'agent-sidebar-tab';
+        tabSchedules.dataset.sidebarTab = 'schedules';
+        tabSchedules.setAttribute('role', 'tab');
+        tabSchedules.setAttribute('aria-selected', 'false');
+        const tabSchedLabel = document.createElement('span');
+        tabSchedLabel.textContent = this._agentT('agent_schedule_tab');
+        const tabSchedBadge = document.createElement('span');
+        tabSchedBadge.id = 'agentScheduleTabBadge';
+        tabSchedBadge.className = 'agent-sidebar-tab-badge';
+        tabSchedBadge.hidden = true;
+        tabSchedules.append(tabSchedLabel, tabSchedBadge);
+        tabSessions.addEventListener('click', () => this._agentSwitchSidebarTab('sessions'));
+        tabSchedules.addEventListener('click', () => this._agentSwitchSidebarTab('schedules'));
+        sidebarTabs.append(tabSessions, tabSchedules);
+        sidebarHead.appendChild(sidebarTabs);
         const search = document.createElement('input');
         search.id = 'agentSessionSearch';
         search.className = 'agent-session-search';
@@ -405,6 +431,11 @@
         sessionList.className = 'agent-session-list';
         sessionList.setAttribute('role', 'list');
         sidebar.appendChild(sessionList);
+        const schedulePane = document.createElement('div');
+        schedulePane.id = 'agentSchedulePane';
+        schedulePane.className = 'agent-schedule-pane';
+        schedulePane.hidden = true;
+        sidebar.appendChild(schedulePane);
         const sidebarFoot = document.createElement('div');
         sidebarFoot.className = 'agent-session-sidebar-foot';
         const settingsBtn = document.createElement('button');
@@ -2297,7 +2328,6 @@
 
         this._agentRenderBehaviorSection(el);
         this._agentRenderMemorySection(el);
-        this._agentRenderScheduleSection(el);
 
         // workspace grants (P2): desktop shells expose list + add + remove,
         // while mobile shells expose only their built-in app-private grant.
@@ -3716,13 +3746,65 @@
         this._agentRenderSessionList();
     }
 
+    _agentSwitchSidebarTab(tab) {
+        const next = tab === 'schedules' ? 'schedules' : 'sessions';
+        if (this._agentState) this._agentState.sidebarTab = next;
+        const tabSessions = document.getElementById('agentSidebarTabSessions');
+        const tabSchedules = document.getElementById('agentSidebarTabSchedules');
+        const search = document.getElementById('agentSessionSearch');
+        const sessionList = document.getElementById('agentSessionList');
+        const schedulePane = document.getElementById('agentSchedulePane');
+        if (tabSessions) {
+            tabSessions.classList.toggle('is-active', next === 'sessions');
+            tabSessions.setAttribute('aria-selected', next === 'sessions' ? 'true' : 'false');
+        }
+        if (tabSchedules) {
+            tabSchedules.classList.toggle('is-active', next === 'schedules');
+            tabSchedules.setAttribute('aria-selected', next === 'schedules' ? 'true' : 'false');
+        }
+        if (search) search.hidden = next !== 'sessions';
+        if (sessionList) sessionList.hidden = next !== 'sessions';
+        if (schedulePane) {
+            schedulePane.hidden = next !== 'schedules';
+            if (next === 'schedules') {
+                schedulePane.textContent = '';
+                this._agentRenderScheduleSection(schedulePane, { compact: true });
+            }
+        }
+    }
+
+    _agentRefreshScheduleBadge() {
+        const badge = document.getElementById('agentScheduleTabBadge');
+        if (!badge) return;
+        const mod = this._agentMods().schedule;
+        if (!mod) { badge.hidden = true; return; }
+        let all = [];
+        try { all = mod.loadSchedules(localStorage); } catch (_) { all = []; }
+        const count = all.length;
+        badge.hidden = !count;
+        if (count) badge.textContent = String(count);
+    }
+
+    _agentRefreshScheduleUi() {
+        this._agentRefreshScheduleBadge();
+        const pane = document.getElementById('agentSchedulePane');
+        if (pane && !pane.hidden && !pane.querySelector('#agentScheduleFormActive')) {
+            pane.textContent = '';
+            this._agentRenderScheduleSection(pane, { compact: true });
+        }
+    }
+
     _agentRenderSessionList() {
         const list = document.getElementById('agentSessionList');
         if (!list) return;
         const state = this._agentState || {};
+        this._agentRefreshScheduleBadge();
         const search = String((document.getElementById('agentSessionSearch') || {}).value || '')
             .trim().toLocaleLowerCase();
-        const metas = (state.sessions || []).slice();
+        // Exclude unadopted scheduled runs from the Chats list — they are grouped
+        // under their owning schedule in the Schedules tab (once the user replies
+        // in a scheduled run, schedule_id is cleared and it joins Chats normally).
+        const metas = (state.sessions || []).filter((m) => m && (!m.schedule_id || m.pinned));
         if (state.draftMeta && !metas.some((m) => m.id === state.draftMeta.id)) {
             metas.unshift(state.draftMeta);
         }
@@ -4030,6 +4112,7 @@
         const run = this._agentRunMap().get(id);
         if (run) await this._agentStopRun(run);
         this._agentClearWatchersForChat(id);
+        this._agentClearSessionCronsForChat(id);
         this._agentFinishedMap().delete(id);
         this._agentRenderAttention();
         if (id === this._agentState.sessionId) await this._agentStopCurrentHarness();
@@ -4732,9 +4815,9 @@
                 sessionClaims: this._agentSessionClaims(),
                 recallNotes: (scope) => this._agentRecallNotes(scope, sharedState),
                 unattended: options.unattended || null,
-                // Nobody to ask, and no run sets up further runs.
+                // Nobody to ask, and no run sets up further runs or timers.
                 allowedTools: options.unattended ? registry.defs(null).map((d) => d.name)
-                    .filter((name) => name !== 'ask_user' && !/^schedule_/.test(name)) : null,
+                    .filter((name) => name !== 'ask_user' && !/^(?:schedule|cron)_/.test(name)) : null,
                 maxIterations: options.maxIterations !== undefined
                     ? options.maxIterations : this._agentEffectiveRunLimits(meta).maxIterations,
                 maxDurationMs: options.maxDurationMs !== undefined
@@ -7495,10 +7578,10 @@
             sessMap.set(sid, {
                 id: sid,
                 name: String(s.name || meta.sessionName || this._agentT('osan_scope_unnamed_session')),
+                rightLabel: devPart || '',
                 deviceName: meta.deviceName || '',
                 deviceId: meta.deviceId || '',
-                meta: (s.session_kind === 'acp' ? `ACP · ${s.agent_id || 'agent'}` : 'PTY')
-                    + (devPart ? ` · ${devPart}` : ''),
+                meta: s.session_kind === 'acp' ? `ACP · ${s.agent_id || 'agent'}` : 'PTY',
             });
         }
         for (const sid of [...requestedSessions, ...selectedSessions]) {
@@ -7508,9 +7591,10 @@
             sessMap.set(sid, {
                 id: sid,
                 name: meta.sessionName || this._agentT('osan_scope_unnamed_session'),
+                rightLabel: devPart || '',
                 deviceName: meta.deviceName || '',
                 deviceId: meta.deviceId || '',
-                meta: devPart || '',
+                meta: meta.sessionKind || '',
             });
         }
         const sessionItems = Array.from(sessMap.values()).sort((a, b) => {
@@ -7602,6 +7686,13 @@
                 lbl.textContent = item.name;
                 lbl.title = item.name;
                 top.appendChild(lbl);
+                if (item.rightLabel) {
+                    const dev = document.createElement('span');
+                    dev.className = 'osan-scope-check-device';
+                    dev.textContent = item.rightLabel;
+                    dev.title = item.rightLabel;
+                    top.appendChild(dev);
+                }
                 if (requestedSet.has(item.id)) {
                     const badge = document.createElement('span');
                     badge.className = 'osan-scope-req-badge';
@@ -9850,6 +9941,7 @@
             : denied ? 'agent_schedule_denied' : null;
         if (key) this._agentNotifyBackground(chatId, this._agentT(key, { name: schedule.name, n: denied }));
         await this._agentPruneScheduleChats(schedule.id);
+        this._agentRefreshScheduleUi();
     }
 
     async _agentPruneScheduleChats(scheduleId, keep = 20) {
@@ -9902,7 +9994,7 @@
         try { return new Date(2023, 0, 1 + day).toLocaleDateString(lang, { weekday: 'short' }); } catch (e) { return String(day); }
     }
 
-    _agentRenderScheduleSection(el) {
+    _agentRenderScheduleSection(el, { compact = false } = {}) {
         const mod = this._agentMods().schedule;
         if (!mod) return;
         const make = (tag, className, text) => {
@@ -9917,31 +10009,39 @@
             btn.addEventListener('click', fn);
             return btn;
         };
-        const section = make('section', 'agent-settings-section agent-schedule-section');
+        const section = make('section', 'agent-settings-section agent-schedule-section' + (compact ? ' is-sidebar' : ''));
         section.id = 'agentScheduleSection';
-        section.appendChild(make('h4', '', this._agentT('agent_schedule_title')));
-        section.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_schedule_desc')));
+        if (!compact) {
+            section.appendChild(make('h4', '', this._agentT('agent_schedule_title')));
+        }
+        const headBar = make('div', 'agent-schedule-head-bar');
+        const desc = make('p', 'agent-settings-section-description', this._agentT('agent_schedule_desc'));
         el.appendChild(section);
         if (!this._agentSchedulesSupported()) {
+            section.appendChild(desc);
             section.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_schedule_unsupported')));
             return;
         }
-        const list = make('div', 'agent-memory-list');
-        section.appendChild(list);
+        const addBtn = button('agent_schedule_add', () => openForm(null), 'primary');
+        addBtn.id = 'agentScheduleAdd';
+        headBar.appendChild(addBtn);
+        section.appendChild(headBar);
+        section.appendChild(desc);
         const status = make('span', 'agent-settings-inline-status');
         status.id = 'agentScheduleStatus';
         status.setAttribute('role', 'status');
         const form = make('div', 'agent-schedule-form');
-        const addBtn = button('agent_schedule_add', () => openForm(null));
-        addBtn.id = 'agentScheduleAdd';
-        section.appendChild(addBtn);
+        const list = make('div', 'agent-memory-list agent-schedule-list');
         section.appendChild(form);
         section.appendChild(status);
+        section.appendChild(list);
 
+        const expandedRuns = new Set();
         const act = async (fn, done) => {
             try {
                 const result = await fn();
                 status.textContent = done ? this._agentT(done) : '';
+                this._agentRefreshScheduleBadge();
                 draw();
                 return result === undefined ? true : result;
             } catch (e) {
@@ -9962,11 +10062,21 @@
                 return;
             }
             const account = this._agentScheduleAccount();
+            const allSessions = (this._agentState && Array.isArray(this._agentState.sessions))
+                ? this._agentState.sessions : [];
             if (!all.length) list.appendChild(make('p', 'agent-settings-section-description', this._agentT('agent_schedule_empty')));
             for (const s of all) {
-                const row = make('div', 'agent-memory-row');
+                const row = make('div', 'agent-memory-row agent-schedule-card');
                 row.dataset.scheduleId = s.id;
-                row.appendChild(make('strong', '', s.name));
+                const rowHead = make('div', 'agent-schedule-card-head');
+                rowHead.appendChild(make('strong', 'agent-schedule-card-title', s.name));
+                const badgeState = s.paused ? ['is-paused', 'agent_schedule_is_paused']
+                    : s.enabled ? ['is-on', 'agent_schedule_ok']
+                        : (s.source === 'chat' ? ['is-draft', 'agent_schedule_draft_badge'] : ['is-off', 'agent_schedule_is_off']);
+                const pill = make('span', 'agent-schedule-state-pill ' + badgeState[0],
+                    s.enabled ? 'ON' : this._agentT(badgeState[1]));
+                rowHead.appendChild(pill);
+                row.appendChild(rowHead);
                 row.appendChild(make('p', 'agent-memory-text agent-schedule-task', s.prompt));
                 const other = s.account !== account;
                 const next = s.enabled && !other ? mod.nextFireAfter(s.spec, s.since, Date.now()) : null;
@@ -10006,11 +10116,52 @@
                     actions.appendChild(button('agent_schedule_open_run', () => {
                         this.switchAgentView(true);
                         void this._agentSwitchSession(s.last_run.chat_id);
+                        this._agentToggleSessionSidebar?.(false);
                     }));
                 }
                 actions.appendChild(button('agent_memory_edit', () => openForm(s)));
                 actions.appendChild(button('agent_memory_delete', () => act(() => mod.removeSchedule(localStorage, s.id), 'agent_memory_deleted')));
                 row.appendChild(actions);
+
+                // Grouped execution history under this schedule (keeps Chats tab clean).
+                const runs = allSessions
+                    .filter((m) => m && m.schedule_id === s.id)
+                    .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+                if (runs.length) {
+                    const runsWrap = make('div', 'agent-schedule-runs');
+                    const isOpen = expandedRuns.has(s.id);
+                    const toggleBtn = make('button', 'agent-schedule-runs-toggle',
+                        (isOpen ? '▾ ' : '▸ ') + this._agentT('agent_schedule_runs_toggle', { n: runs.length }));
+                    toggleBtn.type = 'button';
+                    toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+                    toggleBtn.addEventListener('click', () => {
+                        if (expandedRuns.has(s.id)) expandedRuns.delete(s.id);
+                        else expandedRuns.add(s.id);
+                        draw();
+                    });
+                    runsWrap.appendChild(toggleBtn);
+                    if (isOpen) {
+                        const runsList = make('div', 'agent-schedule-runs-list');
+                        for (const r of runs) {
+                            const itemBtn = make('button', 'agent-schedule-run-item'
+                                + (this._agentState && this._agentState.sessionId === r.id ? ' is-active' : ''), '');
+                            itemBtn.type = 'button';
+                            const rTime = make('span', 'agent-schedule-run-time',
+                                this._agentRelativeSessionTime ? this._agentRelativeSessionTime(r.updated_at || r.created_at || 0) : '');
+                            const rPreview = make('span', 'agent-schedule-run-preview',
+                                String(r.preview || r.title || r.id));
+                            itemBtn.append(rTime, rPreview);
+                            itemBtn.addEventListener('click', () => {
+                                this.switchAgentView(true);
+                                void this._agentSwitchSession(r.id);
+                                this._agentToggleSessionSidebar?.(false);
+                            });
+                            runsList.appendChild(itemBtn);
+                        }
+                        runsWrap.appendChild(runsList);
+                    }
+                    row.appendChild(runsWrap);
+                }
                 list.appendChild(row);
             }
         };
@@ -10040,6 +10191,10 @@
         const openForm = (s) => {
             form.textContent = '';
             status.textContent = '';
+            const marker = make('span');
+            marker.id = 'agentScheduleFormActive';
+            marker.hidden = true;
+            form.appendChild(marker);
             const spec = s ? s.spec : { kind: 'daily', time: '09:00', days: [1, 2, 3, 4, 5] };
             const name = field('agent_schedule_name', make('input'), 'agentScheduleName');
             name.maxLength = mod.SCHEDULE_LIMITS.name;
@@ -10909,11 +11064,20 @@
             lines.push('Inspect the session if needed and proceed with the next authorized step.');
         }
         const promptText = lines.join('\n');
+        return this._agentDeliverEventPrompt(
+            chatId,
+            promptText,
+            meta.sessionName || this._agentShortId(sessionId),
+            eventKind,
+            'agent_watch_fired_notice',
+        );
+    }
 
+    _agentDeliverEventPrompt(chatId, promptText, noticeLabel, eventKind, noticeKey = 'agent_watch_fired_notice') {
         const deliver = (harness) => {
             if (!harness) return false;
-            // If /goal yielded while waiting for this event, reactivate it so
-            // goal progression resumes automatically on wakeup.
+            // If /goal yielded while waiting for this event/timer, reactivate it
+            // so goal progression resumes automatically on wakeup.
             if (harness.goal && harness.goal.status === 'waiting') {
                 harness.goal.status = 'active';
                 if (typeof harness._persist === 'function') {
@@ -10949,17 +11113,219 @@
         const bgRun = this._agentRunMap().get(chatId);
         if (bgRun && bgRun.harness) {
             deliver(bgRun.harness);
-            this._agentNotifyBackground?.(chatId, this._agentT('agent_watch_fired_notice', {
-                session: meta.sessionName || this._agentShortId(sessionId), event: eventKind,
+            this._agentNotifyBackground?.(chatId, this._agentT(noticeKey, {
+                session: noticeLabel, note: noticeLabel, event: eventKind,
             }));
             return true;
         }
         // 3. Inactive chat: wake in background (or notify if lock/store unavailable)
-        void this._agentWakeChatForEvent(chatId, promptText, meta.sessionName || this._agentShortId(sessionId), eventKind);
+        void this._agentWakeChatForEvent(chatId, promptText, noticeLabel, eventKind, noticeKey);
         return true;
     }
 
-    async _agentWakeChatForEvent(chatId, promptText, sessionLabel, eventKind) {
+    // --- in-session cron triggers (cron_create / cron_list / cron_delete) -------
+
+    _agentSessionCronMap() {
+        if (!this._agentSessionCrons) this._agentSessionCrons = new Map();
+        return this._agentSessionCrons;
+    }
+
+    _agentRegisterSessionCron({
+        chatId, delayMs, intervalMs, cronExpr = '', maxRuns, expiresMs, note = '',
+    } = {}) {
+        const cid = String(chatId || (this._agentState && this._agentState.sessionId) || '').trim();
+        if (!cid) throw new Error('cron_create: active Osan conversation is required');
+        const cleanNote = String(note || '').trim().slice(0, 600);
+        if (!cleanNote) throw new Error('cron_create: note is required');
+
+        const hasDelay = Number.isFinite(Number(delayMs)) && Number(delayMs) > 0;
+        const hasInterval = Number.isFinite(Number(intervalMs)) && Number(intervalMs) > 0;
+        const cleanCron = String(cronExpr || '').trim();
+        const modeCount = (hasDelay ? 1 : 0) + (hasInterval ? 1 : 0) + (cleanCron ? 1 : 0);
+        if (modeCount !== 1) {
+            throw new Error('cron_create: specify exactly one of delay_ms, interval_ms, or cron');
+        }
+
+        const now = Date.now();
+        let mode;
+        let safeDelayMs = 0;
+        let safeIntervalMs = 0;
+        let parsedCron = null;
+        if (hasDelay) {
+            mode = 'delay';
+            safeDelayMs = Math.max(10000, Math.min(86400000, Math.floor(Number(delayMs))));
+        } else if (hasInterval) {
+            mode = 'interval';
+            safeIntervalMs = Math.max(30000, Math.min(86400000, Math.floor(Number(intervalMs))));
+        } else {
+            mode = 'cron';
+            const schedMod = this._agentMods().schedule;
+            if (!schedMod || typeof schedMod.parseCronExpr !== 'function') {
+                throw new Error('cron_create: cron expression parser unavailable');
+            }
+            parsedCron = schedMod.parseCronExpr(cleanCron);
+        }
+
+        const defaultMaxRuns = mode === 'delay' ? 1 : 20;
+        const rawMaxRuns = Number(maxRuns);
+        const safeMaxRuns = Number.isInteger(rawMaxRuns) && rawMaxRuns > 0
+            ? Math.min(100, rawMaxRuns) : defaultMaxRuns;
+        const defaultExpiresMs = mode === 'delay' ? safeDelayMs + 60000
+            : (mode === 'interval' ? 14400000 : 86400000);
+        const rawExpiresMs = Number(expiresMs);
+        const safeExpiresMs = Number.isFinite(rawExpiresMs) && rawExpiresMs > 0
+            ? Math.max(30000, Math.min(86400000, Math.floor(rawExpiresMs))) : defaultExpiresMs;
+
+        const id = 'cron-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+        const entry = {
+            id,
+            chatId: cid,
+            mode,
+            delayMs: safeDelayMs,
+            intervalMs: safeIntervalMs,
+            cronRaw: parsedCron ? parsedCron.raw : '',
+            parsedCron,
+            maxRuns: safeMaxRuns,
+            runCount: 0,
+            createdAt: now,
+            expiresAt: now + safeExpiresMs,
+            nextFireAt: 0,
+            note: cleanNote,
+            timer: null,
+        };
+        this._agentSessionCronMap().set(id, entry);
+        const armed = this._agentArmSessionCron(entry, now);
+        if (!armed) {
+            this._agentSessionCronMap().delete(id);
+            throw new Error('cron_create: no upcoming fire time within expires_ms');
+        }
+        this._agentRenderWatchBadge();
+        return {
+            cron_id: id,
+            mode,
+            delay_ms: safeDelayMs || undefined,
+            interval_ms: safeIntervalMs || undefined,
+            cron: entry.cronRaw || undefined,
+            max_runs: safeMaxRuns,
+            next_fire_at: entry.nextFireAt,
+            next_fire_in_ms: Math.max(0, entry.nextFireAt - now),
+            expires_at: entry.expiresAt,
+            note: cleanNote,
+            active_crons: this._agentListSessionCrons(cid).length,
+        };
+    }
+
+    _agentArmSessionCron(entry, fromMs = Date.now()) {
+        if (!entry || !this._agentSessionCronMap().has(entry.id)) return false;
+        if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+        if (entry.runCount >= entry.maxRuns) return false;
+        let nextAt = null;
+        if (entry.mode === 'delay') {
+            nextAt = entry.createdAt + entry.delayMs;
+        } else if (entry.mode === 'interval') {
+            nextAt = fromMs + entry.intervalMs;
+        } else if (entry.mode === 'cron') {
+            const schedMod = this._agentMods().schedule;
+            nextAt = schedMod && typeof schedMod.nextCronFireAfter === 'function'
+                ? schedMod.nextCronFireAfter(entry.parsedCron, fromMs) : null;
+        }
+        if (!nextAt || nextAt > entry.expiresAt) return false;
+        entry.nextFireAt = nextAt;
+        const waitMs = Math.max(10, nextAt - Date.now());
+        entry.timer = setTimeout(() => {
+            entry.timer = null;
+            this._agentTriggerSessionCron(entry);
+        }, waitMs);
+        return true;
+    }
+
+    _agentTriggerSessionCron(entry) {
+        if (!entry || !this._agentSessionCronMap().has(entry.id)) return false;
+        const firedAt = Date.now();
+        entry.runCount += 1;
+        const stillArmed = this._agentArmSessionCron(entry, firedAt);
+        if (!stillArmed) {
+            this._agentUnregisterSessionCron(entry.id);
+        } else {
+            this._agentRenderWatchBadge();
+        }
+        const remainingRuns = Math.max(0, entry.maxRuns - entry.runCount);
+        const specDesc = entry.mode === 'cron' ? `cron "${entry.cronRaw}"`
+            : (entry.mode === 'interval' ? `every ${this._agentFormatShortDuration(entry.intervalMs)}`
+                : `delay ${this._agentFormatShortDuration(entry.delayMs)}`);
+        const payload = {
+            cron_id: entry.id,
+            mode: entry.mode,
+            spec: specDesc,
+            run_count: entry.runCount,
+            remaining_runs: stillArmed ? remainingRuns : 0,
+            active: stillArmed,
+            elapsed_ms: Math.max(0, firedAt - entry.createdAt),
+            next_fire_in_ms: stillArmed ? Math.max(0, entry.nextFireAt - firedAt) : 0,
+            note: entry.note,
+        };
+        const lines = [
+            `[event: cron_tick] In-session timer "${entry.id}" (${specDesc}, run #${entry.runCount}${stillArmed ? `, ${remainingRuns} left` : ', final'}) fired.`,
+            `Reminder / instruction: ${entry.note}`,
+            '<tool_output source="event" untrusted="true">',
+            JSON.stringify(payload, null, 2),
+            '</tool_output>',
+            'Check the relevant session(s) or task state now and take the appropriate next step (or cancel remaining triggers with cron_delete once the task is complete).',
+        ];
+        return this._agentDeliverEventPrompt(
+            entry.chatId,
+            lines.join('\n'),
+            entry.note.slice(0, 60),
+            'cron_tick',
+            'agent_cron_fired_notice',
+        );
+    }
+
+    _agentUnregisterSessionCron(cronId, chatId = null) {
+        const map = this._agentSessionCronMap();
+        const entry = map.get(cronId);
+        if (!entry) return false;
+        if (chatId && entry.chatId !== chatId) return false;
+        if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+        map.delete(cronId);
+        this._agentRenderWatchBadge();
+        return true;
+    }
+
+    _agentClearSessionCronsForChat(chatId) {
+        if (!chatId) return 0;
+        let removed = 0;
+        for (const entry of Array.from(this._agentSessionCronMap().values())) {
+            if (entry.chatId === chatId) {
+                if (this._agentUnregisterSessionCron(entry.id)) removed += 1;
+            }
+        }
+        return removed;
+    }
+
+    _agentListSessionCrons(chatId = null) {
+        const cid = chatId || (this._agentState && this._agentState.sessionId) || '';
+        const now = Date.now();
+        const out = [];
+        for (const e of this._agentSessionCronMap().values()) {
+            if (cid && e.chatId !== cid) continue;
+            out.push({
+                cron_id: e.id,
+                mode: e.mode,
+                delay_ms: e.delayMs || undefined,
+                interval_ms: e.intervalMs || undefined,
+                cron: e.cronRaw || undefined,
+                run_count: e.runCount,
+                remaining_runs: Math.max(0, e.maxRuns - e.runCount),
+                next_fire_in_ms: Math.max(0, e.nextFireAt - now),
+                expires_in_ms: Math.max(0, e.expiresAt - now),
+                note: e.note,
+            });
+        }
+        return out;
+    }
+
+    async _agentWakeChatForEvent(chatId, promptText, sessionLabel, eventKind, noticeKey = 'agent_watch_fired_notice') {
         if (!chatId || !this._agentStore) return false;
         let release = null;
         try {
@@ -10986,8 +11352,8 @@
             const turn = harness.sendUserMessage(promptText);
             harness._agentPanelTurnPromise = turn;
             this._agentRenderSessionList();
-            this._agentNotifyBackground?.(chatId, this._agentT('agent_watch_fired_notice', {
-                session: sessionLabel, event: eventKind,
+            this._agentNotifyBackground?.(chatId, this._agentT(noticeKey, {
+                session: sessionLabel, note: sessionLabel, event: eventKind,
             }));
             Promise.resolve(turn).finally(() => {
                 if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
@@ -11014,82 +11380,142 @@
         const btn = document.getElementById('agentWatchBtn');
         if (!btn) return;
         const cid = this._agentState && this._agentState.sessionId;
-        const list = cid ? this._agentListWatchers(cid) : [];
-        btn.hidden = !list.length;
-        if (!list.length) return;
-        btn.textContent = '👁 ' + this._agentT('agent_watch_badge', { n: list.length });
-        btn.title = list.map((w) => {
-            const extra = w.check_interval_ms
-                ? ` (${this._agentT('agent_watch_checkin_every', { t: this._agentFormatShortDuration(w.check_interval_ms) })})`
-                : '';
-            return `${w.session_name}: ${w.events.join(', ')}${extra}`;
-        }).join('\n');
+        const watches = cid ? this._agentListWatchers(cid) : [];
+        const crons = cid ? this._agentListSessionCrons(cid) : [];
+        const total = watches.length + crons.length;
+        btn.hidden = !total;
+        if (!total) return;
+        const parts = [];
+        if (watches.length) parts.push('👁 ' + this._agentT('agent_watch_badge', { n: watches.length }));
+        if (crons.length) parts.push('⏱ ' + this._agentT('agent_cron_badge', { n: crons.length }));
+        btn.textContent = parts.join(' · ');
+        const tipLines = [
+            ...watches.map((w) => {
+                const extra = w.check_interval_ms
+                    ? ` (${this._agentT('agent_watch_checkin_every', { t: this._agentFormatShortDuration(w.check_interval_ms) })})`
+                    : '';
+                return `${w.session_name}: ${w.events.join(', ')}${extra}`;
+            }),
+            ...crons.map((c) => {
+                const spec = c.cron || (c.interval_ms ? `every ${this._agentFormatShortDuration(c.interval_ms)}`
+                    : this._agentFormatShortDuration(c.delay_ms));
+                return `⏱ ${spec}: ${c.note}`;
+            }),
+        ];
+        btn.title = tipLines.join('\n');
     }
 
     _agentOpenWatchPopover(anchor) {
         const cid = this._agentState && this._agentState.sessionId;
-        const list = cid ? this._agentListWatchers(cid) : [];
+        const watches = cid ? this._agentListWatchers(cid) : [];
+        const crons = cid ? this._agentListSessionCrons(cid) : [];
         this._agentOpenPopover(anchor, (pop) => {
             pop.setAttribute('role', 'dialog');
-            const head = document.createElement('div');
-            head.className = 'agent-popover-title';
-            head.textContent = this._agentT('agent_watch_popover_title');
-            pop.appendChild(head);
-            if (!list.length) {
+            if (!watches.length && !crons.length) {
+                const head = document.createElement('div');
+                head.className = 'agent-popover-title';
+                head.textContent = this._agentT('agent_watch_popover_title');
                 const empty = document.createElement('p');
                 empty.className = 'agent-popover-note';
                 empty.textContent = this._agentT('agent_watch_empty');
-                pop.appendChild(empty);
+                pop.append(head, empty);
                 return;
             }
-            for (const w of list) {
-                const row = document.createElement('div');
-                row.className = 'agent-watch-item';
-                const info = document.createElement('div');
-                info.className = 'agent-watch-item-info';
-                const title = document.createElement('div');
-                title.className = 'agent-watch-item-title';
-                title.textContent = w.session_name + (w.device_name ? ` · ${w.device_name}` : '');
-                const meta = document.createElement('div');
-                meta.className = 'agent-watch-item-meta';
-                const metaParts = [w.events.join(', ') + (w.pattern ? ` /${w.pattern}/` : '')];
-                if (w.check_interval_ms) {
-                    metaParts.push(this._agentT('agent_watch_checkin_every', {
-                        t: this._agentFormatShortDuration(w.check_interval_ms),
-                    }));
+            if (watches.length) {
+                const head = document.createElement('div');
+                head.className = 'agent-popover-title';
+                head.textContent = this._agentT('agent_watch_popover_title');
+                pop.appendChild(head);
+                for (const w of watches) {
+                    const row = document.createElement('div');
+                    row.className = 'agent-watch-item';
+                    const info = document.createElement('div');
+                    info.className = 'agent-watch-item-info';
+                    const title = document.createElement('div');
+                    title.className = 'agent-watch-item-title';
+                    title.textContent = w.session_name + (w.device_name ? ` · ${w.device_name}` : '');
+                    const meta = document.createElement('div');
+                    meta.className = 'agent-watch-item-meta';
+                    const metaParts = [w.events.join(', ') + (w.pattern ? ` /${w.pattern}/` : '')];
+                    if (w.check_interval_ms) {
+                        metaParts.push(this._agentT('agent_watch_checkin_every', {
+                            t: this._agentFormatShortDuration(w.check_interval_ms),
+                        }));
+                    }
+                    if (w.expires_in_ms > 0) {
+                        metaParts.push(this._agentT('agent_watch_expires_in', {
+                            t: this._agentFormatShortDuration(w.expires_in_ms),
+                        }));
+                    }
+                    meta.textContent = metaParts.join(' · ');
+                    info.append(title, meta);
+                    if (w.note) {
+                        const note = document.createElement('div');
+                        note.className = 'agent-watch-item-note';
+                        note.textContent = w.note;
+                        info.appendChild(note);
+                    }
+                    const cancelBtn = document.createElement('button');
+                    cancelBtn.type = 'button';
+                    cancelBtn.className = 'agent-watch-item-cancel';
+                    cancelBtn.title = this._agentT('agent_watch_cancel');
+                    cancelBtn.textContent = '×';
+                    cancelBtn.addEventListener('click', () => {
+                        this._agentUnregisterWatcher(w.watch_id);
+                        this._agentClosePopover();
+                    });
+                    row.append(info, cancelBtn);
+                    pop.appendChild(row);
                 }
-                if (w.expires_in_ms > 0) {
-                    metaParts.push(this._agentT('agent_watch_expires_in', {
-                        t: this._agentFormatShortDuration(w.expires_in_ms),
-                    }));
-                }
-                meta.textContent = metaParts.join(' · ');
-                info.append(title, meta);
-                if (w.note) {
+            }
+            if (crons.length) {
+                const head = document.createElement('div');
+                head.className = 'agent-popover-title';
+                head.textContent = this._agentT('agent_cron_popover_title');
+                pop.appendChild(head);
+                for (const c of crons) {
+                    const row = document.createElement('div');
+                    row.className = 'agent-watch-item';
+                    const info = document.createElement('div');
+                    info.className = 'agent-watch-item-info';
+                    const title = document.createElement('div');
+                    title.className = 'agent-watch-item-title';
+                    const specLabel = c.cron
+                        ? `cron ${c.cron}`
+                        : (c.interval_ms ? `every ${this._agentFormatShortDuration(c.interval_ms)}`
+                            : `in ${this._agentFormatShortDuration(c.delay_ms)}`);
+                    title.textContent = '⏱ ' + specLabel;
+                    const meta = document.createElement('div');
+                    meta.className = 'agent-watch-item-meta';
+                    meta.textContent = [
+                        this._agentT('agent_cron_next_in', { t: this._agentFormatShortDuration(c.next_fire_in_ms) }),
+                        this._agentT('agent_cron_runs_left', { n: c.remaining_runs }),
+                    ].join(' · ');
                     const note = document.createElement('div');
                     note.className = 'agent-watch-item-note';
-                    note.textContent = w.note;
-                    info.appendChild(note);
+                    note.textContent = c.note;
+                    info.append(title, meta, note);
+                    const cancelBtn = document.createElement('button');
+                    cancelBtn.type = 'button';
+                    cancelBtn.className = 'agent-watch-item-cancel';
+                    cancelBtn.title = this._agentT('agent_cron_cancel');
+                    cancelBtn.textContent = '×';
+                    cancelBtn.addEventListener('click', () => {
+                        this._agentUnregisterSessionCron(c.cron_id);
+                        this._agentClosePopover();
+                    });
+                    row.append(info, cancelBtn);
+                    pop.appendChild(row);
                 }
-                const cancelBtn = document.createElement('button');
-                cancelBtn.type = 'button';
-                cancelBtn.className = 'agent-watch-item-cancel';
-                cancelBtn.title = this._agentT('agent_watch_cancel');
-                cancelBtn.textContent = '×';
-                cancelBtn.addEventListener('click', () => {
-                    this._agentUnregisterWatcher(w.watch_id);
-                    this._agentClosePopover();
-                });
-                row.append(info, cancelBtn);
-                pop.appendChild(row);
             }
-            if (list.length > 1) {
+            if (watches.length + crons.length > 1) {
                 const clearAll = document.createElement('button');
                 clearAll.type = 'button';
                 clearAll.className = 'modal-btn';
                 clearAll.textContent = this._agentT('agent_watch_cancel_all');
                 clearAll.addEventListener('click', () => {
                     this._agentClearWatchersForChat(cid);
+                    this._agentClearSessionCronsForChat(cid);
                     this._agentClosePopover();
                 });
                 pop.appendChild(clearAll);

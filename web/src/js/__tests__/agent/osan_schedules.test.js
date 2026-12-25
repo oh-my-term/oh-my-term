@@ -161,7 +161,7 @@ describe('a scheduled run', () => {
         expect(req.opts.system).toContain('This is a scheduled run');
         const names = req.opts.tools.map((t) => t.name);
         expect(names).toContain('device_list');
-        for (const gone of ['ask_user', 'schedule_create', 'schedule_delete', 'schedule_list']) expect(names).not.toContain(gone);
+        for (const gone of ['ask_user', 'schedule_create', 'schedule_delete', 'schedule_list', 'cron_create', 'cron_list', 'cron_delete']) expect(names).not.toContain(gone);
         const [run] = app._agentRunMap().values();
         expect(run.harness.scope).toEqual({ mode: 'scoped', deviceIds: ['d1'], sessionIds: [] });
         expect(app._agentState.sessionId).toBeNull();

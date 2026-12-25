@@ -1377,6 +1377,84 @@ export function createBuiltinTools({ app, state }) {
     });
 
     registry.register({
+        name: 'cron_create',
+        description: 'Create an in-session timer or cron trigger bound to THIS Osan conversation (keeps full chat context & granted scope; does NOT spawn a new detached chat). Use for delayed follow-ups, periodic progress check-ins, or safety-net wakeups while waiting on background work. Provide exactly one timing mode: delay_ms (one-shot), interval_ms (repeating), or cron (5-field cron expression like "*/15 * * * *").',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                delay_ms: { type: 'number', description: 'One-shot delay in ms before waking this conversation (range 10000..86400000).' },
+                interval_ms: { type: 'number', description: 'Repeating interval in ms (range 30000..86400000, e.g. 600000 = 10m, 1800000 = 30m).' },
+                cron: { type: 'string', description: 'Standard 5-field cron expression in local time (minute hour day-of-month month day-of-week, e.g. "*/15 * * * *").' },
+                max_runs: { type: 'integer', description: 'Optional max trigger count (default 1 for delay_ms, 20 for interval_ms/cron, max 100).' },
+                expires_ms: { type: 'number', description: 'Optional overall lifetime in ms (default 14400000 = 4h for interval, 86400000 = 24h for cron; max 86400000).' },
+                note: { type: 'string', description: 'What Osan should check or do when this timer wakes the conversation.' },
+            },
+            required: ['note'],
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            if (!app || typeof app._agentRegisterSessionCron !== 'function') {
+                throw new Error('cron_create: in-session cron is not available on this host');
+            }
+            const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
+                || (app._agentState && app._agentState.sessionId) || '';
+            return app._agentRegisterSessionCron({
+                chatId,
+                delayMs: args.delay_ms,
+                intervalMs: args.interval_ms,
+                cronExpr: args.cron ? String(args.cron) : '',
+                maxRuns: args.max_runs,
+                expiresMs: args.expires_ms,
+                note: String(args.note || '').slice(0, 600),
+            });
+        },
+    });
+
+    registry.register({
+        name: 'cron_list',
+        description: 'List active in-session cron/timer triggers registered in this Osan conversation.',
+        risk: 'readonly',
+        input_schema: { type: 'object', properties: {} },
+        async run(_args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
+                || (app && app._agentState && app._agentState.sessionId) || '';
+            const crons = (app && typeof app._agentListSessionCrons === 'function')
+                ? app._agentListSessionCrons(chatId)
+                : [];
+            return { crons };
+        },
+    });
+
+    registry.register({
+        name: 'cron_delete',
+        description: 'Cancel an active in-session cron/timer trigger by cron_id, or cancel all for this conversation (all: true).',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                cron_id: { type: 'string', description: 'Cron ID returned by cron_create.' },
+                all: { type: 'boolean', description: 'If true, remove all active in-session crons for this conversation.' },
+            },
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            if (!app || typeof app._agentUnregisterSessionCron !== 'function') {
+                return { removed: 0 };
+            }
+            const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
+                || (app._agentState && app._agentState.sessionId) || '';
+            if (args && args.all === true) {
+                return { removed: app._agentClearSessionCronsForChat(chatId) };
+            }
+            const id = String((args && args.cron_id) || '').trim();
+            if (!id) throw new Error('cron_delete: provide cron_id or all: true');
+            return { removed: app._agentUnregisterSessionCron(id, chatId) ? 1 : 0, cron_id: id };
+        },
+    });
+
+    registry.register({
         name: 'session_create',
         description: 'Create a new terminal session on an authorized target device and attach it in the background. The cmd value is a shell/command supplied to that device and can execute arbitrary code; sessions you create can be written to without extra confirmation.',
         risk: 'mutating',
@@ -2869,7 +2947,7 @@ function registerScheduleTools(registry, { app }) {
 
     registry.register({
         name: 'schedule_create',
-        description: 'Draft a recurring or one-time Osan task when the user asks for one. It is created turned off, limited to the devices of this chat, with everything that needs approval refused; the user reviews and turns it on in Settings > Osan > Schedules. Write the task so that it stands on its own: a run does not see this chat.',
+        description: 'Draft a standalone recurring or one-time Osan Schedule (spawns a fresh chat each run, grouped under the Osan sidebar → Schedules tab). Created turned off with approval refused until the user reviews and enables it in the Schedules tab. Do NOT use schedule_create for monitoring an active task in this conversation — use watch_subscribe or cron_create instead.',
         risk: 'mutating',
         input_schema: {
             type: 'object',
@@ -2897,7 +2975,8 @@ function registerScheduleTools(registry, { app }) {
                 account: app && typeof app._agentScheduleAccount === 'function' ? app._agentScheduleAccount() : '',
                 approval: 'deny', enabled: false, source: 'chat',
             });
-            return { ...brief(made), note: 'Created turned off. The user turns it on in Settings > Osan > Schedules.' };
+            if (app && typeof app._agentRefreshScheduleUi === 'function') app._agentRefreshScheduleUi();
+            return { ...brief(made), note: 'Created turned off. The user reviews and turns it on in the Osan sidebar → Schedules tab.' };
         },
     });
 
@@ -2908,9 +2987,10 @@ function registerScheduleTools(registry, { app }) {
         input_schema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
         async run(args, ctx) {
             if (!(ctx && ctx.approvedByUser)) {
-                throw new Error('deleting a schedule needs the user: ask them to remove it in Settings > Osan > Schedules');
+                throw new Error('deleting a schedule needs the user: ask them to remove it in the Osan sidebar → Schedules tab');
             }
             const gone = await schedules.removeSchedule(localStorage, String(args.id));
+            if (app && typeof app._agentRefreshScheduleUi === 'function') app._agentRefreshScheduleUi();
             return { deleted: gone.id, name: gone.name };
         },
     });

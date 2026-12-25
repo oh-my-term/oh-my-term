@@ -211,3 +211,94 @@ export async function recordRun(storage, id, run, { failed = false } = {}) {
         return { ...s };
     });
 }
+
+// --- Lightweight 5-field cron parser (min hour dom mon dow, local time) ---
+
+function parseCronField(field, min, max, { mapSevenToZero = false } = {}) {
+    const raw = String(field || '').trim();
+    if (!raw) throw fail('cron', 'empty cron field');
+    const set = new Set();
+    for (const part of raw.split(',')) {
+        const seg = part.trim();
+        if (!seg) throw fail('cron', 'empty cron list item');
+        const slash = seg.split('/');
+        if (slash.length > 2) throw fail('cron', 'invalid cron step: ' + seg);
+        const step = slash.length === 2 ? Number(slash[1]) : 1;
+        if (!Number.isInteger(step) || step < 1) throw fail('cron', 'invalid cron step: ' + seg);
+        const rangePart = slash[0];
+        let lo;
+        let hi;
+        if (rangePart === '*') {
+            lo = min;
+            hi = max;
+        } else if (rangePart.includes('-')) {
+            const bounds = rangePart.split('-');
+            if (bounds.length !== 2) throw fail('cron', 'invalid cron range: ' + seg);
+            lo = Number(bounds[0]);
+            hi = Number(bounds[1]);
+        } else {
+            lo = Number(rangePart);
+            hi = slash.length === 2 ? max : lo;
+        }
+        if (!Number.isInteger(lo) || !Number.isInteger(hi)) throw fail('cron', 'invalid cron number: ' + seg);
+        const upper = mapSevenToZero ? max + 1 : max;
+        if (lo < min || hi > upper || lo > hi) throw fail('cron', 'cron value out of range: ' + seg);
+        for (let v = lo; v <= hi; v += step) {
+            set.add(mapSevenToZero && v === 7 ? 0 : v);
+        }
+    }
+    if (!set.size) throw fail('cron', 'cron field matched no values');
+    return set;
+}
+
+export function parseCronExpr(expr) {
+    const parts = String(expr || '').trim().split(/\s+/);
+    if (parts.length !== 5) {
+        throw fail('cron', 'cron expression must have 5 fields (minute hour day-of-month month day-of-week)');
+    }
+    return {
+        raw: parts.join(' '),
+        minutes: parseCronField(parts[0], 0, 59),
+        hours: parseCronField(parts[1], 0, 23),
+        doms: parseCronField(parts[2], 1, 31),
+        months: parseCronField(parts[3], 1, 12),
+        dows: parseCronField(parts[4], 0, 6, { mapSevenToZero: true }),
+        domWildcard: parts[2] === '*',
+        dowWildcard: parts[4] === '*',
+    };
+}
+
+export function nextCronFireAfter(expr, afterMs = Date.now()) {
+    const parsed = typeof expr === 'string' ? parseCronExpr(expr) : expr;
+    const start = new Date(Math.floor(afterMs / 60000) * 60000 + 60000);
+    const limitYear = start.getFullYear() + 2;
+    const d = new Date(start.getTime());
+    d.setSeconds(0, 0);
+    while (d.getFullYear() <= limitYear) {
+        if (!parsed.months.has(d.getMonth() + 1)) {
+            d.setMonth(d.getMonth() + 1, 1);
+            d.setHours(0, 0, 0, 0);
+            continue;
+        }
+        const domMatch = parsed.doms.has(d.getDate());
+        const dowMatch = parsed.dows.has(d.getDay());
+        const dayOk = (parsed.domWildcard && parsed.dowWildcard)
+            ? true
+            : (parsed.domWildcard ? dowMatch : (parsed.dowWildcard ? domMatch : (domMatch || dowMatch)));
+        if (!dayOk) {
+            d.setDate(d.getDate() + 1);
+            d.setHours(0, 0, 0, 0);
+            continue;
+        }
+        if (!parsed.hours.has(d.getHours())) {
+            d.setHours(d.getHours() + 1, 0, 0, 0);
+            continue;
+        }
+        if (!parsed.minutes.has(d.getMinutes())) {
+            d.setMinutes(d.getMinutes() + 1, 0, 0);
+            continue;
+        }
+        return d.getTime();
+    }
+    return null;
+}

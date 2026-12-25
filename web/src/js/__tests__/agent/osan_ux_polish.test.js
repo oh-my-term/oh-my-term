@@ -315,10 +315,13 @@ describe('Osan UX polish (9 reported issues)', () => {
         const checked = Array.from(sessPanel.querySelectorAll('input[type="checkbox"]')).filter((c) => c.checked);
         expect(checked).toHaveLength(2);
         const firstRow = sessPanel.querySelector('.osan-scope-check-row');
-        // Row 1 holds session name + requested badge (not squeezed by long host/kind meta); Row 2 pairs ID chip with meta.
+        // Row 1 holds session name + device name + requested badge; Row 2 pairs ID chip with concise kind meta.
+        expect(firstRow.querySelector('.osan-scope-check-top .osan-scope-check-label')).toBeTruthy();
+        expect(firstRow.querySelector('.osan-scope-check-top .osan-scope-check-device')).toBeTruthy();
         expect(firstRow.querySelector('.osan-scope-check-top .osan-scope-check-meta')).toBeNull();
         expect(firstRow.querySelector('.osan-scope-check-sub .osan-scope-id-chip')).toBeTruthy();
         expect(firstRow.querySelector('.osan-scope-check-sub .osan-scope-check-meta')).toBeTruthy();
+        expect(firstRow.querySelector('.osan-scope-check-sub .osan-scope-check-meta').textContent).not.toContain('mac-studio');
         const idChip = sessPanel.querySelector('.osan-scope-id-chip');
         expect(idChip.textContent).toBe('a1b2c3d4…77778888');
         idChip.click();
@@ -825,6 +828,124 @@ describe('Osan UX polish (9 reported issues)', () => {
             expect(received.length).toBe(4);
         } finally {
             vi.useRealTimers();
+        }
+    });
+
+    it('18: moves Schedules to sidebar tabs with grouped run history, and supports in-session cron_create/list/delete + 5-field cron', async () => {
+        const scheduleMod = await import('../../agent/schedule.js');
+        window.__omtAgentSchedule = scheduleMod;
+        localStorage.removeItem(scheduleMod.SCHEDULES_KEY);
+        if (!navigator.locks) {
+            Object.defineProperty(navigator, 'locks', {
+                configurable: true,
+                value: { request: (_n, _o, fn) => Promise.resolve((typeof _o === 'function' ? _o : fn)({ name: _n })) },
+            });
+        }
+
+        // 1. 5-field cron parser sanity checks.
+        const baseTs = new Date(2026, 5, 1, 8, 50, 0, 0).getTime(); // Mon 08:50 local
+        expect(scheduleMod.nextCronFireAfter('*/15 * * * *', baseTs)).toBe(new Date(2026, 5, 1, 9, 0, 0, 0).getTime());
+        expect(scheduleMod.nextCronFireAfter('30 9 * * 1-5', baseTs)).toBe(new Date(2026, 5, 1, 9, 30, 0, 0).getTime());
+        expect(() => scheduleMod.parseCronExpr('bad cron')).toThrow();
+
+        // 2. Sidebar dual tabs (Sessions | Schedules) + schedule runs grouped under schedule card (not polluting Chats).
+        const app = makeApp();
+        app._splitLayoutKey = () => 'acct-1';
+        app.switchAgentView(true);
+        const sched = await scheduleMod.saveSchedule(localStorage, {
+            name: 'Nightly Check',
+            prompt: 'check cluster health',
+            spec: { kind: 'daily', time: '09:00', days: [1, 2, 3, 4, 5] },
+            scope: { mode: 'scoped', deviceIds: [], sessionIds: [] },
+            provider: 'p1',
+            model: 'm1',
+            approval: 'deny',
+            enabled: true,
+            account: 'acct-1',
+            source: 'user',
+        }, Date.now());
+        app._agentState.sessions = [
+            { id: 'chat-normal-1', title: 'Normal Chat', updated_at: 3000 },
+            { id: 'chat-sched-run-1', title: 'Nightly Check', preview: 'All green', schedule_id: sched.id, origin: 'schedule', created_at: 2000, updated_at: 2000 },
+            { id: 'chat-sched-adopted', title: 'Followed Up', schedule_id: null, origin: 'schedule', created_at: 1000, updated_at: 1000 },
+        ];
+        app._agentRenderSessionList();
+        const chatRows = Array.from(document.querySelectorAll('#agentSessionList .agent-session-row')).map((r) => r.dataset.sessionId);
+        expect(chatRows).toContain('chat-normal-1');
+        expect(chatRows).toContain('chat-sched-adopted');
+        expect(chatRows).not.toContain('chat-sched-run-1');
+        expect(document.getElementById('agentScheduleTabBadge').hidden).toBe(false);
+        expect(document.getElementById('agentScheduleTabBadge').textContent).toBe('1');
+
+        // Switch to Schedules tab -> grouped run drawer appears under Nightly Check.
+        document.getElementById('agentSidebarTabSchedules').click();
+        expect(document.getElementById('agentSessionList').hidden).toBe(true);
+        expect(document.getElementById('agentSchedulePane').hidden).toBe(false);
+        const toggleBtn = document.querySelector('#agentSchedulePane .agent-schedule-runs-toggle');
+        expect(toggleBtn).toBeTruthy();
+        toggleBtn.click();
+        expect(document.querySelectorAll('#agentSchedulePane .agent-schedule-run-item')).toHaveLength(1);
+
+        // 3. In-session cron_create / cron_list / cron_delete tools + /goal waiting + unified watch/cron popover.
+        vi.useFakeTimers();
+        try {
+            const received = [];
+            const mockHarness = {
+                sessionId: 'chat-cron-1',
+                state: { running: false },
+                goal: { text: 'monitor build', status: 'waiting' },
+                sendUserMessage: vi.fn((text) => {
+                    received.push(text);
+                    return Promise.resolve({ status: 'completed' });
+                }),
+                steer: vi.fn((text) => received.push(text)),
+                _persist: vi.fn(async () => {}),
+            };
+            app._agentState.sessionId = 'chat-cron-1';
+            app._agentState.harness = mockHarness;
+            const { createBuiltinTools } = await import('../../agent/tools.js');
+            const tools = createBuiltinTools({ app, state: { createdSessions: new Map(), scope: { mode: 'all', deviceIds: [], sessionIds: [] } } });
+            const ctx = { agent: { sessionId: 'chat-cron-1' } };
+
+            const created = await tools.execute('cron_create', {
+                interval_ms: 60000,
+                max_runs: 2,
+                note: 'check build logs',
+            }, ctx);
+            expect(created.ok).toBe(true);
+            expect(created.result.cron_id).toMatch(/^cron-/);
+            expect(document.getElementById('agentWatchBtn').hidden).toBe(false);
+            expect(document.getElementById('agentWatchBtn').textContent).toContain('⏱');
+
+            const listed = await tools.execute('cron_list', {}, ctx);
+            expect(listed.ok).toBe(true);
+            expect(listed.result.crons).toHaveLength(1);
+
+            // First cron tick fires at 60s, reactivates /goal, stays active for 1 more run.
+            vi.advanceTimersByTime(60000);
+            expect(received).toHaveLength(1);
+            expect(received[0]).toContain('[event: cron_tick]');
+            expect(received[0]).toContain('check build logs');
+            expect(mockHarness.goal.status).toBe('active');
+            expect(app._agentListSessionCrons('chat-cron-1')).toHaveLength(1);
+
+            // Second cron tick fires at 120s (final run) and auto-unregisters.
+            vi.advanceTimersByTime(60000);
+            expect(received).toHaveLength(2);
+            expect(app._agentListSessionCrons('chat-cron-1')).toHaveLength(0);
+            expect(document.getElementById('agentWatchBtn').hidden).toBe(true);
+
+            // Create and cancel via cron_delete.
+            const c2 = await tools.execute('cron_create', { delay_ms: 30000, note: 'cancel me' }, ctx);
+            expect(c2.ok).toBe(true);
+            const del = await tools.execute('cron_delete', { cron_id: c2.result.cron_id }, ctx);
+            expect(del.ok).toBe(true);
+            expect(del.result.removed).toBe(1);
+            vi.advanceTimersByTime(60000);
+            expect(received).toHaveLength(2);
+        } finally {
+            vi.useRealTimers();
+            localStorage.removeItem(scheduleMod.SCHEDULES_KEY);
         }
     });
 });

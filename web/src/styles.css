@@ -19619,12 +19619,23 @@ select:not([hidden]) {
     min-width: 0;
 }
 .osan-scope-check-label {
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 1 1 48%;
+    min-width: 72px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-weight: 600;
+}
+.osan-scope-check-device {
+    flex: 0 1 45%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    font-family: var(--omt-mono-font);
+    color: var(--omt-muted);
+    text-align: right;
 }
 .osan-scope-req-badge {
     flex-shrink: 0;
@@ -19643,7 +19654,7 @@ select:not([hidden]) {
     min-width: 0;
 }
 .osan-scope-check-meta {
-    flex: 1 1 110px;
+    flex: 1 1 90px;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -22227,6 +22238,88 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
     cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 5px; border-radius: 5px;
 }
 .agent-watch-item-cancel:hover { color: var(--omt-danger); background: var(--omt-danger-soft); }
+.agent-sidebar-tabs {
+    display: flex; gap: 4px; padding: 3px; margin-bottom: 10px;
+    border: 1px solid var(--omt-border-soft); border-radius: 9px;
+    background: var(--omt-bg);
+}
+.agent-sidebar-tab {
+    flex: 1 1 0; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 5px 8px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--omt-muted); cursor: pointer;
+    font: 12px/1.2 var(--omt-ui-font); font-weight: 500; white-space: nowrap;
+}
+.agent-sidebar-tab:hover { color: var(--omt-text); }
+.agent-sidebar-tab.is-active {
+    background: var(--omt-surface-raised, var(--omt-surface)); color: var(--omt-text); font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
+}
+.agent-sidebar-tab-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+    background: var(--omt-accent-soft); color: var(--omt-accent);
+    font: 10px/1 var(--omt-mono-font); font-weight: 600;
+}
+.agent-sidebar-tab-badge[hidden], .agent-schedule-pane[hidden], .agent-session-list[hidden], .agent-session-search[hidden] {
+    display: none !important;
+}
+.agent-schedule-pane {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 12px 12px;
+}
+.agent-schedule-section.is-sidebar {
+    margin: 0; padding: 0; border: 0; background: transparent;
+}
+.agent-schedule-head-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;
+}
+.agent-schedule-head-bar .modal-btn { width: 100%; min-height: 32px; font-size: 12px; }
+.agent-schedule-card {
+    display: flex; flex-direction: column; gap: 6px; padding: 9px 10px;
+    border-radius: 9px; border: 1px solid var(--omt-border-soft); background: var(--omt-bg);
+}
+.agent-schedule-card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0;
+}
+.agent-schedule-card-title {
+    flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12.5px; color: var(--omt-text);
+}
+.agent-schedule-state-pill {
+    flex-shrink: 0; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600;
+    border: 1px solid var(--omt-border); color: var(--omt-muted);
+}
+.agent-schedule-state-pill.is-on { border-color: var(--omt-accent); color: var(--omt-accent); background: var(--omt-accent-soft); }
+.agent-schedule-state-pill.is-draft { border-color: var(--omt-warm); color: var(--omt-warm); }
+.agent-schedule-state-pill.is-paused { border-color: var(--omt-danger); color: var(--omt-danger); }
+.agent-schedule-section.is-sidebar .agent-schedule-task {
+    margin: 0; font-size: 11.5px; color: var(--omt-muted);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.agent-schedule-section.is-sidebar .agent-memory-actions { flex-wrap: wrap; gap: 4px; }
+.agent-schedule-section.is-sidebar .agent-memory-actions .modal-btn {
+    min-height: 26px; padding: 2px 8px; font-size: 11px;
+}
+.agent-schedule-runs {
+    margin-top: 2px; padding-top: 6px; border-top: 1px dashed var(--omt-border-soft);
+}
+.agent-schedule-runs-toggle {
+    border: 0; background: transparent; color: var(--omt-muted); cursor: pointer;
+    padding: 2px 0; font: 11px/1.3 var(--omt-ui-font); font-weight: 500;
+}
+.agent-schedule-runs-toggle:hover { color: var(--omt-accent); }
+.agent-schedule-runs-list {
+    display: flex; flex-direction: column; gap: 3px; margin-top: 4px;
+}
+.agent-schedule-run-item {
+    display: flex; align-items: baseline; gap: 6px; width: 100%; padding: 4px 6px; box-sizing: border-box;
+    border: 1px solid transparent; border-radius: 6px; background: var(--omt-surface);
+    color: var(--omt-text); cursor: pointer; text-align: left; font: 11px/1.3 var(--omt-ui-font);
+}
+.agent-schedule-run-item:hover, .agent-schedule-run-item.is-active {
+    border-color: var(--omt-accent); background: var(--omt-accent-soft);
+}
+.agent-schedule-run-time { flex: 0 0 auto; color: var(--omt-subtle); font-family: var(--omt-mono-font); font-size: 10.5px; }
+.agent-schedule-run-preview { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-chat-header { gap: 6px; }
 body.agent-docked .agent-chat-header .osan-scope-btn { padding: 0 8px; font-size: 11px; }
 .osan-session-running {
