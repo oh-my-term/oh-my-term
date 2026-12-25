@@ -418,6 +418,10 @@ export function defaultDecisions() {
     return {
         session_list: 'allow',
         device_list: 'allow',
+        scope_request: 'allow',
+        watch_subscribe: 'allow',
+        watch_list: 'allow',
+        watch_unsubscribe: 'allow',
         session_create: 'ask',
         session_close: 'ask',
         terminal_read: 'allow',

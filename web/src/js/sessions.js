@@ -2533,6 +2533,9 @@
     }
 
     _cacheAgentState(sessionId, state, exitCode) {
+        if (state && this._agentWatchedSessions?.has(sessionId)) {
+            this._agentNotifySessionEvent?.('acp_state', sessionId, { state, exitCode });
+        }
         const row = this.sessions?.find(s => s.id === sessionId);
         if (!row || row._cachedAt || !state) return;
         const code = state === 'exited' && Number.isInteger(exitCode) ? exitCode : null;

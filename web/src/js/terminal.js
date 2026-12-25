@@ -9743,7 +9743,9 @@
             this._refreshPreviewDevice(preview.device_id);
             return;
         }
-        if (this._splitView && !this._splitMayOpen(sessionId)) return;
+        const agentBg = this._agentBackgroundAttachSid === sessionId
+            && !this._splitView?.connection?.restricted;
+        if (this._splitView && !agentBg && !this._splitMayOpen(sessionId)) return;
         if (!this._splitView && this._splitMobileViews && sessionId !== this.currentSessionId
             && this._splitPane(sessionId) && this._shellBillingActive && this._billingTierUnderQuota()
             && this._liveTerminalStreams(sessionId) >= 1) return;
@@ -11875,6 +11877,9 @@
         if (this._acpInstallJobs?.has(entry.sessionId)) {
             this._feedAcpInstallOutput(entry.sessionId, chunk);
         }
+        if (this._agentWatchedSessions?.has(entry.sessionId)) {
+            this._agentNotifySessionEvent?.('pty_output', entry.sessionId, { chunk });
+        }
         if (!entry.renderBuffer) entry.renderBuffer = [];
         entry.renderBuffer.push(chunk);
         this._enforceRenderBufferHardLimit(entry);
@@ -12894,6 +12899,9 @@
                 if (entry.reconnectTimer) { clearTimeout(entry.reconnectTimer); entry.reconnectTimer = null; }
                 this.fetchSessions();
                 this._emitCdpEvent('session_status_changed', { id: sessionId, status: 'lost' });
+                if (this._agentWatchedSessions?.has(sessionId)) {
+                    this._agentNotifySessionEvent?.('session_ended', sessionId, { status: 'lost' });
+                }
             } else if (msg.status === 'exited') {
                 // Frozen view: the row is KNOWN dead — the initial exited
                 // status (and any duplicate) is expected noise around the
@@ -12912,6 +12920,11 @@
                 if (entry.reconnectTimer) { clearTimeout(entry.reconnectTimer); entry.reconnectTimer = null; }
                 this.fetchSessions();
                 this._emitCdpEvent('session_status_changed', { id: sessionId, status: 'exited' });
+                if (this._agentWatchedSessions?.has(sessionId)) {
+                    this._agentNotifySessionEvent?.('session_ended', sessionId, {
+                        status: 'exited', exitCode: msg.exit_code, reason: msg.data,
+                    });
+                }
             } else if (msg.status === 'error') {
                 // Frozen view: an error ROW legitimately carries its initial
                 // error status (codex P2-10) — same lifecycle-noise rule as
@@ -12928,6 +12941,9 @@
                 this._showDeadSessionOverlay(sessionId, entry);
                 this.fetchSessions();
                 this._emitCdpEvent('session_status_changed', { id: sessionId, status: 'error' });
+                if (this._agentWatchedSessions?.has(sessionId)) {
+                    this._agentNotifySessionEvent?.('session_ended', sessionId, { status: 'error', reason });
+                }
             }
         } else if (msg.type === 'error') {
             if (entry.isAcp) {

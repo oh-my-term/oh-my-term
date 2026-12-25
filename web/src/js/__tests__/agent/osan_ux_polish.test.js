@@ -81,6 +81,7 @@ function makeApp({ width = 1280, height = 800, search = '' } = {}) {
     app.showMessageGuard = vi.fn();
     app.showTermToast = vi.fn();
     app.showToast = vi.fn();
+    app._agentRefreshSessionList = vi.fn(async () => {});
     app._mountSpy = mountSpy;
     app._agentEnsureInited();
     return app;
@@ -225,5 +226,278 @@ describe('Osan UX polish (9 reported issues)', () => {
         expect(resultBox.hidden).toBe(false);
         expect(resultBox.classList.contains('is-error')).toBe(true);
         expect(resultBox.textContent).toContain('osan_test_need_url');
+    });
+
+    it('10: clamps docked ctx popover inside #agentView, removes YOLO status dup, compacts scope pill, and orders composer like ACP', () => {
+        const app = makeApp({ width: 2040, height: 900 });
+        app.switchAgentView(true);
+
+        // Popover stays strictly inside a right-docked #agentView (x: 1600..2040).
+        const agentView = document.getElementById('agentView');
+        agentView.getBoundingClientRect = () => ({ left: 1600, top: 0, right: 2040, bottom: 900, width: 440, height: 900 });
+        const ctxBtn = document.getElementById('agentCtxBtn');
+        ctxBtn.getBoundingClientRect = () => ({ left: 1760, right: 1830, top: 840, bottom: 870, width: 70, height: 30 });
+        ctxBtn.click();
+        const pop = document.getElementById('agentPopover');
+        expect(pop).not.toBeNull();
+        const left = parseInt(pop.style.left, 10);
+        expect(left).toBeGreaterThanOrEqual(1608);
+        expect(left).toBeLessThanOrEqual(2040 - 240 - 8);
+
+        // #agentStatus never duplicates YOLO even when harness.sessionYolo/yolo is on.
+        app._agentCaps = () => ({ http: true, secrets: true });
+        app._agentState.running = true;
+        app._agentState.harness = { yolo: true, sessionYolo: true, state: { running: true } };
+        app._agentUpdateStatus('running');
+        const status = document.getElementById('agentStatus');
+        expect(status.textContent).not.toContain('YOLO');
+
+        // Scope badge is compact with full breakdown in title.
+        app._agentRenderScopeBadge({ mode: 'scoped', deviceIds: ['d1'], sessionIds: ['s1'] });
+        const scopeBtn = document.getElementById('agentScopeBtn');
+        expect(scopeBtn.textContent).toContain('osan_scope_pill_scoped');
+        expect(scopeBtn.title).toContain('osan_scope_scoped');
+
+        // Composer controls left of Send follow ACP order: Model -> ctx -> attach -> Send.
+        const controls = document.querySelector('.agent-composer-controls');
+        const orderedIds = Array.from(controls.querySelectorAll('#agentModelSelect, #agentCtxBtn, #agentAttachBtn, #agentSendBtn'))
+            .map((el) => el.id);
+        expect(orderedIds).toEqual(['agentModelSelect', 'agentCtxBtn', 'agentAttachBtn', 'agentSendBtn']);
+    });
+
+    it('11: renders rich session/device target card, 2-tab filtered scope picker with expandable 8…8 IDs, and pre-selects requested sessions', async () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+        app.allDevices = [
+            { device_id: 'a1b2c3d4e5f60718', device_name: 'host-alpha', platform: 'linux', online: true },
+            { device_id: 'b2c3d4e5f6071829', device_name: 'host-beta', platform: 'linux', online: true },
+        ];
+        app.sessions = [
+            { id: 'a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888', name: 'worker-alpha', device_id: 'a1b2c3d4e5f60718', session_kind: 'acp', agent_id: 'claude' },
+            { id: 'b2c3d4e5f6071829~22223333-4444-5555-6666-777788889999', name: 'worker-beta', device_id: 'b2c3d4e5f6071829', session_kind: 'acp', agent_id: 'codex' },
+        ];
+
+        // Single-session scope prompt shows session name + device name + short expandable ID + Allow device button.
+        let capturedNodes = null;
+        let capturedButtons = null;
+        app._agentModal = vi.fn(async (_title, nodes, buttons) => {
+            capturedNodes = nodes;
+            capturedButtons = buttons;
+            return { action: 'deny' };
+        });
+        await app._agentAskScopeGrant({
+            kind: 'session',
+            toolName: 'session_close',
+            sessionId: 'a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888',
+            deviceId: '',
+        });
+        const card = capturedNodes.find((n) => n.classList && n.classList.contains('osan-scope-target-card'));
+        expect(card).toBeTruthy();
+        expect(card.textContent).toContain('worker-alpha');
+        expect(card.textContent).toContain('host-alpha');
+        expect(capturedButtons.some((b) => b.value?.action === 'grant_device' && b.value?.deviceId === 'a1b2c3d4e5f60718')).toBe(true);
+
+        // Pick modal with 2 preselected sessions opens on Sessions tab, checks both, supports filter + 8…8 ID expand.
+        await app._agentAskScopeGrant({
+            kind: 'pick',
+            toolName: 'scope_request',
+            preselectedSessionIds: [
+                'a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888',
+                'b2c3d4e5f6071829~22223333-4444-5555-6666-777788889999',
+            ],
+        });
+        const pickBody = capturedNodes.find((n) => n.classList && n.classList.contains('osan-scope-modal-body'));
+        const sessTab = pickBody.querySelector('.osan-scope-tab[data-tab="sessions"]');
+        const devTab = pickBody.querySelector('.osan-scope-tab[data-tab="devices"]');
+        expect(sessTab.classList.contains('is-active')).toBe(true);
+        expect(devTab.classList.contains('is-active')).toBe(false);
+        const sessPanel = pickBody.querySelector('[data-panel="sessions"]');
+        const checked = Array.from(sessPanel.querySelectorAll('input[type="checkbox"]')).filter((c) => c.checked);
+        expect(checked).toHaveLength(2);
+        const idChip = sessPanel.querySelector('.osan-scope-id-chip');
+        expect(idChip.textContent).toBe('a1b2c3d4…77778888');
+        idChip.click();
+        expect(idChip.textContent).toBe('a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888');
+        const filter = pickBody.querySelector('.osan-scope-filter');
+        filter.value = '22223333';
+        filter.dispatchEvent(new window.Event('input'));
+        expect(sessPanel.querySelectorAll('.osan-scope-check-row')).toHaveLength(1);
+    });
+
+    it('12: prompts Open file / Open folder after native session export', async () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+        app._agentStore = {
+            listEvents: vi.fn(async () => [{ kind: 'message', payload: { role: 'user', blocks: [{ type: 'text', text: 'hi' }] } }]),
+            getMeta: vi.fn(async () => ({ id: 'chat-export-1', title: 'Export Test' })),
+        };
+        app._agentState.sessionId = 'chat-export-1';
+        app._agentState.sessionMeta = { id: 'chat-export-1', title: 'Export Test' };
+        const invokeSpy = vi.fn(async () => '/tmp/Export-Test.md');
+        app._fileSaveBridgeInvoke = () => invokeSpy;
+        app._saveFileViaBridge = vi.fn(async () => ({ handle: 'h-1', path: '/tmp/Export-Test.md' }));
+        app._formatDownloadSize = (n) => `${n} B`;
+        app._agentModal = vi.fn(async (_title, _nodes, buttons) => {
+            expect(buttons.map((b) => b.value)).toEqual(['open', 'reveal', 'close']);
+            return 'reveal';
+        });
+        const ok = await app._agentExportCurrentSession();
+        expect(ok).toBe(true);
+        expect(invokeSpy).toHaveBeenCalledWith('save_file_reveal', { handle: 'h-1' });
+    });
+
+    it('13: fixes Split View background attach/send, scope_request + user-prompt preselection, session_create client_key auto-resolve, and omtn network probe', async () => {
+        const [{ createBuiltinTools, ensureAttached }, { AgentHarness }] = await Promise.all([
+            import('../../agent/tools.js'),
+            import('../../agent/core.js'),
+        ]);
+        const termSrc = readSource('js/terminal.js');
+        const protoSrc = readSource('js/proto.js');
+        expect(termSrc).toContain('this._agentBackgroundAttachSid === sessionId');
+        expect(protoSrc).toContain('this._agentBackgroundSendSid === sessionId');
+
+        // ensureAttached sets _agentBackgroundAttachSid around _openSessionWS so Split View permits background attach.
+        let sawBgAttach = false;
+        const fakeApp = {
+            sessions: [{ id: 'c3d4e5f60718293a~abc12345', name: 'osan-check', device_id: 'c3d4e5f60718293a' }],
+            allDevices: [{ device_id: 'c3d4e5f60718293a', device_name: 'host-gamma', client_key: 'device', online: true }],
+            terminals: {},
+            _splitView: { panes: new Map(), connection: { restricted: false } },
+            _openSessionWS(sid) {
+                sawBgAttach = this._agentBackgroundAttachSid === sid;
+                this.terminals[sid] = { ws: { readyState: 1 }, e2eReady: true };
+            },
+            _serverUrl: 'https://omts.example.com',
+            _fetch: vi.fn(async (path) => ({ ok: true, status: 200, path })),
+        };
+        const entry = await ensureAttached(fakeApp, 'c3d4e5f60718293a~abc12345', { needE2E: false, waitMs: 500 });
+        expect(sawBgAttach).toBe(true);
+        expect(fakeApp._agentBackgroundAttachSid).toBeUndefined();
+        expect(entry).toBeTruthy();
+
+        // omt_network_probe prefers app._fetch when running cross-origin (omtn tauri://localhost -> https omts).
+        const tools = createBuiltinTools({ app: fakeApp, state: { createdSessions: new Map() } });
+        const probeRes = await tools.execute('omt_network_probe', { target: 'omts' });
+        expect(fakeApp._fetch).toHaveBeenCalledWith('/healthz', expect.objectContaining({ method: 'GET' }));
+        expect(fakeApp._fetch).toHaveBeenCalledWith('/api/v1/version', expect.objectContaining({ method: 'GET' }));
+        expect(probeRes.ok).toBe(true);
+        expect(probeRes.result.checks.every((c) => c.ok)).toBe(true);
+
+        // session_create schema no longer requires client_key.
+        const createDef = tools.get('session_create');
+        expect(createDef.input_schema.required).toEqual(['device_id', 'cmd']);
+
+        // scope_request and user-message extraction pre-select explicit session IDs.
+        const harness = new AgentHarness({
+            app: fakeApp,
+            tools,
+        });
+        harness.setScope({ mode: 'scoped', deviceIds: [], sessionIds: [] });
+        harness._turnCounter = 1;
+        harness.messages = [{
+            role: 'user',
+            blocks: [{ type: 'text', text: 'Inspect a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888 and send to b2c3d4e5f6071829~22223333-4444-5555-6666-777788889999' }],
+        }];
+        const fromDeviceList = harness._scopeRequirementFor({ name: 'device_list', input: {} });
+        expect(fromDeviceList).toEqual({
+            kind: 'pick',
+            preselectedDeviceIds: [],
+            preselectedSessionIds: [
+                'a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888',
+                'b2c3d4e5f6071829~22223333-4444-5555-6666-777788889999',
+            ],
+        });
+        const fromScopeReq = harness._scopeRequirementFor({
+            name: 'scope_request',
+            input: { session_ids: ['a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888'], reason: 'Check status' },
+        });
+        expect(fromScopeReq).toEqual({
+            kind: 'pick',
+            preselectedDeviceIds: [],
+            preselectedSessionIds: ['a1b2c3d4e5f60718~11112222-3333-4444-5555-666677778888'],
+            reason: 'Check status',
+        });
+    });
+
+    it('14: supports event-driven watchers (ACP turn_done, PTY pattern, session_ended, steer-vs-wake, watch badge)', async () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+        const sendUserMessage = vi.fn(async () => ({ status: 'done' }));
+        const steer = vi.fn();
+        const fakeHarness = {
+            sessionId: 'chat-watch-1',
+            state: { running: false },
+            _steerQueue: [],
+            sendUserMessage,
+            steer,
+        };
+        app._agentState.sessionId = 'chat-watch-1';
+        app._agentState.harness = fakeHarness;
+        app.allDevices = [{ device_id: 'dev1', device_name: 'gpu-box', online: true }];
+        app.sessions = [
+            { id: 'dev1~acp-1', name: 'build-agent', device_id: 'dev1', session_kind: 'acp', agent_id: 'claude', agent_state: 'running_tool' },
+            { id: 'dev1~pty-1', name: 'deploy-sh', device_id: 'dev1', session_kind: 'terminal', status: 'running' },
+        ];
+        app.terminals = {
+            'dev1~acp-1': {
+                ws: { readyState: 1 },
+                isAcp: true,
+                acpView: {
+                    agentState: 'running_tool',
+                    transcript: { items: [{ kind: 'assistant', text: 'Build succeeded with 0 errors.' }] },
+                },
+            },
+            'dev1~pty-1': { ws: { readyState: 1 }, isAcp: false },
+        };
+
+        // 1. Register ACP turn_done watcher (once: true) -> watch badge visible
+        const reg1 = app._agentRegisterWatcher({
+            chatId: 'chat-watch-1',
+            sessionId: 'dev1~acp-1',
+            events: ['acp_turn_done', 'acp_permission_needed'],
+            once: true,
+            note: 'Notify session B when build finishes',
+        });
+        expect(reg1.watch_id).toMatch(/^watch-/);
+        expect(reg1.current_state).toBe('running_tool');
+        expect(app._agentWatchedSessions.has('dev1~acp-1')).toBe(true);
+        const watchBtn = document.getElementById('agentWatchBtn');
+        expect(watchBtn.hidden).toBe(false);
+        expect(watchBtn.textContent).toContain('agent_watch_badge');
+
+        // 2. ACP transitions running_tool -> idle -> fires acp_turn_done, wakes idle harness, auto-unsubscribes
+        app._agentNotifySessionEvent('acp_state', 'dev1~acp-1', { state: 'idle' });
+        expect(sendUserMessage).toHaveBeenCalledTimes(1);
+        const wokePrompt = sendUserMessage.mock.calls[0][0];
+        expect(wokePrompt).toContain('[event: acp_turn_done]');
+        expect(wokePrompt).toContain('build-agent');
+        expect(wokePrompt).toContain('gpu-box');
+        expect(wokePrompt).toContain('Notify session B when build finishes');
+        expect(wokePrompt).toContain('Build succeeded with 0 errors.');
+        expect(app._agentListWatchers('chat-watch-1')).toHaveLength(0);
+        expect(watchBtn.hidden).toBe(true);
+
+        // 3. PTY pattern watcher with ANSI escape codes + busy harness -> steers instead of sendUserMessage
+        fakeHarness.state.running = true;
+        const reg2 = app._agentRegisterWatcher({
+            chatId: 'chat-watch-1',
+            sessionId: 'dev1~pty-1',
+            events: ['pty_pattern', 'session_ended'],
+            pattern: 'DEPLOY_DONE',
+            once: false,
+        });
+        expect(app._agentListWatchers('chat-watch-1')).toHaveLength(1);
+        app._agentNotifySessionEvent('pty_output', 'dev1~pty-1', { chunk: '\x1b[32mDEPLOY_DONE\x1b[0m\r\n' });
+        expect(steer).toHaveBeenCalledTimes(1);
+        expect(steer.mock.calls[0][0]).toContain('[event: pty_pattern]');
+        expect(steer.mock.calls[0][0]).toContain('DEPLOY_DONE');
+        // once: false keeps watcher registered until explicitly cancelled via popover or API
+        expect(app._agentListWatchers('chat-watch-1')).toHaveLength(1);
+        watchBtn.click();
+        const cancelBtn = document.querySelector('#agentPopover .agent-watch-item-cancel');
+        expect(cancelBtn).toBeTruthy();
+        cancelBtn.click();
+        expect(app._agentListWatchers('chat-watch-1')).toHaveLength(0);
+        expect(app._agentUnregisterWatcher(reg2.watch_id)).toBe(false);
     });
 });

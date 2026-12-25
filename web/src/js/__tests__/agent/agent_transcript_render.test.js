@@ -155,48 +155,66 @@ describe('tool cards and folding (R3b)', () => {
         expect(card.querySelector('.agent-tool-result').textContent).toBe('ok');
     });
 
-    it('folds a big tool run behind a strip, keeps the last three', () => {
+    it('folds a tool run into an ACP-style collapsible group and toggles cleanly', () => {
         const app = makeApp();
         app._agentClearTranscript();
         const ids = [];
-        for (let i = 0; i < 9; i += 1) {
+        for (let i = 0; i < 4; i += 1) {
             app._agentAppendToolStart({ id: 'k' + i, name: 'tool' + i, input: {} });
+            app._agentAppendToolResult({ tool_use_id: 'k' + i, content: 'ok', is_error: i === 2 });
             ids.push('agent-tool-k' + i);
         }
-        app._agentFoldToolGroup(ids);
-        const fold = document.querySelector('.agent-tool-fold');
+        const fold = document.querySelector('.agent-tool-fold.agent-fold-group');
         expect(fold).toBeTruthy();
-        expect(fold.textContent).toContain('first 6 folded');
-        // the first six moved inside the fold, the last three stay outside
-        expect(fold.querySelectorAll('.agent-tool').length).toBe(6);
-        const outside = document.querySelectorAll('#agentTranscript > .agent-tool');
-        expect(outside.length).toBe(3);
-        // expanding reparents everything back and removes the strip
-        fold.click();
-        expect(document.querySelector('.agent-tool-fold')).toBeNull();
-        expect(document.querySelectorAll('#agentTranscript > .agent-tool').length).toBe(9);
+        expect(fold.dataset.folded).toBe('1');
+        expect(fold.querySelectorAll('.agent-tool').length).toBe(4);
+        expect(fold.querySelector('.agent-fold-body').hidden).toBe(true);
+        expect(fold.querySelector('.agent-fold-status').className).toContain('failed');
+        // clicking toggle expands in place; clicking collapse folds back
+        fold.querySelector('.agent-fold-toggle').click();
+        expect(fold.dataset.folded).toBe('0');
+        expect(fold.querySelector('.agent-fold-body').hidden).toBe(false);
+        fold.querySelector('.agent-fold-collapse-btn').click();
+        expect(fold.dataset.folded).toBe('1');
+        expect(fold.querySelector('.agent-fold-body').hidden).toBe(true);
     });
 
-    it('replayed cards do not leak into the next live turnEnd fold (idempotence)', () => {
+    it('replayed multi-step turn folds tools and interim notes into one process group above final answer', () => {
         const app = makeApp();
         app._agentClearTranscript();
-        // replay 8 cards (one fold batch)
-        const replayMsgs = [];
-        for (let i = 0; i < 8; i += 1) {
-            replayMsgs.push({ role: 'assistant', _ts: 1000, blocks: [
-                { type: 'tool_use', id: 'r' + i, name: 't' + i, input: {} },
-            ] });
-        }
+        const replayMsgs = [
+            { role: 'user', _ts: 1000, blocks: [{ type: 'text', text: 'check devices' }] },
+            { role: 'assistant', _ts: 2000, blocks: [
+                { type: 'text', text: 'Let me check first.' },
+                { type: 'tool_use', id: 'r1', name: 'device_list', input: {} },
+            ] },
+            { role: 'user', _ts: 2500, blocks: [{ type: 'tool_result', tool_use_id: 'r1', content: '[]', is_error: false }] },
+            { role: 'assistant', _ts: 3000, blocks: [
+                { type: 'tool_use', id: 'r2', name: 'session_list', input: {} },
+            ] },
+            { role: 'user', _ts: 3500, blocks: [{ type: 'tool_result', tool_use_id: 'r2', content: '[]', is_error: false }] },
+            { role: 'assistant', _ts: 4000, blocks: [{ type: 'text', text: 'All checked and healthy.' }] },
+        ];
         app._agentRenderTranscript(replayMsgs);
-        // a live turn happens afterwards with only 2 new cards
-        app._agentTurnTools = [];
-        app._agentAppendToolStart({ id: 'n1', name: 'x', input: {} });
-        app._agentAppendToolStart({ id: 'n2', name: 'x', input: {} });
-        app._agentOnTurnEnd({ status: 'done' });
-        // exactly one fold (from the replay batch) — no nested strip
-        const folds = document.querySelectorAll('.agent-tool-fold');
+        const folds = document.querySelectorAll('.agent-tool-fold.agent-fold-group');
         expect(folds.length).toBe(1);
-        expect(folds[0].querySelectorAll('.agent-tool-fold').length).toBe(0);
+        expect(folds[0].classList.contains('mode-turn_summary')).toBe(true);
+        expect(folds[0].querySelectorAll('.agent-tool').length).toBe(2);
+        expect(folds[0].querySelectorAll('.agent-msg-assistant').length).toBe(1);
+        // Final reply sits outside the fold group at top level
+        const topReplies = document.querySelectorAll('#agentTranscript > .agent-msg-assistant');
+        expect(topReplies.length).toBe(1);
+        expect(topReplies[0].textContent).toContain('All checked and healthy.');
+
+        // A subsequent live turn does not create nested folds over replayed history
+        app._agentAppendUserLive('next');
+        app._agentAppendToolStart({ id: 'n1', name: 'x', input: {} });
+        app._agentAppendToolStart({ id: 'n2', name: 'y', input: {} });
+        app._agentOnTurnEnd({ status: 'done' });
+        const allFolds = document.querySelectorAll('.agent-tool-fold');
+        expect(allFolds.length).toBe(2);
+        expect(allFolds[0].querySelectorAll('.agent-tool-fold').length).toBe(0);
+        expect(allFolds[1].querySelectorAll('.agent-tool-fold').length).toBe(0);
     });
 
     it('replay aggregates multi-block assistant text into one message', () => {
@@ -215,15 +233,11 @@ describe('tool cards and folding (R3b)', () => {
         expect(bubbles[0].querySelector('.agent-msg-body').textContent).toContain('part two');
     });
 
-    it('a small tool run is not folded', () => {
+    it('a lone single tool call without a final reply is not folded', () => {
         const app = makeApp();
         app._agentClearTranscript();
-        const ids = [];
-        for (let i = 0; i < 5; i += 1) {
-            app._agentAppendToolStart({ id: 's' + i, name: 't', input: {} });
-            ids.push('agent-tool-s' + i);
-        }
-        app._agentFoldToolGroup(ids);
+        app._agentAppendToolStart({ id: 's0', name: 't', input: {} });
+        app._agentFoldToolGroup(['agent-tool-s0']);
         expect(document.querySelector('.agent-tool-fold')).toBeNull();
     });
 });

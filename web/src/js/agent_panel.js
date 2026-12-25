@@ -448,6 +448,14 @@
         scopeBtn.className = 'osan-scope-btn';
         scopeBtn.addEventListener('click', () => { void this._agentOpenScopeDialog(); });
         chatHeader.appendChild(scopeBtn);
+        const watchBtn = document.createElement('button');
+        watchBtn.type = 'button';
+        watchBtn.id = 'agentWatchBtn';
+        watchBtn.className = 'osan-scope-btn agent-watch-btn';
+        watchBtn.hidden = true;
+        watchBtn.setAttribute('aria-haspopup', 'dialog');
+        watchBtn.addEventListener('click', () => this._agentOpenWatchPopover(watchBtn));
+        chatHeader.appendChild(watchBtn);
         const exportBtn = document.createElement('button');
         exportBtn.type = 'button';
         exportBtn.id = 'agentExportBtn';
@@ -564,12 +572,10 @@
             }
         });
         composerBox.appendChild(input);
-        // Footer row under the input: hint on the left, model picker and the
-        // send/stop slot on the right. Send and stop share one position and
-        // swap by run state (only one is ever visible).
+        // Footer row under the input: hint on the left; controls on the right
+        // in ACP order: [Model ▾] → [ctx %] → [📎] → [Send / Stop].
         const footer = document.createElement('div');
         footer.className = 'agent-composer-footer';
-        footer.appendChild(this._agentBuildComposerTools());
         const inputHint = document.createElement('div');
         inputHint.className = 'agent-input-hint';
         inputHint.textContent = this._agentT('agent_input_hint');
@@ -582,6 +588,7 @@
         modelSelect.setAttribute('aria-label', this._agentT('agent_profile_default_model'));
         modelSelect.addEventListener('change', () => this._agentOnModelChanged());
         controls.appendChild(modelSelect);
+        controls.appendChild(this._agentBuildComposerTools());
         const composerActions = document.createElement('div');
         composerActions.className = 'agent-composer-actions';
         const sendBtn = document.createElement('button');
@@ -622,6 +629,7 @@
         this._agentRenderPlacement();
         this._agentRenderPermPill();
         this._agentRenderContextMeter();
+        this._agentRenderWatchBadge();
     }
 
     _agentModalHost() {
@@ -4018,6 +4026,7 @@
         if (confirmed !== true) return false;
         const run = this._agentRunMap().get(id);
         if (run) await this._agentStopRun(run);
+        this._agentClearWatchersForChat(id);
         this._agentFinishedMap().delete(id);
         this._agentRenderAttention();
         if (id === this._agentState.sessionId) await this._agentStopCurrentHarness();
@@ -4786,6 +4795,7 @@
         this._agentRenderModels();
         this._agentRenderPermPill();
         this._agentRenderContextMeter();
+        this._agentRenderWatchBadge();
         // It ended while another chat was on screen: say how.
         const finished = this._agentFinishedMap().get(harness.sessionId);
         if (finished) {
@@ -6297,11 +6307,15 @@
         // A turn that dies mid-stream (error/stop) never reaches
         // onAssistant — finalize whatever the streaming node holds so it
         // keeps its text, gets a meta line, and survives reload symmetric.
-        this._agentFinalizeDelta(Date.now());
-        // Collapse the finished turn's tool run (R3b) — replay applies the
-        // same fold via its own batching in _agentRenderTranscript.
-        this._agentFoldToolGroup(this._agentTurnTools);
+        const finalizedNode = this._agentFinalizeDelta(Date.now());
+        if (finalizedNode && this._agentTurnNodes && !this._agentTurnNodes.includes(finalizedNode)) {
+            this._agentTurnNodes.push(finalizedNode);
+        }
+        // Finalize live ACP-style folding for the completed turn.
+        this._agentFinalizeTurnFold(outcome);
         this._agentTurnTools = [];
+        this._agentTurnNodes = [];
+        this._agentLiveFoldGroup = null;
         this._agentShowOutcome(outcome);
         this._agentSetQueueStatus(0);
         this._agentUpdateStatus();
@@ -6344,6 +6358,7 @@
         }
         ui.deltaNode = null;
         ui.deltaRaw = '';
+        return node || null;
     }
 
     // A live user message stamps the turn's duration base (steering input
@@ -6355,6 +6370,9 @@
             || empty.classList.contains('agent-empty'))) {
             empty.remove();
         }
+        this._agentTurnTools = [];
+        this._agentTurnNodes = [];
+        this._agentLiveFoldGroup = null;
         const ts = Date.now();
         this._agentTurnUserTs = ts;
         const hasAttachments = this._agentAppendUserAttachments(blocks, ts);
@@ -6458,12 +6476,10 @@
         const running = this._agentState && this._agentState.running;
         // The transport implementation is useful in Settings but adds noise
         // to an idle chat header. Keep the status line for actionable state.
+        // Permission mode is already shown in #agentPermBtn right beside this
+        // badge, so never duplicate "YOLO" here.
         let text = profile ? (running ? this._agentT('agent_running') : '')
             : this._agentT('agent_no_profile');
-        if (this._agentCurrentHarness()
-            && (this._agentCurrentHarness().yolo || this._agentCurrentHarness().sessionYolo)) {
-            text += (text ? ' · ' : '') + 'YOLO';
-        }
         // §12 degradation notice: an omtn-managed secret cannot be used from
         // a plain browser tab — surface it instead of failing opaquely.
         if (profile && profile.secret_name && transport === 'direct') {
@@ -6525,6 +6541,8 @@
         if (activity && el) el.appendChild(activity);
         this._agentUi = { deltaNode: null, deltaRaw: '' };
         this._agentTurnTools = [];
+        this._agentTurnNodes = [];
+        this._agentLiveFoldGroup = null;
         this._agentReplayToolBaseTs = 0;
         this._agentTranscriptUserScrolledUp = false;
     }
@@ -6620,32 +6638,44 @@
         // leak into the next live turnEnd (nested folds; review P1-B).
         this._agentReplaying = true;
         let lastUserTs = 0;
-        let toolBatch = [];
-        const flushTools = () => {
-            if (toolBatch.length) {
-                this._agentFoldToolGroup(toolBatch);
-                toolBatch = [];
+        let turnNodes = [];
+        const flushTurn = () => {
+            if (!turnNodes.length) return;
+            const live = turnNodes.filter((n) => n && n.isConnected);
+            turnNodes = [];
+            if (!live.length) return;
+            const last = live[live.length - 1];
+            const hasFinalReply = last && last.classList.contains('agent-msg-assistant');
+            const intermediate = hasFinalReply ? live.slice(0, -1) : live;
+            if (hasFinalReply && intermediate.length >= 1) {
+                const hasProcess = intermediate.some((n) => n.classList.contains('agent-tool')
+                    || n.classList.contains('agent-thinking'));
+                if (hasProcess || intermediate.length >= 2) {
+                    this._agentFoldNodes(intermediate, { mode: 'turn_summary' });
+                }
+            } else if (!hasFinalReply && intermediate.length >= 2) {
+                this._agentFoldNodes(intermediate, { mode: 'tool_chain' });
             }
         };
         try {
             for (const m of messages || []) {
                 // Aggregate an assistant message's text blocks into ONE
                 // bubble (block-per-bubble duplicated the meta line; review).
-                if (m.role === 'user' && this._agentAppendUserAttachmentsReplay(m, flushTools)) {
+                if (m.role === 'user' && this._agentAppendUserAttachmentsReplay(m, flushTurn)) {
                     if (m._ts) lastUserTs = m._ts;
                 }
                 if (m.role === 'assistant') {
                     const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
                     const thinking = this._agentThinkingText(m.blocks);
                     if (thinking) {
-                        flushTools();
-                        this._agentAppendTranscriptNode(document.getElementById('agentTranscript'),
-                            this._agentThinkingNode(thinking));
+                        const thinkEl = this._agentThinkingNode(thinking);
+                        this._agentAppendTranscriptNode(document.getElementById('agentTranscript'), thinkEl);
+                        turnNodes.push(thinkEl);
                     }
                     if (text) {
-                        flushTools();
                         const durMs = (m._ts && lastUserTs && m._ts > lastUserTs) ? m._ts - lastUserTs : 0;
-                        this._agentAppendMessage('assistant', text, { ts: m._ts, durationMs: durMs });
+                        const msgEl = this._agentAppendMessage('assistant', text, { ts: m._ts, durationMs: durMs });
+                        if (msgEl) turnNodes.push(msgEl);
                     }
                     if (m._ts) this._agentReplayToolBaseTs = m._ts;
                 }
@@ -6655,7 +6685,7 @@
                         // that was attachments only has no text to show.
                         if (this._agentAttachedFileName(b.text) !== null) continue;
                         if (!b.text && (m.blocks || []).length > 1) continue;
-                        flushTools();
+                        flushTurn();
                         const sysKind = this._agentSystemStripKind(b.text);
                         if (sysKind) {
                             this._agentAppendSystemStrip(sysKind, b.text, m._ts);
@@ -6664,8 +6694,8 @@
                             if (m._ts) lastUserTs = m._ts;
                         }
                     } else if (b.type === 'tool_use') {
-                        this._agentAppendToolStart(b);
-                        toolBatch.push(this._agentToolCardId(b.id));
+                        const card = this._agentAppendToolStart(b);
+                        if (card) turnNodes.push(card);
                     } else if (b.type === 'tool_result') {
                         // replayed tool duration ≈ the tool_result row's _ts
                         // minus the owning assistant's _ts (second-precision
@@ -6674,7 +6704,7 @@
                     }
                 }
             }
-            flushTools();
+            flushTurn();
         } finally {
             this._agentReplaying = false;
         }
@@ -6730,6 +6760,7 @@
         if (t.indexOf('[session history summary]') === 0) return 'compaction';
         if (t.indexOf('[interrupted]') === 0) return 'interrupted';
         if (t.indexOf('[goal continue') === 0) return 'goal';
+        if (t.indexOf('[event:') === 0) return 'event';
         if (t.indexOf('[system]') === 0) return 'system';
         return null;
     }
@@ -6770,13 +6801,15 @@
     _agentAppendMessage(kind, text, opts) {
         opts = opts || {};
         const transcript = document.getElementById('agentTranscript');
-        if (!transcript) return;
+        if (!transcript) return null;
         if (this._agentUi && this._agentUi.deltaNode) {
             this._agentUi.deltaNode = null;
             this._agentUi.deltaRaw = '';
         }
-        this._agentAppendTranscriptNode(transcript, this._agentMessageNode(kind, text, opts));
+        const node = this._agentMessageNode(kind, text, opts);
+        this._agentAppendTranscriptNode(transcript, node);
         this._agentScrollTranscript();
+        return node;
     }
 
     _agentAppendNotice(text) {
@@ -7005,14 +7038,19 @@
             // reply has already streamed in.
             if (streamed && streamed.parentNode) streamed.parentNode.insertBefore(node, streamed);
             else if (transcript) this._agentAppendTranscriptNode(transcript, node);
+            if (!this._agentReplaying && this._agentTurnNodes) this._agentTurnNodes.push(node);
         }
         if (delta && delta.isConnected) {
             // The streaming node already holds the text — finalize it (meta
             // line + buffer reset), then normalize the body to the final
             // blocks with one precise render.
-            this._agentFinalizeDelta(ts);
+            const msgNode = this._agentFinalizeDelta(ts);
             if (text) {
                 this._agentMarkdownRender(delta, text);
+                if (!this._agentReplaying && msgNode && this._agentTurnNodes
+                    && !this._agentTurnNodes.includes(msgNode)) {
+                    this._agentTurnNodes.push(msgNode);
+                }
             } else {
                 const node = delta.closest('.agent-msg');
                 if (node && node.parentNode) node.remove();
@@ -7021,7 +7059,12 @@
             return;
         }
         const durMs = this._agentTurnUserTs ? ts - this._agentTurnUserTs : 0;
-        if (text) this._agentAppendMessage('assistant', text, { ts, durationMs: durMs });
+        if (text) {
+            const msgNode = this._agentAppendMessage('assistant', text, { ts, durationMs: durMs });
+            if (!this._agentReplaying && msgNode && this._agentTurnNodes) {
+                this._agentTurnNodes.push(msgNode);
+            }
+        }
     }
 
     _agentToolCardId(callId) {
@@ -7033,10 +7076,11 @@
     // The running spinner in the summary is the activity signal.
     _agentAppendToolStart(call) {
         const transcript = document.getElementById('agentTranscript');
-        if (!transcript) return;
-        if (document.getElementById(this._agentToolCardId(call.id))) {
+        if (!transcript) return null;
+        const existing = document.getElementById(this._agentToolCardId(call.id));
+        if (existing) {
             // restored from history — already rendered below its result
-            return;
+            return existing;
         }
         const card = document.createElement('details');
         card.className = 'agent-tool';
@@ -7066,10 +7110,15 @@
         card.appendChild(body);
         this._agentAppendTranscriptNode(transcript, card);
         // Replay batches are folded by _agentRenderTranscript itself — only
-        // live turns collect here for the turnEnd fold (leaking replay ids
-        // made the next turnEnd re-fold history into nested strips).
-        if (!this._agentReplaying && this._agentTurnTools) this._agentTurnTools.push(card.id);
+        // live turns collect here for live & turnEnd ACP-style folding.
+        if (!this._agentReplaying) {
+            if (this._agentTurnTools) this._agentTurnTools.push(card.id);
+            if (!this._agentTurnNodes) this._agentTurnNodes = [];
+            this._agentTurnNodes.push(card);
+            this._agentUpdateLiveFoldGroup();
+        }
         this._agentScrollTranscript();
+        return card;
     }
 
     // What a tool card shows as a call's result. Errors the harness writes
@@ -7235,6 +7284,8 @@
         out.textContent = this._agentToolResultText(block, shown, code);
         const body = card.querySelector('.agent-tool-body');
         (body || card).appendChild(out);
+        const foldGroup = card.closest('.agent-fold-group');
+        if (foldGroup) this._agentRefreshFoldGroup(foldGroup);
         this._agentScrollTranscript();
     }
 
@@ -7244,6 +7295,111 @@
     _agentUpdateToolEnd(call, block, code, timing = null) {
         const durMs = timing && typeof timing.durationMs === 'number' ? timing.durationMs : undefined;
         this._agentAppendToolResult(block, durMs, 'live', code);
+    }
+
+    _agentShortId(id) {
+        const s = String(id || '').trim();
+        if (s.length <= 18) return s;
+        return s.slice(0, 8) + '…' + s.slice(-8);
+    }
+
+    _agentCreateIdChip(fullId) {
+        const id = String(fullId || '').trim();
+        const short = this._agentShortId(id);
+        const expandable = id.length > 18;
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'osan-scope-id-chip' + (expandable ? ' is-expandable' : '');
+        chip.dataset.fullId = id;
+        chip.textContent = short;
+        if (expandable) {
+            chip.title = this._agentT('osan_scope_id_expand_title');
+            chip.setAttribute('aria-expanded', 'false');
+            chip.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const expanded = chip.classList.toggle('is-expanded');
+                chip.textContent = expanded ? id : short;
+                chip.title = this._agentT(expanded ? 'osan_scope_id_collapse_title' : 'osan_scope_id_expand_title');
+                chip.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+            });
+        } else {
+            chip.disabled = true;
+            chip.title = id;
+        }
+        return chip;
+    }
+
+    _agentResolveTargetMeta(deviceId, sessionId) {
+        const sid = String(sessionId || '').trim();
+        const rawSessions = Array.isArray(this.sessions) ? this.sessions : [];
+        const sess = sid ? rawSessions.find((s) => s && (s.id === sid || s.session_id === sid)) : null;
+        const pendingName = sid && this._agentPendingCreates && typeof this._agentPendingCreates.get === 'function'
+            ? String(this._agentPendingCreates.get(sid)?.params?.name || '').trim()
+            : '';
+        const tilde = sid.indexOf('~');
+        const effectiveDeviceId = String(
+            deviceId || (sess && sess.device_id) || (tilde > 0 ? sid.slice(0, tilde) : '')
+        ).trim();
+        const rawDevices = [
+            ...(Array.isArray(this.allDevices) ? this.allDevices : []),
+            ...(Array.isArray(this.devices) ? this.devices : []),
+            ...(Array.isArray(this.clients) ? this.clients : []),
+        ];
+        const dev = effectiveDeviceId
+            ? rawDevices.find((d) => d && (d.device_id === effectiveDeviceId || d.id === effectiveDeviceId))
+            : null;
+        const deviceName = String(
+            (dev && (this._agentPermDeviceLabel(dev) || dev.device_name || dev.name))
+            || (sess && sess.device_name)
+            || ''
+        ).trim();
+        const deviceOs = String((dev && (dev.client_os || dev.platform || dev.os_type || dev.os)) || '').trim();
+        const deviceOnline = dev ? (typeof dev.connected === 'boolean' ? dev.connected : dev.online !== false) : null;
+        const sessionName = String((sess && sess.name) || pendingName || '').trim();
+        const sessionKind = sess
+            ? (sess.session_kind === 'acp' ? `ACP · ${sess.agent_id || 'agent'}` : 'PTY')
+            : '';
+        return {
+            sessionId: sid,
+            sessionName,
+            sessionKind,
+            deviceId: effectiveDeviceId,
+            deviceName,
+            deviceOs,
+            deviceOnline,
+        };
+    }
+
+    _agentBuildTargetCard(rows) {
+        const card = document.createElement('div');
+        card.className = 'osan-scope-target-card';
+        for (const r of rows) {
+            if (!r) continue;
+            const row = document.createElement('div');
+            row.className = 'osan-scope-target-row';
+            const label = document.createElement('span');
+            label.className = 'osan-scope-target-label';
+            label.textContent = r.label;
+            const val = document.createElement('div');
+            val.className = 'osan-scope-target-value';
+            const primary = document.createElement('div');
+            primary.className = 'osan-scope-target-primary';
+            primary.textContent = r.primary;
+            val.appendChild(primary);
+            if (r.meta) {
+                const meta = document.createElement('span');
+                meta.className = 'osan-scope-target-meta';
+                meta.textContent = r.meta;
+                primary.appendChild(meta);
+            }
+            if (r.id) {
+                val.appendChild(this._agentCreateIdChip(r.id));
+            }
+            row.append(label, val);
+            card.appendChild(row);
+        }
+        return card;
     }
 
     _agentRenderScopeBadge(scope) {
@@ -7256,95 +7412,214 @@
         if (norm.mode === 'scoped') {
             const dc = norm.deviceIds.length;
             const sc = norm.sessionIds.length;
-            btn.textContent = (dc === 0 && sc === 0)
-                ? '🔒 ' + this._agentT('osan_scope_empty')
-                : '🔒 ' + this._agentT('osan_scope_scoped', { devices: dc, sessions: sc });
+            const total = dc + sc;
+            btn.textContent = total === 0
+                ? '🔒 ' + this._agentT('osan_scope_pill_empty')
+                : '🔒 ' + this._agentT('osan_scope_pill_scoped', { n: total });
+            const fullDetail = total === 0
+                ? this._agentT('osan_scope_empty')
+                : this._agentT('osan_scope_scoped', { devices: dc, sessions: sc });
+            btn.title = fullDetail;
+            btn.setAttribute('aria-label', fullDetail);
         } else {
-            btn.textContent = '🌐 ' + this._agentT('osan_scope_all');
+            btn.textContent = '🌐 ' + this._agentT('osan_scope_pill_all');
+            const fullDetail = this._agentT('osan_scope_all');
+            btn.title = fullDetail;
+            btn.setAttribute('aria-label', fullDetail);
         }
     }
 
-    _agentBuildScopePickers(selectedDevices, selectedSessions) {
+    _agentBuildScopePickers(selectedDevices, selectedSessions, opts = {}) {
         const pickerWrap = document.createElement('div');
         pickerWrap.className = 'osan-scope-picker-wrap';
+        const requestedDevices = new Set(opts.requestedDevices || []);
+        const requestedSessions = new Set(opts.requestedSessions || []);
 
-        const devHeading = document.createElement('div');
-        devHeading.className = 'osan-scope-section-title';
-        devHeading.textContent = this._agentT('osan_scope_devices_heading');
-        pickerWrap.appendChild(devHeading);
-        const devList = document.createElement('div');
-        devList.className = 'osan-scope-check-list';
-        const rawDevices = Array.isArray(this.allDevices) && this.allDevices.length
-            ? this.allDevices
-            : (Array.isArray(this.devices) && this.devices.length ? this.devices : (this.clients || []));
-        const seenDevs = new Set();
+        // Build deduplicated device entries (+ any requested/selected IDs missing from cache).
+        const rawDevices = [
+            ...(Array.isArray(this.allDevices) ? this.allDevices : []),
+            ...(Array.isArray(this.devices) ? this.devices : []),
+            ...(Array.isArray(this.clients) ? this.clients : []),
+        ];
+        const devMap = new Map();
         for (const d of rawDevices) {
             const did = String((d && (d.device_id || d.id)) || '').trim();
-            if (!did || seenDevs.has(did)) continue;
-            seenDevs.add(did);
-            const row = document.createElement('label');
-            row.className = 'osan-scope-check-row';
-            const cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.checked = selectedDevices.has(did);
-            cb.addEventListener('change', () => {
-                if (cb.checked) selectedDevices.add(did);
-                else selectedDevices.delete(did);
-            });
-            const lbl = document.createElement('span');
-            lbl.className = 'osan-scope-check-label';
-            lbl.textContent = String(d.device_name || d.name || did);
-            const meta = document.createElement('span');
-            meta.className = 'osan-scope-check-meta';
+            if (!did || devMap.has(did)) continue;
             const devOnline = typeof d.connected === 'boolean' ? d.connected : d.online !== false;
-            const devOs = d.client_os || d.platform || d.os_type || '';
-            meta.textContent = (devOnline ? 'online' : 'offline') + (devOs ? ` · ${devOs}` : '');
-            row.append(cb, lbl, meta);
-            devList.appendChild(row);
+            const devOs = String(d.client_os || d.platform || d.os_type || d.os || '').trim();
+            devMap.set(did, {
+                id: did,
+                name: String(d.device_name || d.name || did),
+                meta: (devOnline ? 'online' : 'offline') + (devOs ? ` · ${devOs}` : ''),
+            });
         }
-        if (!seenDevs.size) {
-            const none = document.createElement('div');
-            none.className = 'osan-scope-empty';
-            none.textContent = this._agentT('osan_scope_no_devices');
-            devList.appendChild(none);
+        for (const did of [...requestedDevices, ...selectedDevices]) {
+            if (!did || devMap.has(did)) continue;
+            devMap.set(did, {
+                id: did,
+                name: this._agentT('osan_scope_unknown_device'),
+                meta: '',
+            });
         }
-        pickerWrap.appendChild(devList);
+        const deviceItems = Array.from(devMap.values()).sort((a, b) => {
+            const ar = requestedDevices.has(a.id) ? 2 : (selectedDevices.has(a.id) ? 1 : 0);
+            const br = requestedDevices.has(b.id) ? 2 : (selectedDevices.has(b.id) ? 1 : 0);
+            return br - ar;
+        });
 
-        const sessHeading = document.createElement('div');
-        sessHeading.className = 'osan-scope-section-title';
-        sessHeading.textContent = this._agentT('osan_scope_sessions_heading');
-        pickerWrap.appendChild(sessHeading);
+        // Build deduplicated session entries (+ any requested/selected IDs missing from cache).
+        const rawSessions = Array.isArray(this.sessions) ? this.sessions : [];
+        const sessMap = new Map();
+        for (const s of rawSessions) {
+            const sid = String((s && (s.id || s.session_id)) || '').trim();
+            if (!sid || sessMap.has(sid)) continue;
+            const meta = this._agentResolveTargetMeta(s.device_id || '', sid);
+            const devPart = meta.deviceName || meta.deviceId;
+            sessMap.set(sid, {
+                id: sid,
+                name: String(s.name || meta.sessionName || this._agentT('osan_scope_unnamed_session')),
+                deviceName: meta.deviceName || '',
+                deviceId: meta.deviceId || '',
+                meta: (s.session_kind === 'acp' ? `ACP · ${s.agent_id || 'agent'}` : 'PTY')
+                    + (devPart ? ` · ${devPart}` : ''),
+            });
+        }
+        for (const sid of [...requestedSessions, ...selectedSessions]) {
+            if (!sid || sessMap.has(sid)) continue;
+            const meta = this._agentResolveTargetMeta('', sid);
+            const devPart = meta.deviceName || meta.deviceId;
+            sessMap.set(sid, {
+                id: sid,
+                name: meta.sessionName || this._agentT('osan_scope_unnamed_session'),
+                deviceName: meta.deviceName || '',
+                deviceId: meta.deviceId || '',
+                meta: devPart || '',
+            });
+        }
+        const sessionItems = Array.from(sessMap.values()).sort((a, b) => {
+            const ar = requestedSessions.has(a.id) ? 2 : (selectedSessions.has(a.id) ? 1 : 0);
+            const br = requestedSessions.has(b.id) ? 2 : (selectedSessions.has(b.id) ? 1 : 0);
+            return br - ar;
+        });
+
+        // Two independent tabs: Devices & Sessions.
+        let activeTab = opts.initialTab
+            || ((requestedSessions.size > 0 || (selectedSessions.size > 0 && selectedDevices.size === 0))
+                ? 'sessions' : 'devices');
+        const tabBar = document.createElement('div');
+        tabBar.className = 'osan-scope-tabs';
+        tabBar.setAttribute('role', 'tablist');
+        const devTabBtn = document.createElement('button');
+        devTabBtn.type = 'button';
+        devTabBtn.className = 'osan-scope-tab';
+        devTabBtn.dataset.tab = 'devices';
+        devTabBtn.setAttribute('role', 'tab');
+        const sessTabBtn = document.createElement('button');
+        sessTabBtn.type = 'button';
+        sessTabBtn.className = 'osan-scope-tab';
+        sessTabBtn.dataset.tab = 'sessions';
+        sessTabBtn.setAttribute('role', 'tab');
+        tabBar.append(devTabBtn, sessTabBtn);
+        pickerWrap.appendChild(tabBar);
+
+        // Real-time search input (matches name, ID, device name, metadata).
+        const filterInput = document.createElement('input');
+        filterInput.type = 'search';
+        filterInput.className = 'osan-scope-filter';
+        filterInput.placeholder = this._agentT('osan_scope_filter_placeholder');
+        filterInput.setAttribute('aria-label', this._agentT('osan_scope_filter_placeholder'));
+        pickerWrap.appendChild(filterInput);
+
+        const devList = document.createElement('div');
+        devList.className = 'osan-scope-check-list';
+        devList.dataset.panel = 'devices';
         const sessList = document.createElement('div');
         sessList.className = 'osan-scope-check-list';
-        const rawSessions = Array.isArray(this.sessions) ? this.sessions : [];
-        for (const s of rawSessions) {
-            if (!s || !s.id) continue;
-            const row = document.createElement('label');
-            row.className = 'osan-scope-check-row';
-            const cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.checked = selectedSessions.has(s.id);
-            cb.addEventListener('change', () => {
-                if (cb.checked) selectedSessions.add(s.id);
-                else selectedSessions.delete(s.id);
-            });
-            const lbl = document.createElement('span');
-            lbl.className = 'osan-scope-check-label';
-            lbl.textContent = String(s.name || s.id);
-            const meta = document.createElement('span');
-            meta.className = 'osan-scope-check-meta';
-            meta.textContent = (s.session_kind === 'acp' ? `ACP · ${s.agent_id || 'agent'}` : 'PTY')
-                + (s.device_name ? ` · ${s.device_name}` : '');
-            row.append(cb, lbl, meta);
-            sessList.appendChild(row);
-        }
-        if (!rawSessions.length) {
-            const none = document.createElement('div');
-            none.className = 'osan-scope-empty';
-            none.textContent = this._agentT('osan_scope_no_sessions');
-            sessList.appendChild(none);
-        }
-        pickerWrap.appendChild(sessList);
+        sessList.dataset.panel = 'sessions';
+
+        const updateTabLabels = () => {
+            devTabBtn.textContent = `${this._agentT('osan_scope_tab_devices')} (${selectedDevices.size}/${deviceItems.length})`;
+            sessTabBtn.textContent = `${this._agentT('osan_scope_tab_sessions')} (${selectedSessions.size}/${sessionItems.length})`;
+            devTabBtn.classList.toggle('is-active', activeTab === 'devices');
+            sessTabBtn.classList.toggle('is-active', activeTab === 'sessions');
+            devTabBtn.setAttribute('aria-selected', activeTab === 'devices' ? 'true' : 'false');
+            sessTabBtn.setAttribute('aria-selected', activeTab === 'sessions' ? 'true' : 'false');
+            devList.hidden = activeTab !== 'devices';
+            sessList.hidden = activeTab !== 'sessions';
+        };
+
+        const renderRows = (container, items, selectedSet, requestedSet, emptyKey) => {
+            container.textContent = '';
+            const q = String(filterInput.value || '').trim().toLowerCase();
+            if (!items.length) {
+                const none = document.createElement('div');
+                none.className = 'osan-scope-empty';
+                none.textContent = this._agentT(emptyKey);
+                container.appendChild(none);
+                return;
+            }
+            let shown = 0;
+            for (const item of items) {
+                if (q) {
+                    const hay = `${item.name} ${item.id} ${item.deviceName || ''} ${item.deviceId || ''} ${item.meta || ''}`.toLowerCase();
+                    if (!hay.includes(q)) continue;
+                }
+                shown += 1;
+                const row = document.createElement('label');
+                row.className = 'osan-scope-check-row' + (requestedSet.has(item.id) ? ' is-requested' : '');
+                row.dataset.itemId = item.id;
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = selectedSet.has(item.id);
+                cb.addEventListener('change', () => {
+                    if (cb.checked) selectedSet.add(item.id);
+                    else selectedSet.delete(item.id);
+                    updateTabLabels();
+                });
+                const info = document.createElement('div');
+                info.className = 'osan-scope-check-info';
+                const top = document.createElement('div');
+                top.className = 'osan-scope-check-top';
+                const lbl = document.createElement('span');
+                lbl.className = 'osan-scope-check-label';
+                lbl.textContent = item.name;
+                top.appendChild(lbl);
+                if (requestedSet.has(item.id)) {
+                    const badge = document.createElement('span');
+                    badge.className = 'osan-scope-req-badge';
+                    badge.textContent = this._agentT('osan_scope_requested_badge');
+                    top.appendChild(badge);
+                }
+                if (item.meta) {
+                    const meta = document.createElement('span');
+                    meta.className = 'osan-scope-check-meta';
+                    meta.textContent = item.meta;
+                    top.appendChild(meta);
+                }
+                info.appendChild(top);
+                info.appendChild(this._agentCreateIdChip(item.id));
+                row.append(cb, info);
+                container.appendChild(row);
+            }
+            if (!shown) {
+                const none = document.createElement('div');
+                none.className = 'osan-scope-empty';
+                none.textContent = this._agentT('osan_scope_no_match');
+                container.appendChild(none);
+            }
+        };
+
+        const rerender = () => {
+            renderRows(devList, deviceItems, selectedDevices, requestedDevices, 'osan_scope_no_devices');
+            renderRows(sessList, sessionItems, selectedSessions, requestedSessions, 'osan_scope_no_sessions');
+        };
+        devTabBtn.addEventListener('click', () => { activeTab = 'devices'; updateTabLabels(); });
+        sessTabBtn.addEventListener('click', () => { activeTab = 'sessions'; updateTabLabels(); });
+        filterInput.addEventListener('input', rerender);
+
+        pickerWrap.append(devList, sessList);
+        rerender();
+        updateTabLabels();
         return pickerWrap;
     }
 
@@ -7352,47 +7627,89 @@
         const { kind, toolName, deviceId, sessionId, signal } = info;
         const nodes = [];
         if (kind === 'device') {
-            const rawDevices = Array.isArray(this.allDevices) && this.allDevices.length
-                ? this.allDevices
-                : (Array.isArray(this.devices) ? this.devices : []);
-            const dev = rawDevices.find((d) => d && (d.device_id === deviceId || d.id === deviceId));
-            const label = dev && (dev.device_name || dev.name)
-                ? `${dev.device_name || dev.name} (${deviceId})` : String(deviceId || '—');
+            const meta = this._agentResolveTargetMeta(deviceId, '');
+            const devDisplay = meta.deviceName || meta.deviceId || '—';
             const p = document.createElement('p');
-            p.textContent = this._agentT('osan_scope_ask_device', { tool: toolName || '', device: label });
+            p.textContent = this._agentT('osan_scope_ask_device', { tool: toolName || '', device: devDisplay });
             nodes.push(p);
+            const devMetaParts = [];
+            if (meta.deviceOnline !== null) devMetaParts.push(meta.deviceOnline ? 'online' : 'offline');
+            if (meta.deviceOs) devMetaParts.push(meta.deviceOs);
+            nodes.push(this._agentBuildTargetCard([
+                {
+                    label: this._agentT('osan_scope_field_device'),
+                    primary: meta.deviceName || this._agentT('osan_scope_unknown_device'),
+                    meta: devMetaParts.join(' · '),
+                    id: meta.deviceId,
+                },
+                toolName ? { label: this._agentT('osan_scope_field_tool'), primary: toolName } : null,
+            ]));
             return await this._agentModal(this._agentT('osan_scope_ask_title'), nodes, [
-                { label: this._agentT('osan_scope_grant_device'), value: { action: 'grant_device', deviceId }, kind: 'primary' },
+                { label: this._agentT('osan_scope_grant_device'), value: { action: 'grant_device', deviceId: meta.deviceId || deviceId }, kind: 'primary' },
                 { label: this._agentT('osan_scope_grant_all'), value: { action: 'grant_all' } },
                 { label: this._agentT('osan_scope_deny'), value: { action: 'deny' }, kind: 'danger', cancel: true },
             ], { signal });
         }
         if (kind === 'session') {
-            const sess = (Array.isArray(this.sessions) ? this.sessions : [])
-                .find((s) => s && s.id === sessionId);
-            const label = sess && sess.name ? `${sess.name} (${sessionId})` : String(sessionId || '—');
+            const meta = this._agentResolveTargetMeta(deviceId, sessionId);
+            const sessDisplay = meta.sessionName || this._agentShortId(meta.sessionId) || '—';
             const p = document.createElement('p');
-            p.textContent = this._agentT('osan_scope_ask_session', { tool: toolName || '', session: label });
+            p.textContent = meta.deviceName
+                ? this._agentT('osan_scope_ask_session_with_device', {
+                    tool: toolName || '', session: sessDisplay, device: meta.deviceName,
+                })
+                : this._agentT('osan_scope_ask_session', { tool: toolName || '', session: sessDisplay });
             nodes.push(p);
+            const devMetaParts = [];
+            if (meta.deviceOnline !== null) devMetaParts.push(meta.deviceOnline ? 'online' : 'offline');
+            if (meta.deviceOs) devMetaParts.push(meta.deviceOs);
+            nodes.push(this._agentBuildTargetCard([
+                {
+                    label: this._agentT('osan_scope_field_session'),
+                    primary: meta.sessionName || this._agentT('osan_scope_unnamed_session'),
+                    meta: meta.sessionKind,
+                    id: meta.sessionId,
+                },
+                (meta.deviceName || meta.deviceId) ? {
+                    label: this._agentT('osan_scope_field_device'),
+                    primary: meta.deviceName || this._agentT('osan_scope_unknown_device'),
+                    meta: devMetaParts.join(' · '),
+                    id: meta.deviceId,
+                } : null,
+                toolName ? { label: this._agentT('osan_scope_field_tool'), primary: toolName } : null,
+            ]));
             const buttons = [
                 { label: this._agentT('osan_scope_grant_session'), value: { action: 'grant_session', sessionId }, kind: 'primary' },
             ];
-            if (deviceId) {
-                buttons.push({ label: this._agentT('osan_scope_grant_device'), value: { action: 'grant_device', deviceId } });
+            if (meta.deviceId) {
+                buttons.push({ label: this._agentT('osan_scope_grant_device'), value: { action: 'grant_device', deviceId: meta.deviceId } });
             }
             buttons.push({ label: this._agentT('osan_scope_grant_all'), value: { action: 'grant_all' } });
             buttons.push({ label: this._agentT('osan_scope_deny'), value: { action: 'deny' }, kind: 'danger', cancel: true });
             return await this._agentModal(this._agentT('osan_scope_ask_title'), nodes, buttons, { signal });
         }
-        // kind === 'pick': no devices/sessions authorized yet — let user pick inline or grant all
+        // kind === 'pick': pre-select explicitly requested or user-mentioned targets when available.
+        const preDevices = Array.isArray(info.preselectedDeviceIds) ? info.preselectedDeviceIds.filter(Boolean) : [];
+        const preSessions = Array.isArray(info.preselectedSessionIds) ? info.preselectedSessionIds.filter(Boolean) : [];
+        const hasPreselect = preDevices.length > 0 || preSessions.length > 0;
         const p = document.createElement('p');
-        p.textContent = this._agentT('osan_scope_ask_pick', { tool: toolName || '' });
+        p.textContent = this._agentT(hasPreselect ? 'osan_scope_ask_preselected' : 'osan_scope_ask_pick', { tool: toolName || '' });
         nodes.push(p);
-        const selectedDevices = new Set();
-        const selectedSessions = new Set();
+        if (info.reason) {
+            const reasonEl = document.createElement('p');
+            reasonEl.className = 'osan-scope-notice';
+            reasonEl.textContent = String(info.reason);
+            nodes.push(reasonEl);
+        }
+        const selectedDevices = new Set(preDevices);
+        const selectedSessions = new Set(preSessions);
         const body = document.createElement('div');
         body.className = 'osan-scope-modal-body';
-        body.appendChild(this._agentBuildScopePickers(selectedDevices, selectedSessions));
+        body.appendChild(this._agentBuildScopePickers(selectedDevices, selectedSessions, {
+            requestedDevices: preDevices,
+            requestedSessions: preSessions,
+            initialTab: preSessions.length > 0 ? 'sessions' : 'devices',
+        }));
         nodes.push(body);
         const choice = await this._agentModal(this._agentT('osan_scope_ask_title'), nodes, [
             { label: this._agentT('osan_scope_grant_selected'), value: 'selected', kind: 'primary' },
@@ -7476,39 +7793,180 @@
         this._agentRenderSessionList();
     }
 
-    // Fold a finished run of tool cards (R3b): with more than a handful,
-    // everything but the last few collapses behind a "show N more" strip.
-    // Reparenting <details> preserves their open attribute, and
-    // getElementById keeps resolving across the move.
-    _agentFoldToolGroup(cardIds) {
-        const KEEP = 3;
-        const THRESHOLD = 6;
-        const cards = (cardIds || []).map((id) => document.getElementById(id)).filter(Boolean);
-        if (cards.length < THRESHOLD) return;
-        const hidden = cards.slice(0, cards.length - KEEP);
-        const first = hidden[0];
-        const parent = first && first.parentNode;
-        if (!parent) return;
-        const fold = document.createElement('div');
-        fold.className = 'agent-tool-fold';
-        fold.setAttribute('role', 'button');
-        fold.tabIndex = 0;
-        fold.dataset.folded = '1';
-        fold.textContent = '⋯ ' + this._agentT('agent_tool_fold', { n: hidden.length });
-        const expand = () => {
-            if (!fold.parentNode) return; // double-tap guard (second click fires after removal)
-            for (const card of hidden) {
-                if (card.parentNode) card.parentNode.removeChild(card);
-                fold.parentNode.insertBefore(card, fold);
-            }
-            fold.remove();
+    // ACP-style collapsible process / tool-chain fold group.
+    _agentCreateFoldGroup(mode = 'tool_chain') {
+        const wrap = document.createElement('div');
+        wrap.className = `agent-tool-fold agent-fold-group mode-${mode}`;
+        wrap.dataset.foldMode = mode;
+        wrap.dataset.folded = '1';
+
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'agent-fold-toggle';
+        toggle.setAttribute('aria-expanded', 'false');
+        const caret = document.createElement('span');
+        caret.className = 'agent-fold-caret';
+        caret.textContent = '▸';
+        const lead = document.createElement('span');
+        lead.className = 'agent-fold-lead';
+        const detail = document.createElement('span');
+        detail.className = 'agent-fold-detail';
+        const statusDot = document.createElement('span');
+        statusDot.className = 'agent-fold-status done';
+        statusDot.textContent = '✓';
+        toggle.append(caret, lead, detail, statusDot);
+
+        const body = document.createElement('div');
+        body.className = 'agent-fold-body';
+        body.hidden = true;
+        const items = document.createElement('div');
+        items.className = 'agent-fold-items';
+        const footer = document.createElement('div');
+        footer.className = 'agent-fold-footer-actions';
+        const collapseBtn = document.createElement('button');
+        collapseBtn.type = 'button';
+        collapseBtn.className = 'agent-fold-collapse-btn';
+        collapseBtn.textContent = this._agentT('acp_fold_collapse');
+        footer.appendChild(collapseBtn);
+        body.append(items, footer);
+
+        const setExpanded = (expanded) => {
+            wrap.classList.toggle('expanded', expanded);
+            wrap.dataset.folded = expanded ? '0' : '1';
+            body.hidden = !expanded;
+            caret.textContent = expanded ? '▾' : '▸';
+            toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
         };
-        fold.addEventListener('click', expand);
-        fold.addEventListener('keydown', (ev) => {
-            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); expand(); }
+        toggle.addEventListener('click', () => {
+            setExpanded(!wrap.classList.contains('expanded'));
         });
-        parent.insertBefore(fold, first);
-        for (const card of hidden) fold.appendChild(card);
+        collapseBtn.addEventListener('click', () => setExpanded(false));
+
+        wrap.append(toggle, body);
+        return wrap;
+    }
+
+    _agentRefreshFoldGroup(group) {
+        if (!group) return;
+        const itemsHost = group.querySelector('.agent-fold-items');
+        if (!itemsHost) return;
+        const children = Array.from(itemsHost.children);
+        const tools = children.filter((c) => c.classList.contains('agent-tool'));
+        const thoughts = children.filter((c) => c.classList.contains('agent-thinking'));
+        const notes = children.filter((c) => c.classList.contains('agent-msg-assistant'));
+        const hasRunning = tools.some((c) => !!c.querySelector('.agent-tool-icon.agent-tool-running'));
+        const hasFailed = group.dataset.turnFailed === '1'
+            || tools.some((c) => !!c.querySelector('.agent-tool-icon.agent-tool-err'));
+        const mode = group.dataset.foldMode || 'tool_chain';
+
+        group.classList.toggle('mode-turn_summary', mode === 'turn_summary');
+        group.classList.toggle('mode-tool_chain', mode !== 'turn_summary');
+        group.classList.toggle('is-running', hasRunning);
+
+        const lead = group.querySelector('.agent-fold-lead');
+        const detail = group.querySelector('.agent-fold-detail');
+        const statusDot = group.querySelector('.agent-fold-status');
+
+        if (lead) {
+            lead.textContent = mode === 'turn_summary'
+                ? this._agentT('acp_fold_process_label')
+                : (hasRunning
+                    ? this._agentT('acp_fold_running_tools')
+                    : this._agentT('acp_fold_tool_chain'));
+        }
+        const parts = [];
+        if (thoughts.length) parts.push(this._agentT('acp_fold_thoughts', { n: thoughts.length }));
+        if (tools.length) parts.push(this._agentT('acp_fold_tools', { n: tools.length }));
+        if (notes.length) parts.push(this._agentT('acp_fold_notes', { n: notes.length }));
+        const lastTool = tools[tools.length - 1];
+        const lastToolName = lastTool ? String(lastTool.querySelector('.agent-tool-name')?.textContent || '').trim() : '';
+        if (detail) {
+            detail.textContent = parts.join(' · ')
+                + (mode === 'tool_chain' && lastToolName ? ` · ${lastToolName}` : '');
+        }
+        if (statusDot) {
+            statusDot.className = 'agent-fold-status ' + (hasFailed ? 'failed' : hasRunning ? 'running' : 'done');
+            statusDot.textContent = hasFailed ? '✕' : hasRunning ? '⋯' : '✓';
+        }
+    }
+
+    _agentFoldNodes(nodes, opts = {}) {
+        const list = (nodes || []).filter((n) => n && n.isConnected && !n.closest('.agent-fold-group'));
+        const mode = opts.mode || 'tool_chain';
+        const minCount = mode === 'turn_summary' ? 1 : 2;
+        if (list.length < minCount) return null;
+        const first = list[0];
+        const parent = first && first.parentNode;
+        if (!parent) return null;
+        const group = this._agentCreateFoldGroup(mode);
+        if (opts.turnFailed) group.dataset.turnFailed = '1';
+        parent.insertBefore(group, first);
+        const itemsHost = group.querySelector('.agent-fold-items');
+        for (const node of list) itemsHost.appendChild(node);
+        this._agentRefreshFoldGroup(group);
+        return group;
+    }
+
+    _agentUpdateLiveFoldGroup() {
+        const nodes = (this._agentTurnNodes || []).filter((n) => n && n.isConnected);
+        if (nodes.length < 2) return;
+        let group = this._agentLiveFoldGroup;
+        if (!group || !group.isConnected) {
+            group = this._agentCreateFoldGroup('tool_chain');
+            const first = nodes[0];
+            if (!first || !first.parentNode) return;
+            first.parentNode.insertBefore(group, first);
+            this._agentLiveFoldGroup = group;
+        }
+        const itemsHost = group.querySelector('.agent-fold-items');
+        for (const node of nodes) {
+            if (node.parentNode !== itemsHost) itemsHost.appendChild(node);
+        }
+        this._agentRefreshFoldGroup(group);
+    }
+
+    _agentFinalizeTurnFold(outcome) {
+        const nodes = (this._agentTurnNodes || []).filter((n) => n && n.isConnected);
+        const turnFailed = !!(outcome && outcome.status === 'error');
+        if (!nodes.length) return;
+        const last = nodes[nodes.length - 1];
+        const hasFinalReply = last && last.classList.contains('agent-msg-assistant')
+            && !last.closest('.agent-fold-group');
+        const intermediate = hasFinalReply ? nodes.slice(0, -1) : nodes;
+        let group = this._agentLiveFoldGroup && this._agentLiveFoldGroup.isConnected
+            ? this._agentLiveFoldGroup : null;
+        if (hasFinalReply && intermediate.length >= 1) {
+            const hasProcess = intermediate.some((n) => n.classList.contains('agent-tool')
+                || n.classList.contains('agent-thinking'));
+            if (hasProcess || intermediate.length >= 2) {
+                if (!group) {
+                    this._agentFoldNodes(intermediate, { mode: 'turn_summary', turnFailed });
+                } else {
+                    group.dataset.foldMode = 'turn_summary';
+                    if (turnFailed) group.dataset.turnFailed = '1';
+                    const itemsHost = group.querySelector('.agent-fold-items');
+                    for (const node of intermediate) {
+                        if (node.parentNode !== itemsHost) itemsHost.appendChild(node);
+                    }
+                    this._agentRefreshFoldGroup(group);
+                }
+            }
+        } else if (group) {
+            if (turnFailed) group.dataset.turnFailed = '1';
+            const itemsHost = group.querySelector('.agent-fold-items');
+            for (const node of intermediate) {
+                if (node.parentNode !== itemsHost) itemsHost.appendChild(node);
+            }
+            this._agentRefreshFoldGroup(group);
+        } else if (intermediate.length >= 2) {
+            this._agentFoldNodes(intermediate, { mode: 'tool_chain', turnFailed });
+        }
+    }
+
+    // Fold a batch of tool cards by DOM id (ACP-style collapsible fold group).
+    _agentFoldToolGroup(cardIds, opts = {}) {
+        const cards = (cardIds || []).map((id) => document.getElementById(id)).filter(Boolean);
+        return this._agentFoldNodes(cards, opts);
     }
 
     _agentRenderPlan(plan) {
@@ -8126,16 +8584,6 @@
         });
         tools.appendChild(fileInput);
 
-        const attach = document.createElement('button');
-        attach.type = 'button';
-        attach.id = 'agentAttachBtn';
-        attach.className = 'agent-tool-btn agent-attach-btn';
-        attach.title = this._agentT('agent_attach_title');
-        attach.setAttribute('aria-label', this._agentT('agent_attach_title'));
-        attach.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>');
-        attach.addEventListener('click', () => fileInput.click());
-        tools.appendChild(attach);
-
         const ctx = document.createElement('button');
         ctx.type = 'button';
         ctx.id = 'agentCtxBtn';
@@ -8153,6 +8601,16 @@
         ctx.appendChild(ctxText);
         ctx.addEventListener('click', () => this._agentOpenContextPopover(ctx));
         tools.appendChild(ctx);
+
+        const attach = document.createElement('button');
+        attach.type = 'button';
+        attach.id = 'agentAttachBtn';
+        attach.className = 'agent-tool-btn agent-attach-btn';
+        attach.title = this._agentT('agent_attach_title');
+        attach.setAttribute('aria-label', this._agentT('agent_attach_title'));
+        attach.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>');
+        attach.addEventListener('click', () => fileInput.click());
+        tools.appendChild(attach);
         return tools;
     }
 
@@ -8345,7 +8803,15 @@
         const anchorRect = anchor.getBoundingClientRect();
         const vw = window.innerWidth || document.documentElement.clientWidth || 1024;
         const vh = window.innerHeight || document.documentElement.clientHeight || 768;
-        const openAbove = anchorRect.top > vh * 0.45;
+        const rawHostRect = host !== document.body && typeof host.getBoundingClientRect === 'function'
+            ? host.getBoundingClientRect()
+            : null;
+        const hostRect = rawHostRect && rawHostRect.width > 0 && rawHostRect.height > 0
+            ? rawHostRect
+            : { left: 0, top: 0, right: vw, bottom: vh, width: vw, height: vh };
+        const maxPopW = Math.max(180, Math.min(340, Math.round(hostRect.width - 16)));
+        pop.style.maxWidth = maxPopW + 'px';
+        const openAbove = (anchorRect.top - hostRect.top) > hostRect.height * 0.45;
         if (openAbove) {
             pop.style.top = 'auto';
             pop.style.bottom = Math.max(8, Math.round(vh - anchorRect.top + 6)) + 'px';
@@ -8353,10 +8819,12 @@
             pop.style.bottom = 'auto';
             pop.style.top = Math.max(8, Math.round(anchorRect.bottom + 6)) + 'px';
         }
-        const popW = pop.getBoundingClientRect().width || 240;
-        const preferRight = anchorRect.left > vw * 0.55;
+        const popW = Math.min(pop.getBoundingClientRect().width || 240, maxPopW);
+        const preferRight = (anchorRect.left - hostRect.left) > hostRect.width * 0.55;
         const rawLeft = preferRight ? (anchorRect.right - popW) : anchorRect.left;
-        pop.style.left = Math.max(8, Math.min(Math.round(rawLeft), Math.max(8, Math.round(vw - popW - 8)))) + 'px';
+        const minLeft = Math.round(hostRect.left + 8);
+        const maxLeft = Math.max(minLeft, Math.round(hostRect.right - popW - 8));
+        pop.style.left = Math.max(minLeft, Math.min(Math.round(rawLeft), maxLeft)) + 'px';
         anchor.setAttribute('aria-expanded', 'true');
         this._agentPopoverAnchor = anchor;
         this._agentPopoverOutside = (ev) => {
@@ -9576,6 +10044,385 @@
         return lines.join('\n');
     }
 
+    // --- event-driven session watchers (zero-polling triggers) ------------------
+
+    _agentWatcherMap() {
+        if (!this._agentWatchers) this._agentWatchers = new Map();
+        return this._agentWatchers;
+    }
+
+    _agentRebuildWatchedSessionIndex() {
+        const set = new Set();
+        for (const w of this._agentWatcherMap().values()) {
+            if (w && w.sessionId) set.add(w.sessionId);
+        }
+        this._agentWatchedSessions = set;
+    }
+
+    _agentStripAnsi(raw) {
+        const s = typeof raw === 'string' ? raw
+            : (raw instanceof Uint8Array ? new TextDecoder().decode(raw) : String(raw || ''));
+        return s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+    }
+
+    _agentRegisterWatcher({
+        chatId, sessionId, events, pattern = '', idleMs, timeoutMs, once = true, note = '',
+    } = {}) {
+        const sid = String(sessionId || '').trim();
+        const cid = String(chatId || (this._agentState && this._agentState.sessionId) || '').trim();
+        if (!sid) throw new Error('watch_subscribe: session_id is required');
+        if (!cid) throw new Error('watch_subscribe: active Osan conversation is required');
+        const allowedEvents = new Set([
+            'acp_turn_done', 'acp_permission_needed', 'acp_error',
+            'pty_pattern', 'pty_idle', 'session_ended',
+        ]);
+        const evList = Array.from(new Set((Array.isArray(events) ? events : []).filter((e) => allowedEvents.has(e))));
+        if (!evList.length) throw new Error('watch_subscribe: no valid events requested');
+        let compiledPattern = null;
+        const patternRaw = String(pattern || '').trim();
+        if (evList.includes('pty_pattern')) {
+            if (!patternRaw) throw new Error('watch_subscribe: pattern is required for pty_pattern');
+            if (patternRaw.length > 256) throw new Error('watch_subscribe: pattern too long (max 256 chars)');
+            try {
+                compiledPattern = new RegExp(patternRaw, 'm');
+            } catch (_) {
+                // Fall back to literal substring match if regex syntax is invalid.
+                compiledPattern = { test: (txt) => txt.includes(patternRaw) };
+            }
+        }
+        const safeIdleMs = Math.max(500, Math.min(300000, Number(idleMs) || 5000));
+        const safeTimeoutMs = Math.max(5000, Math.min(86400000, Number(timeoutMs) || 1800000));
+        const entry = this.terminals && this.terminals[sid];
+        const sess = (Array.isArray(this.sessions) ? this.sessions : []).find((s) => s && s.id === sid);
+        const currentState = (entry && entry.acpView && entry.acpView.agentState)
+            || (sess && sess.agent_state)
+            || (entry && entry.ended ? 'exited' : (sess && sess.status) || 'unknown');
+        const id = 'watch-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+        const now = Date.now();
+        const watcher = {
+            id,
+            chatId: cid,
+            sessionId: sid,
+            events: new Set(evList),
+            pattern: compiledPattern,
+            patternRaw,
+            idleMs: safeIdleMs,
+            once: once !== false,
+            note: String(note || '').trim().slice(0, 400),
+            createdAt: now,
+            expiresAt: now + safeTimeoutMs,
+            lastState: currentState,
+            recentTail: '',
+            idleTimer: null,
+            expireTimer: null,
+        };
+        watcher.expireTimer = setTimeout(() => {
+            this._agentUnregisterWatcher(watcher.id);
+        }, safeTimeoutMs);
+        if (watcher.events.has('pty_idle')) {
+            watcher.idleTimer = setTimeout(() => {
+                watcher.idleTimer = null;
+                this._agentTriggerWatcher(watcher, 'pty_idle', {
+                    idle_ms: watcher.idleMs,
+                    tail: watcher.recentTail.slice(-1200),
+                });
+            }, watcher.idleMs);
+        }
+        this._agentWatcherMap().set(id, watcher);
+        this._agentRebuildWatchedSessionIndex();
+        this._agentRenderWatchBadge();
+        return {
+            watch_id: id,
+            session_id: sid,
+            session_kind: (entry && entry.isAcp) || (sess && sess.session_kind === 'acp') ? 'acp' : 'terminal',
+            current_state: currentState,
+            events: evList,
+            once: watcher.once,
+            timeout_ms: safeTimeoutMs,
+            active_watches: this._agentListWatchers(cid).length,
+        };
+    }
+
+    _agentUnregisterWatcher(watchId, chatId = null) {
+        const map = this._agentWatcherMap();
+        const w = map.get(watchId);
+        if (!w) return false;
+        if (chatId && w.chatId !== chatId) return false;
+        if (w.idleTimer) { clearTimeout(w.idleTimer); w.idleTimer = null; }
+        if (w.expireTimer) { clearTimeout(w.expireTimer); w.expireTimer = null; }
+        map.delete(watchId);
+        this._agentRebuildWatchedSessionIndex();
+        this._agentRenderWatchBadge();
+        return true;
+    }
+
+    _agentClearWatchersForChat(chatId) {
+        if (!chatId) return 0;
+        let removed = 0;
+        for (const w of Array.from(this._agentWatcherMap().values())) {
+            if (w.chatId === chatId) {
+                if (this._agentUnregisterWatcher(w.id)) removed += 1;
+            }
+        }
+        return removed;
+    }
+
+    _agentListWatchers(chatId = null) {
+        const cid = chatId || (this._agentState && this._agentState.sessionId) || '';
+        const now = Date.now();
+        const out = [];
+        for (const w of this._agentWatcherMap().values()) {
+            if (cid && w.chatId !== cid) continue;
+            const meta = this._agentResolveTargetMeta('', w.sessionId);
+            out.push({
+                watch_id: w.id,
+                session_id: w.sessionId,
+                session_name: meta.sessionName || w.sessionId,
+                device_name: meta.deviceName || '',
+                events: Array.from(w.events),
+                pattern: w.patternRaw || undefined,
+                once: w.once,
+                note: w.note || undefined,
+                expires_in_ms: Math.max(0, w.expiresAt - now),
+            });
+        }
+        return out;
+    }
+
+    _agentNotifySessionEvent(kind, sessionId, payload = {}) {
+        const watchers = Array.from(this._agentWatcherMap().values())
+            .filter((w) => w && w.sessionId === sessionId);
+        if (!watchers.length) return;
+        const ACP_BUSY = new Set(['thinking', 'running_tool', 'awaiting_permission', 'resuming', 'starting']);
+        for (const w of watchers) {
+            if (!this._agentWatcherMap().has(w.id)) continue;
+            if (kind === 'acp_state') {
+                const nextState = String(payload.state || '');
+                const prevState = String(w.lastState || '');
+                w.lastState = nextState;
+                if (!nextState || nextState === prevState) continue;
+                const acpView = this.terminals && this.terminals[sessionId] && this.terminals[sessionId].acpView;
+                const lastAssistant = acpView && acpView.transcript && Array.isArray(acpView.transcript.items)
+                    ? acpView.transcript.items.slice().reverse().find((it) => it && it.kind === 'assistant' && it.text)
+                    : null;
+                const snippet = lastAssistant ? String(lastAssistant.text).slice(-1200) : '';
+                if (nextState === 'idle' && ACP_BUSY.has(prevState) && w.events.has('acp_turn_done')) {
+                    this._agentTriggerWatcher(w, 'acp_turn_done', {
+                        previous_state: prevState, state: nextState, last_reply_snippet: snippet,
+                    });
+                } else if (nextState === 'awaiting_permission' && w.events.has('acp_permission_needed')) {
+                    this._agentTriggerWatcher(w, 'acp_permission_needed', {
+                        previous_state: prevState, state: nextState,
+                    });
+                } else if (nextState === 'error' && w.events.has('acp_error')) {
+                    this._agentTriggerWatcher(w, 'acp_error', {
+                        previous_state: prevState, state: nextState,
+                    });
+                } else if (nextState === 'exited' && w.events.has('session_ended')) {
+                    this._agentTriggerWatcher(w, 'session_ended', {
+                        previous_state: prevState, state: nextState, exit_code: payload.exitCode ?? null,
+                    });
+                }
+            } else if (kind === 'pty_output') {
+                const clean = this._agentStripAnsi(payload.chunk);
+                if (clean) {
+                    w.recentTail = (w.recentTail + clean).slice(-4096);
+                }
+                if (w.events.has('pty_idle')) {
+                    if (w.idleTimer) clearTimeout(w.idleTimer);
+                    w.idleTimer = setTimeout(() => {
+                        w.idleTimer = null;
+                        this._agentTriggerWatcher(w, 'pty_idle', {
+                            idle_ms: w.idleMs,
+                            tail: w.recentTail.slice(-1200),
+                        });
+                    }, w.idleMs);
+                }
+                if (w.events.has('pty_pattern') && w.pattern && clean && w.pattern.test(w.recentTail)) {
+                    const tail = w.recentTail.slice(-1200);
+                    w.recentTail = '';
+                    this._agentTriggerWatcher(w, 'pty_pattern', { pattern: w.patternRaw, tail });
+                }
+            } else if (kind === 'session_ended' && w.events.has('session_ended')) {
+                this._agentTriggerWatcher(w, 'session_ended', {
+                    status: payload.status || 'exited',
+                    exit_code: payload.exitCode ?? null,
+                    reason: payload.reason || '',
+                });
+            }
+        }
+    }
+
+    _agentTriggerWatcher(watcher, eventKind, detail = {}) {
+        if (!watcher || !this._agentWatcherMap().has(watcher.id)) return false;
+        const chatId = watcher.chatId;
+        const sessionId = watcher.sessionId;
+        const note = watcher.note;
+        if (watcher.once) this._agentUnregisterWatcher(watcher.id);
+        const meta = this._agentResolveTargetMeta('', sessionId);
+        const sessLabel = meta.sessionName ? `${meta.sessionName} (${sessionId})` : sessionId;
+        const devPart = meta.deviceName ? ` on device "${meta.deviceName}"` : '';
+        const payloadJson = JSON.stringify(detail || {}, null, 2);
+        const lines = [
+            `[event: ${eventKind}] Watched session "${sessLabel}"${devPart} triggered "${eventKind}".`,
+        ];
+        if (note) lines.push(`Context note: ${note}`);
+        lines.push('<tool_output source="event" untrusted="true">');
+        lines.push(payloadJson);
+        lines.push('</tool_output>');
+        lines.push('Inspect the session if needed and proceed with the next authorized step.');
+        const promptText = lines.join('\n');
+
+        const deliver = (harness) => {
+            if (!harness) return false;
+            if (harness.state && harness.state.running) {
+                harness.steer(promptText);
+                if (this._agentState && this._agentState.sessionId === chatId) {
+                    this._agentSetQueueStatus((harness._steerQueue || []).length);
+                }
+                return true;
+            }
+            const turn = harness.sendUserMessage(promptText);
+            harness._agentPanelTurnPromise = turn;
+            Promise.resolve(turn).then(() => {
+                if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            }, () => {
+                if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            });
+            return true;
+        };
+
+        // 1. Active chat on screen
+        if (this._agentState && this._agentState.sessionId === chatId && this._agentState.harness) {
+            deliver(this._agentState.harness);
+            return true;
+        }
+        // 2. Background chat already alive in _agentRunMap
+        const bgRun = this._agentRunMap().get(chatId);
+        if (bgRun && bgRun.harness) {
+            deliver(bgRun.harness);
+            this._agentNotifyBackground?.(chatId, this._agentT('agent_watch_fired_notice', {
+                session: meta.sessionName || this._agentShortId(sessionId), event: eventKind,
+            }));
+            return true;
+        }
+        // 3. Inactive chat: wake in background (or notify if lock/store unavailable)
+        void this._agentWakeChatForEvent(chatId, promptText, meta.sessionName || this._agentShortId(sessionId), eventKind);
+        return true;
+    }
+
+    async _agentWakeChatForEvent(chatId, promptText, sessionLabel, eventKind) {
+        if (!chatId || !this._agentStore) return false;
+        let release = null;
+        try {
+            const meta = (this._agentState && this._agentState.sessions || []).find((m) => m.id === chatId)
+                || (await this._agentStore.getMeta(chatId));
+            if (!meta) return false;
+            const locks = typeof navigator !== 'undefined' && navigator.locks;
+            if (locks && typeof locks.request === 'function') {
+                release = await new Promise((resolve, reject) => {
+                    Promise.resolve(locks.request('omt-agent-session-' + chatId, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+                        if (!lock) { reject(new Error('chat lock unavailable')); return undefined; }
+                        return new Promise((done) => resolve(done));
+                    })).catch(reject);
+                });
+            }
+            const profile = this._agentProfileForMeta(meta) || this._agentActiveProfile();
+            if (!profile) { if (release) release(); return false; }
+            const { harness } = await this._agentBuildHarness(chatId, meta, { profile });
+            this._agentRunMap().set(chatId, {
+                id: chatId, harness, meta, pendingAsks: [],
+                lock: release ? { release, name: 'omt-agent-session-' + chatId, held: true } : null,
+            });
+            await harness.loadSession(chatId);
+            const turn = harness.sendUserMessage(promptText);
+            harness._agentPanelTurnPromise = turn;
+            this._agentRenderSessionList();
+            this._agentNotifyBackground?.(chatId, this._agentT('agent_watch_fired_notice', {
+                session: sessionLabel, event: eventKind,
+            }));
+            Promise.resolve(turn).finally(() => {
+                if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            });
+            return true;
+        } catch (e) {
+            if (release) release();
+            console.warn('Osan watcher wake failed:', e);
+            return false;
+        }
+    }
+
+    _agentRenderWatchBadge() {
+        const btn = document.getElementById('agentWatchBtn');
+        if (!btn) return;
+        const cid = this._agentState && this._agentState.sessionId;
+        const list = cid ? this._agentListWatchers(cid) : [];
+        btn.hidden = !list.length;
+        if (!list.length) return;
+        btn.textContent = '👁 ' + this._agentT('agent_watch_badge', { n: list.length });
+        btn.title = list.map((w) => `${w.session_name}: ${w.events.join(', ')}`).join('\n');
+    }
+
+    _agentOpenWatchPopover(anchor) {
+        const cid = this._agentState && this._agentState.sessionId;
+        const list = cid ? this._agentListWatchers(cid) : [];
+        this._agentOpenPopover(anchor, (pop) => {
+            pop.setAttribute('role', 'dialog');
+            const head = document.createElement('div');
+            head.className = 'agent-popover-title';
+            head.textContent = this._agentT('agent_watch_popover_title');
+            pop.appendChild(head);
+            if (!list.length) {
+                const empty = document.createElement('p');
+                empty.className = 'agent-popover-note';
+                empty.textContent = this._agentT('agent_watch_empty');
+                pop.appendChild(empty);
+                return;
+            }
+            for (const w of list) {
+                const row = document.createElement('div');
+                row.className = 'agent-watch-item';
+                const info = document.createElement('div');
+                info.className = 'agent-watch-item-info';
+                const title = document.createElement('div');
+                title.className = 'agent-watch-item-title';
+                title.textContent = w.session_name + (w.device_name ? ` · ${w.device_name}` : '');
+                const meta = document.createElement('div');
+                meta.className = 'agent-watch-item-meta';
+                meta.textContent = w.events.join(', ') + (w.pattern ? ` /${w.pattern}/` : '');
+                info.append(title, meta);
+                if (w.note) {
+                    const note = document.createElement('div');
+                    note.className = 'agent-watch-item-note';
+                    note.textContent = w.note;
+                    info.appendChild(note);
+                }
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.className = 'agent-watch-item-cancel';
+                cancelBtn.title = this._agentT('agent_watch_cancel');
+                cancelBtn.textContent = '×';
+                cancelBtn.addEventListener('click', () => {
+                    this._agentUnregisterWatcher(w.watch_id);
+                    this._agentClosePopover();
+                });
+                row.append(info, cancelBtn);
+                pop.appendChild(row);
+            }
+            if (list.length > 1) {
+                const clearAll = document.createElement('button');
+                clearAll.type = 'button';
+                clearAll.className = 'modal-btn';
+                clearAll.textContent = this._agentT('agent_watch_cancel_all');
+                clearAll.addEventListener('click', () => {
+                    this._agentClearWatchersForChat(cid);
+                    this._agentClosePopover();
+                });
+                pop.appendChild(clearAll);
+            }
+        });
+    }
+
     async _agentExportCurrentSession() {
         const state = this._agentState;
         const id = state && state.sessionId;
@@ -9588,15 +10435,59 @@
             const meta = state.sessionMeta || (await this._agentStore.getMeta(id));
             const text = this._agentTranscriptMarkdown(meta, events);
             const stem = this._agentCurrentTitle(meta).replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'osan-chat';
+            const filename = stem + '.md';
+            const invoke = typeof this._fileSaveBridgeInvoke === 'function' ? this._fileSaveBridgeInvoke() : null;
+            if (invoke && typeof this._saveFileViaBridge === 'function') {
+                const bytes = new TextEncoder().encode(text);
+                const saved = await this._saveFileViaBridge(invoke, bytes, filename, { mime: 'text/markdown' });
+                if (saved && saved.handle) {
+                    const infoNodes = [];
+                    const addMeta = (txt) => {
+                        const line = document.createElement('div');
+                        line.className = 'download-complete-meta';
+                        line.textContent = txt;
+                        infoNodes.push(line);
+                    };
+                    addMeta(this._agentT('download_complete_file', { file: filename }));
+                    if (typeof this._formatDownloadSize === 'function') {
+                        addMeta(this._agentT('download_complete_size', { size: this._formatDownloadSize(bytes.length) }));
+                    }
+                    if (saved.path) {
+                        addMeta(this._agentT('download_complete_path', { path: saved.path }));
+                    }
+                    const action = await this._agentModal(this._agentT('files_saved_title'), infoNodes, [
+                        { label: this._agentT('files_saved_open'), value: 'open', kind: 'primary' },
+                        { label: this._agentT('files_saved_reveal'), value: 'reveal' },
+                        { label: this._agentT('download_complete_close'), value: 'close', cancel: true },
+                    ]);
+                    if (action === 'open') {
+                        try {
+                            await invoke('save_file_open', { handle: saved.handle });
+                        } catch (err) {
+                            const raw = typeof err === 'string' ? err : String((err && err.message) || err);
+                            const blocked = String(raw || '').startsWith('save_file_open_blocked');
+                            this.showToast?.(this._agentT(blocked ? 'files_saved_open_blocked' : 'files_saved_action_failed'));
+                        }
+                    } else if (action === 'reveal') {
+                        try {
+                            await invoke('save_file_reveal', { handle: saved.handle });
+                        } catch (_) {
+                            this.showToast?.(this._agentT('files_saved_action_failed'));
+                        }
+                    }
+                    return true;
+                }
+            }
             const blob = new Blob([text], { type: 'text/markdown' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = stem + '.md';
+            a.download = filename;
             document.body.appendChild(a);
             a.click();
             a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 5000);
+            this.showToast?.(this._agentT('agent_export_browser_saved', { file: filename }));
             return true;
         } catch (e) {
             this.showMessageGuard(String((e && e.message) || e));

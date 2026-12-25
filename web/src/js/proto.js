@@ -243,7 +243,8 @@ _sendFrameEncrypted(ws, session, headerFields, body, onSettled) {
  * @param {WebSocket} [ws] — optional, defaults to this.ws
  */
 _sendInput(sessionId, data, ws, onSettled) {
-    if (this._splitView && (this.currentSessionId !== sessionId
+    const agentBg = this._agentBackgroundSendSid === sessionId;
+    if (this._splitView && !agentBg && (this.currentSessionId !== sessionId
         || this._splitView.panes.get(sessionId)?.minimized !== false
         || !this._splitMayOpen(sessionId) || this.terminals[sessionId]?.splitFrozen)) return false;
     return this._sendTerminalInputFrame(sessionId, data, ws || this.ws, onSettled);

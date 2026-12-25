@@ -8810,14 +8810,93 @@ svg[stroke="currentColor"] {
             white-space: pre-wrap; word-break: break-word; max-height: 220px;
             overflow-y: auto;
         }
-        /* "show N more tools" fold strip (R3b, second level) */
+        /* ACP-aligned collapsible process & tool-chain fold group */
         .agent-tool-fold {
-            align-self: flex-start; cursor: pointer; font-size: 12px;
-            color: var(--omt-muted); padding: 4px 10px; user-select: none;
-            border: 1px solid var(--omt-border-soft); border-radius: 8px; background: var(--omt-surface);
+            border: 1px solid var(--omt-border-soft);
+            border-radius: 9px;
+            background: color-mix(in srgb, var(--omt-surface) 78%, var(--omt-bg));
+            overflow: hidden;
+            width: 100%;
+            box-sizing: border-box;
         }
-        .agent-tool-fold:hover { border-color: var(--omt-accent); color: var(--omt-accent); }
-        .agent-tool-fold > .agent-tool { margin-top: 6px; }
+        .agent-tool-fold.is-running {
+            border-color: color-mix(in srgb, var(--omt-info) 40%, var(--omt-border-soft));
+        }
+        .agent-fold-toggle {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            border: 0;
+            background: transparent;
+            color: var(--omt-muted);
+            padding: 7px 11px;
+            font-size: 12px;
+            font-family: var(--omt-ui-font);
+            cursor: pointer;
+            text-align: left;
+            box-sizing: border-box;
+        }
+        .agent-fold-toggle:hover {
+            background: var(--omt-surface-hover);
+            color: var(--omt-text);
+        }
+        .agent-fold-caret {
+            font-size: 10px;
+            flex-shrink: 0;
+            opacity: 0.8;
+        }
+        .agent-fold-lead {
+            font-weight: 600;
+            color: var(--omt-text);
+            flex-shrink: 0;
+        }
+        .agent-fold-detail {
+            color: var(--omt-muted);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            min-width: 0;
+        }
+        .agent-fold-status {
+            margin-left: auto;
+            font-size: 11.5px;
+            font-weight: 700;
+            flex-shrink: 0;
+        }
+        .agent-fold-status.done { color: var(--omt-success); }
+        .agent-fold-status.running { color: var(--omt-info); }
+        .agent-fold-status.failed { color: var(--omt-danger); }
+        .agent-fold-body {
+            border-top: 1px solid var(--omt-border-soft);
+            padding: 8px 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            background: var(--omt-bg);
+        }
+        .agent-fold-body[hidden] { display: none; }
+        .agent-fold-items {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .agent-fold-footer-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .agent-fold-collapse-btn {
+            border: 1px solid color-mix(in srgb, var(--omt-accent) 36%, var(--omt-border-soft));
+            background: var(--omt-accent-soft);
+            color: var(--omt-accent);
+            border-radius: 6px;
+            padding: 3px 10px;
+            font-size: 11.5px;
+            font-weight: 500;
+            cursor: pointer;
+        }
+        .agent-fold-collapse-btn:hover { border-color: var(--omt-accent); }
         .agent-tool-ok { color: var(--omt-success); }
         .agent-tool-err { color: var(--omt-danger); }
         .agent-composer { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
@@ -9347,9 +9426,9 @@ svg[stroke="currentColor"] {
             .agent-composer textarea { min-height: 56px; }
             .agent-composer-footer { flex-wrap: nowrap; gap: 6px; }
             .agent-input-hint { display: none; }
-            .agent-composer-controls { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 6px; }
-            .agent-composer-controls .omt-dd-btn { flex: 0 1 auto; min-width: 0; max-width: 170px; padding: 4px 8px; font-size: 11.5px; }
-            .agent-composer-model { flex: 0 1 auto; width: auto; min-width: 0; max-width: 170px; }
+            .agent-composer-controls { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 5px; }
+            .agent-composer-controls .omt-dd-btn { flex: 0 1 auto; min-width: 0; max-width: 170px; margin-right: auto; padding: 4px 8px; font-size: 11.5px; }
+            .agent-composer-model { flex: 0 1 auto; width: auto; min-width: 0; max-width: 170px; margin-right: auto; }
             .agent-composer-actions .modal-btn { min-height: 32px; padding: 4px 11px; font-size: 12px; }
             .agent-ctx-bar { display: none; }
             .agent-welcome-tasks { grid-template-columns: 1fr; max-width: 330px; }
@@ -19442,29 +19521,92 @@ select:not([hidden]) {
     color: var(--omt-muted);
     margin-top: 2px;
 }
+.osan-scope-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+}
+.osan-scope-tab {
+    border: 1px solid var(--omt-border);
+    background: var(--omt-surface);
+    color: var(--omt-muted);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+}
+.osan-scope-tab:hover {
+    color: var(--omt-text);
+    border-color: var(--omt-accent);
+}
+.osan-scope-tab.is-active {
+    border-color: var(--omt-accent);
+    background: var(--omt-accent-soft);
+    color: var(--omt-accent);
+}
+.osan-scope-filter {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-input-bg, var(--omt-bg));
+    color: var(--omt-text);
+    font: 12px/1.4 var(--omt-ui-font);
+    outline: none;
+}
+.osan-scope-filter:focus {
+    border-color: var(--omt-accent);
+}
 .osan-scope-check-list {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    max-height: 180px;
+    max-height: 240px;
     overflow-y: auto;
     padding: 4px;
     border-radius: 8px;
     border: 1px solid var(--omt-border-soft);
     background: var(--omt-bg);
 }
+.osan-scope-check-list[hidden] {
+    display: none !important;
+}
 .osan-scope-check-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
-    padding: 5px 8px;
+    padding: 6px 8px;
     border-radius: 6px;
     cursor: pointer;
     font-size: 12.5px;
     color: var(--omt-text);
 }
+.osan-scope-check-row input[type="checkbox"] {
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+.osan-scope-check-row.is-requested {
+    background: color-mix(in srgb, var(--omt-accent-soft) 65%, transparent);
+    border: 1px solid color-mix(in srgb, var(--omt-accent) 35%, transparent);
+}
 .osan-scope-check-row:hover {
     background: var(--omt-surface-raised);
+}
+.osan-scope-check-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1;
+    min-width: 0;
+}
+.osan-scope-check-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
 }
 .osan-scope-check-label {
     flex: 1;
@@ -19474,11 +19616,85 @@ select:not([hidden]) {
     white-space: nowrap;
     font-weight: 500;
 }
+.osan-scope-req-badge {
+    flex-shrink: 0;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--omt-accent-soft);
+    color: var(--omt-accent);
+}
 .osan-scope-check-meta {
     font-size: 11px;
     font-family: var(--omt-mono-font);
     color: var(--omt-muted);
     flex-shrink: 0;
+}
+.osan-scope-id-chip {
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 1px 6px;
+    border: 1px solid var(--omt-border-soft);
+    border-radius: 5px;
+    background: var(--omt-surface);
+    color: var(--omt-subtle);
+    font: 10.5px/1.35 var(--omt-mono-font);
+    text-align: left;
+    word-break: break-all;
+}
+.osan-scope-id-chip.is-expandable {
+    cursor: pointer;
+}
+.osan-scope-id-chip.is-expandable:hover {
+    border-color: var(--omt-accent);
+    color: var(--omt-accent);
+}
+.osan-scope-id-chip.is-expanded {
+    color: var(--omt-text);
+    border-color: var(--omt-accent);
+    background: var(--omt-accent-soft);
+}
+.osan-scope-target-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--omt-border-soft);
+    border-radius: 9px;
+    background: var(--omt-bg);
+}
+.osan-scope-target-row {
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr);
+    gap: 8px;
+    align-items: start;
+    font-size: 12px;
+}
+.osan-scope-target-label {
+    color: var(--omt-muted);
+    font-weight: 600;
+}
+.osan-scope-target-value {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+.osan-scope-target-primary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    color: var(--omt-text);
+    font-weight: 600;
+    word-break: break-word;
+}
+.osan-scope-target-meta {
+    font-size: 11px;
+    font-weight: 500;
+    font-family: var(--omt-mono-font);
+    color: var(--omt-muted);
 }
 .osan-scope-empty {
     font-size: 12px;
@@ -21846,6 +22062,21 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
 
 .agent-notice { white-space: pre-wrap; }
 .agent-export-btn { margin-left: 0; }
+.agent-watch-btn[hidden] { display: none; }
+.agent-watch-btn { color: var(--omt-info); border-color: color-mix(in srgb, var(--omt-info) 45%, var(--omt-border)); }
+.agent-watch-item {
+    display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px;
+    border-radius: 7px; border: 1px solid var(--omt-border-soft); background: var(--omt-bg);
+}
+.agent-watch-item-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.agent-watch-item-title { font-weight: 600; color: var(--omt-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-watch-item-meta { font-size: 11px; color: var(--omt-muted); font-family: var(--omt-mono-font); overflow-wrap: anywhere; }
+.agent-watch-item-note { font-size: 11px; color: var(--omt-subtle); overflow-wrap: anywhere; }
+.agent-watch-item-cancel {
+    flex: 0 0 auto; border: 0; background: transparent; color: var(--omt-muted);
+    cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 5px; border-radius: 5px;
+}
+.agent-watch-item-cancel:hover { color: var(--omt-danger); background: var(--omt-danger-soft); }
 .agent-chat-header { gap: 6px; }
 body.agent-docked .agent-chat-header .osan-scope-btn { padding: 0 8px; font-size: 11px; }
 .osan-session-running {
@@ -21910,9 +22141,9 @@ body.agent-docked .agent-transcript { padding: 10px 12px; }
 body.agent-docked .agent-composer { padding: 8px 10px 10px; }
 body.agent-docked .agent-composer-footer { flex-wrap: nowrap; gap: 6px; }
 body.agent-docked .agent-input-hint { display: none; }
-body.agent-docked .agent-composer-controls { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 6px; }
-body.agent-docked .agent-composer-controls .omt-dd-btn { flex: 0 1 auto; min-width: 0; max-width: 170px; padding: 4px 8px; font-size: 11.5px; }
-body.agent-docked .agent-composer-model { flex: 0 1 auto; min-width: 0; max-width: 170px; }
+body.agent-docked .agent-composer-controls { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 5px; }
+body.agent-docked .agent-composer-controls .omt-dd-btn { flex: 0 1 auto; min-width: 0; max-width: 170px; margin-right: auto; padding: 4px 8px; font-size: 11.5px; }
+body.agent-docked .agent-composer-model { flex: 0 1 auto; min-width: 0; max-width: 170px; margin-right: auto; }
 body.agent-docked .agent-ctx-bar { width: 22px; }
 .agent-test-result {
     margin-top: 8px;

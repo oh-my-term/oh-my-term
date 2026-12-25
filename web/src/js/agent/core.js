@@ -96,6 +96,9 @@ const UNTRUSTED_SOURCE = {
     session_list: 'relay',
     session_create: 'relay',
     device_list: 'relay',
+    scope_request: 'relay',
+    watch_subscribe: 'diagnostics',
+    watch_list: 'diagnostics',
     js_run: 'sandbox',
 };
 
@@ -118,6 +121,7 @@ const SCOPE_SESSION_TOOLS = new Set([
     'acp_session_read',
     'acp_session_prompt',
     'acp_session_control',
+    'watch_subscribe',
 ]);
 const SCOPE_INVENTORY_TOOLS = new Set([
     'device_list',
@@ -1415,6 +1419,7 @@ export class AgentHarness {
             '  Commands can affect the real device: inspect the target and command',
             "  before execution and honor the user's stated scope.",
             '- Prefer terminal_exec or terminal_wait over repeated terminal_read polling.',
+            '- For long-running tasks (waiting for an ACP agent to finish its turn or a long PTY command to complete), NEVER poll in a loop with sleep/read. Instead call watch_subscribe (e.g. events: ["acp_turn_done", "acp_permission_needed", "acp_error"] for ACP, or ["pty_pattern", "pty_idle", "session_ended"] for PTY), then end your turn concisely stating what you are watching. The harness will automatically wake you with zero polling token cost as soon as the event fires.',
             '',
             'Tool usage:',
             '- For oh-my-term self-diagnosis, call omt_diagnose, omt_console_logs, and omt_network_probe first to gather concrete evidence.',
@@ -1422,6 +1427,7 @@ export class AgentHarness {
             '- For coding tasks delegated to Claude Code, Codex, Antigravity, Pi, etc., use acp_session_create, acp_session_prompt, acp_session_read, and acp_session_control.',
             '- Fan out: terminal_exec and acp_session_prompt calls on DIFFERENT sessions issued in the same reply run concurrently once allowed. For the same step on several devices, issue all the calls together instead of one device per reply; then compare the results side by side and report per device.',
             '- Start multi-device work from device_list and session_list, not from names you remember: devices go offline and sessions end.',
+            '- When the user explicitly provides specific session_id(s) or device_id(s) that are not yet authorized in scope, call scope_request with those exact session_ids / device_ids first (instead of blind device_list) so the approval dialog pre-selects them for one-click confirmation and returns their metadata.',
             '- When something about your own behaviour is in question (a tool missing, a provider error, context running out, a permission that keeps being asked), call osan_status before guessing.',
             '- Keep plan_update current for multi-step work; skip plans for simple tasks.',
             '- Reuse suitable sessions. Never interrupt an active command',
@@ -1751,9 +1757,89 @@ export class AgentHarness {
         return String((rec && rec.device_id) || '').trim();
     }
 
+    _extractMentionedTargetsFromLastUserMessage() {
+        const out = { deviceIds: [], sessionIds: [] };
+        const msgs = Array.isArray(this.messages) ? this.messages : [];
+        let lastText = '';
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+            const m = msgs[i];
+            if (!m || m.role !== 'user') continue;
+            const text = (m.blocks || [])
+                .filter((b) => b && b.type === 'text' && typeof b.text === 'string' && !/^\[attached file:/.test(b.text))
+                .map((b) => b.text)
+                .join('\n')
+                .trim();
+            if (text) { lastText = text; break; }
+        }
+        if (!lastText) return out;
+        const seenSess = new Set();
+        const sidRe = /\b([0-9a-f]{8,64}~[0-9a-zA-Z_-]{8,64})\b/g;
+        let match;
+        while ((match = sidRe.exec(lastText)) !== null) {
+            const sid = match[1];
+            if (!seenSess.has(sid)) {
+                seenSess.add(sid);
+                out.sessionIds.push(sid);
+            }
+        }
+        const rawDevices = this.app
+            ? (Array.isArray(this.app.allDevices) && this.app.allDevices.length
+                ? this.app.allDevices
+                : (Array.isArray(this.app.devices) ? this.app.devices : []))
+            : [];
+        const seenDev = new Set();
+        for (const d of rawDevices) {
+            const did = String((d && (d.device_id || d.id)) || '').trim();
+            if (did && did.length >= 8 && lastText.includes(did) && !seenDev.has(did)) {
+                // Avoid pre-selecting the entire device when it only appeared as the
+                // prefix of an explicit session_id (deviceId~uuid) in the prompt.
+                const stripped = lastText.replace(sidRe, '');
+                if (stripped.includes(did)) {
+                    seenDev.add(did);
+                    out.deviceIds.push(did);
+                }
+            }
+        }
+        return out;
+    }
+
     _scopeRequirementFor(call) {
         if (!call || !this.scope || this.scope.mode !== 'scoped') return null;
         const input = call.input && typeof call.input === 'object' ? call.input : {};
+        if (call.name === 'scope_request') {
+            const reqSessions = Array.isArray(input.session_ids)
+                ? Array.from(new Set(input.session_ids.map((v) => String(v || '').trim()).filter(Boolean)))
+                : [];
+            const reqDevices = Array.isArray(input.device_ids)
+                ? Array.from(new Set(input.device_ids.map((v) => String(v || '').trim()).filter(Boolean)))
+                : [];
+            const missingDevices = reqDevices.filter((did) => !this.scope.deviceIds.includes(did));
+            const missingSessions = reqSessions.filter((sid) => {
+                if (this.scope.sessionIds.includes(sid)) return false;
+                const did = this._findSessionDeviceId(sid);
+                if (did && this.scope.deviceIds.includes(did)) return false;
+                return true;
+            });
+            if (!missingDevices.length && !missingSessions.length) {
+                if (!reqDevices.length && !reqSessions.length
+                    && this.scope.deviceIds.length === 0 && this.scope.sessionIds.length === 0) {
+                    const hinted = this._extractMentionedTargetsFromLastUserMessage();
+                    return {
+                        kind: 'pick',
+                        preselectedDeviceIds: hinted.deviceIds,
+                        preselectedSessionIds: hinted.sessionIds,
+                        reason: typeof input.reason === 'string' ? input.reason.trim() : '',
+                    };
+                }
+                return null;
+            }
+            return {
+                kind: 'pick',
+                preselectedDeviceIds: missingDevices,
+                preselectedSessionIds: missingSessions,
+                reason: typeof input.reason === 'string' ? input.reason.trim() : '',
+            };
+        }
         if (SCOPE_DEVICE_TOOLS.has(call.name)) {
             const deviceId = String(input.device_id || '').trim();
             if (deviceId && !this.scope.deviceIds.includes(deviceId)) {
@@ -1777,7 +1863,12 @@ export class AgentHarness {
         if (SCOPE_INVENTORY_TOOLS.has(call.name)) {
             const empty = this.scope.deviceIds.length === 0 && this.scope.sessionIds.length === 0;
             if (empty && this._scopeInventoryDeclinedTurn !== this._turnCounter) {
-                return { kind: 'pick' };
+                const hinted = this._extractMentionedTargetsFromLastUserMessage();
+                return {
+                    kind: 'pick',
+                    preselectedDeviceIds: hinted.deviceIds,
+                    preselectedSessionIds: hinted.sessionIds,
+                };
             }
         }
         return null;

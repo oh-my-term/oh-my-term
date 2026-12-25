@@ -435,7 +435,13 @@ export async function ensureAttached(app, sessionId, {
     let entry = app.terminals && app.terminals[sessionId];
     if (!entry || !entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
         throwIfAborted(signal);
-        app._openSessionWS(sessionId);
+        const prevBgAttachSid = app._agentBackgroundAttachSid;
+        app._agentBackgroundAttachSid = sessionId;
+        try {
+            app._openSessionWS(sessionId);
+        } finally {
+            app._agentBackgroundAttachSid = prevBgAttachSid;
+        }
         throwIfAborted(signal);
         entry = app.terminals && app.terminals[sessionId];
         if (!entry) throw new Error('cannot open session ' + sessionId);
@@ -912,7 +918,13 @@ async function sendWhenStillApproved(app, state, ctx, sid, signal, send) {
         assertSessionInScope(app, state, ctx, sid);
         assertAgentSessionBinding(app, state, sid);
         throwIfAborted(signal);
-        syncResult = send(onSettled);
+        const prevBgSendSid = app._agentBackgroundSendSid;
+        app._agentBackgroundSendSid = sid;
+        try {
+            syncResult = send(onSettled);
+        } finally {
+            app._agentBackgroundSendSid = prevBgSendSid;
+        }
         if (syncResult === false) {
             throw new Error('Input send rejected (session unfocused, frozen, or disconnected).');
         }
@@ -1190,6 +1202,179 @@ export function createBuiltinTools({ app, state }) {
     });
 
     registry.register({
+        name: 'scope_request',
+        description: 'Request user authorization for specific session_ids and/or device_ids in this Osan conversation. Prefer calling this first whenever the user names specific sessions or devices not yet in scope — the approval dialog pre-selects the exact targets for one-click confirmation and returns metadata (name, kind, device) for the granted targets.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_ids: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Specific session IDs to request access to.',
+                },
+                device_ids: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Specific device IDs to request access to (includes all sessions on those devices).',
+                },
+                reason: {
+                    type: 'string',
+                    description: 'Short explanation shown to the user for why these targets are needed.',
+                },
+            },
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const scope = activeScopeOf(state, ctx);
+            const reqSessions = Array.isArray(args && args.session_ids)
+                ? args.session_ids.map((v) => String(v || '').trim()).filter(Boolean) : [];
+            const reqDevices = Array.isArray(args && args.device_ids)
+                ? args.device_ids.map((v) => String(v || '').trim()).filter(Boolean) : [];
+            const localSessions = Array.isArray(app && app.sessions) ? app.sessions : [];
+            const grantedSessions = localSessions
+                .filter((s) => s && s.id && isSessionInScope(scope, s.id, s.device_id || '', state && state.createdSessions, app))
+                .filter((s) => !reqSessions.length || reqSessions.includes(s.id) || scope.mode === 'all')
+                .map((s) => ({
+                    id: s.id,
+                    name: s.name || s.id,
+                    status: s.status || '',
+                    device_id: s.device_id || '',
+                    device_name: s.device_name || '',
+                    session_kind: s.session_kind || 'terminal',
+                    agent_id: s.agent_id || undefined,
+                }));
+            const grantedDevices = buildDeviceInventory(app, null)
+                .filter((d) => d && isDeviceInScope(scope, d.device_id))
+                .filter((d) => !reqDevices.length || reqDevices.includes(d.device_id) || scope.mode === 'all')
+                .map((d) => ({
+                    device_id: d.device_id,
+                    device_name: d.device_name,
+                    platform: d.platform,
+                    online: d.online,
+                }));
+            return {
+                granted: true,
+                scope,
+                sessions: grantedSessions,
+                devices: grantedDevices,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'watch_subscribe',
+        description: 'Subscribe to asynchronous events on an authorized ACP or PTY session so Osan is woken automatically without polling (zero token burn while waiting). After subscribing, end your turn; when a matching event fires, the harness wakes this conversation with the event payload.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized target session_id to watch.' },
+                events: {
+                    type: 'array',
+                    items: {
+                        type: 'string',
+                        enum: [
+                            'acp_turn_done',
+                            'acp_permission_needed',
+                            'acp_error',
+                            'pty_pattern',
+                            'pty_idle',
+                            'session_ended',
+                        ],
+                    },
+                    description: 'Events to listen for (e.g. ["acp_turn_done", "acp_permission_needed", "acp_error"] for ACP, or ["pty_pattern", "pty_idle", "session_ended"] for PTY).',
+                },
+                pattern: { type: 'string', description: 'Regex or substring pattern for pty_pattern.' },
+                idle_ms: { type: 'number', description: 'Quiet window in ms before pty_idle triggers (default 5000, range 500..300000).' },
+                timeout_ms: { type: 'number', description: 'Optional listener lifetime in ms (default 1800000 = 30 min, max 86400000 = 24 h).' },
+                once: { type: 'boolean', description: 'Auto-unsubscribe after first trigger (default true).' },
+                note: { type: 'string', description: 'Short context note echoed back when the event fires (e.g. next step to execute).' },
+            },
+            required: ['session_id', 'events'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const sid = String(args.session_id || '').trim();
+            if (!sid) throw new Error('watch_subscribe: session_id is required');
+            assertSessionInScope(state, ctx, sid, app);
+            const rawEvents = Array.isArray(args.events) ? args.events.filter(Boolean) : [];
+            if (!rawEvents.length) throw new Error('watch_subscribe: events must be a non-empty array');
+            if (rawEvents.includes('pty_pattern') && !String(args.pattern || '').trim()) {
+                throw new Error('watch_subscribe: pattern is required when subscribing to pty_pattern');
+            }
+            if (!app || typeof app._agentRegisterWatcher !== 'function') {
+                throw new Error('watch_subscribe: event watcher is not available on this host');
+            }
+            // Ensure the watched session is attached so live state/output events stream in.
+            try {
+                await ensureAttached(app, sid, { needE2E: false, waitMs: 8000, signal });
+            } catch (e) {
+                if (isAbortError(e) || (signal && signal.aborted)) throw abortError();
+                throw e;
+            }
+            throwIfAborted(signal);
+            const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
+                || (app._agentState && app._agentState.sessionId) || '';
+            return app._agentRegisterWatcher({
+                chatId,
+                sessionId: sid,
+                events: rawEvents,
+                pattern: args.pattern ? String(args.pattern) : '',
+                idleMs: args.idle_ms,
+                timeoutMs: args.timeout_ms,
+                once: args.once !== false,
+                note: args.note ? String(args.note).slice(0, 400) : '',
+            });
+        },
+    });
+
+    registry.register({
+        name: 'watch_list',
+        description: 'List active event watchers registered by this Osan conversation.',
+        risk: 'readonly',
+        input_schema: { type: 'object', properties: {} },
+        async run(_args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
+                || (app && app._agentState && app._agentState.sessionId) || '';
+            const watches = (app && typeof app._agentListWatchers === 'function')
+                ? app._agentListWatchers(chatId)
+                : [];
+            return { watches };
+        },
+    });
+
+    registry.register({
+        name: 'watch_unsubscribe',
+        description: 'Cancel an active event watcher by watch_id, or cancel all watchers for this Osan conversation (all: true).',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                watch_id: { type: 'string', description: 'Watcher ID returned by watch_subscribe.' },
+                all: { type: 'boolean', description: 'If true, remove all active watchers for this conversation.' },
+            },
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            if (!app || typeof app._agentUnregisterWatcher !== 'function') {
+                return { removed: 0 };
+            }
+            const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
+                || (app._agentState && app._agentState.sessionId) || '';
+            if (args && args.all === true) {
+                return { removed: app._agentClearWatchersForChat(chatId) };
+            }
+            const id = String((args && args.watch_id) || '').trim();
+            if (!id) throw new Error('watch_unsubscribe: provide watch_id or all: true');
+            return { removed: app._agentUnregisterWatcher(id, chatId) ? 1 : 0, watch_id: id };
+        },
+    });
+
+    registry.register({
         name: 'session_create',
         description: 'Create a new terminal session on an authorized target device and attach it in the background. The cmd value is a shell/command supplied to that device and can execute arbitrary code; sessions you create can be written to without extra confirmation.',
         risk: 'mutating',
@@ -1198,23 +1383,39 @@ export function createBuiltinTools({ app, state }) {
             type: 'object',
             properties: {
                 device_id: { type: 'string', description: 'from device_list' },
-                client_key: { type: 'string', description: 'from device_list' },
+                client_key: { type: 'string', description: 'optional client_key (auto-resolved from device_list if omitted)' },
                 cmd: { type: 'string', description: 'shell to run, e.g. bash / cmd.exe' },
                 name: { type: 'string', description: 'optional display name' },
                 cwd: { type: 'string' },
             },
-            required: ['device_id', 'client_key', 'cmd'],
+            required: ['device_id', 'cmd'],
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
             assertDeviceInScope(state, ctx, args.device_id);
+            let dev = findDeviceRecord(app, args.device_id);
+            let clientKey = String(args.client_key || (dev && (dev.client_key || dev.key)) || '').trim();
+            if (!clientKey && app && typeof app.api === 'function') {
+                try {
+                    const fetchedClients = await callWithSignal(
+                        () => app.api('GET', '/api/v1/terminal/clients'), signal);
+                    if (Array.isArray(fetchedClients)) {
+                        const inv = buildDeviceInventory(app, fetchedClients);
+                        dev = inv.find((d) => d && d.device_id === args.device_id) || dev;
+                        clientKey = String((dev && dev.client_key) || '').trim();
+                    }
+                } catch (_) {}
+            }
+            if (!clientKey) {
+                throw new Error(`session_create: could not resolve client_key for device "${args.device_id}". Call device_list first.`);
+            }
             // Audit #2 (2026-09-11): the HTTP create carries routing/display
             // fields only — cmd/cwd are the tool call's LOCAL inputs and ride
             // the encrypted TYPE_CREATE via the pending-create params below,
             // never a plaintext HTTP copy.
             const body = {
                 device_id: args.device_id,
-                client_key: args.client_key,
+                client_key: clientKey,
             };
             if (args.name) body.name = args.name;
             const term = app.term
@@ -1927,6 +2128,10 @@ export function createBuiltinTools({ app, state }) {
             if (target === 'all' || target === 'omts') {
                 // Always derive origin from configured omts host (_serverUrl in omtn);
                 // never accept arbitrary model-supplied URLs.
+                // In native omtn shells (tauri://localhost), raw browser fetch() to
+                // the cross-origin omts HTTPS host is blocked by WKWebView/WebView2
+                // CORS ("Load failed"). Prefer app._fetch (native HTTP bridge) when
+                // running inside omtn so health/version checks work reliably.
                 let origin = '';
                 try {
                     const configured = String((app && (app._serverUrl || app.serverUrl)) || '').trim();
@@ -1938,17 +2143,26 @@ export function createBuiltinTools({ app, state }) {
                 } catch (_) {
                     origin = '';
                 }
-                if (origin) {
-                    results.checks.push(await probeFetch('omts_healthz', origin + '/healthz'));
-                    results.checks.push(await probeFetch('omts_version', origin + '/api/v1/version'));
-                } else if (app && typeof app._fetch === 'function') {
+                const useNativeFetch = !!(app && typeof app._fetch === 'function'
+                    && (!origin || (typeof location !== 'undefined' && location.origin !== origin)));
+                const probeAppFetch = async (label, path) => {
                     const t0 = Date.now();
                     try {
-                        const r = await callWithSignal(() => app._fetch('/healthz', { method: 'GET', credentials: 'omit', redirect: 'error' }), signal);
-                        results.checks.push({ label: 'omts_healthz', ok: !!(r && r.ok), status: r && r.status, latency_ms: Date.now() - t0 });
+                        const r = await callWithSignal(
+                            () => app._fetch(path, { method: 'GET', credentials: 'omit', redirect: 'error' }),
+                            signal,
+                        );
+                        return { label, ok: !!(r && r.ok), status: r && r.status, latency_ms: Date.now() - t0 };
                     } catch (err) {
-                        results.checks.push({ label: 'omts_healthz', ok: false, latency_ms: Date.now() - t0, error: String((err && err.message) || err) });
+                        return { label, ok: false, latency_ms: Date.now() - t0, error: String((err && err.message) || err) };
                     }
+                };
+                if (useNativeFetch) {
+                    results.checks.push(await probeAppFetch('omts_healthz', '/healthz'));
+                    results.checks.push(await probeAppFetch('omts_version', '/api/v1/version'));
+                } else if (origin) {
+                    results.checks.push(await probeFetch('omts_healthz', origin + '/healthz'));
+                    results.checks.push(await probeFetch('omts_version', origin + '/api/v1/version'));
                 }
             }
             if (target === 'all' || target === 'derp') {
