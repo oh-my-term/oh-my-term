@@ -2736,6 +2736,7 @@ export function createBuiltinTools({ app, state }) {
                     }
                     : null,
                 total_buffered: scope.mode === 'scoped' ? entries.length : (raw.totalEntries || 0),
+                total_buffered_unfiltered: raw.totalEntries || 0,
                 matched: entries.length,
                 returned: sliced.length,
                 entries: sliced,
@@ -4077,6 +4078,7 @@ function registerSelfTools(registry, { app, state }) {
                 : 'direct (requests are sent from the page)';
             out.host = {
                 native_shell: !!shell,
+                omtn_version: (shell && shell.omtn_version) || null,
                 platform: (shell && shell.platform) || null,
                 web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
                 capabilities: {

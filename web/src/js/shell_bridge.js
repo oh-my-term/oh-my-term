@@ -104,6 +104,7 @@ export function readShellInfo(win = globalThis.window) {
         remote_debug_direct: raw.remote_debug_direct === true,
         local_omtc_setup: raw.local_omtc_setup === true,
         ephemeral_shell: raw.ephemeral_shell === true,
+        page_sessions: raw.page_sessions === true,
         admin_profile_picker: raw.admin_profile_picker === true,
         proxy_restart_reporting: raw.proxy_restart_reporting === true,
         profile: raw.profile && typeof raw.profile === 'object' ? {
@@ -154,6 +155,7 @@ export function readShellInfo(win = globalThis.window) {
             http_cancel: raw.agent.http_cancel === true,
             fs: raw.agent.fs === true,
             mcp: raw.agent.mcp === true,
+            bash: raw.agent.bash === true,
         } : null,
     };
 }

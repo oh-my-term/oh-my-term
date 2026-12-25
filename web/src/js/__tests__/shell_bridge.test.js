@@ -114,7 +114,7 @@ describe('shell bridge contract', () => {
       location: { hostname: 'example.com', protocol: 'https:' },
     };
     const info = readShellInfo(win);
-    expect(info.agent).toEqual({ secrets: true, http: true, http_cancel: true, fs: true, mcp: false });
+    expect(info.agent).toEqual({ secrets: true, http: true, http_cancel: true, fs: true, mcp: false, bash: false });
   });
 
   it('strictly allowlists the ephemeral_shell mobile capability bit', () => {
@@ -1238,5 +1238,34 @@ describe('capability-bit whitelist (4.2.35 regression)', () => {
     for (const m of bridgeSrc.matchAll(/^\s{8}([a-z_]+):\s*raw\./gm)) whitelist.add(m[1]);
     const missing = [...consumed].filter((bit) => !whitelist.has(bit));
     expect(missing).toEqual([]);
+  });
+
+  it('readShellInfo preserves every Rust AgentCaps bit and page_sessions from omtn-desktop shell_config.rs', async () => {
+    const { readFileSync } = await import('fs');
+    const { join, dirname } = await import('path');
+    const { fileURLToPath } = await import('url');
+    const base = dirname(fileURLToPath(import.meta.url));
+    const rustSrc = readFileSync(join(base, '..', '..', '..', '..', 'crates', 'omtn-desktop', 'src', 'shell_config.rs'), 'utf-8');
+    const agentBlock = rustSrc.match(/pub struct AgentCaps\s*\{([\s\S]*?)\}/);
+    expect(agentBlock).toBeTruthy();
+    const rustAgentBits = [...agentBlock[1].matchAll(/pub\s+([a-z_]+)\s*:\s*bool/g)].map((m) => m[1]);
+    expect(rustAgentBits.length).toBeGreaterThanOrEqual(6);
+
+    const rawAgent = Object.fromEntries(rustAgentBits.map((k) => [k, true]));
+    const parsed = readShellInfo({
+      __OMT_SHELL__: {
+        contract_version: 7,
+        omtn_version: '5.12.2-beta.2',
+        platform: 'macos',
+        desktop_shell: true,
+        page_sessions: true,
+        agent: rawAgent,
+      },
+    });
+    expect(parsed.page_sessions).toBe(true);
+    expect(parsed.omtn_version).toBe('5.12.2-beta.2');
+    for (const bit of rustAgentBits) {
+      expect(parsed.agent[bit], `readShellInfo dropped AgentCaps.${bit}`).toBe(true);
+    }
   });
 });
