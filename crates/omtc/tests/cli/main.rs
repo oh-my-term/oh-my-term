@@ -1,5 +1,6 @@
 mod attach_cli;
 mod bootstrap_cli;
+mod device_cli;
 mod internal_write_pin;
 #[cfg(unix)]
 mod supervisor_protocol;

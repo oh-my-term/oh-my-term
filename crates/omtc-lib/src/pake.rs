@@ -160,6 +160,40 @@ pub fn identifiers(device_identity_pubkey_raw: &[u8]) -> Identifiers<'_> {
     }
 }
 
+/// Client-side OPAQUE login start (mirror of `omt-pake-wasm::client_login_start`).
+pub fn client_login_start(
+    password: &str,
+) -> Result<(Vec<u8>, opaque_ke::ClientLogin<OmtPake>), String> {
+    let start = opaque_ke::ClientLogin::<OmtPake>::start(&mut OsRng, password.as_bytes())
+        .map_err(|e| format!("pake client start: {e:?}"))?;
+    Ok((start.message.serialize().to_vec(), start.state))
+}
+
+/// Client-side OPAQUE login finish (mirror of `omt-pake-wasm::client_login_finish`).
+pub fn client_login_finish(
+    state: opaque_ke::ClientLogin<OmtPake>,
+    password: &str,
+    ke2: &[u8],
+    context: &[u8],
+    server_id: &[u8],
+) -> Result<Vec<u8>, String> {
+    let response = opaque_ke::CredentialResponse::<OmtPake>::deserialize(ke2)
+        .map_err(|e| format!("pake ke2 decode: {e:?}"))?;
+    let finish = state
+        .finish(
+            &mut OsRng,
+            password.as_bytes(),
+            response,
+            opaque_ke::ClientLoginFinishParameters {
+                context: Some(context),
+                identifiers: identifiers(server_id),
+                ksf: Some(&ksf()),
+            },
+        )
+        .map_err(|e| format!("pake client finish: {e:?}"))?;
+    Ok(finish.message.serialize().to_vec())
+}
+
 /// Credential generation: digest of the serialized record. Pending logins
 /// freeze the digest at KE1 time and the completion path re-reads the store
 /// — a re-set (`omtc passwd`) or clear+re-enroll changes the record bytes,
