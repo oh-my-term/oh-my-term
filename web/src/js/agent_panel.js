@@ -1192,6 +1192,12 @@
         if (this._agentEscapeHandler || typeof window === 'undefined') return;
         this._agentEscapeHandler = (ev) => {
             if (ev.key !== 'Escape') return;
+            if (this._agentAttachPreviewModal) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                this._agentCloseAttachmentPreview();
+                return;
+            }
             const modal = this._agentModalHost();
             if (modal && !modal.hidden && modal.style.display !== 'none') {
                 if (typeof this._agentActiveModalCancel === 'function') {
@@ -7162,11 +7168,19 @@
         this._agentLiveFoldGroup = null;
         const ts = Date.now();
         this._agentTurnUserTs = ts;
-        const hasAttachments = this._agentAppendUserAttachments(blocks, ts);
-        const sysKind = !hasAttachments ? this._agentSystemStripKind(text) : null;
+        const items = this._agentExtractUserAttachments(blocks);
+        if (items.length) {
+            if (text) {
+                this._agentAppendUserMessageWithAttachments(text, items, { ts });
+            } else {
+                this._agentAppendUserAttachments(blocks, ts);
+            }
+            return;
+        }
+        const sysKind = this._agentSystemStripKind(text);
         if (sysKind) {
             this._agentAppendSystemStrip(sysKind, text, ts);
-        } else if (text || !hasAttachments) {
+        } else {
             this._agentAppendMessage('user', text, { ts });
         }
     }
@@ -7178,19 +7192,234 @@
         return m ? m[1] : null;
     }
 
-    // One row of chips for what a user message carried besides its text:
-    // images as thumbnails, files by name. Returns whether there was any.
-    _agentAppendUserAttachments(blocks, ts) {
+    _agentParseAttachedFile(text) {
+        const name = this._agentAttachedFileName(text);
+        if (name === null) return null;
+        const raw = String(text || '');
+        const m = /<attached_file\b[^>]*>\n([\s\S]*)\n<\/attached_file>\s*$/.exec(raw);
+        const content = m ? m[1].replace(/<\\(\/?attached_file)/gi, '<$1') : raw;
+        return { name, content };
+    }
+
+    _agentExtractUserAttachments(blocks) {
         const items = [];
         for (const block of blocks || []) {
             if (!block) continue;
             if (block.type === 'image') {
-                items.push({ kind: 'image', name: String(block.name || 'image'), media_type: block.media_type, data: block.data });
+                const validImage = !!(block.data
+                    && /^image\/(png|jpeg|gif|webp)$/.test(String(block.media_type))
+                    && !/[^A-Za-z0-9+/=]/.test(block.data));
+                items.push({
+                    kind: 'image',
+                    name: String(block.name || 'image'),
+                    media_type: validImage ? String(block.media_type) : '',
+                    data: validImage ? block.data : '',
+                });
             } else if (block.type === 'text') {
-                const name = this._agentAttachedFileName(block.text);
-                if (name !== null) items.push({ kind: 'file', name });
+                const parsed = this._agentParseAttachedFile(block.text);
+                if (parsed) {
+                    items.push({ kind: 'file', name: parsed.name, text: parsed.content });
+                }
             }
         }
+        return items;
+    }
+
+    _agentCloseAttachmentPreview() {
+        if (this._agentAttachPreviewKeyHandler) {
+            document.removeEventListener('keydown', this._agentAttachPreviewKeyHandler, true);
+            this._agentAttachPreviewKeyHandler = null;
+        }
+        if (this._agentAttachPreviewModal) {
+            this._agentAttachPreviewModal.remove();
+            this._agentAttachPreviewModal = null;
+        }
+        const prev = this._agentAttachPreviewReturnFocus;
+        this._agentAttachPreviewReturnFocus = null;
+        if (prev && prev.isConnected && typeof prev.focus === 'function') {
+            try { prev.focus(); } catch (_) {}
+        }
+    }
+
+    _agentOpenAttachmentPreview(item, triggerEl = null) {
+        if (!item) return;
+        this._agentCloseAttachmentPreview();
+        this._agentAttachPreviewReturnFocus = triggerEl || document.activeElement || null;
+
+        const backdrop = document.createElement('div');
+        backdrop.className = 'acp-attach-modal-backdrop agent-attach-modal-backdrop';
+        const dialog = document.createElement('div');
+        dialog.className = 'acp-attach-modal agent-attach-modal';
+        dialog.setAttribute('role', 'dialog');
+        dialog.setAttribute('aria-modal', 'true');
+        dialog.setAttribute('aria-label', String(item.name || 'Attachment preview'));
+
+        const header = document.createElement('div');
+        header.className = 'acp-attach-modal-header';
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'acp-attach-modal-title-wrap';
+        const titleEl = document.createElement('div');
+        titleEl.className = 'acp-attach-modal-title';
+        titleEl.textContent = String(item.name || 'file');
+        const metaParts = [];
+        const byteSize = Number(item.size)
+            || (item.kind === 'image' && item.data ? Math.floor(item.data.length * 0.75) : 0)
+            || (typeof item.text === 'string' && item.text.length ? item.text.length : 0);
+        if (byteSize > 0) metaParts.push(this._agentFmtBytes(byteSize));
+        if (item.media_type) metaParts.push(String(item.media_type));
+        else if (item.kind === 'file') metaParts.push('text/plain');
+        const metaEl = document.createElement('div');
+        metaEl.className = 'acp-attach-modal-meta';
+        metaEl.textContent = metaParts.join(' · ');
+        titleWrap.append(titleEl, metaEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'acp-attach-modal-actions';
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'acp-attach-modal-close';
+        closeBtn.textContent = '×';
+        closeBtn.setAttribute('aria-label', this._agentT('close'));
+        closeBtn.addEventListener('click', () => this._agentCloseAttachmentPreview());
+        actions.appendChild(closeBtn);
+        header.append(titleWrap, actions);
+
+        const body = document.createElement('div');
+        body.className = 'acp-attach-modal-body';
+        const validImage = item.kind === 'image' && item.data
+            && /^image\/(png|jpeg|gif|webp)$/.test(String(item.media_type))
+            && !/[^A-Za-z0-9+/=]/.test(item.data);
+
+        if (validImage) {
+            const src = 'data:' + item.media_type + ';base64,' + item.data;
+            const img = document.createElement('img');
+            img.className = 'acp-attach-modal-img';
+            img.src = src;
+            img.alt = String(item.name || 'image');
+            img.addEventListener('contextmenu', (ev) => {
+                if (typeof this._showImageContextMenu !== 'function') return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                this._showImageContextMenu({
+                    img,
+                    x: ev.clientX,
+                    y: ev.clientY,
+                    name: String(item.name || 'image.png'),
+                    mime: String(item.media_type || 'image/png'),
+                    src,
+                });
+            });
+            body.appendChild(img);
+        } else if (item.kind === 'file' && typeof item.text === 'string') {
+            const pre = document.createElement('pre');
+            pre.className = 'acp-attach-modal-text';
+            pre.textContent = item.text;
+            body.appendChild(pre);
+        } else {
+            const empty = document.createElement('div');
+            empty.className = 'acp-attach-modal-empty';
+            empty.textContent = this._agentT('acp_attach_preview_unavailable');
+            body.appendChild(empty);
+        }
+
+        dialog.append(header, body);
+        backdrop.appendChild(dialog);
+        backdrop.addEventListener('click', (ev) => {
+            if (ev.target === backdrop) this._agentCloseAttachmentPreview();
+        });
+        const host = document.getElementById('agentView') || document.body;
+        host.appendChild(backdrop);
+        this._agentAttachPreviewModal = backdrop;
+        this._agentAttachPreviewKeyHandler = (ev) => {
+            if (ev.key === 'Escape' && this._agentAttachPreviewModal === backdrop) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                this._agentCloseAttachmentPreview();
+            }
+        };
+        document.addEventListener('keydown', this._agentAttachPreviewKeyHandler, true);
+        closeBtn.focus?.();
+    }
+
+    _agentBuildSentAttachmentChip(item) {
+        const hasImage = item.kind === 'image' && item.data
+            && /^image\/(png|jpeg|gif|webp)$/.test(String(item.media_type))
+            && !/[^A-Za-z0-9+/=]/.test(item.data);
+        const canPreview = hasImage || (item.kind === 'file' && typeof item.text === 'string');
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'agent-attach-chip is-sent is-' + item.kind
+            + ' acp-user-attach-chip '
+            + (canPreview ? 'is-clickable' : 'is-unavailable')
+            + (hasImage ? ' has-thumb' : '');
+        if (hasImage) {
+            const img = document.createElement('img');
+            img.className = 'agent-attach-thumb acp-user-attach-thumb';
+            img.decoding = 'async';
+            img.alt = item.name;
+            img.src = 'data:' + item.media_type + ';base64,' + item.data;
+            chip.appendChild(img);
+        } else {
+            const icon = document.createElement('span');
+            icon.className = 'agent-attach-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            icon.textContent = item.kind === 'image' ? '🖼' : '📎';
+            chip.appendChild(icon);
+        }
+        const label = document.createElement('span');
+        label.className = 'agent-attach-name acp-attach-name';
+        label.textContent = item.name;
+        chip.appendChild(label);
+        chip.title = canPreview
+            ? `${item.name} — ${this._agentT('acp_attach_preview_local')}`
+            : item.name;
+        chip.setAttribute('aria-label', chip.title);
+        if (canPreview) {
+            chip.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                this._agentOpenAttachmentPreview(item, chip);
+            });
+        } else {
+            chip.disabled = true;
+        }
+        return chip;
+    }
+
+    _agentAppendUserMessageWithAttachments(text, items, opts = {}) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript) return null;
+        if (this._agentUi && this._agentUi.deltaNode) {
+            this._agentUi.deltaNode = null;
+            this._agentUi.deltaRaw = '';
+        }
+        const node = this._agentMessageNode('user', text, opts);
+        const body = node.querySelector(':scope > .agent-msg-body');
+        const card = document.createElement('div');
+        card.className = 'agent-msg-user-card';
+        if (body) {
+            node.insertBefore(card, body);
+            card.appendChild(body);
+        } else {
+            const footer = node.querySelector(':scope > .agent-msg-footer');
+            if (footer) node.insertBefore(card, footer);
+            else node.appendChild(card);
+        }
+        const list = document.createElement('div');
+        list.className = 'agent-msg-attachments acp-user-attachments';
+        for (const item of items) {
+            list.appendChild(this._agentBuildSentAttachmentChip(item));
+        }
+        card.appendChild(list);
+        this._agentAppendTranscriptNode(transcript, node);
+        this._agentScrollTranscript();
+        return node;
+    }
+
+    // Attachments-only user message (no accompanying text): wrapped in the same
+    // right-aligned user bubble card as ACP so sent images/files look unified
+    // and open the preview modal on click.
+    _agentAppendUserAttachments(blocks, ts) {
+        const items = this._agentExtractUserAttachments(blocks);
         const transcript = document.getElementById('agentTranscript');
         if (!items.length || !transcript) return false;
         if (this._agentUi && this._agentUi.deltaNode) {
@@ -7199,30 +7428,28 @@
         }
         const row = document.createElement('div');
         row.className = 'agent-msg agent-msg-user agent-msg-attachments';
+        row._agentKind = 'user';
+        row._agentRawText = '';
         if (ts) row.dataset.ts = String(ts);
+        const label = document.createElement('span');
+        label.className = 'agent-msg-label';
+        label.textContent = 'you';
+        row.appendChild(label);
+        const card = document.createElement('div');
+        card.className = 'agent-msg-user-card';
+        const list = document.createElement('div');
+        list.className = 'agent-msg-attachments acp-user-attachments';
         for (const item of items) {
-            const chip = document.createElement('span');
-            chip.className = 'agent-attach-chip is-sent is-' + item.kind;
-            if (item.kind === 'image' && item.data && /^image\/(png|jpeg|gif|webp)$/.test(String(item.media_type))
-                && !/[^A-Za-z0-9+/=]/.test(item.data)) {
-                const img = document.createElement('img');
-                img.className = 'agent-attach-thumb';
-                img.alt = item.name;
-                img.src = 'data:' + item.media_type + ';base64,' + item.data;
-                chip.appendChild(img);
-            } else {
-                const icon = document.createElement('span');
-                icon.className = 'agent-attach-icon';
-                icon.setAttribute('aria-hidden', 'true');
-                icon.textContent = item.kind === 'image' ? '🖼' : '📄';
-                chip.appendChild(icon);
-            }
-            const label = document.createElement('span');
-            label.className = 'agent-attach-name';
-            label.textContent = item.name;
-            chip.appendChild(label);
-            chip.title = item.name;
-            row.appendChild(chip);
+            list.appendChild(this._agentBuildSentAttachmentChip(item));
+        }
+        card.appendChild(list);
+        row.appendChild(card);
+        const meta = this._agentMessageMeta(ts);
+        if (meta) {
+            const footer = document.createElement('div');
+            footer.className = 'agent-msg-footer';
+            footer.appendChild(meta);
+            row.appendChild(footer);
         }
         this._agentAppendTranscriptNode(transcript, row);
         this._agentScrollTranscript();
@@ -7453,9 +7680,8 @@
             for (const m of messages || []) {
                 // Aggregate an assistant message's text blocks into ONE
                 // bubble (block-per-bubble duplicated the meta line; review).
-                if (m.role === 'user' && this._agentAppendUserAttachmentsReplay(m, flushTurn)) {
-                    if (m._ts) lastUserTs = m._ts;
-                }
+                const userAttachments = m.role === 'user' ? this._agentExtractUserAttachments(m.blocks) : [];
+                let pendingUserAttachments = userAttachments.length ? userAttachments : null;
                 if (m.role === 'assistant') {
                     const text = (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
                     const thinking = this._agentThinkingText(m.blocks);
@@ -7473,14 +7699,18 @@
                 }
                 for (const b of m.blocks || []) {
                     if (b.type === 'text' && m.role === 'user') {
-                        // Attached files were drawn as chips above; a message
-                        // that was attachments only has no text to show.
+                        // Attached files are drawn as chips inside the user bubble;
+                        // a message that was attachments only has no text to show.
                         if (this._agentAttachedFileName(b.text) !== null) continue;
                         if (!b.text && (m.blocks || []).length > 1) continue;
                         flushTurn();
-                        const sysKind = this._agentSystemStripKind(b.text);
+                        const sysKind = !pendingUserAttachments ? this._agentSystemStripKind(b.text) : null;
                         if (sysKind) {
                             this._agentAppendSystemStrip(sysKind, b.text, m._ts);
+                        } else if (pendingUserAttachments) {
+                            this._agentAppendUserMessageWithAttachments(b.text, pendingUserAttachments, { ts: m._ts });
+                            pendingUserAttachments = null;
+                            if (m._ts) lastUserTs = m._ts;
                         } else {
                             this._agentAppendMessage('user', b.text, { ts: m._ts });
                             if (m._ts) lastUserTs = m._ts;
@@ -7493,6 +7723,12 @@
                         // minus the owning assistant's _ts (second-precision
                         // approximation, per the finalized plan)
                         this._agentAppendToolResult(b, this._agentReplayToolDur(m));
+                    }
+                }
+                if (pendingUserAttachments) {
+                    flushTurn();
+                    if (this._agentAppendUserAttachments(m.blocks, m._ts) && m._ts) {
+                        lastUserTs = m._ts;
                     }
                 }
             }
@@ -8223,9 +8459,19 @@
                 const fig = document.createElement('figure');
                 fig.className = 'agent-tool-image-item';
                 const el = document.createElement('img');
-                el.className = 'agent-tool-image-thumb';
+                el.className = 'agent-tool-image-thumb is-clickable';
                 el.src = 'data:' + (img.media_type || 'image/png') + ';base64,' + img.data;
                 el.alt = String(img.name || 'image');
+                el.title = this._agentT('acp_attach_preview_local');
+                el.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    this._agentOpenAttachmentPreview({
+                        kind: 'image',
+                        name: String(img.name || 'image.png'),
+                        media_type: String(img.media_type || 'image/png'),
+                        data: img.data,
+                    }, el);
+                });
                 fig.appendChild(el);
                 if (img.name) {
                     const cap = document.createElement('figcaption');
@@ -9886,34 +10132,49 @@
             const chip = document.createElement('span');
             chip.className = 'agent-attach-chip is-' + item.kind + (item.reading ? ' is-reading' : '');
             chip.dataset.attachId = item.id;
+            const canPreview = !item.reading && (
+                (item.kind === 'image' && item.data)
+                || (item.kind === 'file' && typeof item.text === 'string')
+            );
+            const openBtn = document.createElement('button');
+            openBtn.type = 'button';
+            openBtn.className = 'agent-attach-open acp-attach-open';
+            openBtn.disabled = !canPreview;
+            if (canPreview) {
+                openBtn.title = `${item.name} — ${this._agentT('acp_attach_preview_local')}`;
+                openBtn.setAttribute('aria-label', openBtn.title);
+                openBtn.addEventListener('click', () => this._agentOpenAttachmentPreview(item, openBtn));
+            }
             if (item.kind === 'image' && item.data) {
                 const img = document.createElement('img');
                 img.className = 'agent-attach-thumb';
                 img.alt = '';
                 img.src = 'data:' + item.media_type + ';base64,' + item.data;
-                chip.appendChild(img);
+                openBtn.appendChild(img);
             } else {
                 const icon = document.createElement('span');
                 icon.className = 'agent-attach-icon';
                 icon.setAttribute('aria-hidden', 'true');
-                icon.textContent = item.kind === 'image' ? '🖼' : '📄';
-                chip.appendChild(icon);
+                icon.textContent = item.kind === 'image' ? '🖼' : '📎';
+                openBtn.appendChild(icon);
             }
             const name = document.createElement('span');
             name.className = 'agent-attach-name';
             name.textContent = item.name;
-            chip.appendChild(name);
+            openBtn.appendChild(name);
             const size = document.createElement('span');
             size.className = 'agent-attach-size';
             size.textContent = item.reading ? this._agentT('agent_attach_reading_short') : this._agentFmtBytes(item.size);
-            chip.appendChild(size);
+            openBtn.appendChild(size);
+            chip.appendChild(openBtn);
             const remove = document.createElement('button');
             remove.type = 'button';
             remove.className = 'agent-attach-remove';
             remove.textContent = '×';
             remove.title = this._agentT('agent_attach_remove', { name: item.name });
             remove.setAttribute('aria-label', remove.title);
-            remove.addEventListener('click', () => {
+            remove.addEventListener('click', (ev) => {
+                ev.stopPropagation();
                 this._agentState.attachments = (this._agentState.attachments || [])
                     .filter((other) => other.id !== item.id);
                 this._agentRenderAttachments();
@@ -12797,7 +13058,7 @@
         actions.className = 'agent-bubble-actions';
 
         const kind = node._agentKind || (node.classList.contains('agent-msg-user') ? 'user' : 'assistant');
-        const body = node.querySelector(':scope > .agent-msg-body');
+        const body = node.querySelector(':scope > .agent-msg-body, :scope > .agent-msg-user-card > .agent-msg-body');
         const getPlain = () => String(node._agentRawText ?? (body ? body.textContent : '') ?? '');
 
         if (kind === 'user') {

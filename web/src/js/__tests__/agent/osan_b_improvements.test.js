@@ -649,3 +649,93 @@ describe('P0 Context Usage: single source of truth across reload, provider usage
         delete globalThis.__omtDebug;
     });
 });
+
+describe('Osan queue overflow guard & ACP-aligned user attachment bubble + preview modal', () => {
+    const AgentPanelMixin = loadMixinClass('agent_panel.js');
+    const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    function makeAttachmentApp() {
+        document.body.innerHTML = `
+            <div id="agentView">
+                <div id="agentTranscript"></div>
+                <div id="agentAttachments" class="agent-attachments" hidden></div>
+            </div>
+        `;
+        const app = new AgentPanelMixin();
+        app._agentT = (k) => k;
+        app._agentFmtBytes = (n) => `${n} B`;
+        app._agentScrollTranscript = () => {};
+        app._agentSaveDraftNow = async () => {};
+        app._agentState = { attachments: [] };
+        app._agentUi = { deltaNode: null, deltaRaw: '' };
+        return app;
+    }
+
+    it('queue bar CSS never relies on undefined --acp-column-width and constrains horizontal width', () => {
+        const css = readFileSync(join(JS_DIR, '..', 'styles.css'), 'utf-8');
+        expect(css).toMatch(/\.acp-queue-bar\s*\{[^}]*width:\s*min\(100%,\s*var\(--acp-column-width,\s*100%\)\)[^}]*max-width:\s*100%[^}]*min-width:\s*0/s);
+        expect(css).toMatch(/\.agent-queue-bar\s*\{[^}]*width:\s*100%[^}]*max-width:\s*1048px[^}]*min-width:\s*0/s);
+        expect(css).toMatch(/\.acp-queue-row\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%/s);
+    });
+
+    it('unifies user text + attachments into one bubble and opens modal preview on image & file click', () => {
+        const app = makeAttachmentApp();
+        const blocks = [
+            { type: 'image', media_type: 'image/png', data: PNG_B64, name: 'shot.png' },
+            { type: 'text', text: coreMod.attachedFileText('notes.md', 'SECRET-FILE-CONTENT') },
+            { type: 'text', text: 'please inspect both' },
+        ];
+        app._agentRenderTranscript([{ role: 'user', _ts: 1700000000000, blocks }]);
+
+        const transcript = document.getElementById('agentTranscript');
+        const userMsgs = transcript.querySelectorAll('.agent-msg-user');
+        expect(userMsgs).toHaveLength(1);
+        const card = userMsgs[0].querySelector('.agent-msg-user-card');
+        expect(card).not.toBeNull();
+        expect(card.querySelector('.agent-msg-body').textContent).toBe('please inspect both');
+        expect(transcript.textContent).not.toContain('SECRET-FILE-CONTENT');
+
+        const chips = card.querySelectorAll('.agent-msg-attachments .agent-attach-chip');
+        expect(chips).toHaveLength(2);
+        expect(chips[0].tagName).toBe('BUTTON');
+        expect(chips[0].className).toContain('acp-user-attach-chip');
+        expect(chips[0].className).toContain('has-thumb');
+
+        // Click sent image chip -> opens lightbox modal with full image
+        chips[0].click();
+        let modal = document.querySelector('.acp-attach-modal-backdrop.agent-attach-modal-backdrop');
+        expect(modal).not.toBeNull();
+        expect(modal.querySelector('.acp-attach-modal-title').textContent).toBe('shot.png');
+        const fullImg = modal.querySelector('.acp-attach-modal-img');
+        expect(fullImg).not.toBeNull();
+        expect(fullImg.getAttribute('src')).toBe('data:image/png;base64,' + PNG_B64);
+
+        // Escape closes modal
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        expect(document.querySelector('.acp-attach-modal-backdrop')).toBeNull();
+
+        // Click sent text file chip -> opens modal with file content
+        chips[1].click();
+        modal = document.querySelector('.acp-attach-modal-backdrop');
+        expect(modal).not.toBeNull();
+        expect(modal.querySelector('.acp-attach-modal-title').textContent).toBe('notes.md');
+        expect(modal.querySelector('.acp-attach-modal-text').textContent).toBe('SECRET-FILE-CONTENT');
+        modal.querySelector('.acp-attach-modal-close').click();
+        expect(document.querySelector('.acp-attach-modal-backdrop')).toBeNull();
+    });
+
+    it('renders staged attachments in composer as clickable preview chips', () => {
+        const app = makeAttachmentApp();
+        app._agentState.attachments = [
+            { id: 'att-1', kind: 'image', name: 'clip.png', size: 128, media_type: 'image/png', data: PNG_B64, reading: false },
+        ];
+        app._agentRenderAttachments();
+        const openBtn = document.querySelector('#agentAttachments .agent-attach-open');
+        expect(openBtn).not.toBeNull();
+        openBtn.click();
+        const modal = document.querySelector('.acp-attach-modal-backdrop');
+        expect(modal).not.toBeNull();
+        expect(modal.querySelector('.acp-attach-modal-img').getAttribute('src')).toBe('data:image/png;base64,' + PNG_B64);
+        app._agentCloseAttachmentPreview();
+    });
+});
