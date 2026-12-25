@@ -44,6 +44,6 @@ If the app cannot connect, run `./target/release/omtc status` to check the proce
 
 Point your agent at [AGENTS.md](AGENTS.md). It covers the source layout, the checks for each kind of change, and the repository skills for [releases](.agents/skills/deploy/SKILL.md), [self-hosting omts](.agents/skills/omts-deploy/SKILL.md), [integration tests](.agents/skills/e2e-test/SKILL.md) and [remote diagnostics](.agents/skills/remote-debug/SKILL.md).
 
-[All documentation](docs/README.md) · [Build and test](docs/build.md) · [Mobile builds](docs/packaging.md) · [Contributing](CONTRIBUTING.md) · [MITNC-1.0 (MIT + NO CLAUDE) license](LICENSE)
+[All documentation](docs/README.md) · [Build and test](docs/build.md) · [Mobile builds](docs/packaging.md) · [Contributing](CONTRIBUTING.md) · [MITNC-1.1 (MIT + No Capture) license](LICENSE)
 
 This project is independent of Oh My Zsh and other `oh-my-*` projects.

@@ -44,6 +44,6 @@ cargo build --locked --release -p omtc
 
 让编码助手先读 [AGENTS.md](AGENTS.md)。其中有源码布局、各类改动对应的检查，以及[打包与发布](.agents/skills/deploy/SKILL.md)、[自建 omts](.agents/skills/omts-deploy/SKILL.md)、[集成测试](.agents/skills/e2e-test/SKILL.md)和[远程诊断](.agents/skills/remote-debug/SKILL.md)四个技能的入口。
 
-[全部文档](docs/README.md) · [构建和测试](docs/build.md) · [移动端构建](docs/packaging.md) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.0 (MIT + NO CLAUDE) 许可证](LICENSE)
+[全部文档](docs/README.md) · [构建和测试](docs/build.md) · [移动端构建](docs/packaging.md) · [贡献指南](CONTRIBUTING.md) · [MITNC-1.1 (MIT + No Capture) 许可证](LICENSE)
 
 项目与 Oh My Zsh 等其他 `oh-my-*` 项目没有隶属关系。
