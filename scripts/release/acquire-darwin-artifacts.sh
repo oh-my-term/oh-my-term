@@ -250,18 +250,23 @@ build_remote_mac() {
   # delete any stale binary before compiling, and stage the fresh output inside
   # this run's isolated remote directory before unlocking.
   ssh -o BatchMode=yes "$remote_ssh" \
-    "python3 - \"\$HOME/\"${q_lock} \"\$HOME/\"${q_run} \"\$HOME/\"${q_target}" <<'PY' \
+    "python3 - \"\$HOME/\"${q_lock} \"\$HOME/\"${q_run} \"\$HOME/\"${q_target} $(printf '%q' "${OMT_CLIENT_VERSION:-}")" <<'PY' \
     || { cleanup_remote; return 1; }
 import fcntl, os, shutil, subprocess, sys
 lock_path = os.path.expanduser(sys.argv[1])
 run_dir = os.path.expanduser(sys.argv[2])
 target_dir = os.path.expanduser(sys.argv[3])
+client_ver = sys.argv[4] if len(sys.argv) > 4 else ""
 os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
 with open(lock_path, "a+") as lf:
     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     env = os.environ.copy()
     env["PATH"] = f"{os.path.expanduser('~')}/.cargo/bin:/opt/homebrew/bin:{env.get('PATH', '')}"
     env["CARGO_TARGET_DIR"] = target_dir
+    if client_ver:
+        env["OMT_CLIENT_VERSION"] = client_ver
+    else:
+        env.pop("OMT_CLIENT_VERSION", None)
     built = os.path.join(target_dir, "aarch64-apple-darwin", "release", "omtc")
     if os.path.exists(built):
         os.unlink(built)

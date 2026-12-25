@@ -427,12 +427,20 @@ impl AcpSession {
         Ok((resolved_sid, reply, replayed))
     }
 
-    pub(in crate::acp) fn initialize_params(&self) -> Value {
+    pub(in crate::acp) fn initialize_params_for_agent(agent_id: &str) -> Value {
+        // Oh My Term is a terminal/session host with no unsaved in-memory IDE
+        // buffers. Advertising `fs.readTextFile: true` causes adapters such as
+        // `@zed-industries/claude-code-acp` to add the agent's native `Read`
+        // tool to `disallowedTools` and route all reads through text-only ACP
+        // `fs/read_text_file`, breaking multimodal image/PDF viewing (UTF-8
+        // decode error) and reads outside cwd. Keep `reverse_rpc` handlers
+        // intact for compatibility, but advertise `false` so agents keep their
+        // native file and image tools (matching `terminal: false`).
         let mut capabilities = json!({
-            "fs": { "readTextFile": true, "writeTextFile": true },
+            "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
         });
-        if self.agent_id == "codex" {
+        if agent_id == "codex" {
             // Codex ACP v1 supports terminal failure tags and cursor-based `_session/rewind`.
             capabilities["session"] = json!({ "cursors": {} });
             capabilities["_meta"] = json!({
@@ -444,6 +452,10 @@ impl AcpSession {
             "clientCapabilities": capabilities,
             "clientInfo": { "name": "oh-my-term", "version": omt_common::version::CLIENT_BUILD },
         })
+    }
+
+    pub(in crate::acp) fn initialize_params(&self) -> Value {
+        Self::initialize_params_for_agent(&self.agent_id)
     }
 
     pub(in crate::acp) async fn initialize_and_open_session(

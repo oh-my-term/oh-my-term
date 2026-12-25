@@ -1295,3 +1295,16 @@ for line in sys.stdin:
         assert!(mgr2.purge_session("acp-persist-1").await);
         assert!(!store_dir.join("acp-persist-1.json").exists());
     }
+
+    #[test]
+    fn initialize_params_keeps_agent_native_fs_and_image_read_tools() {
+        let claude = AcpSession::initialize_params_for_agent("claude");
+        assert_eq!(claude["clientCapabilities"]["fs"]["readTextFile"], json!(false));
+        assert_eq!(claude["clientCapabilities"]["fs"]["writeTextFile"], json!(false));
+        assert_eq!(claude["clientCapabilities"]["terminal"], json!(false));
+
+        let codex = AcpSession::initialize_params_for_agent("codex");
+        assert_eq!(codex["clientCapabilities"]["fs"]["readTextFile"], json!(false));
+        assert_eq!(codex["clientCapabilities"]["fs"]["writeTextFile"], json!(false));
+        assert!(codex["clientCapabilities"]["session"]["cursors"].is_object());
+    }
