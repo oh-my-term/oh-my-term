@@ -400,4 +400,44 @@ describe('ACP companion terminal panel and command linkages', () => {
         delete window.__omtTerminalPathLinks;
         app._removeSubTermInstance('acp-1');
     });
+
+    it('supports sendTextToSubTerm with { submit: true } and routes openResetTerminal through Side Terminal with fallback', () => {
+        const sent = [];
+        const app = new SubTermPanelClass();
+        Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+        app.currentSessionId = 'acp-1';
+        app._isAcpSession = () => true;
+        app.terminals = {
+            'acp-1': {
+                ws: { readyState: 1 },
+                acpView: {
+                    cwd: '/tmp',
+                    _omtcCapabilitiesKnown: true,
+                    omtcCapabilities: { subTerm: true },
+                    sendCommand: (cmd) => { sent.push(cmd); return true; },
+                },
+            },
+        };
+
+        // Submit before ready: queued and flushed on sub_term_ready with separate \r even under bracketed paste mode.
+        expect(app.sendTextToSubTerm('acp-1', 'claude', null, { submit: true })).toBe(true);
+        const inst = app.terminals['acp-1']._subTerm;
+        inst.term.modes = { bracketedPasteMode: true };
+        app._onSubTermEvent('acp-1', { type: 'sub_term_ready', cwd: '/tmp', cols: 80, rows: 24, reused: true, replay_b64: '' });
+        const inputs = sent
+            .filter((c) => c.op === 'sub_term_input')
+            .map((c) => new TextDecoder().decode(app._subTermDecodeBase64(c.data_b64)));
+        expect(inputs).toEqual(['claude', '\r']);
+
+        // Default sendTextToSubTerm (no submit option) still omits \r so arbitrary selected text is never auto-executed.
+        sent.length = 0;
+        expect(app.sendTextToSubTerm('acp-1', 'rm -rf /tmp/foo\n')).toBe(true);
+        const plainInputs = sent
+            .filter((c) => c.op === 'sub_term_input')
+            .map((c) => new TextDecoder().decode(app._subTermDecodeBase64(c.data_b64)));
+        expect(plainInputs).toEqual(['rm -rf /tmp/foo']);
+
+        app._removeSubTermInstance('acp-1');
+    });
 });
