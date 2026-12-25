@@ -1299,7 +1299,7 @@ export function createBuiltinTools({ app, state }) {
             throwIfAborted(signal);
             const sid = String(args.session_id || '').trim();
             if (!sid) throw new Error('watch_subscribe: session_id is required');
-            assertSessionInScope(state, ctx, sid, app);
+            assertSessionInScope(app, state, ctx, sid);
             const rawEvents = Array.isArray(args.events) ? args.events.filter(Boolean) : [];
             if (!rawEvents.length) throw new Error('watch_subscribe: events must be a non-empty array');
             if (rawEvents.includes('pty_pattern') && !String(args.pattern || '').trim()) {

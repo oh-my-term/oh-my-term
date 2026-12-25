@@ -500,4 +500,64 @@ describe('Osan UX polish (9 reported issues)', () => {
         expect(app._agentListWatchers('chat-watch-1')).toHaveLength(0);
         expect(app._agentUnregisterWatcher(reg2.watch_id)).toBe(false);
     });
+
+    it('15: hides closed docked sidebar via visibility:hidden, moves Export into Info popover, and passes scoped watch_subscribe through ToolRegistry', async () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+
+        // Closed drawer must stay visibility:hidden + pointer-events:none so WebKit fixed popovers never reveal it.
+        expect(stylesSource).toMatch(/\.agent-layout\s*\{[^}]*overflow:\s*hidden/);
+        expect(stylesSource).toMatch(/body\.agent-docked\s+\.agent-session-sidebar\s*\{[^}]*visibility:\s*hidden;[^}]*pointer-events:\s*none/);
+
+        // Header has Info icon before title and no default Export button; clicking Info shows full name, ID, and Export.
+        const header = document.querySelector('.agent-chat-header');
+        const infoBtn = document.getElementById('agentInfoBtn');
+        const titleEl = document.getElementById('agentChatTitle');
+        expect(infoBtn).not.toBeNull();
+        expect(infoBtn.nextElementSibling).toBe(titleEl);
+        expect(header.querySelector('#agentExportBtn')).toBeNull();
+
+        app._agentState.sessionId = 'agent-info-123';
+        app._agentState.sessionMeta = {
+            id: 'agent-info-123',
+            title: 'Very Long Full Conversation Name For Inspection',
+            model: 'deepseek-v4.1-flash',
+            created_at: 1735123456000,
+            scope: { mode: 'scoped', deviceIds: ['d1'], sessionIds: ['s1'] },
+        };
+        infoBtn.click();
+        const infoPop = document.getElementById('agentPopover');
+        expect(infoPop).not.toBeNull();
+        expect(infoPop.textContent).toContain('Very Long Full Conversation Name For Inspection');
+        expect(infoPop.textContent).toContain('agent-info-123');
+        expect(infoPop.querySelector('#agentExportBtn')).not.toBeNull();
+
+        // watch_subscribe executed through ToolRegistry validates scope with correct (app, state, ctx, sid) argument order.
+        const { createBuiltinTools } = await import('../../agent/tools.js');
+        const scopedState = {
+            createdSessions: new Map(),
+            scope: { mode: 'scoped', deviceIds: [], sessionIds: ['dev1~sess-ok'] },
+        };
+        const fakeApp = {
+            sessions: [{ id: 'dev1~sess-ok', name: 'target-acp', device_id: 'dev1', session_kind: 'acp', agent_state: 'thinking' }],
+            terminals: { 'dev1~sess-ok': { ws: { readyState: 1 }, isAcp: true, acpView: { agentState: 'thinking' } } },
+            _agentState: { sessionId: 'agent-info-123' },
+            _agentRegisterWatcher: vi.fn((opts) => ({ watch_id: 'watch-test-1', ...opts })),
+        };
+        const tools = createBuiltinTools({ app: fakeApp, state: scopedState });
+        const okRes = await tools.execute('watch_subscribe', {
+            session_id: 'dev1~sess-ok',
+            events: ['acp_turn_done'],
+        });
+        expect(okRes.ok).toBe(true);
+        expect(okRes.result.watch_id).toBe('watch-test-1');
+
+        const deniedRes = await tools.execute('watch_subscribe', {
+            session_id: 'dev1~sess-denied',
+            events: ['acp_turn_done'],
+        });
+        expect(deniedRes.ok).toBe(false);
+        expect(deniedRes.error).toContain('dev1~sess-denied');
+        expect(deniedRes.error).not.toContain('[object Object]');
+    });
 });

@@ -2609,7 +2609,7 @@ async fn omta_ready(
 /// previews) pass; every remote navigation is refused — remote pages belong
 /// to the system browser via open_external_url, never to this WebView.
 fn allows_local_android_navigation(nav_url: &url::Url) -> bool {
-    if nav_url.as_str() == "about:blank" {
+    if matches!(nav_url.as_str(), "about:blank" | "about:srcdoc") {
         return true;
     }
     match nav_url.scheme() {
@@ -5316,10 +5316,12 @@ mod tests {
         assert!(local("http://tauri.localhost/terminal.html"));
         assert!(local("https://tauri.localhost/onboarding.html?edit=1"));
         assert!(local("about:blank"));
+        assert!(local("about:srcdoc"));
         assert!(local("tauri://localhost"));
         assert!(local("blob:tauri.localhost/uuid"));
         // Everything remote is refused — remote pages open in the system
         // browser, never inside the shell WebView.
+        assert!(!local("about:config"));
         assert!(!local("https://deploy.example.com/omt/"));
         assert!(!local("http://tauri.localhost.evil.com/"));
         assert!(!local("https://evil.com/omt/terminal.html"));

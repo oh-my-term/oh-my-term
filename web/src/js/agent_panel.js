@@ -432,6 +432,16 @@
         chat.className = 'agent-chat-main';
         const chatHeader = document.createElement('div');
         chatHeader.className = 'agent-chat-header';
+        const infoBtn = document.createElement('button');
+        infoBtn.type = 'button';
+        infoBtn.id = 'agentInfoBtn';
+        infoBtn.className = 'agent-info-btn';
+        infoBtn.title = this._agentT('agent_chat_info_btn');
+        infoBtn.setAttribute('aria-label', this._agentT('agent_chat_info_btn'));
+        infoBtn.setAttribute('aria-haspopup', 'dialog');
+        infoBtn.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>');
+        infoBtn.addEventListener('click', () => this._agentOpenChatInfoPopover(infoBtn));
+        chatHeader.appendChild(infoBtn);
         const chatTitle = document.createElement('h1');
         chatTitle.id = 'agentChatTitle';
         chatHeader.appendChild(chatTitle);
@@ -456,14 +466,6 @@
         watchBtn.setAttribute('aria-haspopup', 'dialog');
         watchBtn.addEventListener('click', () => this._agentOpenWatchPopover(watchBtn));
         chatHeader.appendChild(watchBtn);
-        const exportBtn = document.createElement('button');
-        exportBtn.type = 'button';
-        exportBtn.id = 'agentExportBtn';
-        exportBtn.className = 'osan-scope-btn agent-export-btn';
-        exportBtn.textContent = this._agentT('agent_export_chat');
-        exportBtn.title = this._agentT('agent_export_chat_title');
-        exportBtn.addEventListener('click', () => { void this._agentExportCurrentSession(); });
-        chatHeader.appendChild(exportBtn);
         const status = document.createElement('span');
         status.id = 'agentStatus';
         status.className = 'agent-status';
@@ -9002,6 +9004,111 @@
             : this._agentT('agent_ctx_title_empty');
         btn.title = label;
         btn.setAttribute('aria-label', label);
+    }
+
+    _agentOpenChatInfoPopover(anchor) {
+        const state = this._agentState || {};
+        const meta = state.sessionMeta || state.draftMeta || null;
+        const harness = this._agentCurrentHarness();
+        const isDraft = !!(state.draftMeta && state.draftMeta.id === state.sessionId);
+        const fullTitle = this._agentCurrentTitle(meta);
+        const sessionId = String((state.sessionId || (meta && meta.id)) || '');
+        const profile = this._agentActiveProfile();
+        const modelLabel = (meta && meta.model)
+            || (profile && (profile.name ? `${profile.name}/${profile.model || ''}` : profile.model))
+            || '—';
+        const scope = (meta && meta.scope) || (harness && harness.scope)
+            || { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        const normScope = (window.__omtAgentStore && window.__omtAgentStore.normalizeScope)
+            ? window.__omtAgentStore.normalizeScope(scope)
+            : { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        const scopeSummary = normScope.mode === 'all'
+            ? this._agentT('osan_scope_all')
+            : (normScope.deviceIds.length === 0 && normScope.sessionIds.length === 0
+                ? this._agentT('osan_scope_empty')
+                : this._agentT('osan_scope_scoped', {
+                    devices: normScope.deviceIds.length,
+                    sessions: normScope.sessionIds.length,
+                }));
+
+        this._agentOpenPopover(anchor, (pop) => {
+            pop.setAttribute('role', 'dialog');
+            pop.classList.add('agent-info-popover');
+            const head = document.createElement('div');
+            head.className = 'agent-popover-title';
+            head.textContent = this._agentT('agent_chat_info_title');
+            pop.appendChild(head);
+
+            const addRow = (labelKey, value, { mono = false, copyValue = '' } = {}) => {
+                const row = document.createElement('div');
+                row.className = 'agent-info-row';
+                const k = document.createElement('span');
+                k.className = 'agent-info-key';
+                k.textContent = this._agentT(labelKey);
+                const valWrap = document.createElement('div');
+                valWrap.className = 'agent-info-val-wrap';
+                const v = document.createElement('span');
+                v.className = 'agent-info-val' + (mono ? ' is-mono' : '');
+                v.textContent = value;
+                valWrap.appendChild(v);
+                if (copyValue) {
+                    const copyBtn = document.createElement('button');
+                    copyBtn.type = 'button';
+                    copyBtn.className = 'agent-info-copy-btn';
+                    copyBtn.textContent = this._agentT('agent_chat_info_copy_id');
+                    copyBtn.addEventListener('click', () => {
+                        const clip = navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+                            ? navigator.clipboard.writeText(copyValue)
+                            : Promise.resolve();
+                        void Promise.resolve(clip).then(() => {
+                            copyBtn.textContent = this._agentT('agent_chat_info_copied');
+                            setTimeout(() => { copyBtn.textContent = this._agentT('agent_chat_info_copy_id'); }, 1500);
+                        }).catch(() => {});
+                    });
+                    valWrap.appendChild(copyBtn);
+                }
+                row.append(k, valWrap);
+                pop.appendChild(row);
+            };
+
+            addRow('agent_chat_info_name', fullTitle);
+            addRow('agent_chat_info_id', isDraft || !sessionId
+                ? this._agentT('agent_chat_info_draft')
+                : sessionId, { mono: true, copyValue: !isDraft && sessionId ? sessionId : '' });
+            addRow('agent_chat_info_model', String(modelLabel));
+            addRow('agent_chat_info_scope', scopeSummary);
+            if (meta && meta.created_at && !isDraft) {
+                addRow('agent_chat_info_created', this._agentFmtTs(meta.created_at), { mono: true });
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'agent-info-actions';
+            const exportBtn = document.createElement('button');
+            exportBtn.type = 'button';
+            exportBtn.id = 'agentExportBtn';
+            exportBtn.className = 'modal-btn';
+            exportBtn.textContent = this._agentT('agent_export_chat');
+            exportBtn.title = this._agentT('agent_export_chat_title');
+            exportBtn.disabled = isDraft || !sessionId;
+            exportBtn.addEventListener('click', () => {
+                this._agentClosePopover();
+                void this._agentExportCurrentSession();
+            });
+            actions.appendChild(exportBtn);
+
+            if (!isDraft && sessionId) {
+                const renameBtn = document.createElement('button');
+                renameBtn.type = 'button';
+                renameBtn.className = 'modal-btn';
+                renameBtn.textContent = this._agentT('agent_rename_chat');
+                renameBtn.addEventListener('click', () => {
+                    this._agentClosePopover();
+                    void this._agentRenameSession(sessionId);
+                });
+                actions.appendChild(renameBtn);
+            }
+            pop.appendChild(actions);
+        });
     }
 
     _agentOpenContextPopover(anchor) {

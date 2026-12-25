@@ -2169,7 +2169,12 @@ fn admin_app_url() -> &'static str {
 /// is the one deliberate exception and keeps its own stricter guard
 /// (`oauth_navigation_action`).
 pub(crate) fn allows_local_app_navigation(nav_url: &url::Url) -> bool {
-    if nav_url.as_str() == "about:blank" {
+    // Allow `about:srcdoc` for the isolated Osan sandbox `<iframe srcdoc>` on
+    // WKWebView (macOS): WKWebView routes srcdoc subframe loads through
+    // decidePolicyForNavigationAction, and blocking it broke `js_run`.
+    // `about:srcdoc` cannot load remote origins and stays bound by the page's
+    // Trusted Types + SHA-256 CSP + `sandbox="allow-scripts"` opaque origin.
+    if matches!(nav_url.as_str(), "about:blank" | "about:srcdoc") {
         return true;
     }
     let scheme = nav_url.scheme();
@@ -2816,11 +2821,13 @@ mod tests {
         };
         assert!(allows_local_app_navigation(&local.parse().unwrap()));
         assert!(allows_local_app_navigation(&"about:blank".parse().unwrap()));
+        assert!(allows_local_app_navigation(&"about:srcdoc".parse().unwrap()));
         for remote in [
             "https://attacker.example/auth",
             "http://tauri.localhost.evil.com/",
             "http://localhost:8080/",
             "file:///etc/passwd",
+            "about:config",
         ] {
             let url: url::Url = remote.parse().unwrap();
             assert!(

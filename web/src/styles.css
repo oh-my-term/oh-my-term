@@ -5027,8 +5027,8 @@ svg[stroke="currentColor"] {
             }
             #sidebarBackdrop { display: none !important; }
             .agent-mobile-only { display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; font-size: 18px; }
-            .agent-session-sidebar { position: absolute; inset: 0 auto 0 0; z-index: 4; width: min(86vw, 310px); min-width: 0; transform: translateX(-102%); transition: transform .18s ease; }
-            .agent-session-sidebar.is-open { transform: translateX(0); box-shadow: 8px 0 24px rgba(0, 0, 0, .38); }
+            .agent-session-sidebar { position: absolute; inset: 0 auto 0 0; z-index: 4; width: min(86vw, 310px); min-width: 0; transform: translateX(-102%); visibility: hidden; pointer-events: none; transition: transform .18s ease, visibility 0s linear .18s; }
+            .agent-session-sidebar.is-open { transform: translateX(0); visibility: visible; pointer-events: auto; transition: transform .18s ease, visibility 0s; box-shadow: 8px 0 24px rgba(0, 0, 0, .38); }
             .agent-sidebar-backdrop.is-visible { display: block; position: absolute; inset: 0; z-index: 3; background: rgba(0, 0, 0, .54); }
         }
 
@@ -9245,7 +9245,7 @@ svg[stroke="currentColor"] {
         .agent-new-btn { display: inline-flex; align-items: center; gap: 5px; color: var(--omt-accent); }
         .agent-new-mark { font-size: 16px; line-height: 1; }
         .agent-mobile-only { display: none; }
-        .agent-layout { display: flex; flex: 1; min-height: 0; min-width: 0; position: relative; }
+        .agent-layout { display: flex; flex: 1; min-height: 0; min-width: 0; position: relative; overflow: hidden; }
         .agent-session-sidebar {
             display: flex; flex-direction: column; flex: 0 0 272px; min-width: 220px;
             min-height: 0; border-right: 1px solid var(--omt-border-soft); background: var(--omt-surface);
@@ -9415,8 +9415,8 @@ svg[stroke="currentColor"] {
             .agent-brand-mark { width: 27px; height: 27px; }
             .agent-brand-copy { font-size: 14px; }
             .agent-header-btn { min-height: 34px; padding: 5px 8px; font-size: 11px; }
-            .agent-session-sidebar { position: absolute; inset: 0 auto 0 0; z-index: 4; width: min(86vw, 310px); min-width: 0; transform: translateX(-102%); transition: transform .18s ease; }
-            .agent-session-sidebar.is-open { transform: translateX(0); box-shadow: 8px 0 24px rgba(0, 0, 0, .38); }
+            .agent-session-sidebar { position: absolute; inset: 0 auto 0 0; z-index: 4; width: min(86vw, 310px); min-width: 0; transform: translateX(-102%); visibility: hidden; pointer-events: none; transition: transform .18s ease, visibility 0s linear .18s; }
+            .agent-session-sidebar.is-open { transform: translateX(0); visibility: visible; pointer-events: auto; transition: transform .18s ease, visibility 0s; box-shadow: 8px 0 24px rgba(0, 0, 0, .38); }
             .agent-sidebar-backdrop.is-visible { display: block; position: absolute; inset: 0; z-index: 3; background: rgba(0, 0, 0, .54); }
             .agent-chat-header { min-height: 46px; padding: 9px 12px 5px; }
             .agent-chat-header h1 { font-size: 14px; }
@@ -22061,6 +22061,34 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
 .agent-slash-item.is-active, .agent-slash-item:hover { background: var(--omt-accent-soft); }
 
 .agent-notice { white-space: pre-wrap; }
+.agent-info-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    flex: 0 0 auto; width: 26px; height: 26px; padding: 0;
+    border: 1px solid transparent; border-radius: 7px;
+    background: transparent; color: var(--omt-muted); cursor: pointer;
+}
+.agent-info-btn:hover, .agent-info-btn[aria-expanded="true"] {
+    color: var(--omt-accent); border-color: var(--omt-border); background: var(--omt-surface-hover);
+}
+.agent-info-btn svg { width: 15px; height: 15px; display: block; }
+.agent-info-popover { width: min(330px, calc(100vw - 16px)); gap: 6px; }
+.agent-info-row { display: flex; flex-direction: column; gap: 2px; padding: 2px 6px; }
+.agent-info-key { color: var(--omt-subtle); font-size: 10.5px; font-weight: 600; }
+.agent-info-val-wrap { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.agent-info-val { color: var(--omt-text); font-size: 12px; line-height: 1.4; word-break: break-word; flex: 1; min-width: 0; user-select: text; }
+.agent-info-val.is-mono { font-family: var(--omt-mono-font); font-size: 11px; word-break: break-all; }
+.agent-info-copy-btn {
+    flex: 0 0 auto; padding: 1px 7px; border-radius: 5px;
+    border: 1px solid var(--omt-border); background: var(--omt-surface); color: var(--omt-muted);
+    font-size: 10.5px; cursor: pointer; white-space: nowrap;
+}
+.agent-info-copy-btn:hover { color: var(--omt-accent); border-color: var(--omt-accent); }
+.agent-info-actions {
+    display: flex; flex-wrap: wrap; gap: 6px;
+    margin-top: 4px; padding: 8px 6px 2px;
+    border-top: 1px solid var(--omt-border-soft);
+}
+.agent-info-actions .modal-btn { flex: 1 1 auto; min-height: 30px; padding: 4px 10px; font-size: 12px; }
 .agent-export-btn { margin-left: 0; }
 .agent-watch-btn[hidden] { display: none; }
 .agent-watch-btn { color: var(--omt-info); border-color: color-mix(in srgb, var(--omt-info) 45%, var(--omt-border)); }
@@ -22131,9 +22159,14 @@ body.agent-docked .agent-header-actions { min-width: 0; flex: 1 1 auto; justify-
 body.agent-docked .agent-new-btn > span:not(.agent-new-mark) { display: none; }
 body.agent-docked .agent-session-sidebar {
     position: absolute; inset: 0 auto 0 0; z-index: 4; width: min(86%, 300px); min-width: 0;
-    transform: translateX(-102%); transition: transform .18s ease;
+    transform: translateX(-102%); visibility: hidden; pointer-events: none;
+    transition: transform .18s ease, visibility 0s linear .18s;
 }
-body.agent-docked .agent-session-sidebar.is-open { transform: translateX(0); box-shadow: 8px 0 24px rgba(0, 0, 0, .38); }
+body.agent-docked .agent-session-sidebar.is-open {
+    transform: translateX(0); visibility: visible; pointer-events: auto;
+    transition: transform .18s ease, visibility 0s;
+    box-shadow: 8px 0 24px rgba(0, 0, 0, .38);
+}
 body.agent-docked .agent-sidebar-backdrop.is-visible { display: block; position: absolute; inset: 0; z-index: 3; background: rgba(0, 0, 0, .54); }
 body.agent-docked .agent-chat-header { min-height: 42px; padding: 8px 12px 4px; }
 body.agent-docked .agent-chat-header h1 { font-size: 13.5px; }
