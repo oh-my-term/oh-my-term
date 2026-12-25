@@ -214,6 +214,10 @@ for line in sys.stdin:
                 }
                 recv_lifecycle_through(&sess, &mut rx, "ready", |ev| ev["type"] == "session_ready")
                     .await;
+                recv_lifecycle_through(&sess, &mut rx, "idle after login", |ev| {
+                    ev["type"] == "agent_status" && ev["state"] == "idle"
+                })
+                .await;
                 if auth_at == "session/new" || manual {
                     mgr.handle_input("login-test", r#"{"op":"prompt","text":"hello"}"#, &tx)
                         .await;

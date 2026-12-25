@@ -2252,4 +2252,130 @@ describe('ACP local drafts and state', () => {
         expect(ta.scrollTop).toBe(240);
         v.destroy();
     });
+
+    it('transitions starting -> idle on session_ready even if backend omitted agent_status idle after login', () => {
+        const onLiveState = vi.fn();
+        const sent = [];
+        const v = new AcpSessionView(document.createElement('div'), {
+            sessionId: 'd~agy-login',
+            historyCache: null,
+            onLiveState,
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+        });
+        v.handleWireEvent({ v: 1, seq: 1, ts: 1, event: { type: 'agent_status', state: 'starting', agent_id: 'antigravity' } });
+        v.handleWireEvent({ v: 1, seq: 2, ts: 2, event: { type: 'turn_error', auth_issue: 'agent_login', inline_login: true, login_resume: true, message: 'Sign-in required' } });
+        expect(v.agentState).toBe('starting');
+
+        v.handleWireEvent({ v: 1, seq: 3, ts: 3, event: { type: 'session_ready', agent_id: 'antigravity', acp_session_id: 'sid-1' } });
+        v.render();
+
+        expect(v.agentState).toBe('idle');
+        expect(onLiveState).toHaveBeenCalledWith('idle', null);
+        v.textarea.value = 'hi after login';
+        v._syncActionButton();
+        expect(v.actionBtn.disabled).toBe(false);
+        v.textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt')).toHaveLength(1);
+        v.destroy();
+    });
+
+    it('aligns iPad/mobile external hardware keyboard Enter and Cmd/Option/Ctrl+Enter with desktop while preserving virtual keyboard newline', () => {
+        const sent = [];
+        const host = document.body.appendChild(document.createElement('div'));
+        const v = new AcpSessionView(host, {
+            sessionId: 'd~ipad-hw-kb',
+            isMobile: true,
+            enterMode: 'send',
+            session: { agent_state: 'idle' },
+            historyCache: null,
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+        });
+        v.handleWireEvent({ v: 1, seq: 1, ts: 1, event: { type: 'agent_status', state: 'idle' } });
+        v.render();
+        const ta = v.textarea;
+
+        // Virtual touch keyboard (empty code) bare Enter stays newline, does NOT send.
+        ta.value = 'touch line';
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: '', bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt')).toHaveLength(0);
+
+        // When virtual keyboard is visible (omtImeVisible="1"), bare Enter stays newline even if code is set.
+        document.documentElement.dataset.omtImeVisible = '1';
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt')).toHaveLength(0);
+        delete document.documentElement.dataset.omtImeVisible;
+
+        // Hardware keyboard in default 'send' mode: Alt/Ctrl/Cmd+Enter inserts newline; Shift+Enter stays newline; bare Enter sends.
+        ta.value = 'line1';
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+        expect(ta.value).toBe('line1\n');
+        expect(sent.filter(c => c.op === 'prompt')).toHaveLength(0);
+
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', shiftKey: true, bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt')).toHaveLength(0);
+
+        ta.value = 'send on bare enter';
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt').map(c => c.text)).toEqual(['send on bare enter']);
+
+        // Switch to 'newline' mode: bare hardware Enter inserts newline, Cmd/Option/Ctrl+Enter sends.
+        v._enterMode = 'newline';
+        ta.value = 'stay draft';
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt')).toHaveLength(1);
+
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt').map(c => c.text)).toEqual(['send on bare enter', 'stay draft']);
+
+        ta.value = 'opt send';
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', altKey: true, bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt').map(c => c.text)).toEqual(['send on bare enter', 'stay draft', 'opt send']);
+
+        ta.value = 'ctrl send';
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'NumpadEnter', ctrlKey: true, bubbles: true, cancelable: true }));
+        expect(sent.filter(c => c.op === 'prompt').map(c => c.text)).toEqual(['send on bare enter', 'stay draft', 'opt send', 'ctrl send']);
+
+        v.destroy();
+        host.remove();
+    });
+
+    it('preserves workingSlot, planBar, and earlier stream DOM nodes across streaming chunks while scrolled up', () => {
+        const host = document.body.appendChild(document.createElement('div'));
+        const v = new AcpSessionView(host, {
+            sessionId: 'd~stream-stable',
+            historyCache: null,
+            sendCommand: () => true,
+        });
+        v.handleWireEvent({ v: 1, seq: 1, ts: 1, event: { type: 'user_message', turn_id: 't1', text: 'first prompt' } });
+        v.handleWireEvent({ v: 1, seq: 2, ts: 2, event: { type: 'system_notice', text: 'Earlier notice' } });
+        v.handleWireEvent({ v: 1, seq: 3, ts: 3, event: { type: 'agent_message_chunk', turn_id: 't1', text: 'Earlier reply' } });
+        v.handleWireEvent({ v: 1, seq: 4, ts: 4, event: { type: 'turn_done', turn_id: 't1' } });
+        v.handleWireEvent({ v: 1, seq: 5, ts: 5, event: { type: 'plan', turn_id: 't1', entries: [{ status: 'in_progress', content: 'Step 1' }] } });
+        v.handleWireEvent({ v: 1, seq: 6, ts: 6, event: { type: 'agent_status', state: 'thinking' } });
+        v.handleWireEvent({ v: 1, seq: 7, ts: 7, event: { type: 'agent_message_chunk', turn_id: 't2', text: 'Streaming ' } });
+        v.render();
+
+        v.autoFollow = false;
+        const noticeNode = v.stream.querySelector('.acp-system-banner');
+        const replyNode = v.stream.querySelector('.acp-msg-assistant');
+        const workingBtn = v.workingSlot.querySelector('.acp-working-indicator');
+        const planSummary = v.planBar.querySelector('.acp-plan-summary');
+        expect(noticeNode).toBeTruthy();
+        expect(replyNode).toBeTruthy();
+        expect(workingBtn).toBeTruthy();
+        expect(planSummary).toBeTruthy();
+
+        v.handleWireEvent({ v: 1, seq: 8, ts: 8, event: { type: 'agent_message_chunk', turn_id: 't2', text: 'more output...' } });
+        v.render();
+
+        // Unchanged earlier rows, working indicator, and plan bar keep exact DOM identity.
+        expect(v.stream.querySelector('.acp-system-banner')).toBe(noticeNode);
+        expect(v.stream.querySelector('.acp-msg-assistant')).toBe(replyNode);
+        expect(v.workingSlot.querySelector('.acp-working-indicator')).toBe(workingBtn);
+        expect(v.planBar.querySelector('.acp-plan-summary')).toBe(planSummary);
+
+        v.destroy();
+        host.remove();
+    });
 });

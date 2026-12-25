@@ -15504,10 +15504,15 @@ body.theme-light #addClientModal .setup-target-tabs {
 .acp-stream-wrap {
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
+    overflow-x: hidden;
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
     overscroll-behavior: contain;
     overflow-anchor: none;
     padding: 16px 14px 20px;
+}
+.acp-stream-wrap::-webkit-scrollbar-track {
+    background: transparent;
 }
 .acp-history-more:not([hidden]), .acp-detail-retry, .acp-detail-loading {
     display: block;
@@ -15559,6 +15564,8 @@ body.theme-light #addClientModal .setup-target-tabs {
     padding: 0 6px 6px 0;
 }
 .acp-stream {
+    width: 100%;
+    min-width: 0;
     max-width: var(--acp-column-width);
     margin: 0 auto;
     display: flex;
@@ -15589,6 +15596,8 @@ body.theme-light #addClientModal .setup-target-tabs {
     line-height: 1.5;
 }
 .acp-msg-row {
+    min-width: 0;
+    max-width: 100%;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
@@ -16229,6 +16238,7 @@ code.acp-dependency-hint { display: block; user-select: text; }
 .acp-session-content {
     flex: 1 1 35%;
     min-height: 48px;
+    overflow-x: hidden;
     overflow-y: auto;
     display: flex;
     flex-direction: column;

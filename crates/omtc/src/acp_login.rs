@@ -962,8 +962,13 @@ impl AcpSession {
                     for event in events.into_iter().filter(|_| loading_history) {
                         st.emit_event(event);
                     }
+                    st.emit_event(json!({
+                        "type": "agent_status",
+                        "state": "idle",
+                    }));
                     drop(st);
                     self.login.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let _ = self.persist_to_disk();
                     self.notify_catalog();
                     return true;
                 }

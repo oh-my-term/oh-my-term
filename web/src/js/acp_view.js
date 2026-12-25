@@ -2128,7 +2128,10 @@ export class AcpSessionView {
 
         this.transcript = new AcpTranscript(this._tr.bind(this));
         this._messageRows = new WeakMap();
+        this._auxItemRows = new WeakMap();
         this._foldGroupRows = new Map();
+        this._workingSlotSig = '';
+        this._planBarSig = '';
         this.expandedGroups = new Set(); // groupKey -> user expanded folded activity/tool chain
         this.foldPages = new Map(); // Only older pages are pinned. Otherwise follow the last page.
         this._unreadNewCount = 0;
@@ -4156,7 +4159,8 @@ export class AcpSessionView {
             this._setComposerFullscreen(false);
             return;
         }
-        if (ev.key === 'Enter' && !this.isMobile && !this.composerFullscreen) {
+        const isEnterKey = ev.key === 'Enter' || ev.code === 'Enter' || ev.code === 'NumpadEnter';
+        if (isEnterKey && !this.composerFullscreen && this._isHardwareKeyboardEnter(ev)) {
             const enterMode = this._enterMode || getAcpEnterMode();
             const hasAccel = Boolean(ev.altKey || ev.ctrlKey || ev.metaKey);
             if (enterMode === 'newline') {
@@ -4172,6 +4176,31 @@ export class AcpSessionView {
                 this._submitPrompt();
             }
         }
+    }
+
+    _isVirtualKeyboardVisible() {
+        const root = this.doc?.documentElement;
+        if (root?.dataset?.omtImeVisible === '1') return true;
+        const win = this.doc?.defaultView || (typeof window !== 'undefined' ? window : null);
+        const vv = win?.visualViewport;
+        if (vv && Number.isFinite(vv.height) && Number.isFinite(win.innerHeight) && win.innerHeight > 0) {
+            const scale = Number(vv.scale) || 1;
+            if (Math.abs(scale - 1) < 0.05 && (win.innerHeight - vv.height) >= 120) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    _isHardwareKeyboardEnter(ev) {
+        if (!this.isMobile) return true;
+        // Modifier combos (Cmd/Option/Ctrl+Enter) come from a hardware keyboard.
+        if (ev.altKey || ev.ctrlKey || ev.metaKey) return true;
+        // When an on-screen virtual keyboard is visible, keep bare Enter as newline.
+        if (this._isVirtualKeyboardVisible()) return false;
+        // Physical Return / NumpadEnter set ev.code on iPadOS/iOS/Android hardware keyboards,
+        // whereas touch virtual keyboards leave ev.code empty or 'Unidentified'.
+        return ev.code === 'Enter' || ev.code === 'NumpadEnter';
     }
 
     _insertNewlineAtCaret(ta) {
@@ -6208,10 +6237,12 @@ export class AcpSessionView {
                     this._responseModel = ev.model_id;
                 }
                 break;
-            case 'session_ready':
+            case 'session_ready': {
                 this._responseModel = '';
+                const completedLogin = !fromCache && !this.inSnapshot && this._loginActive;
+                const livePostLoginReady = !fromCache && !this.inSnapshot && seq > 0
+                    && this.transcript.items.some(item => item.inlineLogin);
                 if (!fromCache && !this.inSnapshot) {
-                    const completedLogin = this._loginActive;
                     this._loginResumable ||= ev.capabilities?.login_resume === true;
                     if (completedLogin) {
                         for (const item of this.transcript.items) {
@@ -6270,19 +6301,29 @@ export class AcpSessionView {
                         };
                     }
                 }
-                if (this.agentState === 'resuming' || this.agentState === 'exited') {
+                if (this.agentState === 'resuming' || this.agentState === 'exited'
+                    || ((this.agentState === 'starting' || this.agentState === 'error')
+                        && (completedLogin || livePostLoginReady))) {
                     this.agentState = 'idle';
                     this.stateReason = '';
                     this.exitCode = null;
+                    if (!fromCache && !this.inSnapshot) {
+                        this._onLiveState?.('idle', null);
+                    }
                 }
                 if (!fromCache) {
-                    this._clearTransientStateProbe();
-                    this._transientProbeAttempt = 0;
+                    if (this.agentState === 'starting' || this.agentState === 'resuming') {
+                        if (!this.inSnapshot) this._armTransientStateProbe();
+                    } else {
+                        this._clearTransientStateProbe();
+                        this._transientProbeAttempt = 0;
+                    }
                 }
                 if (typeof ev.current_mode === 'string' && ev.current_mode) this.currentMode = ev.current_mode;
                 if (Array.isArray(ev.config_options)) this._applyConfigOptions(ev.config_options);
                 this._setCommands(ev.commands);
                 break;
+            }
 
             case 'agent_status':
                 if (ev.state === 'exited' || ev.state === 'sleeping') this.backgroundTasks = [];
@@ -10154,9 +10195,16 @@ export class AcpSessionView {
 
     _renderPlanBar() {
         if (!this.planEntries || !this.planEntries.length) {
+            this._planBarSig = '';
             this.planBar.hidden = true;
             return;
         }
+        const sig = `${this.planExpanded ? 1 : 0}|` + this.planEntries
+            .map(e => `${e.status || 'pending'}:${e.content || ''}`).join('\n');
+        if (this._planBarSig === sig && !this.planBar.hidden && this.planBar.firstChild) {
+            return;
+        }
+        this._planBarSig = sig;
         this.planBar.hidden = false;
         const doneCount = this.planEntries.filter(e => e.status === 'completed').length;
         const total = this.planEntries.length;
@@ -10523,9 +10571,6 @@ export class AcpSessionView {
     _renderWorkingSlot() {
         if (!this.workingSlot) return;
         if (this._isRunningTurn() && this.pendingPerms.size === 0) {
-            const typing = this._node('button', 'acp-working-indicator');
-            typing.type = 'button';
-            typing.onclick = () => this._openTasks(true);
             const [first] = this._activeTools || [];
             const label = this.agentState === 'resuming'
                 ? this._stateLabel('resuming')
@@ -10534,8 +10579,15 @@ export class AcpSessionView {
                     : this._tr('acp_working_thinking', 'Agent is thinking…');
             const description = first ? this._toolLabel(first) : label;
             const extra = this._activeTools?.length > 1 ? ' +' + (this._activeTools.length - 1) : '';
+            const title = this.statusPill.title || (description + extra);
+            const sig = `1|${description}|${extra}|${title}|${first?.ts || ''}`;
+            if (this._workingSlotSig === sig && this.workingSlot.firstElementChild) return;
+            this._workingSlotSig = sig;
+            const typing = this._node('button', 'acp-working-indicator');
+            typing.type = 'button';
+            typing.onclick = () => this._openTasks(true);
             typing.append(this._node('span', 'acp-pulse-dot'), this._node('span', 'acp-working-label', description + extra));
-            typing.title = this.statusPill.title || (description + extra);
+            typing.title = title;
             if (first?.ts) {
                 const clock = this._node('time', 'acp-task-clock');
                 clock.dataset.start = first.ts;
@@ -10543,6 +10595,8 @@ export class AcpSessionView {
             }
             this.workingSlot.replaceChildren(typing);
         } else {
+            if (this._workingSlotSig === '0' && !this.workingSlot.firstChild) return;
+            this._workingSlotSig = '0';
             this.workingSlot.replaceChildren();
         }
     }
@@ -10555,12 +10609,7 @@ export class AcpSessionView {
             this._renderWorkingSlot();
             return;
         }
-        let cursor = this.stream.firstChild;
-        const place = row => {
-            if (!cursor) this.stream.appendChild(row);
-            else if (cursor !== row) cursor.replaceWith(row);
-            cursor = row.nextSibling;
-        };
+        const nextRows = [];
         for (const node of this._buildDisplayNodes()) {
             let el;
             let anchorKey = '';
@@ -10575,14 +10624,30 @@ export class AcpSessionView {
                 anchorKey = `item:${node.item?.key || ''}`;
             }
             if (el && anchorKey && el.dataset) el.dataset.anchorKey = anchorKey;
-            place(el);
+            if (el) nextRows.push(el);
         }
-        this._renderWorkingSlot();
+        const nextSet = new Set(nextRows);
+        let cursor = this.stream.firstChild;
+        for (const row of nextRows) {
+            while (cursor && cursor !== row && !nextSet.has(cursor)) {
+                const next = cursor.nextSibling;
+                cursor.remove();
+                cursor = next;
+            }
+            if (!cursor) {
+                this.stream.appendChild(row);
+            } else if (cursor === row) {
+                cursor = cursor.nextSibling;
+            } else {
+                this.stream.insertBefore(row, cursor);
+            }
+        }
         while (cursor) {
             const next = cursor.nextSibling;
             cursor.remove();
             cursor = next;
         }
+        this._renderWorkingSlot();
         if (focusKey && !focused.isConnected) {
             for (const button of this.stream.querySelectorAll('[data-detail-key]')) {
                 if (button.dataset.detailKey === focusKey) {
@@ -10638,12 +10703,45 @@ export class AcpSessionView {
             if (clock) row.appendChild(this._node('span', 'acp-retry-attempt-time', clock.split(' ')[1] || clock));
             return row;
         }
-        if (item.kind === 'thought') return this._renderThoughtItem(item);
-        if (item.kind === 'tool') return this._renderToolItem(item);
-        if (item.kind === 'permission') return this._renderPermissionItem(item);
-        const el = this._node('div', `acp-system-banner level-${item.level || 'muted'}`);
+        if (item.kind === 'thought') {
+            const sig = `t|${item.expanded ? 1 : 0}|${item.sealed ? 1 : 0}|${item.endSeq || 0}|${item.text?.length || 0}|${item.detailLoading ? 1 : 0}|${item.detailError || ''}|${item.detailExpired ? 1 : 0}|${item.parts ? 1 : 0}`;
+            const cached = this._auxItemRows.get(item);
+            if (cached && cached.sig === sig) return cached.row;
+            const row = this._renderThoughtItem(item);
+            this._auxItemRows.set(item, { sig, row });
+            return row;
+        }
+        if (item.kind === 'tool') {
+            const sig = `k|${item.status || ''}|${item.expanded ? 1 : 0}|${item.endSeq || 0}|${item.title || ''}|${item.toolKind || ''}|${item.locations?.length || 0}|${item.content?.length || 0}|${item.rawInput != null ? 1 : 0}|${item.rawOutput != null ? 1 : 0}|${item.detailLoading ? 1 : 0}|${item.detailError || ''}|${item.detailExpired ? 1 : 0}|${item.parts ? 1 : 0}`;
+            const cached = this._auxItemRows.get(item);
+            if (cached && cached.sig === sig) return cached.row;
+            const row = this._renderToolItem(item);
+            this._auxItemRows.set(item, { sig, row });
+            return row;
+        }
+        if (item.kind === 'permission') {
+            const sig = `p|${item.resolved ? 1 : 0}|${item.expanded ? 1 : 0}|${item.submitting ? 1 : 0}|${item.outcome || ''}|${item.optionId || ''}|${item.optionName || ''}|${item.autoApproved ? 1 : 0}|${item.autoApprovedMode || ''}|${item.rejected ? 1 : 0}|${this.inSnapshot ? 1 : 0}|${this._historyRecovering ? 1 : 0}|${this.pendingPerms.get(item.requestId) === item ? 1 : 0}`;
+            const cached = this._auxItemRows.get(item);
+            if (cached && cached.sig === sig) return cached.row;
+            const row = this._renderPermissionItem(item);
+            this._auxItemRows.set(item, { sig, row });
+            return row;
+        }
         const pi = this.session?.agent_id === 'pi' && item.level === 'error'
             && String(item.text).match(/\bPi (\d+\.\d+\.\d+) is incompatible with openma-pi-acp \(requires ([\d. <>=^~|]+)\)/);
+        const plainSystem = !pi && !item.authIssue && !item.dependencyIssue && !item.prevCwd && !item.inlineLogin;
+        if (plainSystem) {
+            const sig = `s|${item.level || ''}|${item.text || ''}|${item.completedAt || item.ts || 0}|${item.durationMs ?? ''}`;
+            const cached = this._auxItemRows.get(item);
+            if (cached && cached.sig === sig) return cached.row;
+            const el = this._node('div', `acp-system-banner level-${item.level || 'muted'}`);
+            el.appendChild(this._node('span', '', item.text));
+            const metaEl = this._renderMsgMeta(item.completedAt || item.ts, item.durationMs);
+            if (metaEl) el.appendChild(metaEl);
+            this._auxItemRows.set(item, { sig, row: el });
+            return el;
+        }
+        const el = this._node('div', `acp-system-banner level-${item.level || 'muted'}`);
         if (pi) {
             this._renderPiVersionIssue(el, pi[1], pi[2]);
         } else {
