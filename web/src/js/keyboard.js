@@ -51,6 +51,7 @@
             isMobile: () => this.isMobile,
             t: this.t?.bind(this),
             canSend: () => {
+                if (this._ephemeralShell?.isOpen?.()) return this._ephemeralShell.isActive();
                 const subSid = this._activeSubTermInputSessionId?.();
                 if (subSid) {
                     const entry = this.terminals?.[subSid];
@@ -61,11 +62,15 @@
                     && !this.terminals[this.currentSessionId]?.isAcp;
             },
             send: (seq) => {
+                if (this._ephemeralShell?.isOpen?.()) return this._ephemeralShell.sendInput(seq);
                 const subSid = this._activeSubTermInputSessionId?.();
                 if (subSid) return this._sendSubTermInput?.(subSid, seq);
                 return this._sendInput(this.currentSessionId, seq);
             },
             clipboardPasteTarget: () => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    return text => Boolean(this._ephemeralShell?.pasteText?.(text));
+                }
                 const subSid = this._activeSubTermInputSessionId?.();
                 if (subSid) {
                     return text => Boolean(this._pasteToSubTerm?.(subSid, text));
@@ -92,6 +97,10 @@
             confirmClearClipboard: () => this.showConfirm(
                 this.t('kb_clipboard_clear_title'), this.t('kb_clipboard_clear_body'), this.t('clear')),
             requestFit: (reason) => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    this._ephemeralShell._scheduleFit?.();
+                    return;
+                }
                 const subSid = this._activeSubTermInputSessionId?.();
                 if (subSid) {
                     if (this._floatingKeyboard && reason === 'soft-keyboard') this._positionFloatingKeyboard();
@@ -104,6 +113,7 @@
             syncGeometry: () => this._syncTerminalAreaGeometry?.(),
             syncNativeViewport: () => this._syncNativeKeyboardViewport(),
             inputSuppressed: () => {
+                if (this._ephemeralShell?.isOpen?.()) return false;
                 // Reason, not boolean: 'freeze' may collapse an open IME,
                 // 'selection' must not (see soft_keyboard.js _syncInputMode).
                 const subSid = this._activeSubTermInputSessionId?.();
@@ -119,6 +129,11 @@
                 return false;
             },
             forEachTextarea: (fn) => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    const ephTa = this._ephemeralShell.getTextarea?.();
+                    if (ephTa) fn(ephTa);
+                    return;
+                }
                 Object.entries(this.terminals).forEach(([sid, entry]) => {
                     if (entry?.isAcp) {
                         const subTa = entry._subTerm?.termInner?.querySelector?.('textarea');
@@ -131,6 +146,10 @@
                 });
             },
             focusTerminal: () => {
+                if (this._ephemeralShell?.isOpen?.()) {
+                    this._ephemeralShell.term?.focus?.();
+                    return;
+                }
                 const subSid = this._activeSubTermInputSessionId?.();
                 if (subSid) {
                     this.terminals?.[subSid]?._subTerm?.term?.focus?.();
@@ -142,7 +161,9 @@
             // 的 dimensions 链,逐级回退;全失败 → undefined,组件回退 22px)
             cursorCellWidth: () => {
                 const subSid = this._activeSubTermInputSessionId?.();
-                const targetTerm = subSid ? this.terminals?.[subSid]?._subTerm?.term : this.term;
+                const targetTerm = this._ephemeralShell?.isOpen?.()
+                    ? this._ephemeralShell.term
+                    : (subSid ? this.terminals?.[subSid]?._subTerm?.term : this.term);
                 const d = targetTerm?._core?._renderService?.dimensions;
                 const w = d?.css?.cell?.width ?? d?.actualCellWidth ?? d?.cellWidth;
                 return (typeof w === 'number' && w > 0) ? w : undefined;
@@ -438,20 +459,17 @@
         // Remove inputmode block and focus textarea to trigger Android KB.
         // readOnly must go too: a leftover readOnly=true from soft-input
         // suppression keeps the IME closed even with inputmode cleared.
-        if (this.term) {
-            const entry = this.terminals[this.currentSessionId];
-            if (entry) {
-                const ta = entry.el.querySelector('textarea');
-                if (ta) {
-                    if (ta.readOnly) ta.readOnly = false;
-                    ta.setAttribute('inputmode', '');
-                    // preventScroll (xterm's own term.focus() does this too):
-                    // a bare focus() can make WKWebView scroll the input into
-                    // view on its own — a second, unsynchronized layout actor
-                    // during keyboard shows (gitea #10).
-                    ta.focus({ preventScroll: true });
-                }
-            }
+        const ta = this._ephemeralShell?.isOpen?.()
+            ? this._ephemeralShell.getTextarea?.()
+            : (this.term && this.terminals[this.currentSessionId]?.el?.querySelector('textarea'));
+        if (ta) {
+            if (ta.readOnly) ta.readOnly = false;
+            ta.setAttribute('inputmode', '');
+            // preventScroll (xterm's own term.focus() does this too):
+            // a bare focus() can make WKWebView scroll the input into
+            // view on its own — a second, unsynchronized layout actor
+            // during keyboard shows (gitea #10).
+            ta.focus({ preventScroll: true });
         }
     }
 

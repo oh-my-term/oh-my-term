@@ -138,7 +138,7 @@ describe('EphemeralShellController', () => {
     }));
     const ch = getChannel();
     ch.onmessage({ type: 'output', data_b64: b64('temp-sh$ ') });
-    expect(ctrl.term.writes).toEqual(['temp-sh$ ']);
+    expect(ctrl.term.writes.at(-1)).toBe('temp-sh$ ');
 
     // Quick SSH submits a sanitized ssh command to ephemeral_shell_input.
     overlay.querySelector('[data-es-act="toggle-quick-ssh"]').click();
@@ -157,18 +157,22 @@ describe('EphemeralShellController', () => {
     expect(overlay.classList.contains('is-ssh')).toBe(true);
     expect(overlay.querySelector('[data-es-badge]').textContent).toBe('TEMP SSH · root@192.0.2.10');
 
-    // Ctrl toggle converts next letter into control code (Ctrl+C -> 0x03).
-    const ctrlBtn = Array.from(overlay.querySelectorAll('.es-key-btn')).find(b => b.textContent === 'Ctrl');
-    ctrlBtn.click();
-    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
-    ctrl.term.emitData('c');
+    // Main theme integration + Soft Keyboard reuse (no duplicate quick-keys bar).
+    expect(overlay.querySelector('.es-quick-keys')).toBeNull();
+    expect(ctrl.isOpen()).toBe(true);
+    expect(document.body.classList.contains('ephemeral-shell-open')).toBe(true);
+    expect(ctrl.sendInput('\x03')).toBe(true);
     const lastInput = invoke.mock.calls.filter(([c]) => c === 'ephemeral_shell_input').at(-1);
     expect(unb64(lastInput[1].dataB64)).toBe('\x03');
-    expect(ctrlBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(ctrl.pasteText('uptime\r')).toBe(true);
+    const pasteInput = invoke.mock.calls.filter(([c]) => c === 'ephemeral_shell_input').at(-1);
+    expect(unb64(pasteInput[1].dataB64)).toBe('uptime\r');
 
-    // Minimize hides overlay and shows the floating amber pill; clicking pill reopens.
+    // Minimize hides overlay, removes body class, and shows floating pill; clicking pill reopens.
     ctrl.minimize();
     expect(overlay.hidden).toBe(true);
+    expect(ctrl.isOpen()).toBe(false);
+    expect(document.body.classList.contains('ephemeral-shell-open')).toBe(false);
     expect(pill.hidden).toBe(false);
     expect(pill.textContent).toContain('root@192.0.2.10');
 
