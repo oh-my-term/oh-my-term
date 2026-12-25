@@ -5492,6 +5492,10 @@
         harnessRef = harness;
         harness._agentPanelTurnWaiters = [];
         this._agentRestoreTranscript(harness, restored);
+        if (restored.last_usage && restored.last_usage.input_tokens > 0
+            && (!restored.last_usage.model || !profile || restored.last_usage.model === profile.model)) {
+            harness._lastInputTokens = restored.last_usage.input_tokens;
+        }
         harness.sessionId = id;
         if (restored.goal) harness.goal = restored.goal;
         return { harness, profile };
@@ -10129,18 +10133,23 @@
         const btn = document.getElementById('agentCtxBtn');
         if (!btn) return;
         const usage = this._agentContextUsage();
-        const pct = usage ? usage.percent : 0;
+        const hasPct = !!(usage && usage.measured && typeof usage.percent === 'number');
+        const pct = hasPct ? usage.percent : null;
         const fill = btn.querySelector('.agent-ctx-fill');
         const text = btn.querySelector('.agent-ctx-text');
-        if (fill) fill.style.width = pct + '%';
-        if (text) text.textContent = pct + '%';
-        btn.classList.toggle('is-warn', pct >= 70 && pct < 90);
-        btn.classList.toggle('is-danger', pct >= 90);
-        const label = usage
+        if (fill) fill.style.width = (hasPct ? pct : 0) + '%';
+        if (text) text.textContent = hasPct ? (pct + '%') : '—';
+        const dangerPct = (usage && typeof usage.compaction_threshold_percent === 'number')
+            ? usage.compaction_threshold_percent : 90;
+        btn.classList.toggle('is-warn', hasPct && pct >= 70 && pct < dangerPct);
+        btn.classList.toggle('is-danger', hasPct && pct >= dangerPct);
+        const label = hasPct
             ? this._agentT('agent_ctx_title', {
                 used: this._agentFmtTokens(usage.used), limit: this._agentFmtTokens(usage.limit), pct,
             })
-            : this._agentT('agent_ctx_title_empty');
+            : (usage
+                ? this._agentT('agent_ctx_title_unavailable', { limit: this._agentFmtTokens(usage.limit) })
+                : this._agentT('agent_ctx_title_empty'));
         btn.title = label;
         btn.setAttribute('aria-label', label);
     }
@@ -10462,10 +10471,12 @@
                 pop.appendChild(none);
                 return;
             }
-            row(this._agentT('agent_ctx_used'), this._agentFmtTokens(usage.used) + ' / '
-                + this._agentFmtTokens(usage.limit) + ' (' + usage.percent + '%)');
+            const hasPct = !!(usage.measured && typeof usage.percent === 'number');
+            row(this._agentT('agent_ctx_used'), hasPct
+                ? (this._agentFmtTokens(usage.used) + ' / ' + this._agentFmtTokens(usage.limit) + ' (' + usage.percent + '%)')
+                : ('— / ' + this._agentFmtTokens(usage.limit)));
             row(this._agentT('agent_ctx_source'), this._agentT(usage.measured
-                ? 'agent_ctx_source_measured' : 'agent_ctx_source_estimate'));
+                ? 'agent_ctx_source_measured' : 'agent_ctx_source_unavailable'));
             const totals = usage.totals || {};
             row(this._agentT('agent_ctx_requests'), String(totals.requests || 0));
             row(this._agentT('agent_ctx_tokens_in'), this._agentFmtTokens(totals.input_tokens));
@@ -10477,7 +10488,14 @@
             if (notes && notes.count) row(this._agentT('agent_memory_title'), String(notes.count));
             const note = document.createElement('p');
             note.className = 'agent-popover-note';
-            note.textContent = this._agentT('agent_ctx_note');
+            const threshPct = typeof usage.compaction_threshold_percent === 'number'
+                ? usage.compaction_threshold_percent : 90;
+            const threshTok = usage.compaction_threshold_tokens
+                ? this._agentFmtTokens(usage.compaction_threshold_tokens) : '';
+            note.textContent = this._agentT('agent_ctx_note', {
+                pct: threshPct,
+                tokens: threshTok,
+            });
             pop.appendChild(note);
             const compact = document.createElement('button');
             compact.type = 'button';

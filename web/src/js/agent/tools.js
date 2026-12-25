@@ -2763,7 +2763,7 @@ export function createBuiltinTools({ app, state }) {
                         else droppedByScope += 1;
                         continue;
                     }
-                    const hay = String(e.text || '').toLowerCase();
+                    const hay = String((e.text !== undefined ? e.text : e.message) || '').toLowerCase();
                     if (hay && (
                         sidNeedles.some((n) => hay.includes(n))
                         || didNeedles.some((n) => hay.includes(n))
@@ -2800,11 +2800,21 @@ export function createBuiltinTools({ app, state }) {
                 }
                 entries = kept;
             }
+            // Count in-scope entries and per-level breakdown BEFORE applying
+            // level/text query filters so `total_buffered` reflects what is
+            // actually available in scope rather than looking like scope dropped
+            // everything when e.g. `level: "error"` has 0 errors among 93 infos.
+            const afterScopeCount = entries.length;
+            const levelCountsInScope = {};
+            for (const e of entries) {
+                const lv = String((e && e.level) || 'log').toLowerCase();
+                levelCountsInScope[lv] = (levelCountsInScope[lv] || 0) + 1;
+            }
             if (levelFilter) {
                 entries = entries.filter((e) => String((e && e.level) || '').toLowerCase() === levelFilter);
             }
             if (textFilter) {
-                entries = entries.filter((e) => String((e && e.text) || '').toLowerCase().includes(textFilter));
+                entries = entries.filter((e) => String((e && (e.text !== undefined ? e.text : e.message)) || '').toLowerCase().includes(textFilter));
             }
             const sliced = entries.slice(-requestedLimit);
             return {
@@ -2818,8 +2828,9 @@ export function createBuiltinTools({ app, state }) {
                     }
                     : null,
                 dropped_by_scope: droppedByScope,
-                total_buffered: scope.mode === 'scoped' ? entries.length : (raw.totalEntries || 0),
+                total_buffered: scope.mode === 'scoped' ? afterScopeCount : (raw.totalEntries || 0),
                 total_buffered_unfiltered: raw.totalEntries || 0,
+                level_counts_in_scope: levelCountsInScope,
                 matched: entries.length,
                 returned: sliced.length,
                 entries: sliced,

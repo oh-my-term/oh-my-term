@@ -543,3 +543,109 @@ describe('Split View synthetic @device/* TOFU modal & non-silent rejection', () 
         expect(app.showToast).toHaveBeenCalledWith('tofu_trust_cancelled');
     });
 });
+
+describe('P0 Context Usage: single source of truth across reload, provider usage, UI badge, and osan_status', () => {
+    const AgentPanelMixin = loadMixinClass('agent_panel.js');
+
+    beforeEach(() => {
+        document.body.innerHTML = `
+            <button id="agentCtxBtn"><span class="agent-ctx-fill"></span><span class="agent-ctx-text"></span></button>
+        `;
+    });
+
+    it('never reports a fake 94% estimate after reload before provider usage arrives, and never lets estimate override real 61% provider usage', async () => {
+        // Build a large unpruned history whose naive CJK estimate exceeds 90% of 262144 (~246k tokens).
+        const bigChunk = '中'.repeat(1200);
+        const restoredMsgs = [];
+        for (let i = 0; i < 205; i += 1) {
+            restoredMsgs.push({ role: 'user', blocks: [{ type: 'text', text: bigChunk }] });
+        }
+        const harness = new coreMod.AgentHarness({
+            profile: { id: 'p1', name: 'DS', protocol: 'openai', base_url: 'https://api.example.com/v1', model: 'deepseek-v4.1-flash', max_context_tokens: 262144 },
+            registry: new toolsMod.ToolRegistry(),
+            deps: { provider: providerMod, store: storeMod, perm: permMod },
+            app: {},
+            state: { createdSessions: new Map(), plan: [] },
+        });
+        harness.messages = restoredMsgs;
+        harness.config.maxContextTokens = 262144;
+        harness.config.compactReserveTokens = 4096;
+
+        // Naive local estimate is indeed ~94% (>246k / 262k), the exact failure mode.
+        expect(harness.estimateTokens()).toBeGreaterThan(240000);
+
+        const app = new AgentPanelMixin();
+        app._agentCurrentHarness = () => harness;
+        app._agentT = (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k);
+        app._agentFmtTokens = (n) => (n >= 1000 ? Math.round(n / 1000) + 'k' : String(n));
+
+        // 1) Immediately after reload (before provider usage arrives): MUST be unavailable, NOT 94%!
+        const before = harness.contextUsage();
+        const stBefore = harness.selfStatus().context;
+        app._agentRenderContextMeter();
+        expect(before.source).toBe('unavailable');
+        expect(before.percent).toBeNull();
+        expect(before.used).toBeNull();
+        expect(stBefore.source).toBe('unavailable');
+        expect(stBefore.percent).toBeNull();
+        expect(stBefore.used_tokens).toBeNull();
+        expect(stBefore.messages_in_context).toBe(205);
+        expect(stBefore.messages_note).toContain('IR messages');
+        expect(stBefore.compaction_threshold_tokens).toBe(before.compaction_threshold_tokens);
+        expect(stBefore.compaction_threshold_percent).toBe(before.compaction_threshold_percent);
+        expect(stBefore.compaction_threshold_percent).toBe(88.4);
+        expect(document.querySelector('#agentCtxBtn .agent-ctx-text').textContent).toBe('—');
+        expect(document.getElementById('agentCtxBtn').classList.contains('is-danger')).toBe(false);
+
+        // 2) After provider returns real 159733 tokens (61%), even though naive estimate is still 246k (94%):
+        //    ALL THREE (contextUsage, osan_status, UI badge) MUST report 61%, and _needsCompaction MUST be false!
+        harness._lastInputTokens = 159733;
+        const after = harness.contextUsage();
+        const stAfter = harness.selfStatus().context;
+        app._agentRenderContextMeter();
+        expect(after.source).toBe('provider');
+        expect(after.percent).toBe(61);
+        expect(after.used).toBe(159733);
+        expect(stAfter.source).toBe('provider');
+        expect(stAfter.percent).toBe(61);
+        expect(stAfter.used_tokens).toBe(159733);
+        expect(document.querySelector('#agentCtxBtn .agent-ctx-text').textContent).toBe('61%');
+        expect(await harness._needsCompaction()).toBe(false);
+    });
+
+    it('store.rebuildTranscript restores last_usage and clears it after a compact event', () => {
+        const restored = storeMod.rebuildTranscript([
+            { seq: 1, kind: 'message', payload: { role: 'user', blocks: [{ type: 'text', text: 'hi' }] } },
+            { seq: 2, kind: 'usage', payload: { input_tokens: 159733, model: 'deepseek-v4.1-flash' } },
+        ]);
+        expect(restored.last_usage).toEqual({ input_tokens: 159733, model: 'deepseek-v4.1-flash', seq: 2 });
+
+        const afterCompact = storeMod.rebuildTranscript([
+            { seq: 1, kind: 'message', payload: { role: 'user', blocks: [{ type: 'text', text: 'hi' }] } },
+            { seq: 2, kind: 'usage', payload: { input_tokens: 159733, model: 'deepseek-v4.1-flash' } },
+            { seq: 3, kind: 'compact', payload: { summary: 'earlier work', first_kept_seq: 3 } },
+        ]);
+        expect(afterCompact.last_usage).toBeNull();
+    });
+
+    it('omt_console_logs reports total_buffered and level_counts_in_scope BEFORE applying level=error filter', async () => {
+        globalThis.__omtDebug = {
+            entries: [
+                { level: 'info', text: 'ws connected' },
+                { level: 'log', text: 'heartbeat ok' },
+                { level: 'warn', text: 'slow response' },
+            ],
+        };
+        const scope = { mode: 'scoped', deviceIds: [], sessionIds: ['auth-1'] };
+        const reg = toolsMod.createBuiltinTools({ app: { sessions: [], allDevices: [] }, state: { createdSessions: new Map(), plan: [], scope } });
+        const res = await reg.execute('omt_console_logs', { level: 'error' }, { scope });
+        expect(res.ok).toBe(true);
+        expect(res.result.total_buffered).toBe(3);
+        expect(res.result.total_buffered_unfiltered).toBe(3);
+        expect(res.result.dropped_by_scope).toBe(0);
+        expect(res.result.level_counts_in_scope).toEqual({ info: 1, log: 1, warn: 1 });
+        expect(res.result.matched).toBe(0);
+        expect(res.result.returned).toBe(0);
+        delete globalThis.__omtDebug;
+    });
+});

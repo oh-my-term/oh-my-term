@@ -289,6 +289,7 @@ export function rebuildTranscript(events) {
     let goal = null;
     let plan = null;
     let lastContext = null;
+    let lastUsage = null;
     let compaction = null;
     let firstKeptSeq = 0;
     const collected = [];
@@ -307,6 +308,15 @@ export function rebuildTranscript(events) {
                 lastContext = ev.payload;
                 if (Array.isArray(ev.payload && ev.payload.plan)) plan = ev.payload.plan;
                 break;
+            case 'usage':
+                if (ev.payload && Number(ev.payload.input_tokens) > 0) {
+                    lastUsage = {
+                        input_tokens: Number(ev.payload.input_tokens),
+                        model: typeof ev.payload.model === 'string' ? ev.payload.model : '',
+                        seq: ev.seq || 0,
+                    };
+                }
+                break;
             case 'compact':
                 // The LAST compact event owns the kept-window pointer — as
                 // long as it carries a summary that says something.
@@ -317,6 +327,7 @@ export function rebuildTranscript(events) {
                 if (ev.payload && typeof ev.payload.summary === 'string' && ev.payload.summary.trim()) {
                     compaction = ev.payload;
                     firstKeptSeq = ev.payload.first_kept_seq || ev.seq;
+                    lastUsage = null;
                 }
                 break;
             case 'withdrawn':
@@ -374,6 +385,7 @@ export function rebuildTranscript(events) {
         goal,
         plan,
         last_context: lastContext,
+        last_usage: lastUsage,
         compaction,
         messages: out,
         message_seqs,

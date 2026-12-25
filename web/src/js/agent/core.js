@@ -899,16 +899,37 @@ export class AgentHarness {
         }
     }
 
-    // How full the context is: the provider's last real count when there is
-    // one, else the estimate — the same figure _needsCompaction compares.
-    contextUsage() {
-        const used = Math.max(this._lastInputTokens || 0, this.estimateTokens() || 0);
+    // Unified compaction threshold (single source of truth shared by
+    // _needsCompaction, contextUsage, osan_status, and the UI context popover).
+    compactionThreshold() {
         const limit = this.config.maxContextTokens || 0;
+        if (!limit) return { tokens: 0, percent: null };
+        const tokens = Math.max(0, Math.floor(limit * 0.9) - this.config.compactReserveTokens);
+        const percent = Math.round((tokens / limit) * 1000) / 10;
+        return { tokens, percent };
+    }
+
+    // Authoritative context usage: strictly from the provider's last reported
+    // input_tokens. Never takes Math.max(provider, naiveEstimate) and never
+    // fabricates a percentage when provider usage is unavailable (e.g. after a
+    // reload before the first response or on a provider that omits usage).
+    contextUsage() {
+        const limit = this.config.maxContextTokens || 0;
+        const threshold = this.compactionThreshold();
+        const measuredTokens = Number(this._lastInputTokens || 0);
+        const measured = measuredTokens > 0;
+        const used = measured ? measuredTokens : null;
+        const percent = (measured && limit)
+            ? Math.min(100, Math.round((used / limit) * 100))
+            : null;
         return {
             used,
             limit,
-            percent: limit ? Math.min(100, Math.round((used / limit) * 100)) : 0,
-            measured: (this._lastInputTokens || 0) > 0,
+            percent,
+            measured,
+            source: measured ? 'provider' : 'unavailable',
+            compaction_threshold_tokens: threshold.tokens,
+            compaction_threshold_percent: threshold.percent,
             totals: { ...this._usageTotals },
         };
     }
@@ -1455,6 +1476,15 @@ export class AgentHarness {
                 }
                 if (result.usage && result.usage.input_tokens) {
                     this._lastInputTokens = result.usage.input_tokens;
+                    // Persist last real provider input_tokens so a reload of
+                    // the same chat & model can restore the true value instead
+                    // of falling back to an inflated heuristic estimate.
+                    try {
+                        await this._persist('usage', {
+                            input_tokens: result.usage.input_tokens,
+                            model: this.profile && this.profile.model ? String(this.profile.model) : '',
+                        });
+                    } catch (_) { /* best effort */ }
                 }
                 this._noteUsage(result.usage);
                 if (this.goal && this.goal.status === 'active') this.goal.calls = (this.goal.calls || 0) + 1;
@@ -2012,9 +2042,12 @@ export class AgentHarness {
                 used_tokens: usage.used,
                 limit_tokens: usage.limit,
                 percent: usage.percent,
-                source: usage.measured ? 'provider usage' : 'estimate',
+                source: usage.source,
                 messages: this.messages.length,
-                compaction_threshold_tokens: Math.max(0, Math.floor(usage.limit * 0.9) - this.config.compactReserveTokens),
+                messages_in_context: this.messages.length,
+                messages_note: 'Count of active IR messages currently in the model window (user prompts, assistant replies, and tool-result turns since the last compaction; resets on /compact).',
+                compaction_threshold_tokens: usage.compaction_threshold_tokens,
+                compaction_threshold_percent: usage.compaction_threshold_percent,
             },
             usage_this_chat: usage.totals,
             cache_stats: (() => {
@@ -2120,17 +2153,17 @@ export class AgentHarness {
         return run;
     }
 
-    // Trigger: real last input usage (best) or CJK-aware estimate, against
-    // min(explicit, 90% of context) minus a reserve — never a single fixed
-    // ratio (docs/contracts/agent-harness.md §7).
+    // Trigger: compare real last provider input_tokens when available (never
+    // let an overestimated heuristic force premature compaction when provider
+    // usage is known). Fall back to heuristic estimate ONLY when no provider
+    // usage has been observed yet.
     async _needsCompaction() {
-        const limit = Math.min(
-            this.config.maxContextTokens * 0.9,
-            this.config.maxContextTokens,
-        ) - this.config.compactReserveTokens;
-        const estimate = this.deps.provider.estimateMessageTokens(this.messages);
-        const current = Math.max(this._lastInputTokens, estimate);
-        return current >= limit;
+        const threshold = this.compactionThreshold().tokens;
+        if (!threshold) return false;
+        const current = (this._lastInputTokens || 0) > 0
+            ? this._lastInputTokens
+            : this.deps.provider.estimateMessageTokens(this.messages);
+        return current >= threshold;
     }
 
     async _compact({ instruction } = {}) {

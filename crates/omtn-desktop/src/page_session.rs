@@ -689,15 +689,50 @@ pub fn build_bridge_init_script(
     }}
   }}
 
-  function isVisible(el) {{
-    if (!el || el.nodeType !== 1) return false;
+  // Hidden native windows (visible: false on macOS WKWebView) defer layout so
+  // getBoundingClientRect() returns 0x0 for every element even though the DOM
+  // is fully loaded. Detect that state and fall back to CSS visibility checks.
+  function isLayoutDeferred() {{
     try {{
+      if (document.hidden || document.visibilityState === 'hidden') return true;
+      const b = document.body || document.documentElement;
+      if (!b) return false;
+      const r = b.getBoundingClientRect();
+      return r.width < 1 && r.height < 1 && b.children && b.children.length > 0;
+    }} catch (_) {{
+      return false;
+    }}
+  }}
+
+  function isCssHidden(el) {{
+    try {{
+      if (el.hidden === true) return true;
+      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
       const style = window.getComputedStyle(el);
       if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {{
-        return false;
+        return true;
       }}
+      return false;
+    }} catch (_) {{
+      return true;
+    }}
+  }}
+
+  function isVisible(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    if (isCssHidden(el)) return false;
+    try {{
       const rect = el.getBoundingClientRect();
-      return rect.width >= 2 && rect.height >= 2;
+      if (rect.width >= 2 && rect.height >= 2) return true;
+      if (isLayoutDeferred()) {{
+        let cur = el.parentElement;
+        while (cur && cur.nodeType === 1) {{
+          if (isCssHidden(cur)) return false;
+          cur = cur.parentElement;
+        }}
+        return true;
+      }}
+      return false;
     }} catch (_) {{
       return false;
     }}
@@ -1364,7 +1399,8 @@ pub fn build_bridge_init_script(
       if (!el || el.nodeType !== 1) return null;
       const tag = el.tagName.toLowerCase();
       if (SKIP_TAGS.has(tag)) return null;
-      const visible = isVisible(el);
+      const isRoot = depth === 0;
+      const visible = isRoot ? !isCssHidden(el) : isVisible(el);
       if (!full && !visible) return null;
       if (nodesVisited >= maxNodes || depth > 14) {{
         truncated = true;
@@ -1553,6 +1589,7 @@ pub fn build_bridge_init_script(
       model_label: modelLabel,
       steps,
       viewport: {{ width: window.innerWidth, height: window.innerHeight }},
+      hidden_window_layout_fallback: isLayoutDeferred(),
       nodes_count: nodesVisited,
       interactive_count: interactiveCount,
       truncated,
@@ -3393,6 +3430,15 @@ mod tests {
                 "must reject dangerous URL: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn page_bridge_init_script_handles_hidden_window_deferred_layout() {
+        let script = build_bridge_init_script("page_test_1", "deadbeef", false, &serde_json::json!({}));
+        assert!(script.contains("function isLayoutDeferred()"));
+        assert!(script.contains("function isCssHidden(el)"));
+        assert!(script.contains("hidden_window_layout_fallback: isLayoutDeferred()"));
+        assert!(script.contains("const visible = isRoot ? !isCssHidden(el) : isVisible(el);"));
     }
 
     #[test]
