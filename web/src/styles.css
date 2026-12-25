@@ -10784,7 +10784,8 @@ body.theme-light .split-expanded-layer > .split-pane {
 }
 .split-terminal > .split-reconnect-overlay { padding: clamp(4px, 2cqi, 12px); }
 .files-panel-body > .files-instance { position: relative; }
-.files-panel-body > .files-instance > .split-session-dialog {
+.files-panel-body > .files-instance > .split-session-dialog,
+.sub-term-panel-body > .sub-term-instance > .split-session-dialog {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
     background: color-mix(in srgb, var(--omt-bg) 45%, transparent);
@@ -10796,6 +10797,7 @@ body.theme-light .split-expanded-layer > .split-pane {
     box-sizing: border-box;
 }
 .files-instance > .split-session-dialog,
+.sub-term-instance > .split-session-dialog,
 .split-terminal > .split-session-dialog {
     position: absolute;
     inset: 0;
@@ -12345,6 +12347,9 @@ body.theme-light #fileFilterInput {
     gap: 6px;
     min-width: 0;
 }
+.file-editor-toolbar-primary:not(:has(> :not([style*="display:none"]):not([style*="display: none"]):not([hidden]))) {
+    display: none;
+}
 .file-editor-toolbar-actions {
     margin-left: auto;
 }
@@ -12374,6 +12379,10 @@ body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn[dat
         margin-left: 0;
         padding-top: 6px;
         border-top: 1px solid var(--omt-border-soft);
+    }
+    .file-editor-toolbar:not(:has(.file-editor-toolbar-primary > :not([style*="display:none"]):not([style*="display: none"]):not([hidden]))) .file-editor-toolbar-actions {
+        padding-top: 0;
+        border-top: none;
     }
     body .files-instance :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn:not(.file-icon-btn) {
         padding-inline: 7px;

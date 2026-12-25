@@ -6665,7 +6665,8 @@
     // the bottom toast when the area is absent (settings/profile views).
     // Purely informational: never intercepts taps.
     showTermToast(text, ms) {
-        const area = document.getElementById('terminalArea');
+        const host = arguments[2] || null;
+        const area = (host && host.isConnected) ? host : document.getElementById('terminalArea');
         if (!area) {
             this.showToast(text, ms);
             return;
