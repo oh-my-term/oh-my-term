@@ -375,22 +375,32 @@
         }
     }
 
+    _flushSubTermFrozenBuffer(sessionId) {
+        const inst = this.terminals?.[sessionId]?._subTerm;
+        if (!inst || inst.frozen || inst._selectionEntry?.selectionFrozen) return;
+        if (!inst.frozenBuffer?.length) return;
+        const buffered = inst.frozenBuffer;
+        inst.frozenBuffer = [];
+        for (const chunk of buffered) {
+            try { inst.term?.write(chunk); } catch (_) {}
+        }
+        const rows = inst.term?.rows;
+        if (Number.isFinite(rows) && rows > 0) {
+            try { inst.term.refresh(0, rows - 1); } catch (_) {}
+        }
+        try { inst.term?.scrollToBottom?.(); } catch (_) {}
+    }
+
     toggleSubTermFreeze(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
         const sid = sessionId || this.currentSessionId;
         const inst = this.terminals?.[sid]?._subTerm;
         if (!inst) return false;
         inst.frozen = !inst.frozen;
-        if (!inst.frozen && inst.frozenBuffer?.length) {
-            const buffered = inst.frozenBuffer;
-            inst.frozenBuffer = [];
-            for (const chunk of buffered) {
-                try { inst.term?.write(chunk); } catch (_) {}
+        if (!inst.frozen) {
+            if (inst._selectionEntry?.selectionFrozen) {
+                this._setTerminalSelectionFrozen?.(inst._selectionEntry, false);
             }
-            const rows = inst.term?.rows;
-            if (Number.isFinite(rows) && rows > 0) {
-                try { inst.term.refresh(0, rows - 1); } catch (_) {}
-            }
-            try { inst.term?.scrollToBottom?.(); } catch (_) {}
+            this._flushSubTermFrozenBuffer(sid);
         }
         this._syncSubTermFreezeUi(sid);
         this._syncAllInputModes?.();
@@ -1105,6 +1115,11 @@
         const inst = this.terminals?.[sid]?._subTerm;
         if (inst) {
             this._clearSubTermOpenTimers(inst);
+            if (inst.closeWatchdog) {
+                clearTimeout(inst.closeWatchdog);
+                inst.closeWatchdog = null;
+            }
+            inst.closing = false;
             inst.openedOnce = false;
             inst.opening = false;
             inst.needsResync = false;
@@ -1117,6 +1132,11 @@
             inst.remoteCols = 0;
             inst.remoteRows = 0;
             if (inst.mismatchBtn) inst.mismatchBtn.style.display = 'none';
+            if (inst._selectionEntry?.selectionFrozen) {
+                this._setTerminalSelectionFrozen?.(inst._selectionEntry, false);
+            }
+            inst.frozen = false;
+            inst.frozenBuffer = [];
             inst.exitBar.hidden = true;
             try { inst.term?.reset(); } catch (_) {}
         }
@@ -1130,9 +1150,18 @@
         const inst = entry?._subTerm;
         const wsOpen = entry?.ws?.readyState === WebSocket.OPEN;
         if (!force && wsOpen && inst?.ready && !inst?.exited) {
+            if (inst.closing) return;
+            inst.closing = true;
+            if (inst.closeWatchdog) clearTimeout(inst.closeWatchdog);
             // Ask omtc to close; if child processes are running, omtc replies
             // `sub_term_close_confirm` instead of killing immediately.
             this._sendSubTermCommand(sid, { op: 'sub_term_close', force: false });
+            inst.closeWatchdog = setTimeout(() => {
+                inst.closeWatchdog = null;
+                if (inst.closing) {
+                    inst.closing = false;
+                }
+            }, 3000);
             return;
         }
         this._sendSubTermCommand(sid, { op: 'sub_term_close', force: true });
@@ -1235,24 +1264,29 @@
                     const bytes = this._subTermDecodeBase64(ev.data_b64);
                     if (bytes.length) {
                         inst.hasReceivedOutput = true;
-                        if (inst.frozen) {
+                        if (inst.frozen || inst._selectionEntry?.selectionFrozen) {
                             if (inst.frozenBuffer.length < 4096) inst.frozenBuffer.push(bytes);
                         } else {
                             inst.term?.write(bytes);
                         }
                     }
                 }
-                if (inst.pendingText && inst.ready && !inst.frozen) {
+                if (inst.pendingText && inst.ready && !inst.frozen && !inst._selectionEntry?.selectionFrozen) {
                     if (inst.pendingTimer) clearTimeout(inst.pendingTimer);
                     inst.pendingTimer = setTimeout(() => this._flushPendingSubTermText(inst), 40);
                 }
                 break;
             }
             case 'sub_term_close_confirm': {
+                if (inst.closeWatchdog) {
+                    clearTimeout(inst.closeWatchdog);
+                    inst.closeWatchdog = null;
+                }
+                inst.closing = false;
                 const procs = Array.isArray(ev.children) && ev.children.length
                     ? ev.children.join(', ')
                     : 'process';
-                const title = this._subTermT('sub_term_close_confirm_title', 'Close Companion Terminal?');
+                const title = this._subTermT('sub_term_close_confirm_title', 'Close Side Terminal?');
                 const body = this._subTermT(
                     'sub_term_close_confirm_body',
                     'Running process(es) detected in this terminal ({procs}). Closing will terminate them. Continue?',

@@ -3392,6 +3392,9 @@
         if (v2?.v2Confirmed && v2.state !== 'idle') {
             this._snapshotV2TryRequest?.(v2.sessionId, entry, 'manual-refresh');
         }
+        if (entry.isSubTerm) {
+            this._flushSubTermFrozenBuffer?.(entry.sessionId);
+        }
         if (entry.renderBuffer && entry.renderBuffer.length > 0 && !entry.renderFlushPending) {
             entry.renderFlushPending = true;
             const renderFlushMs = this._readTerminalAdvancedSettings().renderFlushMs;
@@ -3407,6 +3410,8 @@
         if (!this.terminals) return;
         for (const entry of Object.values(this.terminals)) {
             if (entry && entry.selectionFrozen) this._setTerminalSelectionFrozen(entry, false);
+            const subSel = entry?._subTerm?._selectionEntry;
+            if (subSel && subSel.selectionFrozen) this._setTerminalSelectionFrozen(subSel, false);
         }
     }
 
@@ -3499,19 +3504,22 @@
             // selection and any stale DOM highlight must both go.
             for (const entry of Object.values(this.terminals)) {
                 if (!entry) continue;
-                const has = !!(entry.term
-                    && typeof entry.term.hasSelection === 'function'
-                    && entry.term.hasSelection());
-                const hasStalePaint = !!(entry.term && this._hasStaleTerminalSelectionPaint?.(entry.term));
-                if (!has && !hasStalePaint && !entry._selectionRange
-                    && !entry._pendingSelectionText) continue;
-                entry._pendingSelectionText = null;
-                entry._longPressTouchedUrl = null;
-                entry._longPressTouchedRange = null;
-                entry._selectionRange = null;
-                if (has || hasStalePaint) {
-                    if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(entry.term);
-                    else if (has) { try { entry.term.clearSelection(); } catch {} }
+                const targets = [entry, entry._subTerm?._selectionEntry].filter(Boolean);
+                for (const target of targets) {
+                    const has = !!(target.term
+                        && typeof target.term.hasSelection === 'function'
+                        && target.term.hasSelection());
+                    const hasStalePaint = !!(target.term && this._hasStaleTerminalSelectionPaint?.(target.term));
+                    if (!has && !hasStalePaint && !target._selectionRange
+                        && !target._pendingSelectionText) continue;
+                    target._pendingSelectionText = null;
+                    target._longPressTouchedUrl = null;
+                    target._longPressTouchedRange = null;
+                    target._selectionRange = null;
+                    if (has || hasStalePaint) {
+                        if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(target.term);
+                        else if (has) { try { target.term.clearSelection(); } catch {} }
+                    }
                 }
             }
         }

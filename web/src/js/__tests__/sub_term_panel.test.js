@@ -373,6 +373,21 @@ describe('ACP companion terminal panel and command linkages', () => {
         expect(new TextDecoder().decode(app._subTermDecodeBase64(sent.at(-1).data_b64))).toBe('ls -la');
         expect(inst._inputboxTa.value).toBe('');
 
+        // Clearing selection freeze removes the badge and flushes buffered output.
+        const TerminalClass = fragmentClass(readSource('js/terminal.js'));
+        app._setTerminalSelectionFrozen = TerminalClass.prototype._setTerminalSelectionFrozen;
+        app._clearTerminalSelectionFreeze = TerminalClass.prototype._clearTerminalSelectionFreeze;
+        app._terminalT = () => 'Frozen, clear selection to resume';
+        app._setTerminalSelectionFrozen(inst._selectionEntry, true);
+        expect(inst.termInner.querySelector('.term-sel-freeze-badge')).not.toBeNull();
+        const beforeSelWrites = inst.term.writes.length;
+        app._onSubTermEvent('acp-1', { type: 'sub_term_output', data_b64: app._subTermEncodeBase64('held-during-sel') });
+        expect(inst.term.writes.length).toBe(beforeSelWrites);
+        app._clearTerminalSelectionFreeze();
+        expect(inst.termInner.querySelector('.term-sel-freeze-badge')).toBeNull();
+        expect(inst._selectionEntry.selectionFrozen).toBe(false);
+        expect(inst.term.writes.length).toBe(beforeSelWrites + 1);
+
         delete window.__omtTerminalSelectionText;
         delete window.__omtTerminalPathLinks;
         app._removeSubTermInstance('acp-1');
