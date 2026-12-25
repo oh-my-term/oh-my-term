@@ -21456,3 +21456,302 @@ details.osan-preset-section { display: block; }
     .ds-direct-server label:first-child { grid-column: 1 / -1; }
     .ds-direct-server label:nth-child(2) { grid-template-columns: auto 82px; align-items: center; justify-content: start; }
 }
+
+/* ============================================================================
+ * Mobile Ephemeral Local Shell + Temporary SSH Overlay
+ * Visually unmistakably non-persistent: warm amber dashed frame + persistent
+ * lifetime warning strip, completely distinct from persistent omtc sessions.
+ * ========================================================================== */
+.menu-item-ephemeral .menu-check svg {
+    color: #f59e0b;
+}
+.menu-ephemeral-pill {
+    margin-left: auto;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px dashed rgba(245, 158, 11, 0.55);
+}
+body.theme-light .menu-ephemeral-pill {
+    color: #b45309;
+    background: rgba(217, 119, 6, 0.12);
+    border-color: rgba(180, 83, 9, 0.48);
+}
+
+.omt-ephemeral-shell {
+    position: fixed;
+    inset: 0;
+    z-index: 9600;
+    display: flex;
+    flex-direction: column;
+    background: #14110c;
+    color: #f3ede2;
+    padding-top: var(--omt-safe-top, 0px);
+    padding-right: var(--omt-safe-right, 0px);
+    padding-left: var(--omt-safe-left, 0px);
+    padding-bottom: max(var(--omt-safe-bottom, 0px), var(--omt-ime-bottom, 0px));
+    box-sizing: border-box;
+}
+.omt-ephemeral-shell[hidden] {
+    display: none;
+}
+.omt-ephemeral-shell .es-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    background: linear-gradient(90deg, rgba(245, 158, 11, 0.22), rgba(217, 119, 6, 0.09));
+    border-bottom: 1.5px dashed rgba(245, 158, 11, 0.55);
+    flex-shrink: 0;
+}
+.omt-ephemeral-shell .es-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+}
+.omt-ephemeral-shell .es-live-dot,
+.omt-ephemeral-pill .es-live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #f59e0b;
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24);
+    flex-shrink: 0;
+}
+.omt-ephemeral-shell.is-ssh .es-live-dot {
+    background: #fb923c;
+    box-shadow: 0 0 0 3px rgba(251, 146, 60, 0.3);
+}
+.omt-ephemeral-shell .es-badge {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #fde68a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.omt-ephemeral-shell .es-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.omt-ephemeral-shell .es-btn {
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(245, 158, 11, 0.38);
+    background: rgba(245, 158, 11, 0.1);
+    color: #fef3c7;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.omt-ephemeral-shell .es-btn-ssh {
+    border-style: dashed;
+}
+.omt-ephemeral-shell .es-btn-connect {
+    background: #d97706;
+    border-color: #f59e0b;
+    color: #fff;
+}
+.omt-ephemeral-shell .es-btn-discard {
+    border-color: rgba(248, 113, 113, 0.52);
+    background: rgba(239, 68, 68, 0.16);
+    color: #fecaca;
+}
+.omt-ephemeral-shell .es-warning-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: #fcd34d;
+    background: repeating-linear-gradient(
+        -45deg,
+        rgba(245, 158, 11, 0.08),
+        rgba(245, 158, 11, 0.08) 8px,
+        rgba(245, 158, 11, 0.03) 8px,
+        rgba(245, 158, 11, 0.03) 16px
+    );
+    border-bottom: 1px solid rgba(245, 158, 11, 0.25);
+    flex-shrink: 0;
+}
+.omt-ephemeral-shell .es-quick-ssh {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 10px;
+    background: rgba(245, 158, 11, 0.07);
+    border-bottom: 1px dashed rgba(245, 158, 11, 0.35);
+    flex-shrink: 0;
+}
+.omt-ephemeral-shell .es-quick-ssh[hidden] {
+    display: none;
+}
+.omt-ephemeral-shell .es-quick-input,
+.omt-ephemeral-shell .es-quick-port {
+    min-width: 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(245, 158, 11, 0.42);
+    background: rgba(15, 12, 8, 0.85);
+    color: #fef3c7;
+    font-size: 13px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.omt-ephemeral-shell .es-quick-input {
+    flex: 1 1 auto;
+}
+.omt-ephemeral-shell .es-quick-port {
+    width: 64px;
+    flex: 0 0 64px;
+    text-align: center;
+}
+.omt-ephemeral-shell .es-canvas-frame {
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 6px;
+    padding: 4px;
+    border-radius: 8px;
+    border: 1.5px dashed rgba(245, 158, 11, 0.45);
+    background: #16130e;
+    display: flex;
+    overflow: hidden;
+}
+.omt-ephemeral-shell .es-terminal-host {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
+}
+.omt-ephemeral-shell .es-quick-keys {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 8px;
+    overflow-x: auto;
+    border-top: 1px dashed rgba(245, 158, 11, 0.35);
+    background: #1a150e;
+    flex-shrink: 0;
+    -webkit-overflow-scrolling: touch;
+}
+.omt-ephemeral-shell .es-key-btn {
+    flex: 0 0 auto;
+    min-width: 34px;
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    background: rgba(245, 158, 11, 0.1);
+    color: #fde68a;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.omt-ephemeral-shell .es-key-btn.is-accent {
+    border-color: rgba(248, 113, 113, 0.5);
+    color: #fecaca;
+}
+.omt-ephemeral-shell .es-key-btn.is-armed {
+    background: #d97706;
+    border-color: #fbbf24;
+    color: #fff;
+}
+
+.omt-ephemeral-pill {
+    position: fixed;
+    right: calc(12px + var(--omt-safe-right, 0px));
+    bottom: calc(68px + max(var(--omt-safe-bottom, 0px), var(--omt-ime-bottom, 0px)));
+    z-index: 9550;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: min(260px, calc(100vw - 24px));
+    padding: 7px 12px;
+    border-radius: 999px;
+    border: 1.5px dashed #f59e0b;
+    background: rgba(28, 22, 12, 0.94);
+    color: #fde68a;
+    font-size: 12px;
+    font-weight: 700;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.38);
+    cursor: pointer;
+}
+.omt-ephemeral-pill[hidden] {
+    display: none;
+}
+.omt-ephemeral-pill [data-es-pill-text] {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+body.theme-light .omt-ephemeral-shell {
+    background: #faf4e8;
+    color: #262118;
+}
+body.theme-light .omt-ephemeral-shell .es-header {
+    background: linear-gradient(90deg, rgba(217, 119, 6, 0.18), rgba(245, 158, 11, 0.08));
+    border-bottom-color: rgba(180, 83, 9, 0.45);
+}
+body.theme-light .omt-ephemeral-shell .es-badge {
+    color: #92400e;
+}
+body.theme-light .omt-ephemeral-shell .es-btn {
+    border-color: rgba(180, 83, 9, 0.36);
+    background: rgba(217, 119, 6, 0.1);
+    color: #78350f;
+}
+body.theme-light .omt-ephemeral-shell .es-btn-connect {
+    background: #b45309;
+    border-color: #b45309;
+    color: #fff;
+}
+body.theme-light .omt-ephemeral-shell .es-btn-discard {
+    border-color: rgba(185, 28, 28, 0.42);
+    background: rgba(220, 38, 38, 0.1);
+    color: #991b1b;
+}
+body.theme-light .omt-ephemeral-shell .es-warning-strip {
+    color: #92400e;
+    border-bottom-color: rgba(180, 83, 9, 0.24);
+}
+body.theme-light .omt-ephemeral-shell .es-quick-input,
+body.theme-light .omt-ephemeral-shell .es-quick-port {
+    background: #fffdf8;
+    border-color: rgba(180, 83, 9, 0.42);
+    color: #262118;
+}
+body.theme-light .omt-ephemeral-shell .es-canvas-frame {
+    background: #fcf9f2;
+    border-color: rgba(180, 83, 9, 0.45);
+}
+body.theme-light .omt-ephemeral-shell .es-quick-keys {
+    background: #f5ecdc;
+    border-top-color: rgba(180, 83, 9, 0.3);
+}
+body.theme-light .omt-ephemeral-shell .es-key-btn {
+    background: rgba(217, 119, 6, 0.1);
+    border-color: rgba(180, 83, 9, 0.3);
+    color: #78350f;
+}
+body.theme-light .omt-ephemeral-shell .es-key-btn.is-accent {
+    border-color: rgba(185, 28, 28, 0.4);
+    color: #991b1b;
+}
+body.theme-light .omt-ephemeral-pill {
+    background: rgba(254, 243, 199, 0.96);
+    border-color: #b45309;
+    color: #78350f;
+    box-shadow: 0 8px 20px rgba(120, 53, 15, 0.2);
+}

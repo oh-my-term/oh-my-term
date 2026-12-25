@@ -51,6 +51,7 @@ pub mod clipboard;
 mod clipboard_access;
 #[path = "../../omtn-confirm-dialog.rs"]
 pub mod confirm_dialog;
+pub mod ephemeral_shell;
 pub mod error;
 pub mod external_url;
 pub mod identity;
@@ -1012,6 +1013,10 @@ pub fn run() {
             omtn_p2p_host::p2p_send,
             omtn_p2p_host::p2p_check_path,
             omtn_p2p_host::p2p_close,
+            crate::ephemeral_shell::ephemeral_shell_open,
+            crate::ephemeral_shell::ephemeral_shell_input,
+            crate::ephemeral_shell::ephemeral_shell_resize,
+            crate::ephemeral_shell::ephemeral_shell_close,
             // Desktop-only experimental harness (feature `agent`): mobile
             // builds compile none of these commands; omta gates on the
             // ShellInfo agent bits, which read false without the feature.

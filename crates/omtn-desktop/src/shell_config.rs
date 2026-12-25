@@ -137,6 +137,9 @@ pub struct ShellInfo {
     /// pattern, no OMTN_CONTRACT bump.
     pub peer_transfer: bool,
     pub peer_local: bool,
+    /// Built-in ephemeral local shell + SSH client — mobile only (desktop users
+    /// have native OS terminals / local omtc). Mirrors omtn-android's field.
+    pub ephemeral_shell: bool,
     /// `omtn_update_check_settings` / `omtn_update_check_set` /
     /// `omtn_update_check_now` — the shell's own update-check policy storage
     /// and signed-catalog probe behind the Sources & Updates omtn block
@@ -424,6 +427,7 @@ pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
         files_save_as: true,
         peer_transfer: true,
         peer_local: true,
+        ephemeral_shell: false,
         omtn_update_check: !cfg!(feature = "app-store"),
         omtn_store_update_check: cfg!(feature = "app-store"),
         app_store_managed: cfg!(feature = "app-store"),

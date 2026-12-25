@@ -117,6 +117,12 @@ describe('shell bridge contract', () => {
     expect(info.agent).toEqual({ secrets: true, http: true, http_cancel: true, fs: true, mcp: false });
   });
 
+  it('strictly allowlists the ephemeral_shell mobile capability bit', () => {
+    expect(readShellInfo({ __OMT_SHELL__: { mobile_shell: true } }).ephemeral_shell).toBe(false);
+    expect(readShellInfo({ __OMT_SHELL__: { mobile_shell: true, ephemeral_shell: 'yes' } }).ephemeral_shell).toBe(false);
+    expect(readShellInfo({ __OMT_SHELL__: { mobile_shell: true, ephemeral_shell: true } }).ephemeral_shell).toBe(true);
+  });
+
   it('maps the global_shortcut capability bit (absent on older omtn/mobile)', () => {
     // Desktop omtn advertises OS-level shortcut registration; without this
     // mapping the whole shortcuts-global row reads "unavailable" even though
