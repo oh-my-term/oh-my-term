@@ -30,6 +30,15 @@
         return sid ? view.subTermPanels.get(sid) || null : null;
     }
 
+    _subTermSessionFromEl(el) {
+        if (this._splitView && el) {
+            for (const [k, els] of (this._splitView.subTermPanels || [])) {
+                if (els.panel?.contains(el)) return k;
+            }
+        }
+        return this._activeSubTermSessionId || this.currentSessionId;
+    }
+
     _subTermPanelEls(sid = this._activeSubTermSessionId) {
         if (this._splitView) return this._splitSubTermPanel(sid) || null;
         const panel = document.getElementById('subTermPanel');
@@ -185,6 +194,12 @@
             lastRows: 0,
             remoteCols: 0,
             remoteRows: 0,
+            frozen: false,
+            frozenBuffer: [],
+            inputbox: null,
+            inputboxDraft: '',
+            _selectionEntry: null,
+            _linkDisposables: [],
             cwd: entry.acpView?.cwd || '',
         };
 
@@ -216,20 +231,40 @@
                 fitAddon = new FitCtor();
                 term.loadAddon(fitAddon);
             }
-            if (WebLinksCtor) {
+            const openExternal = (uri) => {
+                const sb = window.__omtShellBridge;
+                if (sb && typeof sb.openExternalUrl === 'function') {
+                    sb.openExternalUrl(window, this._shellInfo, { url: uri });
+                } else if (typeof window.open === 'function') {
+                    window.open(uri, '_blank', 'noopener');
+                }
+            };
+            const urlRegex = window.__omtTerminalRuntime?.WEB_LINKS_URL_REGEX;
+            const selectionText = typeof window !== 'undefined' && window.__omtTerminalSelectionText;
+            if (selectionText && typeof term.registerLinkProvider === 'function') {
                 try {
-                    term.loadAddon(new WebLinksCtor((_ev, uri) => {
-                        const sb = window.__omtShellBridge;
-                        if (sb && typeof sb.openExternalUrl === 'function') {
-                            sb.openExternalUrl(window, this._shellInfo, { url: uri });
-                        } else if (typeof window.open === 'function') {
-                            window.open(uri, '_blank', 'noopener');
-                        }
-                    }));
+                    const disp = term.registerLinkProvider(selectionText.terminalSelectionLinkProvider(term, () => ({
+                        paragraphWrap: false,
+                        ...(urlRegex ? { urlRegex } : {}),
+                    }), openExternal));
+                    if (disp) inst._linkDisposables.push(disp);
+                } catch (_) {}
+            } else if (WebLinksCtor) {
+                try {
+                    term.loadAddon(new WebLinksCtor((ev, uri) => {
+                        if (!ev || ev.ctrlKey || ev.metaKey) openExternal(uri);
+                    }, urlRegex ? { urlRegex } : undefined));
+                } catch (_) {}
+            }
+            const pathLinks = typeof window !== 'undefined' && window.__omtTerminalPathLinks;
+            if (pathLinks?.terminalPathLinkProvider && typeof term.registerLinkProvider === 'function') {
+                try {
+                    const disp = term.registerLinkProvider(pathLinks.terminalPathLinkProvider(this, term, sessionId));
+                    if (disp) inst._linkDisposables.push(disp);
                 } catch (_) {}
             }
             term.onData((data) => {
-                if (!inst.ready || inst.exited) return;
+                if (!inst.ready || inst.exited || inst.frozen) return;
                 this._sendSubTermInput(sessionId, data);
             });
             inst.term = term;
@@ -274,9 +309,189 @@
                     inst.rendererKind = 'dom';
                 }
             }
+            this._wireSubTermInteractions(inst);
         } else {
             this._restoreSubTermRenderer(inst);
         }
+    }
+
+    _wireSubTermInteractions(inst) {
+        if (!inst?.term || inst._interactionsWired) return;
+        inst._interactionsWired = true;
+        const sid = inst.sid;
+        const app = this;
+        const parentEntry = () => app.terminals?.[sid];
+        const subEntry = {
+            sessionId: sid,
+            isSubTerm: true,
+            term: inst.term,
+            el: inst.termInner,
+            get ws() { return parentEntry()?.ws || null; },
+            get ended() { return Boolean(parentEntry()?.ended); },
+            get userDetached() { return Boolean(parentEntry()?.userDetached); },
+            get paywallDetached() { return Boolean(parentEntry()?.paywallDetached); },
+            get e2eReady() { return Boolean(parentEntry()?.e2eReady); },
+            get wsConfirmed() { return Boolean(parentEntry()?.wsConfirmed); },
+            get deviceOffline() { return Boolean(parentEntry()?.deviceOffline); },
+            get splitFrozen() { return inst.frozen; },
+            set splitFrozen(v) { inst.frozen = Boolean(v); },
+        };
+        inst._selectionEntry = subEntry;
+        this._patchDomRendererSelectionClear?.(inst.term);
+        this._initLongPressSelection?.(subEntry);
+        this._initDesktopSelectionMenu?.(subEntry);
+        this._initSelectionCopyKeys?.(subEntry);
+        const pasteFile = typeof window !== 'undefined' && window.__omtPasteFile;
+        const hostClipboardTakeover = typeof pasteFile?.needsPasteKeydownTakeover === 'function'
+            && pasteFile.needsPasteKeydownTakeover((typeof navigator !== 'undefined' && navigator.userAgent) || '');
+        let hostPastePending = false;
+        inst.termInner.addEventListener('paste', (e) => {
+            const pEntry = parentEntry();
+            if (!pEntry) return;
+            if (this._handleTerminalPasteFiles?.(sid, pEntry, e.clipboardData, { subTerm: true })) {
+                e.preventDefault();
+                e.stopPropagation();
+            } else if (hostClipboardTakeover && e.isTrusted
+                && typeof window.__omtReadClipboardImage === 'function'
+                && !e.clipboardData?.getData('text/plain')
+                && this._pasteFileEnabledForSession?.(sid)) {
+                if (hostPastePending) return;
+                hostPastePending = true;
+                Promise.resolve(this._pasteFilesFromHostClipboard?.(pEntry, { subTerm: true }))
+                    .finally(() => { hostPastePending = false; });
+            }
+        }, true);
+    }
+
+    _syncSubTermFreezeUi(sessionId = this._activeSubTermSessionId) {
+        const inst = this.terminals?.[sessionId]?._subTerm;
+        const els = this._subTermPanelEls(sessionId);
+        const btn = els?.header?.querySelector('.sub-term-freeze-btn');
+        if (btn) {
+            this._syncFreezeButton?.(btn, Boolean(inst?.frozen));
+        }
+        if (this._navSubTerm && (this._navSessionId || this.currentSessionId) === sessionId) {
+            this._syncNavDropdown?.();
+        }
+    }
+
+    toggleSubTermFreeze(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
+        const sid = sessionId || this.currentSessionId;
+        const inst = this.terminals?.[sid]?._subTerm;
+        if (!inst) return false;
+        inst.frozen = !inst.frozen;
+        if (!inst.frozen && inst.frozenBuffer?.length) {
+            const buffered = inst.frozenBuffer;
+            inst.frozenBuffer = [];
+            for (const chunk of buffered) {
+                try { inst.term?.write(chunk); } catch (_) {}
+            }
+            const rows = inst.term?.rows;
+            if (Number.isFinite(rows) && rows > 0) {
+                try { inst.term.refresh(0, rows - 1); } catch (_) {}
+            }
+            try { inst.term?.scrollToBottom?.(); } catch (_) {}
+        }
+        this._syncSubTermFreezeUi(sid);
+        this._syncAllInputModes?.();
+        return inst.frozen;
+    }
+
+    toggleSubTermInputbox(sessionId = this._activeSubTermSessionId || this.currentSessionId) {
+        const sid = sessionId || this.currentSessionId;
+        const inst = this.terminals?.[sid]?._subTerm;
+        if (!inst) return false;
+        if (inst.inputbox && !inst.inputbox.hidden) {
+            inst.inputbox.hidden = true;
+            this._scheduleSubTermFit(sid);
+            try { inst.term?.focus(); } catch (_) {}
+            return false;
+        }
+        if (!inst.inputbox) {
+            const form = document.createElement('form');
+            form.className = 'sub-term-inputbox';
+            const header = document.createElement('div');
+            header.className = 'sub-term-inputbox-header';
+            const title = document.createElement('span');
+            title.textContent = this._subTermT('nav_inputbox', 'Inputbox');
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'files-panel-btn';
+            closeBtn.textContent = '×';
+            closeBtn.setAttribute('aria-label', this._subTermT('close', 'Close'));
+            closeBtn.addEventListener('click', () => this.toggleSubTermInputbox(sid));
+            header.append(title, closeBtn);
+
+            const ta = document.createElement('textarea');
+            ta.className = 'sub-term-inputbox-text';
+            ta.placeholder = this._subTermT(
+                this.isMobile ? 'inputbox_placeholder' : 'inputbox_placeholder_desktop',
+                'Type command or multiline text…',
+                { shortcut: this._shortcutBindings?.()?.toggle_inputbox || 'Ctrl+Alt+I' },
+            );
+            ta.value = inst.inputboxDraft || '';
+
+            const footer = document.createElement('div');
+            footer.className = 'sub-term-inputbox-footer';
+            const vibeLabel = document.createElement('label');
+            vibeLabel.className = 'sub-term-inputbox-vibe';
+            const vibe = document.createElement('input');
+            vibe.type = 'checkbox';
+            vibe.checked = Boolean(document.getElementById('oiVibeMode')?.checked);
+            const vibeSpan = document.createElement('span');
+            vibeSpan.textContent = this._subTermT('inputbox_vibe', 'Vibe (auto Enter)');
+            vibeLabel.append(vibe, vibeSpan);
+
+            const sendBtn = document.createElement('button');
+            sendBtn.type = 'submit';
+            sendBtn.className = 'header-btn action-btn';
+            sendBtn.textContent = this._subTermT('inputbox_send', 'Send');
+            footer.append(vibeLabel, sendBtn);
+
+            const resizeTa = () => {
+                ta.style.height = 'auto';
+                ta.style.height = Math.min(118, Math.max(48, ta.scrollHeight || 48)) + 'px';
+            };
+            ta.addEventListener('input', () => {
+                inst.inputboxDraft = ta.value;
+                resizeTa();
+            });
+            ta.addEventListener('keydown', (ev) => {
+                if (ev.isComposing || ev.keyCode === 229) return;
+                if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    this.toggleSubTermInputbox(sid);
+                } else if (ev.key === 'Enter' && !ev.shiftKey && (ev.ctrlKey || ev.metaKey || ev.altKey)) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    form.requestSubmit();
+                }
+            });
+            form.addEventListener('submit', (ev) => {
+                ev.preventDefault();
+                const text = ta.value;
+                if (!text || !inst.ready || inst.exited) return;
+                const { payload, bracketed } = typeof this._inputboxPayload === 'function'
+                    ? this._inputboxPayload({ term: inst.term }, text, vibe.checked)
+                    : { payload: text, bracketed: false };
+                this._sendSubTermInput(sid, payload);
+                if (bracketed || vibe.checked) this._sendSubTermInput(sid, '\r');
+                ta.value = '';
+                inst.inputboxDraft = '';
+                resizeTa();
+                try { inst.term?.focus(); } catch (_) {}
+            });
+
+            form.append(header, ta, footer);
+            inst.exitBar.before(form);
+            inst.inputbox = form;
+            inst._inputboxTa = ta;
+        }
+        inst.inputbox.hidden = false;
+        this._scheduleSubTermFit(sid);
+        inst._inputboxTa?.focus({ preventScroll: true });
+        return true;
     }
 
     _restoreSubTermRenderer(inst) {
@@ -696,6 +911,7 @@
             this._clampSubTermPanelPosition(els);
         }
         this._syncSubTermMaximizeLabel(els);
+        this._syncSubTermFreezeUi(sid);
         this._updateSubTermPanelTitle(els, sid);
         this._mountSubTermTerminal(inst);
 
@@ -767,6 +983,7 @@
         panel.style.display = 'flex';
         this._focusSplitSubTermPanel(els);
         this._updateSubTermPanelTitle(els, sid);
+        this._syncSubTermFreezeUi(sid);
         this._initSubTermPanelDragOnce(els);
         this._initSubTermPanelResizeOnce(els);
         this._applySubTermPanelSize(els);
@@ -1018,10 +1235,14 @@
                     const bytes = this._subTermDecodeBase64(ev.data_b64);
                     if (bytes.length) {
                         inst.hasReceivedOutput = true;
-                        inst.term?.write(bytes);
+                        if (inst.frozen) {
+                            if (inst.frozenBuffer.length < 4096) inst.frozenBuffer.push(bytes);
+                        } else {
+                            inst.term?.write(bytes);
+                        }
                     }
                 }
-                if (inst.pendingText && inst.ready) {
+                if (inst.pendingText && inst.ready && !inst.frozen) {
                     if (inst.pendingTimer) clearTimeout(inst.pendingTimer);
                     inst.pendingTimer = setTimeout(() => this._flushPendingSubTermText(inst), 40);
                 }
@@ -1102,6 +1323,9 @@
         if (inst.fitRaf) cancelAnimationFrame(inst.fitRaf);
         if (inst.pendingTimer) clearTimeout(inst.pendingTimer);
         try { inst.resizeObserver?.disconnect(); } catch (_) {}
+        for (const d of (inst._linkDisposables || [])) {
+            try { d?.dispose?.(); } catch (_) {}
+        }
         try { inst.canvasAddon?.dispose(); } catch (_) {}
         try { inst.term?.dispose(); } catch (_) {}
         inst.root.remove();

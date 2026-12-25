@@ -893,7 +893,7 @@ pub(super) async fn cmd_upgrade_from_manifest(flags: &UpgradeArgs) {
 
     // 5. Run the verification pipeline.
     let opts = omtc_lib::updater::UpdateOpts {
-        current_version: omt_common::version::CLIENT.to_string(),
+        current_version: omt_common::version::CLIENT_BUILD.to_string(),
         release_host: effective_host.clone(),
         canonical_fallback: omt_common::release_key::CANONICAL_FALLBACK_URL.to_string(),
         allow_fallback: !disable_fallback,

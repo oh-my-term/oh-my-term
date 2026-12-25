@@ -3479,6 +3479,17 @@
                         if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(entry.term);
                         else { try { entry.term.clearSelection(); } catch {} }
                     }
+                    const subSel = entry._subTerm?._selectionEntry;
+                    if (subSel) {
+                        subSel._pendingSelectionText = null;
+                        subSel._longPressTouchedUrl = null;
+                        subSel._longPressTouchedRange = null;
+                        subSel._selectionRange = null;
+                        if (clear && entry._subTerm?.term) {
+                            if (typeof this._forceClearTerminalSelection === 'function') this._forceClearTerminalSelection(entry._subTerm.term);
+                            else { try { entry._subTerm.term.clearSelection(); } catch {} }
+                        }
+                    }
                 }
             }
         } else if (clear && this.terminals) {
@@ -3637,7 +3648,7 @@
     // paste); see attachCustomKeyEventHandler in _afterTerminalRuntimeOpen.
     _pasteDirsBySession = null;
 
-    _handleTerminalPasteFiles(sessionId, entry, clipboardData) {
+    _handleTerminalPasteFiles(sessionId, entry, clipboardData, opts = {}) {
         const pi = window.__omtPasteFile;
         if (!pi || typeof pi.pickClipboardFiles !== 'function') return false;
         const picked = pi.pickClipboardFiles(clipboardData);
@@ -3650,24 +3661,27 @@
         // read as "off": this.allDevices only fills when the Devices tab is
         // opened, so kick a load and re-enter once it lands (paste handlers
         // cannot await).
+        const forward = () => (opts?.subTerm
+            ? this._pasteClipboardFiles(entry, picked, opts)
+            : this._pasteClipboardFiles(entry, picked));
         if (!this._pasteFileEnabledForSession(sessionId)) {
             if (!Array.isArray(this.allDevices) && sessionId) {
                 this._ensurePasteDevicesLoaded().then(() => {
                     if (this._pasteFileEnabledForSession(sessionId)) {
-                        this._pasteClipboardFiles(entry, picked);
+                        forward();
                     }
                 }).catch(() => {
                     // Device list unloadable — fall through to the paste
                     // flow anyway so _confirmAndPasteFiles surfaces the
                     // dedicated "device list unavailable" message instead of
                     // the paste silently doing nothing.
-                    this._pasteClipboardFiles(entry, picked);
+                    forward();
                 });
                 return true;
             }
             return false;
         }
-        this._pasteClipboardFiles(entry, picked);
+        forward();
         return true;
     }
 
@@ -3803,19 +3817,24 @@
         }
         ws = await this._waitForPasteConnection(entry);
         if (!ws) return;
-        const bracketed = !!entry.term?.modes?.bracketedPasteMode;
+        const targetTerm = opts.subTerm ? entry._subTerm?.term : entry.term;
+        const bracketed = !!targetTerm?.modes?.bracketedPasteMode;
         // Same refusal rule as insertFilePath (files.js): without bracketed
         // paste, the injected path lands as raw keystrokes — into an
         // alt-screen app (vim/less) those run as commands. Ask first
         // (2026-09-18 audit A3: the paste-file path only looked at
         // bracketedPaste and missed the alt-screen half).
-        const altScreen = !!(entry.term && entry.term.buffer
-            && entry.term.buffer.active === entry.term.buffer.alternate);
+        const altScreen = !!(targetTerm && targetTerm.buffer
+            && targetTerm.buffer.active === targetTerm.buffer.alternate);
         if (!bracketed && altScreen) {
             if (!(await this._confirmRawKeystrokeInsert(paths.join(' '), entry.sessionId))) return;
         }
         const injected = entry.ws === ws && await new Promise(resolve => {
             const data = pi.buildPasteInjection(paths, osKind, bracketed);
+            if (opts.subTerm) {
+                resolve(this._sendSubTermInput?.(entry.sessionId, data) !== false);
+                return;
+            }
             if (this._sendInput(entry.sessionId, data, ws, resolve) === false) resolve(false);
         });
         if (!injected) {
@@ -3825,8 +3844,8 @@
         // The upload dialog held the focus for a while — hand it back so
         // the next keystroke lands in the shell (field report 2026-11-12:
         // paste-file finishes, typing goes nowhere).
-        if (this.currentSessionId === entry.sessionId) {
-            try { entry.term && entry.term.focus(); } catch {}
+        if (opts.subTerm || this.currentSessionId === entry.sessionId) {
+            try { targetTerm && targetTerm.focus(); } catch {}
         }
         this.showTermToast(this._terminalT('paste_file_uploaded', { paths: paths.join(' ') }), 6000);
     }
@@ -4075,8 +4094,8 @@
     // with the file_paste_dir op. The system file picker is also the ONLY
     // reliable file source on omtn-android / omtn-ios, whose WebViews cannot
     // hand clipboard files to web content at all.
-    async pasteFileFromMenu() {
-        const sessionId = this.currentSessionId;
+    async pasteFileFromMenu(targetSessionId = null, opts = {}) {
+        const sessionId = targetSessionId || this.currentSessionId;
         const entry = sessionId && this.terminals && this.terminals[sessionId];
         if (!entry || entry.ended || entry.userDetached || entry.paywallDetached) {
             this.showTermToast(this._terminalT('paste_file_not_connected'), 4000);
@@ -4118,7 +4137,8 @@
             if (!files.length) return;
             await devicesReady;
             if (supportToast()) return;
-            this._pasteClipboardFiles(entry, files, { gated: false });
+            const pasteOpts = opts?.subTerm ? { gated: false, subTerm: true } : { gated: false };
+            this._pasteClipboardFiles(entry, files, pasteOpts);
         });
         // A cancelled picker fires no change — drop the hidden input then.
         input.addEventListener('cancel', () => input.remove());
@@ -4132,7 +4152,7 @@
     // image-only ones go through the confirm+upload bridge. Only IMAGES can
     // come back from this path (omtn's native reader is clipboard_read_image)
     // — non-image files reach the device via the header-menu entry instead.
-    async _pasteFilesFromHostClipboard(entry) {
+    async _pasteFilesFromHostClipboard(entry, opts = {}) {
         let text = '';
         try {
             if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
@@ -4143,7 +4163,11 @@
         if (!this._pasteFileEnabledForSession(entry.sessionId)) return; // per-device gate
         const file = await this._readClipboardImageFile();
         if (!file) return;
-        this._pasteClipboardFiles(entry, [{ file, mime: file.type || 'image/png' }]);
+        if (opts?.subTerm) {
+            this._pasteClipboardFiles(entry, [{ file, mime: file.type || 'image/png' }], opts);
+        } else {
+            this._pasteClipboardFiles(entry, [{ file, mime: file.type || 'image/png' }]);
+        }
     }
 
     // Clipboard image readers, best-effort: the standard async clipboard API

@@ -21,6 +21,11 @@ function makeMockTerminalCtor() {
             this._onData = null;
         }
         loadAddon(addon) { addon._term = this; }
+        registerLinkProvider(provider) {
+            if (!this.linkProviders) this.linkProviders = [];
+            this.linkProviders.push(provider);
+            return { dispose() {} };
+        }
         open(el) { this.el = el; }
         onData(cb) { this._onData = cb; }
         write(data, cb) {
@@ -50,6 +55,7 @@ function makeSubTermDom() {
                     <button type="button" class="files-panel-btn sub-term-narrow-back" data-act="sub-term-close">Agent</button>
                     <span id="subTermPanelTitle" class="files-panel-title">Terminal</span>
                     <button type="button" class="files-panel-btn split-subterm-locate" hidden></button>
+                    <button type="button" class="files-panel-btn freeze-btn sub-term-freeze-btn" data-act="sub-term-freeze"></button>
                     <button type="button" class="files-panel-btn sub-term-nav-btn" data-act="sub-term-nav"></button>
                     <button type="button" class="files-panel-btn sub-term-desktop-only" data-act="sub-term-close"></button>
                     <button type="button" class="files-panel-btn sub-term-desktop-only" data-act="sub-term-maximize"></button>
@@ -301,10 +307,74 @@ describe('ACP companion terminal panel and command linkages', () => {
         const section = body.slice(start, end);
         expect(section).not.toContain('data-act="sub-term-restart"');
         expect(section).not.toContain('data-act="sub-term-collapse"');
+        expect(section).toContain('data-act="sub-term-freeze"');
         expect(section).toContain('data-act="sub-term-nav"');
         expect(section).toContain('data-act="sub-term-close"');
         expect(section).toContain('data-act="sub-term-maximize"');
         expect(section).toContain('data-act="sub-term-kill"');
         expect(section).not.toContain('>⌖<');
+    });
+
+    it('supports freeze/unfreeze buffering, docked inputbox, selection/link/path providers', () => {
+        const sent = [];
+        const initLongPress = vi.fn();
+        const initDesktopSel = vi.fn();
+        const initCopyKeys = vi.fn();
+        window.__omtTerminalSelectionText = {
+            terminalSelectionLinkProvider: vi.fn(() => ({ kind: 'url-links' })),
+        };
+        window.__omtTerminalPathLinks = {
+            terminalPathLinkProvider: vi.fn(() => ({ kind: 'path-links' })),
+        };
+        const app = new SubTermPanelClass();
+        Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+        app.currentSessionId = 'acp-1';
+        app._isAcpSession = () => true;
+        app._initLongPressSelection = initLongPress;
+        app._initDesktopSelectionMenu = initDesktopSel;
+        app._initSelectionCopyKeys = initCopyKeys;
+        app._syncFreezeButton = vi.fn();
+        app.terminals = {
+            'acp-1': {
+                ws: { readyState: 1 },
+                acpView: {
+                    cwd: '/tmp',
+                    _omtcCapabilitiesKnown: true,
+                    omtcCapabilities: { subTerm: true },
+                    sendCommand: (cmd) => { sent.push(cmd); return true; },
+                },
+            },
+        };
+
+        app.openSubTermPanel({ sessionId: 'acp-1' });
+        app._onSubTermEvent('acp-1', { type: 'sub_term_ready', cwd: '/tmp', cols: 80, rows: 24, reused: false, replay_b64: '' });
+        const inst = app.terminals['acp-1']._subTerm;
+
+        // URL link provider, file path link provider, and desktop/long-press selection wired.
+        expect(inst.term.linkProviders).toEqual([{ kind: 'url-links' }, { kind: 'path-links' }]);
+        expect(initLongPress).toHaveBeenCalledTimes(1);
+        expect(initDesktopSel).toHaveBeenCalledTimes(1);
+        expect(initCopyKeys).toHaveBeenCalledTimes(1);
+
+        // Freeze buffers incoming output; unfreeze flushes it.
+        expect(app.toggleSubTermFreeze('acp-1')).toBe(true);
+        const beforeWrites = inst.term.writes.length;
+        app._onSubTermEvent('acp-1', { type: 'sub_term_output', data_b64: app._subTermEncodeBase64('buffered-line') });
+        expect(inst.term.writes.length).toBe(beforeWrites);
+        expect(app.toggleSubTermFreeze('acp-1')).toBe(false);
+        expect(inst.term.writes.length).toBe(beforeWrites + 1);
+
+        // Docked inputbox sends to sub_term_input and clears textarea.
+        expect(app.toggleSubTermInputbox('acp-1')).toBe(true);
+        inst._inputboxTa.value = 'ls -la';
+        inst.inputbox.dispatchEvent(new Event('submit', { cancelable: true }));
+        expect(sent.at(-1).op).toBe('sub_term_input');
+        expect(new TextDecoder().decode(app._subTermDecodeBase64(sent.at(-1).data_b64))).toBe('ls -la');
+        expect(inst._inputboxTa.value).toBe('');
+
+        delete window.__omtTerminalSelectionText;
+        delete window.__omtTerminalPathLinks;
+        app._removeSubTermInstance('acp-1');
     });
 });

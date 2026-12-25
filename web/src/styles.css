@@ -15374,6 +15374,61 @@ ol.acp-md-list ol.acp-md-list ol.acp-md-list { list-style-type: lower-roman; }
     position: absolute;
     inset: 4px 6px;
 }
+.sub-term-freeze-btn.frozen {
+    color: var(--omt-warm);
+    border-color: var(--omt-warm);
+    background: color-mix(in srgb, var(--omt-warm) 14%, transparent);
+}
+.sub-term-inputbox {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-top: 1px solid var(--omt-border);
+    background: var(--omt-surface-raised);
+    flex-shrink: 0;
+}
+.sub-term-inputbox[hidden] { display: none !important; }
+.sub-term-inputbox-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--omt-muted);
+}
+.sub-term-inputbox-text {
+    width: 100%;
+    min-height: 48px;
+    max-height: 118px;
+    resize: none;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-bg);
+    color: var(--omt-text);
+    font-family: var(--omt-mono-font, monospace);
+    font-size: 12.5px;
+    line-height: 1.45;
+    outline: none;
+}
+.sub-term-inputbox-text:focus {
+    border-color: var(--omt-accent);
+}
+.sub-term-inputbox-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.sub-term-inputbox-vibe {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--omt-muted);
+    cursor: pointer;
+    user-select: none;
+}
 .sub-term-exit-bar {
     display: flex;
     align-items: center;

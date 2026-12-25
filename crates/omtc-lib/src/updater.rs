@@ -529,7 +529,7 @@ impl ReqwestSource {
         let mut builder = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .redirect(update_redirect_policy())
-            .user_agent(format!("omtc/{}", omt_common::version::CLIENT));
+            .user_agent(format!("omtc/{}", omt_common::version::CLIENT_BUILD));
         if no_proxy {
             builder = builder.no_proxy();
         }

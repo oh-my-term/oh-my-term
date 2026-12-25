@@ -106,7 +106,9 @@
             inputSuppressed: () => {
                 // Reason, not boolean: 'freeze' may collapse an open IME,
                 // 'selection' must not (see soft_keyboard.js _syncInputMode).
-                if (this._frozen || this.terminals[this.currentSessionId]?.splitFrozen) return 'freeze';
+                const subSid = this._activeSubTermInputSessionId?.();
+                if (subSid && this.terminals?.[subSid]?._subTerm?.frozen) return 'freeze';
+                if (!subSid && (this._frozen || this.terminals[this.currentSessionId]?.splitFrozen)) return 'freeze';
                 if (this._longPressSelecting === true
                     || document.getElementById('terminalSelectionMenu')
                     // The menu's X hides the menu but keeps the selection
