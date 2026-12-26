@@ -16787,6 +16787,7 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
 }
 .acp-composer-input {
     width: 100%;
+    flex: 0 0 auto;
     box-sizing: border-box;
     border: 0;
     outline: none;
@@ -19867,9 +19868,9 @@ select:not([hidden]) {
     padding: 2px 4px;
 }
 
-.acp-view.is-mobile .acp-composer-input { min-height: clamp(36px, 100%, 46px); }
+.acp-view.is-mobile .acp-composer-input { min-height: 40px; }
 @container (max-width: 640px) {
-    .acp-composer-input { min-height: clamp(36px, 100%, 46px); }
+    .acp-composer-input { min-height: 36px; }
 }
 @supports not (container-type: size) {
     .acp-view.is-mobile :is(.acp-agent-badge, .acp-agent-version, .acp-provider-badge, .acp-mode-picker) {

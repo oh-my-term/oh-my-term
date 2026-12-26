@@ -1502,4 +1502,68 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
         expect(wrongSid.ok).toBe(false);
         expect(wrongSid.error).toContain('belongs to session');
     });
+
+    it('Reconnect polish: never stamps height:0px while hidden, restores textarea height & preserves/migrates/recovers ACP drafts', async () => {
+        const css = readFileSync(join(JS_DIR, '..', 'styles.css'), 'utf-8');
+        expect(css).not.toContain('clamp(36px, 100%, 46px)');
+        expect(css).toMatch(/\.acp-composer-input\s*\{[^}]*flex:\s*0 0 auto/s);
+
+        const { AcpSessionView } = await import('../../acp_view.js');
+
+        // 1) Hidden/detached textarea must NEVER receive inline height:0px
+        const host = document.createElement('div');
+        const view = new AcpSessionView(host, {
+            sessionId: 'dev1~s1',
+            session: { agent_id: 'antigravity', agent_state: 'idle' },
+            draftKey: null,
+            historyCache: null,
+            sendCommand: () => true,
+        });
+        view.textarea.value = 'line 1\nline 2\nline 3';
+        Object.defineProperty(view.textarea, 'scrollHeight', { configurable: true, get: () => 0 });
+        view._autoResizeTextarea();
+        expect(view.textarea.style.height).toBe('');
+        expect(view._pendingTextareaResize).toBe(true);
+
+        // Once mounted & visible with real scrollHeight, reconnect clears and restores exact height
+        document.body.appendChild(host);
+        Object.defineProperty(view.textarea, 'offsetParent', { configurable: true, get: () => host });
+        view.textarea.getBoundingClientRect = () => ({ width: 320, height: 40 });
+        Object.defineProperty(view.textarea, 'scrollHeight', { configurable: true, get: () => 88 });
+        view.setReconnectState(null);
+        expect(view.textarea.style.height).toBe('88px');
+        expect(view._pendingTextareaResize).toBe(false);
+
+        // 2) Late draftKey binding persists in-progress text that was typed while _draftKey was null
+        const oldScope = 'omt.catalog.v1.oldtokenhash';
+        const newScope = 'omt.catalog.v1.newtokenhash';
+        const oldKey = 'omt.draft.v1.' + JSON.stringify([oldScope, 'dev1~s1']);
+        const newKey = 'omt.draft.v1.' + JSON.stringify([newScope, 'dev1~s1']);
+        view.setDraftKey(oldKey);
+        expect(localStorage.getItem(oldKey)).toBe('line 1\nline 2\nline 3');
+
+        // 3) JWT scope rotation migrates localStorage draft and updates live AcpSessionView._draftKey
+        const sessionsSrc = readFileSync(join(JS_DIR, 'sessions.js'), 'utf-8');
+        const SessMixin = new Function(`return class Sess { ${sessionsSrc} };`)();
+        const app = new SessMixin();
+        app.terminals = { 'dev1~s1': { acpView: view } };
+        app.sessions = [{ id: 'dev1~s1', device_id: 'dev1', profile_id: '' }];
+        app._sessionSnapshotKeys = () => new Map([['', newScope]]);
+        app._migrateAcpDraftScope(oldScope, newScope);
+        expect(localStorage.getItem(oldKey)).toBeNull();
+        expect(localStorage.getItem(newKey)).toBe('line 1\nline 2\nline 3');
+        expect(view._draftKey).toBe(newKey);
+
+        // 4) Unacknowledged inflight prompt sent right before WS disconnect is restored on snapshot_end
+        view._inflightPromptDrafts.set('ui-lost-1', { text: 'half typed prompt lost on dead ws', attachments: [] });
+        view.textarea.value = '';
+        view.handleWireEvent({ seq: 0, event: { type: 'snapshot_begin', history_epoch: 'ep1', first_seq: 1, last_seq: 10 } });
+        view.handleWireEvent({ seq: 0, event: { type: 'snapshot_end', history_epoch: 'ep1', last_seq: 10, state: 'idle' } });
+        expect(view.textarea.value).toContain('half typed prompt lost on dead ws');
+        expect(view._inflightPromptDrafts.size).toBe(0);
+
+        view.destroy();
+        host.remove();
+        localStorage.removeItem(newKey);
+    });
 });

@@ -9736,9 +9736,25 @@
     _openSessionWS(sessionId) {
         if (this._mobilePaused) return;
         const preview = this.sessions?.find(s => s.id === sessionId && s._cachedAt);
-        if (preview) {
+        const existingEntry = this.terminals?.[sessionId];
+        if (preview && existingEntry?.hasConnected) {
+            // Live session reconnecting across a transient catalog blip: keep the
+            // interactive composer intact and let the WebSocket reconnect directly
+            // while refreshing the device catalog in the background.
+            if (existingEntry.snapshotPreview) {
+                existingEntry.snapshotPreview = false;
+                existingEntry.el?.querySelector('.catalog-notice')?.remove();
+                existingEntry.el?.classList.remove('catalog-preview');
+                existingEntry.acpView?._autoResizeTextarea?.();
+            }
+            this._refreshPreviewDevice(preview.device_id);
+        } else if (preview) {
             const entry = this._getOrCreateTerminal(sessionId);
             if (entry.ws && entry.ws.readyState <= WebSocket.OPEN) return;
+            // Never stack a stale "Reconnecting (5s)" strip underneath the
+            // read-only snapshot preview banner.
+            this._hideReconnectPrompt?.(sessionId);
+            entry.acpView?.setReconnectState?.(null);
             if (entry.snapshotPreview) {
                 this._refreshPreviewDevice(preview.device_id);
                 return;

@@ -3091,6 +3091,7 @@
                     const storageKey = this._primarySnapshot?.key;
                     await this._prepareSessionSnapshot?.();
                     if (this._primarySnapshot && storageKey !== this._primarySnapshot.key) {
+                        this._migrateAcpDraftScope?.(storageKey, this._primarySnapshot.key);
                         this._saveSessionSnapshot?.();
                         if (storageKey) localStorage.removeItem(storageKey);
                     }

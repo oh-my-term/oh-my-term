@@ -2202,9 +2202,58 @@ export class AcpSessionView {
             this._renderComposerFooter();
         }
         this._renderReconnectBar();
+        if (!state) {
+            this._autoResizeTextarea();
+            if (this._pendingTextareaResize && typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => {
+                    if (!this._destroyed) this._autoResizeTextarea();
+                });
+            }
+        }
         if (!state && this._historyAttached && (this.agentState === 'starting' || this.agentState === 'resuming')) {
             this._armTransientStateProbe();
         }
+    }
+
+    flushDraft() {
+        if (!this.textarea || !this._draftKey || this._cacheDisabled) return;
+        const draft = this.textarea.value;
+        if (draft !== this._savedDraft) {
+            try {
+                if (draft) localStorage.setItem(this._draftKey, draft);
+                else if (localStorage.getItem(this._draftKey) === this._savedDraft) localStorage.removeItem(this._draftKey);
+                this._savedDraft = draft;
+            } catch (_) { /* ignore */ }
+        }
+        this._persistDraftAttachments();
+    }
+
+    setDraftKey(nextKey) {
+        const normalized = nextKey || null;
+        if (normalized === this._draftKey) return;
+        const currentText = this.textarea ? this.textarea.value : '';
+        this._draftKey = normalized;
+        if (!normalized) return;
+        if (currentText) {
+            // Preserve active in-progress text under the newly available/rotated key.
+            try {
+                localStorage.setItem(normalized, currentText);
+                this._savedDraft = currentText;
+            } catch (_) { /* ignore */ }
+            this._persistDraftAttachments();
+            return;
+        }
+        // Input is empty: restore any previously saved draft for this key.
+        try {
+            const restored = localStorage.getItem(normalized) || '';
+            this._savedDraft = restored;
+            if (restored && this.textarea) {
+                this.textarea.value = restored;
+                this._autoResizeTextarea();
+                this._syncActionButton();
+            }
+        } catch (_) { /* ignore */ }
+        void this._restoreDraftAttachments();
     }
 
     scrollToTop(smooth = true) {
@@ -3201,6 +3250,12 @@ export class AcpSessionView {
             this._syncActionButton();
         });
         this.textarea.addEventListener('click', () => this._updateComposerPopups());
+        this.textarea.addEventListener('focus', () => {
+            if (this._pendingTextareaResize || this.textarea.style.height === '0px') {
+                this._autoResizeTextarea();
+            }
+        });
+        this.textarea.addEventListener('blur', () => this.flushDraft());
         this.textarea.addEventListener('keydown', (ev) => this._onComposerKeyDown(ev));
         this.textarea.addEventListener('paste', (ev) => {
             const files = Array.from(ev.clipboardData?.files || []);
@@ -3318,6 +3373,17 @@ export class AcpSessionView {
         );
         this.root.append(this.header, content, this.composer);
         this.hostEl.appendChild(this.root);
+        if (typeof ResizeObserver === 'function' && this.composerBox) {
+            this._composerResizeObserver = new ResizeObserver((entries) => {
+                if (this._destroyed || !this.textarea) return;
+                const rect = entries && entries[0] && entries[0].contentRect;
+                if (!rect || rect.width <= 0 || rect.height <= 0) return;
+                if (this._pendingTextareaResize || this.textarea.style.height === '0px') {
+                    this._autoResizeTextarea();
+                }
+            });
+            try { this._composerResizeObserver.observe(this.composerBox); } catch (_) {}
+        }
         this._renderComposerFooter();
         this._syncActionButton();
     }
@@ -3360,11 +3426,35 @@ export class AcpSessionView {
     _autoResizeTextarea() {
         const input = this.textarea;
         if (!input) return;
+        if (this.composerFullscreen) {
+            input.style.height = '';
+            this._pendingTextareaResize = false;
+            return;
+        }
+        // When hidden (e.g. .catalog-preview display:none or detached mount),
+        // scrollHeight collapses to 0. Never stamp inline height:0px; clear it
+        // and defer re-measurement until the composer is visible again.
+        const hidden = !input.isConnected
+            || (typeof input.getBoundingClientRect === 'function'
+                && input.getBoundingClientRect().width === 0
+                && input.offsetParent === null);
+        if (hidden) {
+            input.style.height = '';
+            this._pendingTextareaResize = true;
+            return;
+        }
         const prevScrollTop = input.scrollTop;
         const atBottom = input.scrollHeight - input.clientHeight - prevScrollTop <= 4;
         const caretAtEnd = typeof input.selectionEnd === 'number' && input.selectionEnd >= input.value.length;
         input.style.height = 'auto';
-        if (!this.composerFullscreen) input.style.height = input.scrollHeight + 'px';
+        const sh = input.scrollHeight;
+        if (sh > 0) {
+            input.style.height = sh + 'px';
+            this._pendingTextareaResize = false;
+        } else {
+            input.style.height = '';
+            this._pendingTextareaResize = true;
+        }
         if (atBottom && caretAtEnd) {
             input.scrollTop = input.scrollHeight;
         } else if (prevScrollTop > 0 && input.scrollTop !== prevScrollTop) {
@@ -6177,6 +6267,16 @@ export class AcpSessionView {
             this._clearAutoAgentReload();
             this._preserveHistoryAnchor = continued;
             if (!fromCache && this._loginResumable) this._resumeLogin();
+            if (!fromCache && this._inflightPromptDrafts.size > 0) {
+                // Any prompt sent right before a disconnect that never showed up as
+                // user_message / queue_update in the post-reconnect snapshot was
+                // lost in flight: restore it to the composer so user typing is never dropped.
+                const unacked = Array.from(this._inflightPromptDrafts.values());
+                this._inflightPromptDrafts.clear();
+                for (const draft of unacked) {
+                    this._restoreDraftToComposer(draft);
+                }
+            }
             if (!fromCache) this._onLiveState?.(this.agentState, this.exitCode);
             if (!fromCache) {
                 if (this.agentState === 'starting' || this.agentState === 'resuming') {
@@ -12543,6 +12643,9 @@ export class AcpSessionView {
     }
 
     destroy() {
+        this.flushDraft();
+        this._composerResizeObserver?.disconnect();
+        this._composerResizeObserver = null;
         this._closeSidePanel();
         this._goalObserver?.disconnect();
         if (this._loginActive && !this._loginTicket) this._loginCommand('cancel');

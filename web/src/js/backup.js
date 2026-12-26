@@ -391,6 +391,13 @@
                 dynamicPrefixes: ['omt.catalog.v1.'],
             })),
             { expression: 'this._draftKey', files: ['acp_view.js'], keys: [], dynamicPrefixes: ['omt.draft.v1.'] },
+            { expression: 'normalized', files: ['acp_view.js'], keys: [], dynamicPrefixes: ['omt.draft.v1.'] },
+            ...['oldDraftKey', 'newDraftKey'].map(expression => ({
+                expression,
+                files: ['sessions.js'],
+                keys: [],
+                dynamicPrefixes: ['omt.draft.v1.'],
+            })),
             { expression: 'draftKey', files: ['dialog.js'], keys: [], dynamicPrefixes: ['omt.draft.v1.'] },
             ...['storageKey', 'view.storageKey'].map(expression => ({
                 expression,

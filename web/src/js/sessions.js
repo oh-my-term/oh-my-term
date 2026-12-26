@@ -2528,6 +2528,7 @@
             const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([server, profile, token])));
             if (token !== this._jwtToken || server !== this._serverUrl || profile !== this._shellInfo?.profile?.id) return;
             this._primarySnapshot = { token, server, profile, key: 'omt.catalog.v1.' + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('') };
+            this._syncAcpDraftKeys?.();
         } catch (_) { /* A host without WebCrypto can still load live sessions. */ }
     }
 
@@ -2564,6 +2565,40 @@
         if (!sessionId || !session) return null;
         const scope = this._sessionSnapshotKeys().get(session.profile_id || '');
         return scope ? 'omt.draft.v1.' + JSON.stringify([scope, sessionId]) : null;
+    }
+
+    _syncAcpDraftKeys() {
+        for (const [sid, entry] of Object.entries(this.terminals || {})) {
+            if (!entry?.acpView || typeof entry.acpView.setDraftKey !== 'function') continue;
+            const sess = (this.sessions || []).find(s => s && s.id === sid) || entry.acpView.session;
+            const nextKey = this._acpDraftKey(sid, sess);
+            if (nextKey) entry.acpView.setDraftKey(nextKey);
+        }
+    }
+
+    _migrateAcpDraftScope(oldScope, newScope) {
+        if (!oldScope || !newScope || oldScope === newScope) return;
+        const prefix = 'omt.draft.v1.' + JSON.stringify([oldScope, '']).slice(0, -2);
+        const moves = [];
+        try {
+            for (let i = 0; i < localStorage.length; i++) {
+                const oldDraftKey = localStorage.key(i);
+                if (!oldDraftKey || !oldDraftKey.startsWith(prefix)) continue;
+                let parsed;
+                try { parsed = JSON.parse(oldDraftKey.slice('omt.draft.v1.'.length)); } catch (_) { continue; }
+                if (!Array.isArray(parsed) || parsed.length !== 2 || parsed[0] !== oldScope || typeof parsed[1] !== 'string') continue;
+                const val = localStorage.getItem(oldDraftKey);
+                const newDraftKey = 'omt.draft.v1.' + JSON.stringify([newScope, parsed[1]]);
+                moves.push([oldDraftKey, newDraftKey, val]);
+            }
+            for (const [oldDraftKey, newDraftKey, val] of moves) {
+                if (val && !localStorage.getItem(newDraftKey)) {
+                    localStorage.setItem(newDraftKey, val);
+                }
+                localStorage.removeItem(oldDraftKey);
+            }
+        } catch (_) { /* ignore storage errors */ }
+        this._syncAcpDraftKeys();
     }
 
     _cacheAgentState(sessionId, state, exitCode) {
@@ -2716,6 +2751,14 @@
             entry.snapshotPreview = false;
             entry.el?.querySelector('.catalog-notice')?.remove();
             entry.el?.classList.remove('catalog-preview');
+            if (entry.acpView) {
+                const nextKey = this._acpDraftKey?.(sid, session);
+                if (nextKey) entry.acpView.setDraftKey?.(nextKey);
+                entry.acpView._autoResizeTextarea?.();
+                if (typeof requestAnimationFrame === 'function') {
+                    requestAnimationFrame(() => entry.acpView?._autoResizeTextarea?.());
+                }
+            }
             if (entry.userDetached || (sid !== this.currentSessionId && !this._splitPane?.(sid))) continue;
             this._persistDeadSessionState?.(entry, session);
             if (this._showDeadSessionOverlay?.(sid, entry, session)) continue;
