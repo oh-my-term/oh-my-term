@@ -858,7 +858,7 @@ export function classifyProviderError(err) {
         return 'unauthorized';
     }
     if ((status === 400 || status === 413 || !status)
-        && /context_length_exceeded|context window exceeded|maximum.*context.*length|prompt is too long|request too large|payload too large/i.test(msg)) {
+        && /context_length_exceeded|context window exceeded|maximum.*context.*length|prompt is too long|request too large|request body too large|body too large|payload too large/i.test(msg)) {
         return 'context_window_exceeded';
     }
     if (status === 400 && /context|token|maximum.*length/i.test(msg)) return 'context_window_exceeded';

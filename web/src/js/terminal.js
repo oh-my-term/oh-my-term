@@ -7015,7 +7015,7 @@
         entry.acpView.setReconnectState({
             ...state,
             onRetry: () => {
-                if (typeof this.reconnectNow === 'function') this.reconnectNow();
+                if (typeof this.reconnectNow === 'function') this.reconnectNow(sessionId);
             },
         });
         this._syncPublicStunHint?.(entry.acpView.reconnectBar, sessionId);
@@ -9543,7 +9543,11 @@
         entry.attachSnapshotResizeTarget = null;
         entry.attachSnapshotRecoveryNeeded = false;
         this._splitClearReconnect?.(sessionId);
-        if (this.currentSessionId !== sessionId) return;
+        this._syncAcpReconnectBar?.(sessionId, null);
+        if (this.currentSessionId !== sessionId) {
+            this._resetSessionLoading?.(sessionId, { hideOverlay: true });
+            return;
+        }
         this.setConnected(true);
         this._resetSessionLoading?.(sessionId, { hideOverlay: true });
         // An already-visible reconnect-family overlay (e.g. the sticky
@@ -14027,6 +14031,9 @@
             this._reconnectOverlayCollapsed = null;
             this._hideReconnectCapsule?.();
             this._stopReconnectCountdownTicker?.();
+            if (this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp) {
+                this._syncAcpReconnectBar?.(this.currentSessionId, null);
+            }
         } else {
             // Central arm point: every disconnect (WS close, offline status,
             // error) gets the delayed pulse. The 400ms delay filters normal

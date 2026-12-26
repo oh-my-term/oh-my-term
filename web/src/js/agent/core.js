@@ -1458,16 +1458,17 @@ export class AgentHarness {
                         outcome = refusal;
                         break;
                     }
-                    // 契约 §4: a hard context-window rejection triggers ONE
-                    // emergency compaction per run, then this iteration is
-                    // retried without consuming the iteration budget.
+                    // 契约 §4: a hard context-window or request-body-size rejection
+                    // triggers ONE emergency prune + compaction per run, then this
+                    // iteration is retried without consuming the iteration budget.
                     if (this.deps.provider.classifyProviderError(e) === 'context_window_exceeded'
                         && !this._emergencyCompacted) {
                         this._emergencyCompacted = true;
+                        const pruned = this._pruneOldToolResults({ aggressive: true });
                         const compacted = await this._compact({
-                            instruction: 'EMERGENCY compaction: the provider rejected the previous request as exceeding the context window. Summarize aggressively.',
+                            instruction: 'EMERGENCY compaction: the provider or transport rejected the previous request as too large. Summarize aggressively.',
                         });
-                        if (compacted) {
+                        if (compacted || pruned > 0) {
                             iter -= 1;
                             continue;
                         }
@@ -2091,27 +2092,48 @@ export class AgentHarness {
 
     // --- compaction (P1b) ----------------------------------------------------
 
-    // Cut the tool results that lie before the recent window down to their
-    // opening lines. In memory only: the stored transcript keeps every
-    // result, and a reopened chat prunes again when it needs the room.
-    // Returns how many results were cut.
-    _pruneOldToolResults() {
+    // Cut the tool results (and embedded base64 images) that lie before the
+    // recent window down to their opening lines / compact placeholders. In
+    // memory only: the stored transcript keeps every result and image, and a
+    // reopened chat prunes again when it needs the room.
+    // Returns how many blocks were cut.
+    _pruneOldToolResults({ aggressive = false } = {}) {
         const cut = findCompactionCut(this.messages, {
-            keepRecentTokens: this.config.compactKeepRecentTokens,
+            keepRecentTokens: aggressive
+                ? Math.min(this.config.compactKeepRecentTokens, 4000)
+                : this.config.compactKeepRecentTokens,
             estimateTokens: (m) => this.deps.provider.estimateMessageTokens([m]),
         });
+        const limit = aggressive ? Math.max(cut, Math.max(0, this.messages.length - 2)) : cut;
         let count = 0;
-        for (let i = 0; i < cut; i += 1) {
+        for (let i = 0; i < limit; i += 1) {
             const m = this.messages[i];
             if (!m || m.role !== 'user' || !Array.isArray(m.blocks)) continue;
             let touched = false;
             const blocks = m.blocks.map((b) => {
-                if (!b || b.type !== 'tool_result') return b;
+                if (!b) return b;
+                if (b.type === 'image') {
+                    touched = true;
+                    count += 1;
+                    return {
+                        type: 'text',
+                        text: `[earlier image "${String(b.name || 'image')}" omitted to free context]`,
+                    };
+                }
+                if (b.type !== 'tool_result') return b;
+                const hasImages = Array.isArray(b.images) && b.images.length > 0;
                 const content = prunedToolResult(b.content);
-                if (content === b.content) return b;
+                if (content === b.content && !hasImages) return b;
                 touched = true;
                 count += 1;
-                return { ...b, content };
+                if (!hasImages) return { ...b, content };
+                const imgNote = `\n[${b.images.length} earlier image(s) omitted to free context]`;
+                const nextContent = typeof content === 'string'
+                    ? (content + imgNote)
+                    : (content ? JSON.stringify(content) + imgNote : imgNote.trim());
+                const copy = { ...b, content: nextContent };
+                delete copy.images;
+                return copy;
             });
             if (touched) this.messages[i] = { ...m, blocks };
         }
@@ -2224,9 +2246,10 @@ export class AgentHarness {
             signal: this._abort ? this._abort.signal : undefined,
             directApiKey: this._directApiKey,
             sessionId: this.sessionId,
-            // Only text comes out of a summary, so a model without vision
-            // can still write one of a chat that holds images.
-            images: this._modelTakesImages(),
+            // Only text comes out of a summary: never ship raw multi-MB base64
+            // images to the summarizer (avoids request-body-too-large failures
+            // during emergency compaction as well as non-vision model errors).
+            images: false,
             onDelta: () => {},
         });
         return (result.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');

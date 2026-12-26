@@ -33,7 +33,11 @@ pub const MAX_SECRET_VALUE_BYTES: usize = 8 * 1024;
 pub const MAX_ALLOWED_ORIGINS: usize = 16;
 /// Per-request concurrency cap (spam guard, mirrors ws_proxy's bounded map).
 pub const MAX_INFLIGHT_HTTP: usize = 8;
-/// Request-body ceiling.
+/// Request-body ceiling (multimodal LLM requests carry base64 images + long
+/// transcripts; 2 MiB was too small and blocked vision sessions).
+#[cfg(not(test))]
+pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(test)]
 pub const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Header count / per-value / total budgets from the renderer.
 pub const MAX_HEADER_COUNT: usize = 32;

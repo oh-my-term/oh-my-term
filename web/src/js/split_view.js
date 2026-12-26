@@ -2407,11 +2407,20 @@
     }
 
     _splitClearReconnect(sid) {
+        const entry = this.terminals?.[sid];
+        if (entry?.isAcp) {
+            this._stopReconnectCountdownTicker?.(sid);
+            this._syncAcpReconnectBar?.(sid, null);
+        }
         const mode = this._splitViewForSession(sid)?.panes.get(sid)?.reconnectOverlay?.dataset.mode;
         if (mode && this._reconnectOverlayCollapsibleModes.has(mode)) this._splitHideStatusOverlay(sid);
     }
 
     _splitHideStatusOverlay(sid) {
+        const entry = this.terminals?.[sid];
+        if (entry?.isAcp) {
+            this._syncAcpReconnectBar?.(sid, null);
+        }
         const pane = this._splitViewForSession(sid)?.panes.get(sid);
         if (!pane?.reconnectOverlay) return;
         this._stopReconnectCountdownTicker(sid);

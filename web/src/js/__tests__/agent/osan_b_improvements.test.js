@@ -869,3 +869,78 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         expect(hidden.result.display_mode).toBe('background');
     });
 });
+
+describe('ACP Split View stuck reconnecting bar on P2P recovery & Osan request body too large recovery', () => {
+    const SplitViewMixin = loadMixinClass('split_view.js');
+    const TerminalMixin = loadMixinClass('terminal.js');
+
+    it('classifies "request body too large (max 2097152 bytes)" as context_window_exceeded', () => {
+        expect(providerMod.classifyProviderError(new Error('request body too large (max 2097152 bytes)'))).toBe('context_window_exceeded');
+        expect(providerMod.classifyProviderError({ status: 413, message: 'body too large' })).toBe('context_window_exceeded');
+    });
+
+    it('prunes old base64 images from tool_result and user blocks and compacts with images:false', async () => {
+        const streamSpy = vi.fn(async () => ({ blocks: [{ type: 'text', text: '## Goal\nKeep going' }] }));
+        const harness = new coreMod.AgentHarness({
+            profile: { id: 'p1', name: 'P', protocol: 'anthropic', base_url: 'https://api.example.com', model: 'claude', max_context_tokens: 200000 },
+            deps: { provider: providerMod, perm: permMod, store: storeMod },
+            stream: streamSpy,
+            transportFor: () => ({}),
+            config: { compactKeepRecentTokens: 10 },
+        });
+        harness.messages = [
+            {
+                role: 'user',
+                blocks: [
+                    { type: 'image', name: 'shot1.png', media_type: 'image/png', data: 'AAAA'.repeat(200) },
+                    { type: 'tool_result', tool_use_id: 't1', content: 'ok', images: [{ name: 'shot2.png', media_type: 'image/png', data: 'BBBB'.repeat(200) }] },
+                ],
+            },
+            { role: 'assistant', blocks: [{ type: 'text', text: 'saw it' }] },
+            { role: 'user', blocks: [{ type: 'text', text: 'recent turn '.repeat(30) }] },
+        ];
+        const cutCount = harness._pruneOldToolResults({ aggressive: true });
+        expect(cutCount).toBeGreaterThanOrEqual(2);
+        expect(harness.messages[0].blocks[0].type).toBe('text');
+        expect(harness.messages[0].blocks[0].text).toContain('shot1.png');
+        expect(harness.messages[0].blocks[1].images).toBeUndefined();
+        expect(harness.messages[0].blocks[1].content).toContain('omitted to free context');
+
+        await harness._summarize(harness.messages, '');
+        expect(streamSpy).toHaveBeenCalled();
+        expect(streamSpy.mock.calls[0][0].images).toBe(false);
+    });
+
+    it('clears ACP reconnect bar on background Split View pane when P2P recovers', () => {
+        const setReconnectState = vi.fn();
+        const split = new SplitViewMixin();
+        const term = new TerminalMixin();
+        const app = Object.assign(Object.create(null), {
+            _splitClearReconnect: split._splitClearReconnect,
+            _splitHideStatusOverlay: split._splitHideStatusOverlay,
+            _p2pRecoverReconnectUi: term._p2pRecoverReconnectUi,
+            _syncAcpReconnectBar: term._syncAcpReconnectBar,
+            _resetSessionLoading: vi.fn(),
+            _finishReconnectAttempt: vi.fn(),
+            _cancelPendingOfflineOverlay: vi.fn(),
+            _stopReconnectCountdownTicker: vi.fn(),
+            _reconnectOverlayCollapsibleModes: new Set(['reconnecting', 'reconnect-prompt', 'disconnected', 'loading']),
+            currentSessionId: 'other-pane',
+            terminals: {
+                'acp-pane-1': {
+                    isAcp: true,
+                    ended: false,
+                    acpView: { setReconnectState },
+                },
+            },
+            _splitViewForSession: () => ({
+                panes: new Map([['acp-pane-1', { reconnectOverlay: { dataset: {}, style: {} }, reconnectCapsule: { style: {} } }]]),
+            }),
+        });
+
+        // Split pane reconnectOverlay has NO dataset.mode for ACP panes, AND sid !== currentSessionId!
+        app._p2pRecoverReconnectUi('acp-pane-1');
+        expect(setReconnectState).toHaveBeenCalledWith(null);
+        expect(app._resetSessionLoading).toHaveBeenCalledWith('acp-pane-1', { hideOverlay: true });
+    });
+});
