@@ -378,15 +378,42 @@ pub fn desktop_shell_info() -> ShellInfo {
     desktop_shell_info_for(None)
 }
 
+/// Read `CFBundleShortVersionString` from the enclosing macOS `.app` bundle's
+/// `Info.plist` when running from an installed bundle whose binary was not
+/// compiled with an explicit `OMT_OMTN_VERSION`.
+#[cfg(target_os = "macos")]
+fn macos_bundle_short_version() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let plist_path = exe.parent()?.parent()?.join("Info.plist");
+    let raw = std::fs::read_to_string(plist_path).ok()?;
+    let key = "<key>CFBundleShortVersionString</key>";
+    let rest = raw.split_once(key)?.1;
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")?;
+    let ver = rest[start..start + end].trim();
+    (!ver.is_empty()).then(|| ver.to_string())
+}
+
 /// The omtn build version reported to omta and self-update checks. Release
 /// pre-release builds (e.g. `5.11.1-beta.2`) pass `OMT_OMTN_VERSION` at
 /// compile time so the shell identifies itself honestly without bumping
-/// `omt_common::version::PROJECT` on the main train.
+/// `omt_common::version::PROJECT` on the main train. On macOS, falls back to
+/// the enclosing `.app/Contents/Info.plist` `CFBundleShortVersionString` before
+/// `omt_common::version::PROJECT`.
 pub fn omtn_build_version() -> &'static str {
-    match option_env!("OMT_OMTN_VERSION") {
-        Some(v) if !v.is_empty() => v,
-        _ => omt_common::version::PROJECT,
+    if let Some(v) = option_env!("OMT_OMTN_VERSION") {
+        if !v.is_empty() {
+            return v;
+        }
     }
+    #[cfg(target_os = "macos")]
+    {
+        static BUNDLE_VER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(v) = BUNDLE_VER.get_or_init(macos_bundle_short_version).as_deref() {
+            return v;
+        }
+    }
+    omt_common::version::PROJECT
 }
 
 /// Per-window shell info. `profile` is the window's bound profile (issue #18);

@@ -907,7 +907,36 @@ pub fn build_bridge_init_script(
     return 'generic';
   }}
 
+  function isLoginRequiredPage() {{
+    const host = (location.hostname || '').toLowerCase();
+    if (host === 'accounts.google.com' || host.includes('auth.openai.com') || host.includes('login')) {{
+      return true;
+    }}
+    try {{
+      const pw = querySelectorDeep('input[type="password"]');
+      if (pw && isVisible(pw)) return true;
+    }} catch (_) {{}}
+    return false;
+  }}
+
+  function isSensitiveInputEl(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName.toLowerCase();
+    if (tag !== 'input') return false;
+    const t = String(el.getAttribute('type') || 'text').toLowerCase();
+    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+    const name = String(el.getAttribute('name') || '').toLowerCase();
+    const id = String(el.id || '').toLowerCase();
+    const aria = String(el.getAttribute('aria-label') || '').toLowerCase();
+    if (t === 'password') return true;
+    if (ac.includes('cc-') || ac === 'one-time-code' || ac === 'current-password' || ac === 'new-password') return true;
+    if (/(password|passwd|otp|totp|2fa|mfa|captcha|verification.?code|验证码|密码)/i.test(name + ' ' + id + ' ' + aria)) return true;
+    return false;
+  }}
+
   function checkHardDeny(el, container) {{
+    if (isSensitiveInputEl(el)) return 'sensitive_form_input';
+    if (isBlockedYoloOrigin()) return 'blocked_origin';
     const texts = [
       normText(el && (el.innerText || el.textContent)),
       normText(el && el.getAttribute && el.getAttribute('aria-label')),
@@ -938,7 +967,7 @@ pub fn build_bridge_init_script(
     if (scope) {{
       try {{
         const sensitiveInput = scope.querySelector(
-          'input[type="password"], input[autocomplete*="cc-"], input[autocomplete="one-time-code"], input[name*="password" i], input[name*="otp" i]'
+          'input[type="password"], input[autocomplete*="cc-"], input[autocomplete="one-time-code"], input[name*="password" i], input[name*="otp" i], input[name*="captcha" i]'
         );
         if (sensitiveInput && isVisible(sensitiveInput)) return 'sensitive_form_input';
       }} catch (_) {{}}
@@ -994,13 +1023,41 @@ pub fn build_bridge_init_script(
 
   function scoreInterventionNode(el, interactiveType) {{
     if (!interactiveType || !isVisible(el) || isDisabled(el)) {{
-      return {{ score: 0, reasons: [], hard_denied: false, deny_reason: null }};
+      return {{ score: 0, reasons: [], hard_denied: false, deny_reason: null, needs_user: false }};
     }}
     const txt = normText(el.innerText || el.textContent);
     const aria = normText(el.getAttribute('aria-label'));
-    const denyReason = checkHardDeny(el, null);
+    const combined = (txt + ' ' + aria + ' ' + String(el.getAttribute('placeholder') || '') + ' ' + String(el.getAttribute('name') || '')).trim();
+    let denyReason = checkHardDeny(el, null);
     let score = 0;
     const reasons = [];
+    let needsUser = false;
+
+    if (isLoginRequiredPage()) {{
+      const tag = el.tagName.toLowerCase();
+      const inputType = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+      const isLoginInput = interactiveType === 'input' || interactiveType === 'textbox'
+        || ['email', 'tel', 'text', 'password', 'number'].includes(inputType);
+      const isLoginButton = (interactiveType === 'button' || interactiveType === 'link') && (
+        inputType === 'submit'
+        || el.id === 'identifierNext'
+        || el.id === 'passwordNext'
+        || !!el.closest('#identifierNext, #passwordNext, form')
+        || /(next|suivant|weiter|siguiente|次へ|다음|continue|continuer|sign\s*in|log\s*in|connexion|se\s*connecter|create\s*account|cr[eé]er\s*un\s*compte|use\s*another\s*account|try\s*another\s*way|verify|v[eé]rifier|继续|下一步|登录|使用其他账号|创建账号|验证)/i.test(combined)
+      );
+      if (isLoginInput) {{
+        score = Math.max(score, isSensitiveInputEl(el) ? 95 : 88);
+        reasons.push(isSensitiveInputEl(el) ? 'login_sensitive_input' : 'login_form_input');
+        needsUser = true;
+        denyReason = denyReason || 'login_page_requires_user';
+      }} else if (isLoginButton) {{
+        score = Math.max(score, 85);
+        reasons.push('login_flow_action');
+        needsUser = true;
+        denyReason = denyReason || 'login_page_requires_user';
+      }}
+    }}
+
     const approveMatch = matchesButtonLabels(el, getApproveTexts());
     if (approveMatch) {{
       score += 45;
@@ -1034,7 +1091,7 @@ pub fn build_bridge_init_script(
         }}
       }}
     }}
-    if (/(choose|select|continue|verify|confirm|allow|sign\s*in|继续|确认|允许|选择|验证|登录)/i.test(txt + ' ' + aria) && !approveMatch) {{
+    if (/(choose|select|continue|verify|confirm|allow|sign\s*in|suivant|connexion|继续|确认|允许|选择|验证|登录)/i.test(txt + ' ' + aria) && !approveMatch) {{
       score += 15;
       reasons.push('intervention_keyword');
     }}
@@ -1043,6 +1100,7 @@ pub fn build_bridge_init_script(
       reasons,
       hard_denied: !!denyReason,
       deny_reason: denyReason,
+      needs_user: needsUser || !!denyReason,
       matched_allow_rule: approveMatch || null,
     }};
   }}
@@ -1189,6 +1247,9 @@ pub fn build_bridge_init_script(
   }}
 
   function findComposer(overrideSelector) {{
+    if (!overrideSelector && isLoginRequiredPage()) {{
+      return null;
+    }}
     const adapter = detectAdapter();
     const custom = Array.isArray(customRules.composer_selectors) ? customRules.composer_selectors : [];
     const selectors = []
@@ -1205,18 +1266,15 @@ pub fn build_bridge_init_script(
                 'textarea[placeholder*="Try @"]',
                 'div[contenteditable="true"][aria-label*="prompt" i]',
                 'div[contenteditable="true"][aria-label*="Gemini" i]',
-                'textarea',
-                'div[contenteditable="true"]',
               ]
             : [
                 'div[contenteditable="true"][role="textbox"]',
                 'textarea',
                 'div[contenteditable="true"]',
-                'input[type="text"]',
               ]
       );
     for (const el of queryAllDeep(selectors)) {{
-      if (isVisible(el) && !isDisabled(el)) return el;
+      if (isVisible(el) && !isDisabled(el) && !isSensitiveInputEl(el)) return el;
     }}
     return null;
   }}
@@ -1310,8 +1368,7 @@ pub fn build_bridge_init_script(
   }}
 
   function computeState() {{
-    const host = (location.hostname || '').toLowerCase();
-    if (host === 'accounts.google.com' || host.includes('auth.openai.com') || host.includes('login')) {{
+    if (isLoginRequiredPage()) {{
       return {{ state: 'login_required', approval: null, blocker: null, stopBtn: null }};
     }}
     const approval = findApprovalPrompt();
@@ -1521,6 +1578,7 @@ pub fn build_bridge_init_script(
             aria_label: aria['aria-label'] || undefined,
             intervention_score: interv.score,
             reasons: interv.reasons,
+            needs_user: !!interv.needs_user,
             yolo_hard_denied: interv.hard_denied,
             yolo_deny_reason: interv.deny_reason,
             rect: node.rect,
@@ -3747,5 +3805,12 @@ mod tests {
         // Must expose nonce-verified native eval/inject reporting hooks (Trusted Types safe)
         assert!(script.contains("__omtPageReportEval"));
         assert!(script.contains("__omtPageRegisterCleanup"));
+        // Login page intervention consistency + strict composer guard + sensitive input hard-deny
+        assert!(script.contains("function isLoginRequiredPage()"));
+        assert!(script.contains("function isSensitiveInputEl(el)"));
+        assert!(script.contains("if (!overrideSelector && isLoginRequiredPage())"));
+        assert!(script.contains("login_page_requires_user"));
+        assert!(script.contains("login_form_input"));
+        assert!(script.contains("login_flow_action"));
     }
 }
