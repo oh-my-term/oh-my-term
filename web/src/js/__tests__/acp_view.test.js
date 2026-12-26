@@ -165,6 +165,47 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.modelCtxBtn.title).not.toContain('claude-opus');
     });
 
+    it('replaces internal omt-proxy / omt_proxy prefixes with active provider display name across Pi, Codex, and other agents', () => {
+        // Pi reports "omt-proxy/gpt-6.3-astra" as both modelId and name.
+        view.agentId = view.session.agent_id = 'pi';
+        emit(1, {
+            type: 'snapshot_begin',
+            provider_id: 'p-pirten',
+            available_providers: [{ id: 'p-pirten', name: 'pirten', default_model: 'gpt-6.3-astra' }],
+        });
+        emit(2, {
+            type: 'session_ready',
+            models: {
+                currentModelId: 'omt-proxy/gpt-6.3-astra',
+                availableModels: [
+                    { modelId: 'omt-proxy/gpt-6.3-astra', name: 'omt-proxy/gpt-6.3-astra' },
+                    { modelId: 'omt-proxy/gpt-6.3-mini', name: 'omt-proxy / gpt-6.3-mini' },
+                ],
+            },
+        });
+        expect(view.providerBadge.textContent).toBe('pirten');
+        expect(view._getModelSummary().id).toBe('omt-proxy/gpt-6.3-astra');
+        expect(view._getModelSummary().name).toBe('pirten / gpt-6.3-astra');
+        expect(view.modelNameEl.textContent).toBe('pirten / gpt-6.3-astra');
+        expect(view._getModelSummary().options[1]).toEqual({
+            id: 'omt-proxy/gpt-6.3-mini',
+            name: 'pirten / gpt-6.3-mini',
+        });
+
+        // Codex uses `omt_proxy` as its internal provider key.
+        view.agentId = view.session.agent_id = 'codex';
+        emit(3, {
+            type: 'models_update',
+            models: {
+                currentModelId: 'omt_proxy/o4-mini',
+                availableModels: [{ modelId: 'omt_proxy/o4-mini', name: 'omt_proxy/o4-mini' }],
+            },
+        });
+        expect(view._getModelSummary().id).toBe('omt_proxy/o4-mini');
+        expect(view._getModelSummary().name).toBe('pirten / o4-mini');
+        expect(view.modelNameEl.textContent).toBe('pirten / o4-mini');
+    });
+
     it('only starts new conversations on a compatible, idle holder and guides the user when blocked', () => {
         view.render();
         const button = view.newSessionBtn;

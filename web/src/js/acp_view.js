@@ -5026,6 +5026,35 @@ export class AcpSessionView {
         }
     }
 
+    _activeProviderLabel() {
+        if (!this.providerId) return '';
+        const prov = (this.availableProviders || []).find(p => p && String(p.id || '') === this.providerId);
+        return String((prov && prov.name) || this.providerId || '').trim();
+    }
+
+    _formatModelDisplayName(rawName, providerLabel = this._activeProviderLabel()) {
+        const text = String(rawName || '').trim();
+        if (!text) return '';
+        // Replace internal omtc local-proxy provider identifiers (`omt-proxy`
+        // for Pi/OpenCode/Qoder/Antigravity, `omt_proxy` for Codex) with the
+        // user-visible provider display name, keeping the underlying model ID
+        // intact for protocol commands.
+        const prefixed = text.match(/^omt[-_]proxy\s*\/\s*(.+)$/i);
+        if (prefixed) {
+            const rest = prefixed[1].trim();
+            return providerLabel ? `${providerLabel} / ${rest}` : rest;
+        }
+        if (/^omt[-_]proxy$/i.test(text)) {
+            return providerLabel || text;
+        }
+        if (/\(\s*omt[-_]proxy\s*\)$/i.test(text)) {
+            return providerLabel
+                ? text.replace(/\(\s*omt[-_]proxy\s*\)$/i, `(${providerLabel})`)
+                : text.replace(/\s*\(\s*omt[-_]proxy\s*\)$/i, '').trim();
+        }
+        return text;
+    }
+
     _getModelSummary() {
         const cfg = this.configOptions.find(o => o && (o.category === 'model' || o.id === 'model'));
         const models = this.models;
@@ -5034,11 +5063,15 @@ export class AcpSessionView {
             : models?.currentModelId || models?.current_model_id) || '');
         const list = cfg ? cfg.options
             : (Array.isArray(models?.availableModels) ? models.availableModels : models?.available_models);
-        const fallback = id || (cfg || models ? '' : this.providerId || this.agentName || 'Agent');
+        const providerLabel = this._activeProviderLabel();
+        const rawFallback = id || (cfg || models ? '' : providerLabel || this.agentName || 'Agent');
+        const fallback = this._formatModelDisplayName(rawFallback, providerLabel);
         const claude = this.agentId === 'claude' && !this.providerId;
         const actual = claude ? this._responseModel || '' : '';
         const cached = this._modelSummary;
-        if (cached && cached.actual === actual && cached.claude === claude && cached.list === list && cached.cfg === cfg && cached.id === id && cached.fallback === fallback) {
+        if (cached && cached.actual === actual && cached.claude === claude && cached.list === list
+            && cached.cfg === cfg && cached.id === id && cached.fallback === fallback
+            && cached.providerLabel === providerLabel) {
             return cached;
         }
         const options = Array.isArray(list) ? list.map(o => {
@@ -5055,10 +5088,11 @@ export class AcpSessionView {
                     name = name.replace(/^[a-z]+(?: \d+(?:\.\d+)?)?/i, version);
                 }
             }
+            name = this._formatModelDisplayName(name, providerLabel);
             return { id: value, name };
         }).filter(o => o.id) : [];
         const name = options.find(o => o.id === id)?.name || fallback;
-        this._modelSummary = { id, name, options, actual, claude, configId: cfg ? String(cfg.id || 'model') : '', list, cfg, fallback };
+        this._modelSummary = { id, name, options, actual, claude, providerLabel, configId: cfg ? String(cfg.id || 'model') : '', list, cfg, fallback };
         return this._modelSummary;
     }
 
@@ -6848,7 +6882,7 @@ export class AcpSessionView {
             this.historyBtn.setAttribute('aria-label', this._tr('acp_history_title', 'Historical sessions'));
         }
         if (!this.historyPopover.hidden) this._renderHistoryPopover();
-        this.providerBadge.textContent = this.providerId || '';
+        this.providerBadge.textContent = this._activeProviderLabel();
         this.providerBadge.hidden = !this.providerId;
         this._activeTools = this._currentTools();
         const [first] = this._activeTools;
@@ -6945,7 +6979,7 @@ export class AcpSessionView {
         for (const [index, [key, value, copyOpts, directory]] of [
             [this._tr('acp_info_model', 'Model'), model.id && (model.name || model.id), null],
             [this._tr('acp_info_perm', 'Permission'), this.yoloBadge.title, null],
-            [this._tr('acp_info_provider', 'Provider'), this.providerId, null],
+            [this._tr('acp_info_provider', 'Provider'), this._activeProviderLabel(), null],
             [this._tr('working_dir', 'Directory'), this.cwd, null, true],
             [this._tr('acp_info_session_id', 'Agent Session ID'), this.acpSessionId, {
                 label: this._tr('acp_copy_session_id', 'Copy Agent session ID'),
@@ -9141,7 +9175,7 @@ export class AcpSessionView {
         // Provider sessions use the configured working window. Some agents
         // report the model's native capacity even after applying a lower limit.
         const provider = (this.availableProviders || []).find(p => p?.id && p.id === this.providerId);
-        const clean = id => String(id || '').replace(/^omt-proxy\//, '').replace(/\[\d+[km]\]$/i, '');
+        const clean = id => String(id || '').replace(/^omt[-_]proxy\//i, '').replace(/\[\d+[km]\]$/i, '');
         const model = provider?.models?.find(m => clean(m.id) === clean(modelId || provider.default_model));
         const limit = model?.effective_context_window || provider?.max_context_window;
         const native = model?.context_window;
@@ -9375,6 +9409,7 @@ export class AcpSessionView {
         // rebuilding an open menu unless this agent's choices actually changed.
         if (JSON.stringify(this.availableProviders) === JSON.stringify(providers)) return;
         this.availableProviders = providers;
+        if (this.providerId) this._renderHeader();
         this._renderComposerFooter();
     }
 

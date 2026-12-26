@@ -5054,7 +5054,9 @@
         const seen = new Set();
         for (const m of availableModels) {
             const id = String(m?.modelId || m?.id || '').trim();
-            if (!id || seen.has(id)) continue;
+            // Never cache synthetic local-proxy model IDs (`omt-proxy/...` / `omt_proxy/...`)
+            // into native default-agent known_models.
+            if (!id || /^omt[-_]proxy\//i.test(id) || seen.has(id)) continue;
             seen.add(id);
             cleaned.push({ id, name: String(m?.name || id).trim() || id });
             if (cleaned.length >= 40) break;
