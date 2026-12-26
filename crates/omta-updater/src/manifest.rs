@@ -424,4 +424,61 @@ mod tests {
             Err(WebUpdaterError::BundleOversize { .. })
         ));
     }
+
+    #[test]
+    fn live_legacy_manifest_without_brotli_parses_in_new_and_old_shells() {
+        // Exact schema of live omta-update.json (v5.12.1) without bundle.brotli.
+        let legacy_json = br#"{"artifact":"omta","built_at":1798221147,"bundle":{"sha256":"3b52af2db9a13196672c61033130fca73abd629278d4f18c83f6fdee8dd70829","size":2034916,"url":"omta-v5.12.1.tar.gz"},"bundle_format":1,"min_omtn_contract":7,"next_pubkey":"Z0pHwGXRB7T/UQq/taVuyKn88e4o8J3hCUPc1tpikb0=","next_pubkey_hash":"460d3c533667fddd8c7f99e33146eeaeac373b645df8db4551254409c70f4b57","schema_version":1,"signature":"9XpRO1d5PRteNYgR6iCrReVDdh1mjMDg/uym4pQ1o06t0D30AzP3G2JnwerjVxfyw+Y8PIPmHzV67mj6IRXFDg==","version":"5.12.1"}"#;
+
+        // 1) New shell parses & verifies signature of live omta-update.json with brotli: None.
+        let pubkey_vec = STANDARD
+            .decode("Z0pHwGXRB7T/UQq/taVuyKn88e4o8J3hCUPc1tpikb0=")
+            .unwrap();
+        let pubkey: [u8; 32] = pubkey_vec.try_into().unwrap();
+        let verified = verify_signed_manifest(legacy_json, &pubkey).unwrap();
+        assert_eq!(verified.version, "5.12.1");
+        assert_eq!(verified.bundle.size, 2_034_916);
+        assert!(verified.bundle.brotli.is_none());
+
+        // 2) Old shell (deny_unknown_fields without brotli) accepts legacy/transition manifests
+        //    and rejects manifests carrying bundle.brotli.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldShellBundle {
+            #[allow(dead_code)]
+            url: String,
+            #[allow(dead_code)]
+            sha256: String,
+            #[allow(dead_code)]
+            size: u64,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldShellManifest {
+            #[allow(dead_code)]
+            schema_version: u32,
+            #[allow(dead_code)]
+            artifact: String,
+            #[allow(dead_code)]
+            version: String,
+            #[allow(dead_code)]
+            built_at: i64,
+            #[allow(dead_code)]
+            bundle_format: u32,
+            #[allow(dead_code)]
+            bundle: OldShellBundle,
+            #[allow(dead_code)]
+            min_omtn_contract: u32,
+            #[allow(dead_code)]
+            next_pubkey: String,
+            #[allow(dead_code)]
+            next_pubkey_hash: String,
+            #[allow(dead_code)]
+            signature: String,
+        }
+        serde_json::from_slice::<OldShellManifest>(legacy_json).unwrap();
+
+        let with_brotli = br#"{"artifact":"omta","built_at":1798221147,"bundle":{"brotli":{"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":1549257,"url":"omta-v5.13.0.tar.br"},"sha256":"3b52af2db9a13196672c61033130fca73abd629278d4f18c83f6fdee8dd70829","size":2034916,"url":"omta-v5.13.0.tar.gz"},"bundle_format":1,"min_omtn_contract":7,"next_pubkey":"Z0pHwGXRB7T/UQq/taVuyKn88e4o8J3hCUPc1tpikb0=","next_pubkey_hash":"460d3c533667fddd8c7f99e33146eeaeac373b645df8db4551254409c70f4b57","schema_version":1,"signature":"AAAA","version":"5.13.0"}"#;
+        assert!(serde_json::from_slice::<OldShellManifest>(with_brotli).is_err());
+    }
 }
