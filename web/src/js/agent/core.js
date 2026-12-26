@@ -3616,21 +3616,32 @@ export class AgentHarness {
     _resultFor(call, outcome, tool, code = null, timing = null) {
         let content;
         let toolImages = null;
+        let requestedMaxBytes = 0;
         if (outcome && outcome.ok) {
             let payload = outcome.result === undefined ? null : outcome.result;
-            if (payload && typeof payload === 'object' && Array.isArray(payload._tool_images)) {
-                const imgs = payload._tool_images
-                    .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
-                    .slice(0, 4)
-                    .map((img) => ({
-                        media_type: String(img.media_type || 'image/png'),
-                        data: img.data,
-                        name: String(img.name || 'image').slice(0, 160),
-                    }));
-                if (imgs.length) toolImages = imgs;
-                const copy = Object.assign({}, payload);
-                delete copy._tool_images;
-                payload = copy;
+            if (payload && typeof payload === 'object') {
+                const hasImages = Array.isArray(payload._tool_images);
+                const hasBudget = Number.isFinite(Number(payload._tool_output_max_bytes)) && Number(payload._tool_output_max_bytes) > 0;
+                if (hasImages || hasBudget) {
+                    const copy = Object.assign({}, payload);
+                    if (hasImages) {
+                        const imgs = payload._tool_images
+                            .filter((img) => img && typeof img.data === 'string' && img.data.length > 0)
+                            .slice(0, 4)
+                            .map((img) => ({
+                                media_type: String(img.media_type || 'image/png'),
+                                data: img.data,
+                                name: String(img.name || 'image').slice(0, 160),
+                            }));
+                        if (imgs.length) toolImages = imgs;
+                        delete copy._tool_images;
+                    }
+                    if (hasBudget) {
+                        requestedMaxBytes = Math.min(256 * 1024, Math.floor(Number(payload._tool_output_max_bytes)));
+                        delete copy._tool_output_max_bytes;
+                    }
+                    payload = copy;
+                }
             }
             content = JSON.stringify(payload);
         } else {
@@ -3638,10 +3649,13 @@ export class AgentHarness {
         }
         const source = toolResultSource(call.name);
         if (source) content = wrapToolResult(content, source);
+        const effectiveMaxBytes = requestedMaxBytes > 0
+            ? Math.max(this.config.toolOutputMaxBytes, requestedMaxBytes)
+            : this.config.toolOutputMaxBytes;
         const block = {
             type: 'tool_result',
             tool_use_id: call.id,
-            content: this.deps.provider.truncateMiddle(content, this.config.toolOutputMaxBytes),
+            content: this.deps.provider.truncateMiddle(content, effectiveMaxBytes),
             is_error: !(outcome && outcome.ok),
         };
         if (toolImages) block.images = toolImages;

@@ -1368,4 +1368,138 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
         expect(css).toMatch(/\.agent-composer\s*\{[^}]*border-top:\s*0[^}]*background:\s*transparent/s);
         expect(css).toMatch(/\.agent-composer-box\s*\{[^}]*background:\s*var\(--omt-input-bg\)/s);
     });
+
+    it('D: acp_session_read truncates at 2000 by default with byte-exact spill_path, honors max_chars, spills long tool outputs, and survives core _resultFor without mid-chopping', async () => {
+        const { createBuiltinTools } = await import('../../agent/tools.js');
+        const { AgentHarness } = await import('../../agent/core.js');
+        const { truncateMiddle } = await import('../../agent/provider.js');
+
+        const longAssistantReport = Array.from({ length: 220 }, (_, idx) =>
+            `Line ${String(idx + 1).padStart(3, '0')}: 中文报告段落 A/B/C verification — detail_${idx + 1} [ok]`,
+        ).join('\n');
+        expect(longAssistantReport.length).toBeGreaterThan(10000);
+
+        const longToolOutput = Array.from({ length: 120 }, (_, idx) =>
+            `tool-out-${String(idx + 1).padStart(3, '0')}: PASS check_case_${idx + 1} (duration=${idx}ms)`,
+        ).join('\n');
+        expect(longToolOutput.length).toBeGreaterThan(5000);
+
+        const acpView = {
+            agentId: 'antigravity',
+            agentName: 'Antigravity',
+            agentState: 'idle',
+            cwd: '/workspace/oh-my-term',
+            permissionMode: 'yolo',
+            items: [
+                { kind: 'user', text: 'Give me the full report', ts: 1000 },
+                {
+                    kind: 'tool',
+                    toolCallId: 'tc-long-1',
+                    toolKind: 'execute',
+                    title: 'Run test suite',
+                    status: 'completed',
+                    content: [{ type: 'text', text: longToolOutput }],
+                },
+                {
+                    kind: 'tool',
+                    toolCallId: 'tc-host-pruned',
+                    toolKind: 'read',
+                    title: 'Read giant file',
+                    status: 'completed',
+                    rawOutput: '[truncated]',
+                },
+                {
+                    kind: 'assistant',
+                    text: longAssistantReport,
+                    ts: 2000,
+                    durationMs: 4200,
+                },
+            ],
+            pendingPerms: new Map(),
+            queuedPrompts: [],
+        };
+        const app = {
+            sessions: [
+                { id: 'dev1~acp-long', device_id: 'dev1', session_kind: 'acp', cwd: '/workspace/oh-my-term' },
+                { id: 'dev1~acp-other', device_id: 'dev1', session_kind: 'acp', cwd: '/tmp' },
+            ],
+            terminals: {
+                'dev1~acp-long': { ws: { readyState: 1 }, e2eReady: true, isAcp: true, acpView },
+            },
+        };
+        const scope = { mode: 'scoped', deviceIds: [], sessionIds: ['dev1~acp-long'] };
+        const state = { createdSessions: new Map(), plan: [], scope };
+        const reg = createBuiltinTools({ app, state });
+        const ctx = { app, scope };
+
+        // (i) Default call still truncates at 2000 chars and emits spill_path for both assistant & tool items
+        const defRes = await reg.execute('acp_session_read', { session_id: 'dev1~acp-long' }, ctx);
+        expect(defRes.ok).toBe(true);
+        const defAssistant = defRes.result.items.find((it) => it.kind === 'assistant');
+        expect(defAssistant.text).toBe(longAssistantReport.slice(0, 2000));
+        expect(defAssistant.truncated).toBe(true);
+        expect(defAssistant.total_chars).toBe(longAssistantReport.length);
+        expect(defAssistant.spill_path).toMatch(/^omt-spill:\/\/acp\//);
+
+        const defToolLong = defRes.result.items.find((it) => it.tool_call_id === 'tc-long-1');
+        expect(defToolLong.output).toBe(longToolOutput.slice(0, 2000));
+        expect(defToolLong.truncated).toBe(true);
+        expect(defToolLong.total_chars).toBe(longToolOutput.length);
+        expect(defToolLong.spill_path).toMatch(/^omt-spill:\/\/acp\//);
+
+        const defToolPruned = defRes.result.items.find((it) => it.tool_call_id === 'tc-host-pruned');
+        expect(defToolPruned.detail_truncated_by_host).toBe(true);
+
+        // (ii) Explicit max_chars=25000 returns full text without truncation AND survives AgentHarness._resultFor
+        const bigRes = await reg.execute('acp_session_read', { session_id: 'dev1~acp-long', max_chars: 25000 }, ctx);
+        expect(bigRes.ok).toBe(true);
+        const bigAssistant = bigRes.result.items.find((it) => it.kind === 'assistant');
+        expect(bigAssistant.truncated).toBe(false);
+        expect(bigAssistant.spill_path).toBeUndefined();
+        expect(bigAssistant.text).toBe(longAssistantReport);
+        const bigTool = bigRes.result.items.find((it) => it.tool_call_id === 'tc-long-1');
+        expect(bigTool.truncated).toBe(false);
+        expect(bigTool.output).toBe(longToolOutput);
+
+        const harness = new AgentHarness({
+            store: { save: async () => {} },
+            registry: reg,
+            deps: {
+                provider: { truncateMiddle, streamCompletion: async () => ({ blocks: [] }) },
+                perm: { decide: () => 'allow', loadRules: () => ({}) },
+            },
+            config: { toolOutputMaxBytes: 10000 },
+        });
+        const wrappedBig = harness._resultFor({ id: 'call-big', name: 'acp_session_read', input: { session_id: 'dev1~acp-long', max_chars: 25000 } }, bigRes);
+        expect(wrappedBig.block.content).not.toContain('[tool output truncated');
+        expect(wrappedBig.block.content).not.toContain('_tool_output_max_bytes');
+        expect(wrappedBig.block.content).toContain('Line 220:');
+
+        // (iii) Reading spill_path via session_file_read returns byte-exact full original text (for assistant & tool)
+        const spillRead = await reg.execute('session_file_read', { session_id: 'dev1~acp-long', path: defAssistant.spill_path }, ctx);
+        expect(spillRead.ok).toBe(true);
+        expect(spillRead.result.content).toBe(longAssistantReport);
+        expect(Buffer.byteLength(spillRead.result.content, 'utf8')).toBe(Buffer.byteLength(longAssistantReport, 'utf8'));
+        expect(spillRead.result.truncated).toBe(false);
+
+        const wrappedSpill = harness._resultFor({ id: 'call-spill', name: 'session_file_read', input: { session_id: 'dev1~acp-long', path: defAssistant.spill_path } }, spillRead);
+        expect(wrappedSpill.block.content).not.toContain('[tool output truncated');
+        expect(wrappedSpill.block.content).toContain('Line 001:');
+        expect(wrappedSpill.block.content).toContain('Line 180:');
+
+        const toolSpillRead = await reg.execute('session_file_read', { session_id: 'dev1~acp-long', path: defToolLong.spill_path }, ctx);
+        expect(toolSpillRead.ok).toBe(true);
+        expect(toolSpillRead.result.content).toBe(longToolOutput);
+
+        // Paging with char_offset / max_chars also works cleanly
+        const paged = await reg.execute('session_file_read', { session_id: 'dev1~acp-long', path: defAssistant.spill_path, char_offset: 100, max_chars: 250 }, ctx);
+        expect(paged.ok).toBe(true);
+        expect(paged.result.content).toBe(longAssistantReport.slice(100, 350));
+        expect(paged.result.truncated).toBe(true);
+
+        // Cross-session scope isolation: cannot read spill using another session_id or out-of-scope session
+        const wrongSid = await reg.execute('session_file_read', { session_id: 'dev1~acp-other', path: defAssistant.spill_path }, ctx);
+        expect(wrongSid.ok).toBe(false);
+        expect(wrongSid.error).toContain('belongs to session');
+    });
 });

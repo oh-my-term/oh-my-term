@@ -223,6 +223,9 @@
             omt_agent_draft_text_v1: 'device-local-ephemeral',
             omt_agent_recovery_v1: 'device-local-ephemeral',
             omt_page_sessions_v1: 'device-local-page-sessions',
+            omt_page_main_window_v1: 'device-local-ephemeral',
+            omt_page_handoff_req_v1: 'device-local-ephemeral',
+            omt_page_handoff_ack_v1: 'device-local-ephemeral',
             omt_startup_colors_v1: 'derived-cache',
             omt_reload_diag: 'device-local-diagnostics',
             omt_diag_alive: 'device-local-diagnostics',
@@ -281,6 +284,9 @@
             { prefix: 'omt.draft.v1.', reason: 'local-only unsent conversation text' },
             { prefix: 'omt_session_recent:', reason: 'usage-history' },
             { prefix: 'term_session_font:', reason: 'local-session-preference' },
+            { prefix: 'omt_page_main_window_v1:', reason: 'device-local-ephemeral' },
+            { prefix: 'omt_page_handoff_req_v1:', reason: 'device-local-ephemeral' },
+            { prefix: 'omt_page_handoff_ack_v1:', reason: 'device-local-ephemeral' },
         ];
     }
 
@@ -409,6 +415,24 @@
                 files: ['terminal.js'],
                 keys: [],
                 dynamicPrefixes: ['term_color_scheme:'],
+            },
+            {
+                expression: 'keys.heartbeat',
+                files: ['page_sessions.js'],
+                keys: ['omt_page_main_window_v1'],
+                dynamicPrefixes: ['omt_page_main_window_v1:'],
+            },
+            {
+                expression: 'keys.request',
+                files: ['page_sessions.js'],
+                keys: ['omt_page_handoff_req_v1'],
+                dynamicPrefixes: ['omt_page_handoff_req_v1:'],
+            },
+            {
+                expression: 'keys.ack',
+                files: ['page_sessions.js'],
+                keys: ['omt_page_handoff_ack_v1'],
+                dynamicPrefixes: ['omt_page_handoff_ack_v1:'],
             },
             {
                 // debug_console.js `storage` sums the byte size of every key

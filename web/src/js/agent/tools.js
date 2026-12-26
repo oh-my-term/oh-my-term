@@ -284,6 +284,140 @@ async function prepareImageForModel(bytes, rawMime, name, { maxEdge = 1280, form
     };
 }
 
+const ACP_SPILL_PREFIX = 'omt-spill://acp/';
+const ACP_SPILL_MAX_ENTRIES = 128;
+const ACP_SPILL_MAX_TOTAL_CHARS = 16 * 1024 * 1024;
+const ACP_READ_DEFAULT_MAX_CHARS = 2000;
+const ACP_READ_MIN_MAX_CHARS = 100;
+const ACP_READ_MAX_MAX_CHARS = 100000;
+const TOOL_OUTPUT_HINT_CAP_BYTES = 256 * 1024;
+
+function ensureAcpSpillStore(state) {
+    const host = state && typeof state === 'object' ? state : {};
+    if (!(host._acpSpills instanceof Map)) host._acpSpills = new Map();
+    if (!Number.isFinite(host._acpSpillSeq)) host._acpSpillSeq = 0;
+    if (!Number.isFinite(host._acpSpillTotalChars)) host._acpSpillTotalChars = 0;
+    return host;
+}
+
+function registerAcpSpill(state, { sessionId, itemKind, itemIndex = null, label = '', text = '' }) {
+    const store = ensureAcpSpillStore(state);
+    const fullText = String(text == null ? '' : text);
+    const sid = String(sessionId || '');
+    const kind = String(itemKind || 'item');
+    const lbl = String(label || '');
+    // Deduplicate identical spilled text for the same session/kind/label.
+    for (const [existingPath, rec] of store._acpSpills.entries()) {
+        if (rec.session_id === sid && rec.item_kind === kind && rec.label === lbl && rec.text === fullText) {
+            store._acpSpills.delete(existingPath);
+            store._acpSpills.set(existingPath, rec);
+            return existingPath;
+        }
+    }
+    store._acpSpillSeq += 1;
+    const safeSid = sid.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-24) || 'session';
+    const safeKind = kind.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24) || 'item';
+    const spillPath = `${ACP_SPILL_PREFIX}${safeSid}/${store._acpSpillSeq}-${safeKind}.txt`;
+    const byteLength = new TextEncoder().encode(fullText).length;
+    store._acpSpills.set(spillPath, {
+        path: spillPath,
+        session_id: sid,
+        item_kind: kind,
+        item_index: itemIndex,
+        label: lbl,
+        text: fullText,
+        total_chars: fullText.length,
+        byte_length: byteLength,
+        created_at: Date.now(),
+    });
+    store._acpSpillTotalChars += fullText.length;
+    while (store._acpSpills.size > ACP_SPILL_MAX_ENTRIES || store._acpSpillTotalChars > ACP_SPILL_MAX_TOTAL_CHARS) {
+        const oldestKey = store._acpSpills.keys().next().value;
+        if (!oldestKey || oldestKey === spillPath) break;
+        const oldest = store._acpSpills.get(oldestKey);
+        store._acpSpills.delete(oldestKey);
+        if (oldest) store._acpSpillTotalChars = Math.max(0, store._acpSpillTotalChars - oldest.total_chars);
+    }
+    return spillPath;
+}
+
+function isAcpSpillPath(rawPath) {
+    return typeof rawPath === 'string' && rawPath.trim().startsWith(ACP_SPILL_PREFIX);
+}
+
+function readAcpSpill(app, state, ctx, rawPath, args = {}) {
+    const spillPath = String(rawPath || '').trim();
+    const store = ensureAcpSpillStore(state);
+    const rec = store._acpSpills.get(spillPath);
+    if (!rec) {
+        throw new Error(`ACP spill "${spillPath}" not found or evicted; re-run acp_session_read to regenerate it.`);
+    }
+    if (args.session_id && String(args.session_id) !== rec.session_id) {
+        throw new Error(`ACP spill "${spillPath}" belongs to session "${rec.session_id}", not "${args.session_id}".`);
+    }
+    assertSessionInScope(app, state, ctx, rec.session_id);
+    if (args.char_offset !== undefined || args.max_chars !== undefined) {
+        const start = Math.max(0, Number.isFinite(Number(args.char_offset)) ? Math.floor(Number(args.char_offset)) : 0);
+        const maxChars = Math.min(
+            Math.max(ACP_READ_MIN_MAX_CHARS, Number.isFinite(Number(args.max_chars)) ? Math.floor(Number(args.max_chars)) : 64000),
+            ACP_READ_MAX_MAX_CHARS,
+        );
+        const content = rec.text.slice(start, start + maxChars);
+        const contentBytes = new TextEncoder().encode(content).length;
+        return {
+            session_id: rec.session_id,
+            path: rec.path,
+            kind: 'text',
+            encoding: 'utf-8',
+            size: rec.byte_length,
+            content,
+            char_offset: start,
+            chars_returned: content.length,
+            total_chars: rec.total_chars,
+            truncated: start + content.length < rec.total_chars,
+            _tool_output_max_bytes: Math.min(TOOL_OUTPUT_HINT_CAP_BYTES, Math.max(10000, contentBytes + 4096)),
+        };
+    }
+    const sliced = sliceTextLines(rec.text, args.offset, args.limit);
+    const contentBytes = new TextEncoder().encode(sliced.content).length;
+    return {
+        session_id: rec.session_id,
+        path: rec.path,
+        kind: 'text',
+        encoding: 'utf-8',
+        size: rec.byte_length,
+        total_chars: rec.total_chars,
+        ...sliced,
+        _tool_output_max_bytes: Math.min(TOOL_OUTPUT_HINT_CAP_BYTES, Math.max(10000, contentBytes + 4096)),
+    };
+}
+
+function extractAcpToolOutputText(it) {
+    const parts = [];
+    if (Array.isArray(it && it.content)) {
+        for (const c of it.content) {
+            if (!c) continue;
+            if (c.type === 'text' && typeof c.text === 'string' && c.text.length > 0) {
+                parts.push(c.text);
+            } else if (c.type === 'diff') {
+                const header = c.path ? `--- ${c.path}` : '--- diff';
+                if (typeof c.diff === 'string' && c.diff) parts.push(`${header}\n${c.diff}`);
+                else if (c.oldText != null || c.newText != null) parts.push(`${header}\n${String(c.newText ?? '')}`);
+            }
+        }
+    }
+    if (!parts.length && it && it.rawOutput !== null && it.rawOutput !== undefined) {
+        const raw = typeof it.rawOutput === 'string'
+            ? it.rawOutput
+            : (() => { try { return JSON.stringify(it.rawOutput, null, 2); } catch (_) { return String(it.rawOutput); } })();
+        if (raw.length > 0) parts.push(raw);
+    }
+    if (!parts.length && typeof it?.output === 'string' && it.output.length > 0) {
+        parts.push(it.output);
+    }
+    return parts.join('\n');
+}
+
 function sliceTextLines(text, offset, limit) {
     const lines = String(text || '').split(/\r?\n/);
     const totalLines = lines.length;
@@ -3241,13 +3375,15 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'acp_session_read',
-        description: 'Read structured state and recent transcript items (messages, tool calls, pending permissions, active model, provider, context usage) from an authorized ACP agent session.',
+        description: 'Read structured state and recent transcript items (messages, tool calls with output, pending permissions, active model, provider, context usage) from an authorized ACP agent session. Long messages or tool outputs exceeding max_chars (default 2000, up to 100000) are truncated with { truncated: true, total_chars, spill_path } — pass max_chars or read spill_path via session_file_read (or file_read) to inspect full untruncated text.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
             properties: {
                 session_id: { type: 'string' },
                 limit: { type: 'number', description: 'max recent transcript items (default 25, max 100)' },
+                max_chars: { type: 'number', description: 'max characters per message or tool output before truncating and spilling (default 2000, range 100..100000)' },
+                include_tool_output: { type: 'boolean', description: 'include tool call output preview and spill_path on tool items (default true)' },
             },
             required: ['session_id'],
         },
@@ -3263,33 +3399,82 @@ export function createBuiltinTools({ app, state }) {
                 throw new Error(`acp_session_read: session "${sid}" is not an ACP agent session.`);
             }
             const limit = Math.min(Math.max(1, Number(args.limit) || 25), 100);
-            const items = (Array.isArray(view.items) ? view.items : []).slice(-limit).map((it) => {
+            const explicitMaxChars = args.max_chars !== undefined && Number.isFinite(Number(args.max_chars));
+            const maxChars = explicitMaxChars
+                ? Math.min(Math.max(ACP_READ_MIN_MAX_CHARS, Math.floor(Number(args.max_chars))), ACP_READ_MAX_MAX_CHARS)
+                : ACP_READ_DEFAULT_MAX_CHARS;
+            const includeToolOutput = args.include_tool_output !== false;
+            const allItems = Array.isArray(view.items) ? view.items : [];
+            const startIdx = Math.max(0, allItems.length - limit);
+            const items = allItems.slice(startIdx).map((it, relIdx) => {
+                const itemIndex = startIdx + relIdx;
                 if (it.kind === 'user' || it.kind === 'assistant' || it.kind === 'system') {
-                    return {
+                    const fullText = String(it.text || '');
+                    const truncated = fullText.length > maxChars;
+                    const out = {
                         kind: it.kind,
-                        text: String(it.text || '').slice(0, 2000),
+                        item_index: itemIndex,
+                        text: truncated ? fullText.slice(0, maxChars) : fullText,
+                        total_chars: fullText.length,
+                        truncated,
                         ts: it.ts || null,
                         duration_ms: it.durationMs ?? null,
                     };
+                    if (truncated) {
+                        out.spill_path = registerAcpSpill(state, {
+                            sessionId: sid,
+                            itemKind: it.kind,
+                            itemIndex,
+                            label: `${it.kind}:${itemIndex}`,
+                            text: fullText,
+                        });
+                    }
+                    return out;
                 }
                 if (it.kind === 'tool') {
-                    return {
+                    const out = {
                         kind: 'tool',
+                        item_index: itemIndex,
+                        tool_call_id: it.toolCallId || null,
                         title: it.title || it.toolCallId || 'tool',
                         tool_kind: it.toolKind || 'other',
                         status: it.status || '',
                     };
+                    if (includeToolOutput) {
+                        const outputText = extractAcpToolOutputText(it);
+                        if (outputText.length > 0) {
+                            const truncated = outputText.length > maxChars;
+                            out.output = truncated ? outputText.slice(0, maxChars) : outputText;
+                            out.total_chars = outputText.length;
+                            out.truncated = truncated;
+                            if (truncated) {
+                                out.spill_path = registerAcpSpill(state, {
+                                    sessionId: sid,
+                                    itemKind: 'tool',
+                                    itemIndex,
+                                    label: String(it.toolCallId || it.title || itemIndex),
+                                    text: outputText,
+                                });
+                            }
+                        }
+                        if (it.detailTruncated || it.detailExpired
+                            || outputText.trim() === '[truncated]' || outputText.trim() === '<truncated>') {
+                            out.detail_truncated_by_host = true;
+                        }
+                    }
+                    return out;
                 }
                 if (it.kind === 'permission') {
                     return {
                         kind: 'permission',
+                        item_index: itemIndex,
                         request_id: it.requestId,
                         title: it.title,
                         resolved: !!it.resolved,
                         option: it.optionName || null,
                     };
                 }
-                return { kind: it.kind || 'unknown' };
+                return { kind: it.kind || 'unknown', item_index: itemIndex };
             });
             const pendingPerms = [];
             if (view.pendingPerms && typeof view.pendingPerms.values === 'function') {
@@ -3345,7 +3530,7 @@ export function createBuiltinTools({ app, state }) {
                     child_gen: view._interruptOffer.child_gen ?? null,
                 }
                 : null;
-            return {
+            const resultPayload = {
                 session_id: sid,
                 agent_id: view.agentId || '',
                 agent_name: view.agentName || '',
@@ -3366,9 +3551,17 @@ export function createBuiltinTools({ app, state }) {
                 queued_prompts: queuedPrompts,
                 interrupt_offer: interruptOffer,
                 pending_permissions: pendingPerms,
-                total_items: Array.isArray(view.items) ? view.items.length : 0,
+                total_items: allItems.length,
+                max_chars: maxChars,
                 items,
             };
+            if (explicitMaxChars && maxChars > ACP_READ_DEFAULT_MAX_CHARS) {
+                resultPayload._tool_output_max_bytes = Math.min(
+                    TOOL_OUTPUT_HINT_CAP_BYTES,
+                    Math.max(10000, maxChars * 4 + 8192),
+                );
+            }
+            return resultPayload;
         },
     });
 
@@ -3460,15 +3653,16 @@ export function createBuiltinTools({ app, state }) {
                 const hasError = !!matchedError;
                 if ((targetTurnId && (st === 'awaiting_permission' || (sawActive && st === 'idle')))
                     || st === 'exited' || st === 'error' || hasReply || hasError) {
-                    const reply = newItems
+                    const fullReply = newItems
                         .filter((it) => it && it.kind === 'assistant' && matchesTurn(it))
                         .map((it) => it.text || '')
-                        .join('\n')
-                        .slice(0, 6000);
+                        .join('\n');
+                    const replyTruncated = fullReply.length > 6000;
+                    const reply = replyTruncated ? fullReply.slice(0, 6000) : fullReply;
                     const pendingPerms = view.pendingPerms
                         ? Array.from(view.pendingPerms.values()).map((p) => ({ request_id: p.requestId, title: p.title }))
                         : [];
-                    return {
+                    const promptResult = {
                         sent: true,
                         session_id: sid,
                         turn_id: targetTurnId || null,
@@ -3479,6 +3673,17 @@ export function createBuiltinTools({ app, state }) {
                         timed_out: false,
                         duration_ms: Date.now() - startedAt,
                     };
+                    if (replyTruncated) {
+                        promptResult.truncated = true;
+                        promptResult.total_chars = fullReply.length;
+                        promptResult.spill_path = registerAcpSpill(state, {
+                            sessionId: sid,
+                            itemKind: 'assistant',
+                            label: `prompt:${targetTurnId || clientReqId}`,
+                            text: fullReply,
+                        });
+                    }
+                    return promptResult;
                 }
                 await sleep(300, signal);
             }
@@ -3846,22 +4051,27 @@ function registerRemoteFileTools(registry, { app, state }) {
 
     registry.register({
         name: 'session_file_read',
-        description: 'Read a file from the remote host of an authorized session (ACP or terminal) or authorized device. Reads UTF-8 text files (with optional line offset/limit) AND automatically attaches image files (PNG/JPEG/WebP/GIF) as visual image blocks when the current model supports images.',
+        description: 'Read a file from the remote host of an authorized session (ACP or terminal) or authorized device, or read an ACP spill path (omt-spill://acp/...) returned by acp_session_read. Reads UTF-8 text files (with optional line offset/limit or char_offset/max_chars) AND automatically attaches image files (PNG/JPEG/WebP/GIF) as visual image blocks when the current model supports images.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
             properties: {
                 session_id: { type: 'string', description: 'authorized session_id (preferred)' },
                 device_id: { type: 'string', description: 'optional authorized device_id if session_id is omitted' },
-                path: { type: 'string', description: 'file path on the remote host (absolute, ~, or relative to session cwd)' },
+                path: { type: 'string', description: 'file path on the remote host (absolute, ~, or relative to session cwd), or omt-spill://acp/... path from acp_session_read' },
                 offset: { type: 'number', description: 'optional 1-based start line for text files' },
                 limit: { type: 'number', description: 'optional max lines to return for text files (max 1000)' },
+                char_offset: { type: 'number', description: 'optional 0-based char offset for spill reads' },
+                max_chars: { type: 'number', description: 'optional max chars to return for spill reads (100..100000)' },
                 max_bytes: { type: 'number', description: 'max bytes to fetch (default 262144 for text, up to 8388608 for images)' },
             },
             required: ['path'],
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
+            if (isAcpSpillPath(args && args.path)) {
+                return readAcpSpill(app, state, ctx, args.path, args);
+            }
             const { sid, entry, cwd } = await resolveSessionForFileOp(app, state, ctx, args, signal);
             const targetPath = resolveRemoteSessionPath(args.path, cwd);
             const looksImage = !!detectImageMime(targetPath, null);
@@ -4550,6 +4760,9 @@ function registerWorkspaceTools(registry, { app, state }) {
         },
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
+            if (isAcpSpillPath(args && args.path)) {
+                return readAcpSpill(app, state, ctx, args.path, args);
+            }
             const target = await resolveLocalGrantTarget(mods, invoke, state, args, signal, { write: false });
             const looksImage = !!detectImageMime(target.relPath, null);
             const maxBytes = args.max_bytes === undefined
