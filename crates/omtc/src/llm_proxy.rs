@@ -426,6 +426,55 @@ fn opencode_session_header_value(session_id: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+/// Forward non-hop-by-hop client request headers (such as `User-Agent`,
+/// `x-opencode-session`, `anthropic-beta`, `http-referer`, `x-title`, etc.)
+/// across protocol-translation bridge calls so upstream gateways that validate
+/// client identity/UA do not reject bridged requests.
+///
+/// Strips headers that must be recomputed for the translated JSON request
+/// (`content-type`, `content-length`, `accept-encoding`, `content-encoding`),
+/// hop-by-hop headers, auth headers, and any header explicitly overridden in
+/// `provider.custom_headers`.
+/// Returns `(builder, has_opencode_session, has_anthropic_version)`.
+fn apply_bridge_client_headers(
+    mut req: reqwest::RequestBuilder,
+    headers: &[(String, String)],
+    provider: &LlmProviderConfig,
+) -> (reqwest::RequestBuilder, bool, bool) {
+    let mut has_opencode_session = provider.custom_headers.contains_key("x-opencode-session");
+    let mut has_anthropic_version = provider.custom_headers.contains_key("anthropic-version");
+    for (key, value) in headers {
+        let name = key.to_ascii_lowercase();
+        if provider.custom_headers.contains_key(&name) {
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "transfer-encoding"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "content-length"
+                | "content-type"
+                | "accept-encoding"
+                | "content-encoding"
+                | "authorization"
+                | "x-api-key"
+                | "x-goog-api-key"
+        ) {
+            continue;
+        }
+        has_opencode_session |= name == "x-opencode-session";
+        has_anthropic_version |= name == "anthropic-version";
+        req = req.header(key, value);
+    }
+    (req, has_opencode_session, has_anthropic_version)
+}
+
 async fn handle_proxy_conn(
     stream: TcpStream,
     leases: Arc<Mutex<HashMap<String, ProxySessionLease>>>,
@@ -507,8 +556,12 @@ async fn handle_proxy_conn(
             let kl = key.to_ascii_lowercase();
             if kl == "content-length" {
                 content_length = val.parse::<usize>().ok();
-            } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+                continue;
+            } else if kl == "transfer-encoding" {
+                if val.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+                continue;
             } else if kl == "x-api-key" || kl == "x-goog-api-key" {
                 presented_token = Some(val.to_string());
                 continue;
@@ -625,11 +678,12 @@ async fn handle_proxy_conn(
         } else {
             format!("{base}/v1/responses")
         };
-        let mut bridge_req = client_for_upstream.post(&resp_url);
+        let (mut bridge_req, has_opencode_session, _) =
+            apply_bridge_client_headers(client_for_upstream.post(&resp_url), &headers, &provider);
         if !provider.custom_headers.contains_key("content-type") {
             bridge_req = bridge_req.header("content-type", "application/json");
         }
-        if !provider.custom_headers.contains_key("x-opencode-session")
+        if !has_opencode_session
             && is_opencode_ai_base_url(&provider.base_url)
             && let Some(sid) = opencode_session_header_value(&lease_session_id)
         {
@@ -680,7 +734,7 @@ async fn handle_proxy_conn(
     let mut request = client_for_upstream.request(method, &upstream_url);
     let mut has_anthropic_version = provider.custom_headers.contains_key("anthropic-version");
     let mut has_opencode_session = provider.custom_headers.contains_key("x-opencode-session");
-    for (key, value) in headers {
+    for (key, value) in &headers {
         let name = key.to_ascii_lowercase();
         if provider.custom_headers.contains_key(&name) {
             continue;
@@ -774,11 +828,12 @@ async fn handle_proxy_conn(
             } else {
                 format!("{base}/v1/responses")
             };
-            let mut bridge_req = client_for_upstream.post(&resp_url);
+            let (mut bridge_req, has_bridge_opencode_session, _) =
+                apply_bridge_client_headers(client_for_upstream.post(&resp_url), &headers, &provider);
             if !provider.custom_headers.contains_key("content-type") {
                 bridge_req = bridge_req.header("content-type", "application/json");
             }
-            if !provider.custom_headers.contains_key("x-opencode-session")
+            if !has_bridge_opencode_session
                 && is_opencode_ai_base_url(&provider.base_url)
                 && let Some(sid) = opencode_session_header_value(&lease_session_id)
             {
@@ -819,14 +874,15 @@ async fn handle_proxy_conn(
             } else {
                 format!("{base}/v1/messages")
             };
-            let mut bridge_req = client_for_upstream.post(&msg_url);
+            let (mut bridge_req, has_bridge_opencode_session, has_bridge_anthropic_version) =
+                apply_bridge_client_headers(client_for_upstream.post(&msg_url), &headers, &provider);
             if !provider.custom_headers.contains_key("content-type") {
                 bridge_req = bridge_req.header("content-type", "application/json");
             }
-            if !provider.custom_headers.contains_key("anthropic-version") {
+            if !has_bridge_anthropic_version {
                 bridge_req = bridge_req.header("anthropic-version", "2023-06-01");
             }
-            if !provider.custom_headers.contains_key("x-opencode-session")
+            if !has_bridge_opencode_session
                 && is_opencode_ai_base_url(&provider.base_url)
                 && let Some(sid) = opencode_session_header_value(&lease_session_id)
             {
@@ -2039,16 +2095,22 @@ mod tests {
                 reader.read_line(&mut req_line).await.unwrap();
                 let target = req_line.split_ascii_whitespace().nth(1).unwrap_or("").to_string();
                 let mut content_len = 0usize;
+                let mut seen_ua = None;
+                let mut seen_custom = None;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).await.unwrap();
                     if line == "\r\n" || line.is_empty() {
                         break;
                     }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("user-agent") {
+                            seen_ua = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("x-client-marker") {
+                            seen_custom = Some(v.trim().to_string());
+                        }
                     }
                 }
                 let mut body = vec![0u8; content_len];
@@ -2057,6 +2119,7 @@ mod tests {
                 }
                 if expected_idx == 0 {
                     assert_eq!(target, "/v1/chat/completions");
+                    assert_eq!(seen_ua.as_deref(), Some("opencode/latest/2.6.7/cli"));
                     let err = r#"{"error":{"code":"invalid_request_error","message":"本站当前仅开放 OpenAI Responses 协议（/v1/responses）"}}"#;
                     let resp = format!(
                         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2066,6 +2129,9 @@ mod tests {
                     sock.write_all(resp.as_bytes()).await.unwrap();
                 } else {
                     assert_eq!(target, "/v1/responses");
+                    // Regression: fallback bridge MUST preserve client User-Agent & non-hop-by-hop headers.
+                    assert_eq!(seen_ua.as_deref(), Some("opencode/latest/2.6.7/cli"));
+                    assert_eq!(seen_custom.as_deref(), Some("keep-me"));
                     let req_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(req_json["model"], "gpt-6.3-astra");
                     assert_eq!(req_json["stream"], true);
@@ -2087,7 +2153,7 @@ mod tests {
             }
         });
 
-        let mut openai_provider = resp_provider;
+        let mut openai_provider = resp_provider.clone();
         openai_provider.protocol = LlmProtocol::Openai;
         openai_provider.base_url = up_url;
         let binding = proxy
@@ -2104,6 +2170,8 @@ mod tests {
         let res = client
             .post(format!("{}/v1/chat/completions", proxy.base_url()))
             .bearer_auth(&binding.token)
+            .header("User-Agent", "opencode/latest/2.6.7/cli")
+            .header("X-Client-Marker", "keep-me")
             .json(&serde_json::json!({
                 "model": "gpt-6.3-astra",
                 "stream": true,
@@ -2119,5 +2187,83 @@ mod tests {
         assert!(text.contains("data: [DONE]"));
         proxy.revoke_token(&binding.token);
         server_task.await.unwrap();
+
+        // 3) Direct LlmProtocol::OpenaiResponses bridge must also preserve client User-Agent
+        //    (and allow provider.custom_headers to override when explicitly set).
+        let upstream2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_url2 = format!("http://{}", upstream2.local_addr().unwrap());
+        let server_task2 = tokio::spawn(async move {
+            let (mut sock, _) = upstream2.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            let target = req_line.split_ascii_whitespace().nth(1).unwrap_or("").to_string();
+            assert_eq!(target, "/v1/responses");
+            let mut content_len = 0usize;
+            let mut seen_ua = None;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    } else if k.eq_ignore_ascii_case("user-agent") {
+                        seen_ua = Some(v.trim().to_string());
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).await.unwrap();
+            }
+            assert_eq!(seen_ua.as_deref(), Some("pi/1.12.0 (linux; node/v24.24.0; x64)"));
+            let sse = concat!(
+                "event: response.created\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-6.3-astra\",\"created_at\":1700000000}}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"PiOK\"}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let mut direct_resp_provider = resp_provider;
+        direct_resp_provider.base_url = up_url2;
+        let mut pi_cmd = Command::new("pi");
+        pi_cmd.current_dir(std::env::temp_dir());
+        let binding2 = proxy
+            .bind_session_lease_for_agent(
+                "s-direct-resp",
+                "pi",
+                direct_resp_provider,
+                None,
+                &pi_cmd,
+            )
+            .unwrap();
+        let res2 = client
+            .post(format!("{}/v1/chat/completions", proxy.base_url()))
+            .bearer_auth(&binding2.token)
+            .header("User-Agent", "pi/1.12.0 (linux; node/v24.24.0; x64)")
+            .json(&serde_json::json!({
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), reqwest::StatusCode::OK);
+        let text2 = res2.text().await.unwrap();
+        assert!(text2.contains("\"content\":\"PiOK\""));
+        proxy.revoke_token(&binding2.token);
+        server_task2.await.unwrap();
     }
 }
