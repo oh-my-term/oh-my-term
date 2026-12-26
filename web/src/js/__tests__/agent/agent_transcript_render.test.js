@@ -240,6 +240,70 @@ describe('tool cards and folding (R3b)', () => {
         app._agentFoldToolGroup(['agent-tool-s0']);
         expect(document.querySelector('.agent-tool-fold')).toBeNull();
     });
+
+    it('renders concise argument preview pill and marks failed tool cards', () => {
+        const app = makeApp();
+        app._agentClearTranscript();
+        app._agentAppendToolStart({ id: 'p1', name: 'bash', input: { command: 'ls -la\necho hi' } });
+        app._agentAppendToolStart({ id: 'p2', name: 'session_file_list', input: { session_id: 's1', path: '/Users/demo/project' } });
+        const c1 = document.getElementById('agent-tool-p1');
+        const c2 = document.getElementById('agent-tool-p2');
+        expect(c1.querySelector('.agent-tool-name').textContent).toBe('bash');
+        expect(c1.querySelector('.agent-tool-summary').textContent).toBe('ls -la echo hi');
+        expect(c2.querySelector('.agent-tool-summary').textContent).toBe('/Users/demo/project');
+        app._agentAppendToolResult({ tool_use_id: 'p1', content: 'boom', is_error: true });
+        expect(c1.classList.contains('status-failed')).toBe(true);
+    });
+
+    it('paginates large fold groups (20/page) like ACP, defaults to latest page, and keeps live updates intact', () => {
+        const app = makeApp();
+        app._agentClearTranscript();
+        for (let i = 0; i < 45; i += 1) {
+            app._agentAppendToolStart({ id: 'big' + i, name: 'session_file_list', input: { path: `/dir/${i}` } });
+            if (i < 44) {
+                app._agentAppendToolResult({ tool_use_id: 'big' + i, content: 'ok', is_error: false });
+            }
+        }
+        const fold = document.querySelector('.agent-tool-fold.agent-fold-group');
+        expect(fold).toBeTruthy();
+        // Collapsed: no pager rendered yet
+        expect(fold.querySelector('.agent-fold-pager')).toBeNull();
+
+        // Expand: opens on latest page (page 3 / 3) with top & bottom pagers
+        fold.querySelector('.agent-fold-toggle').click();
+        const pagers = fold.querySelectorAll('.agent-fold-pager');
+        expect(pagers.length).toBe(2);
+        const topSelect = pagers[0].querySelector('.agent-fold-page');
+        expect(topSelect.value).toBe('3');
+        expect(topSelect.options.length).toBe(3);
+        expect(pagers[0].querySelector('.agent-fold-next').disabled).toBe(true);
+        expect(pagers[0].querySelector('.agent-fold-prev').disabled).toBe(false);
+
+        const visibleCards = () => Array.from(fold.querySelectorAll('.agent-fold-items > .agent-tool')).filter((el) => !el.hidden);
+        expect(visibleCards().map((el) => el.id)).toEqual([
+            'agent-tool-big40', 'agent-tool-big41', 'agent-tool-big42', 'agent-tool-big43', 'agent-tool-big44',
+        ]);
+
+        // Navigate to previous page (page 2: items 20..39)
+        pagers[0].querySelector('.agent-fold-prev').click();
+        expect(fold.querySelector('.agent-fold-page').value).toBe('2');
+        expect(visibleCards().length).toBe(20);
+        expect(visibleCards()[0].id).toBe('agent-tool-big20');
+        expect(visibleCards()[19].id).toBe('agent-tool-big39');
+
+        // Live result arriving for hidden page-3 tool updates in place (no duplicate card) and keeps pinned page 2
+        app._agentAppendToolResult({ tool_use_id: 'big44', content: 'err', is_error: true });
+        expect(document.querySelectorAll('#agent-tool-big44').length).toBe(1);
+        expect(document.getElementById('agent-tool-big44').classList.contains('status-failed')).toBe(true);
+        expect(fold.querySelector('.agent-fold-status').className).toContain('failed');
+        expect(fold.querySelector('.agent-fold-page').value).toBe('2');
+
+        // Collapsing resets pinned page so reopening lands on latest page again
+        fold.querySelector('.agent-fold-collapse-btn').click();
+        expect(fold.querySelector('.agent-fold-pager')).toBeNull();
+        fold.querySelector('.agent-fold-toggle').click();
+        expect(fold.querySelector('.agent-fold-page').value).toBe('3');
+    });
 });
 
 describe('streaming (raw buffer, R3c)', () => {

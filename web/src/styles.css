@@ -8694,6 +8694,10 @@ svg[stroke="currentColor"] {
                max-widths below keep individual bubbles readable */
             width: 100%; max-width: min(1100px, 100%); margin: 0 auto;
         }
+        /* Keep every transcript block at its natural height inside the flex
+           scroll container — without flex-shrink: 0, blocks with overflow:
+           hidden (such as expanded .agent-tool-fold) get crushed and clipped. */
+        .agent-transcript > * { flex-shrink: 0; }
         .agent-msg { display: flex; flex-direction: column; gap: 4px; max-width: 100%; min-width: 0; box-sizing: border-box; }
         .agent-msg-label { font-size: 10.5px; color: var(--omt-subtle); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
         /* user right, assistant left (R3a) */
@@ -8856,21 +8860,31 @@ svg[stroke="currentColor"] {
         body.theme-light .agent-empty-prompt { color: var(--omt-accent); }
         /* tool cards: collapsed <details> matching ACP tool cards */
         .agent-tool {
-            min-width: 0; max-width: 100%; box-sizing: border-box;
+            min-width: 0; max-width: 100%; box-sizing: border-box; flex-shrink: 0;
             border: 1px solid var(--omt-border); border-radius: 9px; padding: 7px 11px;
             background: var(--omt-surface); transition: border-color 120ms ease;
         }
+        .agent-tool.status-failed { border-color: var(--omt-danger-border); }
         .agent-tool:hover { border-color: color-mix(in srgb, var(--omt-border) 60%, var(--omt-accent)); }
         .agent-tool-head {
             display: flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0;
             font-size: 12.5px; color: var(--omt-text); list-style: none; user-select: none;
         }
         .agent-tool-head::-webkit-details-marker { display: none; }
-        .agent-tool-head::before { content: '▸'; color: var(--omt-muted); font-size: 11px; }
+        .agent-tool-head::before { content: '▸'; color: var(--omt-muted); font-size: 11px; flex-shrink: 0; }
         .agent-tool[open] > .agent-tool-head::before { content: '▾'; }
-        .agent-tool-name { font-family: var(--omt-mono-font); font-weight: 500; font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .agent-tool-meta { color: var(--omt-subtle); margin-left: auto; font-size: 11px; font-family: var(--omt-mono-font); }
-        .agent-tool-icon { font-size: 11.5px; }
+        .agent-tool-name {
+            font-family: var(--omt-mono-font); font-weight: 500; font-size: 12px;
+            flex-shrink: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .agent-tool-summary {
+            font-family: var(--omt-mono-font); font-size: 11px; color: var(--omt-muted);
+            background: var(--omt-surface-raised); padding: 1px 6px; border-radius: 5px;
+            min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+            flex: 0 1 auto;
+        }
+        .agent-tool-meta { color: var(--omt-subtle); margin-left: auto; font-size: 11px; font-family: var(--omt-mono-font); flex-shrink: 0; }
+        .agent-tool-icon { font-size: 11.5px; flex-shrink: 0; }
         .agent-tool-icon.agent-tool-running { color: var(--omt-warm); animation: agenttoolspin 1.2s linear infinite; }
         @keyframes agenttoolspin { to { transform: rotate(360deg); } }
         .agent-tool-icon.agent-tool-ok { color: var(--omt-success); }
@@ -8892,6 +8906,7 @@ svg[stroke="currentColor"] {
             overflow: hidden;
             width: 100%;
             box-sizing: border-box;
+            flex-shrink: 0;
         }
         .agent-tool-fold.is-running {
             border-color: color-mix(in srgb, var(--omt-info) 40%, var(--omt-border-soft));
@@ -8955,22 +8970,53 @@ svg[stroke="currentColor"] {
             flex-direction: column;
             gap: 6px;
         }
+        .agent-fold-items > [hidden] { display: none !important; }
         .agent-fold-footer-actions {
             display: flex;
+            flex-wrap: wrap;
             align-items: center;
             gap: 8px;
         }
+        .agent-fold-pager {
+            display: inline-flex;
+            align-self: center;
+            max-width: 100%;
+            border-radius: 8px;
+            border: 1px solid var(--omt-border-soft);
+            background: var(--omt-surface);
+        }
+        .agent-fold-pager :is(button, select) {
+            color: var(--omt-text);
+            background: transparent;
+            border: 0;
+            border-radius: 7px;
+            min-height: 32px;
+            cursor: pointer;
+        }
+        .agent-fold-pager button { min-width: 34px; padding: 0; font: 20px/1 sans-serif; }
+        .agent-fold-pager select {
+            min-width: 0;
+            padding: 0 6px;
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+            text-align: center;
+        }
+        .agent-fold-pager button:disabled { opacity: .35; cursor: default; }
+        .agent-fold-pager :enabled:hover { background: var(--omt-accent-soft); color: var(--omt-accent); }
+        .agent-fold-footer-actions:has(.agent-fold-pager) { justify-content: center; }
+        .agent-fold-footer-actions .agent-fold-collapse-btn { align-self: center; }
         .agent-fold-collapse-btn {
-            border: 1px solid color-mix(in srgb, var(--omt-accent) 36%, var(--omt-border-soft));
-            background: var(--omt-accent-soft);
-            color: var(--omt-accent);
+            align-self: flex-start;
+            border: 1px solid var(--omt-border-soft);
+            background: var(--omt-surface);
+            color: var(--omt-muted);
             border-radius: 6px;
             padding: 3px 10px;
             font-size: 11.5px;
             font-weight: 500;
             cursor: pointer;
         }
-        .agent-fold-collapse-btn:hover { border-color: var(--omt-accent); }
+        .agent-fold-collapse-btn:hover { border-color: var(--omt-accent); color: var(--omt-text); }
         .agent-tool-ok { color: var(--omt-success); }
         .agent-tool-err { color: var(--omt-danger); }
         .agent-composer { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }

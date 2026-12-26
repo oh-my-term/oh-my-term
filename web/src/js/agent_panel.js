@@ -8426,8 +8426,44 @@
         return 'agent-tool-' + String(callId).replace(/[^a-zA-Z0-9_-]/g, '');
     }
 
+    _agentToolInputSummary(name, input) {
+        if (!input || typeof input !== 'object') return '';
+        const clean = (v, max = 72) => {
+            const s = String(v ?? '').replace(/\s+/g, ' ').trim();
+            if (!s) return '';
+            return s.length > max ? s.slice(0, max - 1) + '…' : s;
+        };
+        const tool = String(name || '');
+        if (tool === 'bash' && input.command) return clean(input.command);
+        if (tool === 'page_session_control' && input.action) {
+            const extra = input.url || input.session_id || (typeof input.value === 'boolean' ? String(input.value) : '');
+            return clean(extra ? `${input.action} · ${extra}` : input.action);
+        }
+        if (tool === 'page_wait_for' && input.condition) {
+            const target = input.selector || input.text || '';
+            return clean(target ? `${input.condition} · ${target}` : input.condition);
+        }
+        if (tool === 'watch_subscribe' && Array.isArray(input.events)) {
+            const ev = input.events.slice(0, 3).join(',');
+            return clean(input.session_id ? `${ev} · ${input.session_id}` : ev);
+        }
+        if (tool === 'page_eval' && input.code) return clean(input.code);
+        const priorityKeys = [
+            'path', 'file_path', 'dir', 'url', 'command', 'cmd',
+            'selector', 'action', 'condition', 'query', 'pattern',
+            'name', 'prompt', 'text', 'session_id', 'device_id',
+            'download_id', 'watch_id', 'id',
+        ];
+        for (const key of priorityKeys) {
+            const val = input[key];
+            if (typeof val === 'string' && val.trim()) return clean(val);
+            if (typeof val === 'number') return clean(val);
+        }
+        return '';
+    }
+
     // Tool cards are collapsed <details> by default (R3b): the summary
-    // shows status icon + name + duration, args/result live in the body.
+    // shows status icon + name + arg preview + duration, args/result live in the body.
     // The running spinner in the summary is the activity signal.
     _agentAppendToolStart(call) {
         const transcript = document.getElementById('agentTranscript');
@@ -8451,6 +8487,14 @@
         name.className = 'agent-tool-name';
         name.textContent = call.name;
         head.appendChild(name);
+        const summaryText = this._agentToolInputSummary(call.name, call.input);
+        if (summaryText) {
+            const summary = document.createElement('span');
+            summary.className = 'agent-tool-summary';
+            summary.textContent = summaryText;
+            summary.title = summaryText;
+            head.appendChild(summary);
+        }
         const meta = document.createElement('span');
         meta.className = 'agent-tool-meta';
         meta.textContent = '…';
@@ -8618,6 +8662,7 @@
             return;
         }
         const head = card.querySelector('.agent-tool-head');
+        card.classList.toggle('status-failed', !!block.is_error);
         if (head) {
             const icon = head.querySelector('.agent-tool-icon');
             if (icon) {
@@ -9456,12 +9501,27 @@
         return changedCount > 0;
     }
 
-    // ACP-style collapsible process / tool-chain fold group.
+    // ACP-style collapsible process / tool-chain fold group with pagination (20 items/page,
+    // defaulting to the latest page, top/bottom pagers, swipe navigation, and scroll anchoring).
+    _agentFoldPageSize() {
+        return 20;
+    }
+
+    _agentScrollFoldIntoView(group) {
+        const transcript = document.getElementById('agentTranscript');
+        if (!transcript || !group || typeof group.getBoundingClientRect !== 'function') return;
+        const offset = group.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
+        if (offset < 0) {
+            transcript.scrollTop += offset;
+        }
+    }
+
     _agentCreateFoldGroup(mode = 'tool_chain') {
         const wrap = document.createElement('div');
         wrap.className = `agent-tool-fold agent-fold-group mode-${mode}`;
         wrap.dataset.foldMode = mode;
         wrap.dataset.folded = '1';
+        wrap._foldPinnedPage = null; // null => follow the last page, matching ACP foldPages
 
         const toggle = document.createElement('button');
         toggle.type = 'button';
@@ -9493,20 +9553,104 @@
         footer.appendChild(collapseBtn);
         body.append(items, footer);
 
-        const setExpanded = (expanded) => {
+        const setExpanded = (expanded, { scrollAnchor = false } = {}) => {
             wrap.classList.toggle('expanded', expanded);
             wrap.dataset.folded = expanded ? '0' : '1';
             body.hidden = !expanded;
             caret.textContent = expanded ? '▾' : '▸';
             toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+            if (!expanded) {
+                wrap._foldPinnedPage = null;
+                this._agentRefreshFoldGroup(wrap);
+                if (scrollAnchor) this._agentScrollFoldIntoView(wrap);
+            } else {
+                this._agentRefreshFoldGroup(wrap);
+            }
         };
         toggle.addEventListener('click', () => {
             setExpanded(!wrap.classList.contains('expanded'));
         });
-        collapseBtn.addEventListener('click', () => setExpanded(false));
+        collapseBtn.addEventListener('click', () => setExpanded(false, { scrollAnchor: true }));
+
+        let touchOrigin = null;
+        body.addEventListener('touchstart', (e) => {
+            touchOrigin = null;
+            if (!e.touches || e.touches.length !== 1) return;
+            if (e.target && e.target.closest && e.target.closest('select, input, textarea, a, .agent-fold-pager')) return;
+            for (let el = e.target; el && el !== body; el = el.parentElement) {
+                if (el.scrollWidth > el.clientWidth && /auto|scroll/.test(getComputedStyle(el).overflowX)) return;
+            }
+            touchOrigin = e.touches[0];
+        }, { passive: true });
+        body.addEventListener('touchend', (e) => {
+            const sel = typeof window !== 'undefined' && window.getSelection ? window.getSelection() : null;
+            if (!touchOrigin || (e.touches && e.touches.length) || (sel && sel.isCollapsed === false)) return;
+            const changed = e.changedTouches && e.changedTouches[0];
+            if (!changed) { touchOrigin = null; return; }
+            const dx = changed.clientX - touchOrigin.clientX;
+            const dy = changed.clientY - touchOrigin.clientY;
+            touchOrigin = null;
+            if (Math.abs(dx) >= 50 && Math.abs(dx) > 2 * Math.abs(dy)) {
+                const pageSize = this._agentFoldPageSize();
+                const total = items.children.length;
+                const pages = Math.max(1, Math.ceil(total / pageSize));
+                const cur = Math.min(wrap._foldPinnedPage ?? pages, pages);
+                this._agentSetFoldPage(wrap, cur + (dx < 0 ? 1 : -1));
+            }
+        }, { passive: true });
 
         wrap.append(toggle, body);
         return wrap;
+    }
+
+    _agentSetFoldPage(group, nextPage) {
+        if (!group) return;
+        const itemsHost = group.querySelector('.agent-fold-items');
+        if (!itemsHost) return;
+        const pageSize = this._agentFoldPageSize();
+        const pages = Math.max(1, Math.ceil(itemsHost.children.length / pageSize));
+        const cur = Math.min(group._foldPinnedPage ?? pages, pages);
+        if (nextPage === cur || nextPage < 1 || nextPage > pages) return;
+        if (nextPage === pages) group._foldPinnedPage = null;
+        else group._foldPinnedPage = nextPage;
+        this._agentTranscriptUserScrolledUp = true;
+        this._agentRefreshFoldGroup(group);
+        this._agentScrollFoldIntoView(group);
+    }
+
+    _agentBuildFoldPager(group, page, pages, position) {
+        const bar = document.createElement('div');
+        bar.className = 'agent-fold-pager';
+        bar.dataset.pagerPos = position;
+        const makeArrow = (direction, labelKey, glyph, target) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'agent-fold-' + direction;
+            btn.textContent = glyph;
+            const label = this._agentT(labelKey);
+            btn.title = label;
+            btn.setAttribute('aria-label', label);
+            btn.disabled = target < 1 || target > pages;
+            btn.addEventListener('click', () => this._agentSetFoldPage(group, target));
+            return btn;
+        };
+        const select = document.createElement('select');
+        select.className = 'agent-fold-page';
+        select.setAttribute('aria-label', this._agentT('acp_fold_page'));
+        for (let i = 1; i <= pages; i += 1) {
+            const opt = document.createElement('option');
+            opt.value = String(i);
+            opt.textContent = `${i} / ${pages}`;
+            select.appendChild(opt);
+        }
+        select.value = String(page);
+        select.addEventListener('change', () => this._agentSetFoldPage(group, Number(select.value)));
+        bar.append(
+            makeArrow('prev', 'acp_fold_prev', '‹', page - 1),
+            select,
+            makeArrow('next', 'acp_fold_next', '›', page + 1),
+        );
+        return bar;
     }
 
     _agentRefreshFoldGroup(group) {
@@ -9550,6 +9694,37 @@
         if (statusDot) {
             statusDot.className = 'agent-fold-status ' + (hasFailed ? 'failed' : hasRunning ? 'running' : 'done');
             statusDot.textContent = hasFailed ? '✕' : hasRunning ? '⋯' : '✓';
+        }
+
+        // Apply ACP-style pagination (20 items/page, default to last page).
+        const body = group.querySelector('.agent-fold-body');
+        const footer = group.querySelector('.agent-fold-footer-actions');
+        if (body && footer) {
+            const pageSize = this._agentFoldPageSize();
+            const pages = Math.max(1, Math.ceil(children.length / pageSize));
+            const page = Math.min(group._foldPinnedPage ?? pages, pages);
+            const start = (page - 1) * pageSize;
+            const end = start + pageSize;
+            const expanded = group.classList.contains('expanded');
+
+            for (let idx = 0; idx < children.length; idx += 1) {
+                children[idx].hidden = expanded ? (idx < start || idx >= end) : false;
+            }
+
+            const existingTop = body.querySelector(':scope > .agent-fold-pager');
+            const existingBottom = footer.querySelector(':scope > .agent-fold-pager');
+            if (expanded && pages > 1) {
+                const topPager = this._agentBuildFoldPager(group, page, pages, 'top');
+                if (existingTop) existingTop.replaceWith(topPager);
+                else body.insertBefore(topPager, itemsHost);
+
+                const bottomPager = this._agentBuildFoldPager(group, page, pages, 'bottom');
+                if (existingBottom) existingBottom.replaceWith(bottomPager);
+                else footer.insertBefore(bottomPager, footer.firstChild);
+            } else {
+                if (existingTop) existingTop.remove();
+                if (existingBottom) existingBottom.remove();
+            }
         }
     }
 
