@@ -95,7 +95,44 @@ def compress_deterministic_gzip(tar_bytes: bytes) -> bytes:
     return buf.getvalue()
 
 
-def build(source: Path, output: Path) -> None:
+def compress_brotli(tar_bytes: bytes) -> bytes:
+    """Losslessly compress deterministic tar bytes with Brotli quality 11."""
+    brotli_cli = shutil.which("brotli")
+    if brotli_cli:
+        proc = subprocess.run(
+            [brotli_cli, "-q", "11", "-c"],
+            input=tar_bytes,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    try:
+        import brotli as pybrotli  # type: ignore[import-not-found]
+    except ImportError as error:
+        raise ValueError(
+            "brotli compression requested but neither `brotli` CLI nor Python `brotli` package is installed"
+        ) from error
+    return pybrotli.compress(tar_bytes, quality=11)
+
+
+def _write_atomic(output: Path, data: bytes) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
+    try:
+        with os.fdopen(fd, "wb") as raw:
+            raw.write(data)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, output)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def build(source: Path, output: Path, brotli_output: Path | None = None) -> None:
     assets = read_assets(source)
     files_sha256 = "".join(
         f"{hashlib.sha256(payload).hexdigest()}  {name}\n"
@@ -107,36 +144,36 @@ def build(source: Path, output: Path) -> None:
     with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         for name, payload in entries:
             archive.addfile(tar_header(name, len(payload)), io.BytesIO(payload))
-    gz_bytes = compress_deterministic_gzip(tar_buf.getvalue())
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
-    try:
-        with os.fdopen(fd, "wb") as raw:
-            raw.write(gz_bytes)
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, output)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
-        raise
+    tar_bytes = tar_buf.getvalue()
+    _write_atomic(output, compress_deterministic_gzip(tar_bytes))
+    if brotli_output is not None:
+        _write_atomic(brotli_output, compress_brotli(tar_bytes))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", default="web/static")
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--brotli-output",
+        default=None,
+        help="optional companion Brotli (.tar.br, quality 11) output path",
+    )
     args = parser.parse_args()
 
     try:
-        build(Path(args.source), Path(args.output))
+        build(
+            Path(args.source),
+            Path(args.output),
+            Path(args.brotli_output) if args.brotli_output else None,
+        )
     except (OSError, ValueError) as error:
         print(f"build-omta-bundle: {error}", file=sys.stderr)
         return 1
 
     print(f"build-omta-bundle: wrote {args.output}")
+    if args.brotli_output:
+        print(f"build-omta-bundle: wrote {args.brotli_output}")
     return 0
 
 

@@ -368,11 +368,102 @@ def test_makefile_release_inventory() -> None:
     print("  PASS: Makefile omta release inventory")
 
 
+def test_brotli_companion_and_ci_size_budget_gate() -> None:
+    with tempfile.TemporaryDirectory() as tmpstr:
+        tmp = Path(tmpstr)
+        static = tmp / "static"
+        dist = tmp / "dist"
+        dist.mkdir()
+        prepare_static(static)
+        version = "3.42.0"
+        bundle_gz = dist / f"omta-v{version}.tar.gz"
+        bundle_br = dist / f"omta-v{version}.tar.br"
+        cp = run(
+            sys.executable,
+            BUNDLE_SCRIPT,
+            "--source",
+            static,
+            "--output",
+            bundle_gz,
+            "--brotli-output",
+            bundle_br,
+        )
+        assert cp.returncode == 0, cp.stderr
+        assert bundle_br.is_file() and bundle_br.stat().st_size > 0
+        key_path, next_key_path, pubkey_b64 = write_keypair(tmp)
+        version_manifest = dist / f"omta-v{version}.manifest.json"
+        cp = run(
+            sys.executable,
+            MANIFEST_SCRIPT,
+            "--bundle",
+            bundle_gz,
+            "--brotli-bundle",
+            bundle_br,
+            "--version",
+            version,
+            "--built-at",
+            "1785580900",
+            "--min-omtn-contract",
+            "2",
+            "--next-pubkey-path",
+            next_key_path,
+            "--output",
+            version_manifest,
+        )
+        assert cp.returncode == 0, cp.stderr
+        cp = run(SIGN_SCRIPT, key_path, version_manifest)
+        assert cp.returncode == 0, cp.stderr
+        (dist / "omta-update.json").write_bytes(version_manifest.read_bytes())
+
+        cp = run(
+            sys.executable,
+            VALIDATOR_SCRIPT,
+            "--dist-dir",
+            dist,
+            "--pubkey-b64",
+            pubkey_b64,
+        )
+        assert cp.returncode == 0, cp.stderr
+
+        # CI size budget gate: a manifest declaring > 6 MiB must fail loudly
+        # before publishing rather than failing on user install.
+        oversize = json.loads(version_manifest.read_text())
+        oversize.pop("signature")
+        oversize["bundle"]["size"] = 6 * 1024 * 1024 + 1
+        version_manifest.write_text(json.dumps(oversize, separators=(",", ":"), sort_keys=True))
+        cp = run(SIGN_SCRIPT, key_path, version_manifest)
+        assert cp.returncode == 0, cp.stderr
+        (dist / "omta-update.json").write_bytes(version_manifest.read_bytes())
+        cp = run(
+            sys.executable,
+            VALIDATOR_SCRIPT,
+            "--dist-dir",
+            dist,
+            "--pubkey-b64",
+            pubkey_b64,
+        )
+        assert cp.returncode != 0
+        assert "CI size budget" in cp.stderr
+
+    # Live assembled static dir (when present) must stay under the 6 MiB budget.
+    live_static = REPO_ROOT / "web/static"
+    if (live_static / "terminal.html").is_file():
+        with tempfile.TemporaryDirectory() as tmpstr:
+            out_gz = Path(tmpstr) / "live.tar.gz"
+            assert build_bundle(live_static, out_gz).returncode == 0
+            assert out_gz.stat().st_size <= 6 * 1024 * 1024, (
+                f"assembled omta bundle {out_gz.stat().st_size} exceeds 6 MiB CI budget"
+            )
+
+    print("  PASS: brotli companion bundle and 6 MiB CI size budget gate")
+
+
 def main() -> None:
     test_bundle_is_strict_and_deterministic()
     test_bundle_requires_every_allowlisted_asset()
     test_manifest_and_validator_roundtrip()
     test_prerelease_manifest_and_stable_latest_gate()
+    test_brotli_companion_and_ci_size_budget_gate()
     test_makefile_release_inventory()
     print("test_omta_release: all tests passed")
 

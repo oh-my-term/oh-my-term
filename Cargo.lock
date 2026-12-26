@@ -4875,6 +4875,7 @@ name = "omta-updater"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "brotli-decompressor",
  "ed25519-dalek 2.2.0",
  "flate2",
  "getrandom 0.4.3",

@@ -197,15 +197,26 @@ mod list_tests {
     }
 }
 
-/// Extract `tar_gz` into `staging_dir`, rejecting any unsafe entry.
-/// `staging_dir` must already exist and be empty.
+/// Extract a gzip-compressed tar archive (`tar_gz`) into `staging_dir`,
+/// rejecting any unsafe entry. `staging_dir` must already exist and be empty.
 pub fn safe_extract(tar_gz: &[u8], staging_dir: &Path) -> Result<()> {
+    let dec = GzDecoder::new(tar_gz);
+    safe_extract_reader(dec, staging_dir)
+}
+
+/// Extract a Brotli-compressed tar archive (`tar_br`) into `staging_dir`,
+/// enforcing the same strict path, type, and entry-size checks as `safe_extract`.
+pub fn safe_extract_brotli(tar_br: &[u8], staging_dir: &Path) -> Result<()> {
+    let dec = brotli_decompressor::Decompressor::new(tar_br, 4096);
+    safe_extract_reader(dec, staging_dir)
+}
+
+fn safe_extract_reader<R: Read>(reader: R, staging_dir: &Path) -> Result<()> {
     let canon_staging = staging_dir
         .canonicalize()
         .map_err(|e| WebUpdaterError::Io(format!("canonicalize staging: {e}")))?;
 
-    let dec = GzDecoder::new(tar_gz);
-    let mut ar = Archive::new(dec);
+    let mut ar = Archive::new(reader);
     // Never preserve symlinks, etc. We iterate entries manually.
     ar.set_preserve_permissions(false);
     ar.set_preserve_mtime(false);

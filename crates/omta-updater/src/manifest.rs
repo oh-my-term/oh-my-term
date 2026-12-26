@@ -30,10 +30,20 @@ pub struct WebManifest {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct BundleVariant {
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Bundle {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub brotli: Option<BundleVariant>,
 }
 
 impl WebManifest {
@@ -159,6 +169,23 @@ impl WebManifest {
                 "bundle.sha256 must be 64 lowercase hex characters".into(),
             ));
         }
+        if let Some(br) = &self.bundle.brotli {
+            if br.url.is_empty() {
+                return Err(WebUpdaterError::ManifestParse(
+                    "bundle.brotli.url must not be empty".into(),
+                ));
+            }
+            if br.size == 0 {
+                return Err(WebUpdaterError::ManifestParse(
+                    "bundle.brotli.size must be positive".into(),
+                ));
+            }
+            if !is_lower_sha256(&br.sha256) {
+                return Err(WebUpdaterError::ManifestParse(
+                    "bundle.brotli.sha256 must be 64 lowercase hex characters".into(),
+                ));
+            }
+        }
         if !is_lower_sha256(&self.next_pubkey_hash) {
             return Err(WebUpdaterError::ManifestParse(
                 "next_pubkey_hash must be 64 lowercase hex characters".into(),
@@ -227,7 +254,10 @@ pub fn assert_monotonic(last_seen: i64, manifest_built_at: i64) -> Result<()> {
 }
 
 pub const MANIFEST_BYTES_CAP: usize = 64 * 1024;
-pub const BUNDLE_BYTES_CAP: u64 = 2 * 1024 * 1024;
+// Coarse safety guardrail for compressed omta bundles (raised from 2 MiB to
+// 8 MiB; actual downloaded byte length is still strictly bounded by the
+// signed manifest's declared `size` + sha256 verification).
+pub const BUNDLE_BYTES_CAP: u64 = 8 * 1024 * 1024;
 // v5.3.0: raised from 5 MiB to 10 MiB to give assembled single-file HTML pages
 // headroom beyond the legacy 5 MiB ceiling while keeping v5.3.0 terminal.html < 5 MiB
 // for backward OTA compatibility with omtn <= 5.2.0.
@@ -275,6 +305,7 @@ mod tests {
                 url: "a".into(),
                 sha256: "0".repeat(64),
                 size: 1,
+                brotli: None,
             },
             min_omtn_contract: 3,
             next_pubkey: STANDARD.encode([0_u8; 32]),
@@ -300,6 +331,7 @@ mod tests {
                 url: "a".into(),
                 sha256: "0".repeat(64),
                 size: 1,
+                brotli: None,
             },
             min_omtn_contract: 99,
             next_pubkey: STANDARD.encode([0_u8; 32]),
@@ -323,6 +355,7 @@ mod tests {
                 url: "a".into(),
                 sha256: "0".repeat(64),
                 size: 1,
+                brotli: None,
             },
             min_omtn_contract: 2,
             next_pubkey: STANDARD.encode(key),
@@ -343,6 +376,52 @@ mod tests {
         assert!(matches!(
             assert_monotonic(100, 100),
             Err(WebUpdaterError::Replay { .. })
+        ));
+    }
+
+    #[test]
+    fn bundle_size_cap_is_8_mib_and_brotli_variant_validates() {
+        assert_eq!(BUNDLE_BYTES_CAP, 8 * 1024 * 1024);
+        assert!(assert_bundle_size(3 * 1024 * 1024).is_ok());
+        assert!(assert_bundle_size(BUNDLE_BYTES_CAP).is_ok());
+        assert!(matches!(
+            assert_bundle_size(BUNDLE_BYTES_CAP + 1),
+            Err(WebUpdaterError::BundleOversize { .. })
+        ));
+
+        let key = [7_u8; 32];
+        let mut manifest = WebManifest {
+            schema_version: 1,
+            artifact: "omta".into(),
+            version: "5.12.2".into(),
+            built_at: 1,
+            bundle_format: 1,
+            bundle: Bundle {
+                url: "omta-v5.12.2.tar.gz".into(),
+                sha256: "a".repeat(64),
+                size: 2_200_000,
+                brotli: Some(BundleVariant {
+                    url: "omta-v5.12.2.tar.br".into(),
+                    sha256: "b".repeat(64),
+                    size: 1_550_000,
+                }),
+            },
+            min_omtn_contract: 2,
+            next_pubkey: STANDARD.encode(key),
+            next_pubkey_hash: hex_lower(&Sha256::digest(key)),
+            signature: STANDARD.encode([1_u8; 64]),
+        };
+        manifest.validate_structure().unwrap();
+
+        manifest.bundle.brotli.as_mut().unwrap().size = 0;
+        assert!(matches!(
+            manifest.validate_structure(),
+            Err(WebUpdaterError::ManifestParse(_))
+        ));
+        manifest.bundle.brotli.as_mut().unwrap().size = BUNDLE_BYTES_CAP + 1;
+        assert!(matches!(
+            assert_bundle_size(manifest.bundle.brotli.as_ref().unwrap().size),
+            Err(WebUpdaterError::BundleOversize { .. })
         ));
     }
 }

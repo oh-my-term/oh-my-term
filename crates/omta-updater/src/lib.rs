@@ -22,7 +22,7 @@ use std::fs;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 pub use crate::bundle::verify_inner_integrity;
-use crate::bundle::{assert_bundle_hash, safe_extract};
+use crate::bundle::{assert_bundle_hash, safe_extract, safe_extract_brotli};
 use crate::http::{assert_url_allowed, HttpSource, UrlPolicy};
 use crate::manifest::{
     assert_bundle_size, assert_newer, resolve_bundle_url, verify_signed_manifest,
@@ -346,23 +346,49 @@ pub fn install_update_target<H: HttpSource>(
     if !manifest_is_installable(state, &manifest.version, manifest.built_at)? {
         return Ok(InstallOutcome::UpToDate);
     }
-    let bundle_url = resolve_bundle_url(input.manifest_url, &manifest.bundle.url, policy)?;
+    // Prefer Brotli companion bundle when advertised in the signed manifest
+    // (smaller transfer size), falling back cleanly to the canonical gzip
+    // bundle on download failure. Both paths enforce manifest-declared size
+    // cap + exact actual downloaded byte count + SHA-256 verification.
+    let mut used_brotli = false;
     let bundle_path = store
         .tmp_dir()
-        .join(format!("omta-{}.tar.gz", manifest.version));
-    http.fetch_to_file(&bundle_url, &bundle_path, manifest.bundle.size)?;
-    let actual_size = fs::metadata(&bundle_path)?.len();
-    if actual_size != manifest.bundle.size {
-        return Err(WebUpdaterError::DownloadSizeMismatch {
-            expected: manifest.bundle.size,
-            actual: actual_size,
-        });
+        .join(format!("omta-{}.bundle", manifest.version));
+    if let Some(br) = &manifest.bundle.brotli {
+        if assert_bundle_size(br.size).is_ok() {
+            if let Ok(br_url) = resolve_bundle_url(input.manifest_url, &br.url, policy) {
+                if http.fetch_to_file(&br_url, &bundle_path, br.size).is_ok() {
+                    let actual_br = fs::metadata(&bundle_path).map(|m| m.len()).unwrap_or(0);
+                    if actual_br == br.size && assert_bundle_hash(&bundle_path, &br.sha256).is_ok()
+                    {
+                        used_brotli = true;
+                    } else {
+                        let _ = fs::remove_file(&bundle_path);
+                    }
+                }
+            }
+        }
     }
-    assert_bundle_hash(&bundle_path, &manifest.bundle.sha256)?;
+    if !used_brotli {
+        let bundle_url = resolve_bundle_url(input.manifest_url, &manifest.bundle.url, policy)?;
+        http.fetch_to_file(&bundle_url, &bundle_path, manifest.bundle.size)?;
+        let actual_size = fs::metadata(&bundle_path)?.len();
+        if actual_size != manifest.bundle.size {
+            return Err(WebUpdaterError::DownloadSizeMismatch {
+                expected: manifest.bundle.size,
+                actual: actual_size,
+            });
+        }
+        assert_bundle_hash(&bundle_path, &manifest.bundle.sha256)?;
+    }
 
     let staging = store.new_staging_dir()?;
-    let tar_gz = fs::read(&bundle_path)?;
-    safe_extract(&tar_gz, &staging)?;
+    let archive_bytes = fs::read(&bundle_path)?;
+    if used_brotli {
+        safe_extract_brotli(&archive_bytes, &staging)?;
+    } else {
+        safe_extract(&archive_bytes, &staging)?;
+    }
     verify_inner_integrity(&staging)?;
     store.replace_pending(&staging)?;
     // Keep the verified bundle bytes + signed manifest beside pending/ so
@@ -482,10 +508,21 @@ fn reverify_pending_anchor(store: &Store, state: &State, pinned_pubkey: &[u8; 32
             state.pending_version.as_deref().unwrap_or("")
         )));
     }
-    assert_bundle_hash(&store.pending_bundle(), &manifest.bundle.sha256)?;
+    let pending_path = store.pending_bundle();
+    let use_brotli = match &manifest.bundle.brotli {
+        Some(br) if assert_bundle_hash(&pending_path, &br.sha256).is_ok() => true,
+        _ => {
+            assert_bundle_hash(&pending_path, &manifest.bundle.sha256)?;
+            false
+        }
+    };
     let staging = store.new_staging_dir()?;
-    let tar_gz = fs::read(store.pending_bundle())?;
-    safe_extract(&tar_gz, &staging)?;
+    let archive_bytes = fs::read(&pending_path)?;
+    if use_brotli {
+        safe_extract_brotli(&archive_bytes, &staging)?;
+    } else {
+        safe_extract(&archive_bytes, &staging)?;
+    }
     verify_inner_integrity(&staging)?;
     store.replace_pending(&staging)?;
     Ok(())

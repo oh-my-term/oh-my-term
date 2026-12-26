@@ -42,6 +42,13 @@ def main() -> int:
              "`releases/latest/download` can switch trains between the two "
              "requests a client makes, while a fixed tag cannot.",
     )
+    parser.add_argument(
+        "--brotli-bundle", default=None,
+        help="optional companion Brotli (.tar.br) bundle path to register under bundle.brotli "
+             "(NOTE: legacy omtn shells with deny_unknown_fields reject bundle.brotli; only enable "
+             "once min_omtn_contract requires brotli-aware omta-updater).",
+    )
+    parser.add_argument("--brotli-url", default=None, help="optional absolute https URL for bundle.brotli")
     args = parser.parse_args()
 
     if not SEMVER.fullmatch(args.version):
@@ -77,19 +84,45 @@ def main() -> int:
         print(f"next_pubkey must be 32 bytes, got {len(next_pubkey)}", file=sys.stderr)
         return 2
 
+    bundle_obj: dict[str, object] = {
+        # Relative filename (nginx/gitea: resolved beside the manifest) or
+        # an absolute https URL (GitHub: pinned to one tag).
+        "url": bundle_url,
+        "sha256": hashlib.sha256(bundle).hexdigest(),
+        "size": len(bundle),
+    }
+    if args.brotli_bundle:
+        br_path = Path(args.brotli_bundle)
+        br_url = args.brotli_url or br_path.name
+        if args.brotli_url is not None:
+            parsed_br = urlparse(args.brotli_url)
+            if parsed_br.scheme != "https" or not parsed_br.netloc:
+                print("--brotli-url must be an absolute https URL", file=sys.stderr)
+                return 2
+            if parsed_br.path.rsplit("/", 1)[-1] != br_path.name:
+                print(
+                    f"--brotli-url must end with the brotli filename {br_path.name!r}",
+                    file=sys.stderr,
+                )
+                return 2
+        try:
+            br_bytes = br_path.read_bytes()
+        except OSError as error:
+            print(f"build-omta-manifest: {error}", file=sys.stderr)
+            return 1
+        bundle_obj["brotli"] = {
+            "url": br_url,
+            "sha256": hashlib.sha256(br_bytes).hexdigest(),
+            "size": len(br_bytes),
+        }
+
     manifest = {
         "artifact": "omta",
         "schema_version": 1,
         "version": args.version,
         "built_at": args.built_at,
         "bundle_format": 1,
-        "bundle": {
-            # Relative filename (nginx/gitea: resolved beside the manifest) or
-            # an absolute https URL (GitHub: pinned to one tag).
-            "url": bundle_url,
-            "sha256": hashlib.sha256(bundle).hexdigest(),
-            "size": len(bundle),
-        },
+        "bundle": bundle_obj,
         "min_omtn_contract": args.min_omtn_contract,
         "next_pubkey": base64.b64encode(next_pubkey).decode("ascii"),
         "next_pubkey_hash": hashlib.sha256(next_pubkey).hexdigest(),

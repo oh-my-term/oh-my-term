@@ -17,6 +17,7 @@ sha2 = "0.11"
 base64 = "0.23"
 tar = "0.4"
 flate2 = "1"
+brotli-decompressor = "6"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "macos-system-configuration", "socks"] } # socks: #3 custom 档 socks5 代理（评审裁定接受）
 url = "2"
 

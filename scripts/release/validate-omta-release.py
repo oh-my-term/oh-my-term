@@ -43,6 +43,10 @@ EXPECTED_TOP_LEVEL = {
     "signature",
 }
 EXPECTED_BUNDLE_FIELDS = {"url", "sha256", "size"}
+OPTIONAL_BUNDLE_FIELDS = {"brotli"}
+# CI growth gate: fail loudly before publishing if the compressed bundle exceeds
+# the 6 MiB release budget (2 MiB headroom below omta-updater's 8 MiB hard cap).
+OMTA_BUNDLE_BUDGET_BYTES = 6 * 1024 * 1024
 STABLE_SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 SEMVER = re.compile(
     r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
@@ -185,7 +189,13 @@ def validate(dist_dir: Path, pubkey_b64: str, target_version: str | None = None)
     bundle = manifest["bundle"]
     if not isinstance(bundle, dict):
         raise ValidationError("manifest bundle must be an object")
-    require_exact_fields(bundle, EXPECTED_BUNDLE_FIELDS, "bundle")
+    extra_bundle_fields = set(bundle) - EXPECTED_BUNDLE_FIELDS - OPTIONAL_BUNDLE_FIELDS
+    missing_bundle_fields = EXPECTED_BUNDLE_FIELDS - set(bundle)
+    if missing_bundle_fields or extra_bundle_fields:
+        raise ValidationError(
+            f"bundle fields mismatch: missing={sorted(missing_bundle_fields)}, "
+            f"extra={sorted(extra_bundle_fields)}"
+        )
     expected_bundle_name = f"omta-v{version}.tar.gz"
     if bundle["url"] != expected_bundle_name or PurePosixPath(bundle["url"]).name != bundle["url"]:
         raise ValidationError(
@@ -195,6 +205,11 @@ def validate(dist_dir: Path, pubkey_b64: str, target_version: str | None = None)
         raise ValidationError("bundle.sha256 must be 64 lowercase hex characters")
     if not isinstance(bundle["size"], int) or bundle["size"] <= 0:
         raise ValidationError("bundle.size must be positive")
+    if bundle["size"] > OMTA_BUNDLE_BUDGET_BYTES:
+        raise ValidationError(
+            f"bundle exceeds CI size budget: {bundle['size']} > {OMTA_BUNDLE_BUDGET_BYTES} bytes "
+            "(trim assets or increase OMTA_BUNDLE_BUDGET_BYTES after confirming client BUNDLE_BYTES_CAP)"
+        )
 
     bundle_path = dist_dir / expected_bundle_name
     if not bundle_path.is_file():
@@ -209,6 +224,34 @@ def validate(dist_dir: Path, pubkey_b64: str, target_version: str | None = None)
         raise ValidationError(
             f"bundle sha256 mismatch: manifest={bundle['sha256']} actual={actual_sha256}"
         )
+    if "brotli" in bundle and bundle["brotli"] is not None:
+        br = bundle["brotli"]
+        if not isinstance(br, dict):
+            raise ValidationError("bundle.brotli must be an object")
+        require_exact_fields(br, EXPECTED_BUNDLE_FIELDS, "bundle.brotli")
+        expected_br_name = f"omta-v{version}.tar.br"
+        if br["url"] != expected_br_name or PurePosixPath(br["url"]).name != br["url"]:
+            raise ValidationError(
+                f"bundle.brotli.url must be the relative release filename {expected_br_name}"
+            )
+        if not isinstance(br["sha256"], str) or SHA256.fullmatch(br["sha256"]) is None:
+            raise ValidationError("bundle.brotli.sha256 must be 64 lowercase hex characters")
+        if not isinstance(br["size"], int) or br["size"] <= 0:
+            raise ValidationError("bundle.brotli.size must be positive")
+        if br["size"] > OMTA_BUNDLE_BUDGET_BYTES:
+            raise ValidationError(
+                f"bundle.brotli exceeds CI size budget: {br['size']} > {OMTA_BUNDLE_BUDGET_BYTES} bytes"
+            )
+        br_path = dist_dir / expected_br_name
+        if not br_path.is_file():
+            raise ValidationError(f"referenced brotli bundle missing: {expected_br_name}")
+        br_bytes = br_path.read_bytes()
+        if len(br_bytes) != br["size"]:
+            raise ValidationError(
+                f"bundle.brotli size mismatch: manifest={br['size']} actual={len(br_bytes)}"
+            )
+        if hashlib.sha256(br_bytes).hexdigest() != br["sha256"]:
+            raise ValidationError("bundle.brotli sha256 mismatch")
 
     next_pubkey = decode_pubkey(manifest["next_pubkey"], "next_pubkey")
     if not isinstance(manifest["next_pubkey_hash"], str) or not SHA256.fullmatch(
