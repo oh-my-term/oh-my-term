@@ -179,7 +179,7 @@ describe('tool cards and folding (R3b)', () => {
         expect(fold.querySelector('.agent-fold-body').hidden).toBe(true);
     });
 
-    it('replayed multi-step turn folds tools and interim notes into one process group above final answer', () => {
+    it('replayed multi-step turn keeps interim assistant notes expanded like ACP and folds only tool/thought segments', () => {
         const app = makeApp();
         app._agentClearTranscript();
         const replayMsgs = [
@@ -200,21 +200,29 @@ describe('tool cards and folding (R3b)', () => {
         expect(folds.length).toBe(1);
         expect(folds[0].classList.contains('mode-turn_summary')).toBe(true);
         expect(folds[0].querySelectorAll('.agent-tool').length).toBe(2);
-        expect(folds[0].querySelectorAll('.agent-msg-assistant').length).toBe(1);
-        // Final reply sits outside the fold group at top level
+        // Interim assistant note stays visible at top level (never folded inside tool group)
+        expect(folds[0].querySelectorAll('.agent-msg-assistant').length).toBe(0);
         const topReplies = document.querySelectorAll('#agentTranscript > .agent-msg-assistant');
-        expect(topReplies.length).toBe(1);
-        expect(topReplies[0].textContent).toContain('All checked and healthy.');
+        expect(topReplies.length).toBe(2);
+        expect(topReplies[0].textContent).toContain('Let me check first.');
+        expect(topReplies[1].textContent).toContain('All checked and healthy.');
 
-        // A subsequent live turn does not create nested folds over replayed history
+        // A subsequent live turn keeps interim assistant notes unfolded too and never creates nested folds
         app._agentAppendUserLive('next');
         app._agentAppendToolStart({ id: 'n1', name: 'x', input: {} });
+        app._agentAppendAssistant([{ type: 'text', text: 'Mid-turn explanation stays visible.' }]);
         app._agentAppendToolStart({ id: 'n2', name: 'y', input: {} });
+        app._agentAppendToolStart({ id: 'n3', name: 'z', input: {} });
         app._agentOnTurnEnd({ status: 'done' });
         const allFolds = document.querySelectorAll('.agent-tool-fold');
-        expect(allFolds.length).toBe(2);
-        expect(allFolds[0].querySelectorAll('.agent-tool-fold').length).toBe(0);
-        expect(allFolds[1].querySelectorAll('.agent-tool-fold').length).toBe(0);
+        expect(allFolds.length).toBe(3);
+        for (const f of allFolds) {
+            expect(f.querySelectorAll('.agent-tool-fold').length).toBe(0);
+            expect(f.querySelectorAll('.agent-msg-assistant').length).toBe(0);
+        }
+        const liveTopReplies = document.querySelectorAll('#agentTranscript > .agent-msg-assistant');
+        expect(liveTopReplies.length).toBe(3);
+        expect(liveTopReplies[2].textContent).toContain('Mid-turn explanation stays visible.');
     });
 
     it('replay aggregates multi-block assistant text into one message', () => {

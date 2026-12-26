@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::omtn_agent;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,7 @@ const MAX_REPORT_PAYLOAD_BYTES: usize = 512 * 1024;
 const MAX_INJECT_SCRIPT_BYTES: usize = 64 * 1024;
 const MAX_INJECTED_SCRIPTS_PER_PAGE: usize = 24;
 const MAX_DOWNLOAD_READ_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_ACTION_TIMEOUT_MS: u64 = 15_000;
 const MAX_ACTION_TIMEOUT_MS: u64 = 120_000;
 
@@ -650,10 +652,22 @@ pub fn build_bridge_init_script(
     'choose an account',
   ];
 
-  const QUOTA_OR_CAPTCHA_CUES = [
+  const QUOTA_CUES = [
     'rate limit', 'quota exceeded', 'too many requests', 'usage limit', 'reached your limit',
     '配额已用完', '达到上限', '请求过于频繁', '请稍后再试',
+  ];
+
+  const CAPTCHA_CUES = [
     'verify you are human', 'captcha', '人机验证',
+  ];
+
+  const QUOTA_OR_CAPTCHA_CUES = QUOTA_CUES.concat(CAPTCHA_CUES);
+
+  const FAILURE_PATTERNS = [
+    {{ code: 'quota_or_rate_limit', re: /(rate\s*limit|quota\s*exceeded|too\s*many\s*requests|usage\s*limit|reached\s+your\s+limit|limit\s+reached|配额已用完|达到上限|请求过于频繁|超出限额|额度不足)/i }},
+    {{ code: 'safety_blocked', re: /(violates?\s+our\s+polic|safety\s+polic|content\s+polic|blocked\s+by\s+safety|unsafe\s+content|i\s+(?:can'?t|cannot)\s+(?:help|assist)\s+with\s+that|违反.*政策|安全策略|内容受限|无法协助)/i }},
+    {{ code: 'network_error', re: /(network\s+error|failed\s+to\s+fetch|connection\s+(?:lost|reset|refused|failed)|offline|err_network|request\s+timed\s*out|网络连接|网络错误|连接中断|请求超时)/i }},
+    {{ code: 'generation_error', re: /(something\s+went\s+wrong|unable\s+to\s+generate|error\s+generating|couldn'?t\s+generate|failed\s+to\s+generate|an\s+error\s+occurred|response\s+was\s+interrupted|出了点问题|生成失败|发生错误|回答中断)/i }},
   ];
 
   const COOKIE_CONSENT_CUES = [
@@ -694,12 +708,13 @@ pub fn build_bridge_init_script(
     }}
   }}
 
-  // Hidden native windows (visible: false on macOS WKWebView) defer layout so
-  // getBoundingClientRect() returns 0x0 for every element even though the DOM
-  // is fully loaded. Detect that state and fall back to CSS visibility checks.
+  // Hidden native windows (visible: false on macOS WKWebView) truly defer layout so
+  // document.body.getBoundingClientRect() returns 0x0 even though children exist.
+  // Do NOT key off document.hidden alone: visible-but-unfocused WKWebView child
+  // windows report document.hidden === true even when layout rects are valid (so
+  // trusting document.hidden would falsely treat 708x0 decorative elements as visible).
   function isLayoutDeferred() {{
     try {{
-      if (document.hidden || document.visibilityState === 'hidden') return true;
       const b = document.body || document.documentElement;
       if (!b) return false;
       const r = b.getBoundingClientRect();
@@ -728,6 +743,9 @@ pub fn build_bridge_init_script(
       if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
       const style = window.getComputedStyle(el);
       if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {{
+        return true;
+      }}
+      if (style.height === '0px' || style.maxHeight === '0px' || style.width === '0px') {{
         return true;
       }}
       return false;
@@ -1118,8 +1136,8 @@ pub fn build_bridge_init_script(
     for (const d of dialogs) {{
       const txt = normText(d.innerText || d.textContent);
       const low = txt.toLowerCase();
-      if (QUOTA_OR_CAPTCHA_CUES.some(c => low.includes(c))) {{
-        return {{ kind: 'quota_or_challenge', summary: txt.slice(0, 500), selector: cssPath(d) }};
+      if (CAPTCHA_CUES.some(c => low.includes(c))) {{
+        return {{ kind: 'captcha_challenge', summary: txt.slice(0, 500), selector: cssPath(d) }};
       }}
       if (COOKIE_CONSENT_CUES.some(c => low.includes(c))) {{
         const btns = Array.from(d.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && !isDisabled(b));
@@ -1135,6 +1153,92 @@ pub fn build_bridge_init_script(
             selector: cssPath(b),
           }})),
         }};
+      }}
+    }}
+    return null;
+  }}
+
+  function classifyFailureText(text) {{
+    const clean = normText(text);
+    if (!clean) return null;
+    for (const rule of FAILURE_PATTERNS) {{
+      if (rule.re.test(clean)) {{
+        return {{ failure_code: rule.code, failure_reason: clean.slice(0, 500) }};
+      }}
+    }}
+    return null;
+  }}
+
+  function getWaitingUserSelectors() {{
+    const custom = Array.isArray(customRules.waiting_user_selectors) ? customRules.waiting_user_selectors : [];
+    if (custom.length) return custom;
+    const adapter = detectAdapter();
+    if (adapter === 'gemini') return ['spark-waiting-for-user-banner'];
+    return [];
+  }}
+
+  function detectWaitingForUser() {{
+    const selectors = getWaitingUserSelectors();
+    if (!selectors.length) return null;
+    for (const el of queryAllDeep(selectors)) {{
+      if (!isVisible(el)) continue;
+      // Ignore inert placeholder shells (e.g. Angular `<!---->` comment-only nodes).
+      const txt = normText(el.innerText || el.textContent);
+      const hasVisibleInteractive = Array.from(el.querySelectorAll('button, [role="button"], input, textarea, a[href]'))
+        .some(c => isVisible(c) && !isDisabled(c));
+      if (!txt && !hasVisibleInteractive) continue;
+      return {{
+        selector: cssPath(el),
+        summary: (txt || 'Page is waiting for user input').slice(0, 500),
+      }};
+    }}
+    return null;
+  }}
+
+  function getErrorSelectors() {{
+    const custom = Array.isArray(customRules.error_selectors) ? customRules.error_selectors : [];
+    const defaults = [
+      '[data-test-id*="error" i]',
+      '[data-testid*="error" i]',
+      '.error-message',
+      'error-banner',
+      'mat-snack-bar-container',
+      '[role="dialog"]',
+      '[role="alertdialog"]',
+      '[role="alert"]',
+    ];
+    return custom.concat(defaults);
+  }}
+
+  function detectFailure() {{
+    const customOnly = new Set(Array.isArray(customRules.error_selectors) ? customRules.error_selectors : []);
+    for (const sel of getErrorSelectors()) {{
+      const els = queryAllDeep([sel]).filter(isVisible);
+      for (const el of els) {{
+        const txt = normText(el.innerText || el.textContent);
+        if (!txt) continue;
+        const matched = classifyFailureText(txt);
+        if (matched) {{
+          return {{ ...matched, selector: cssPath(el) }};
+        }}
+        if (customOnly.has(sel)) {{
+          return {{
+            failure_code: 'generation_error',
+            failure_reason: txt.slice(0, 500),
+            selector: cssPath(el),
+          }};
+        }}
+      }}
+    }}
+    // Also check if the latest assistant turn itself is a short standalone error/safety notice.
+    const items = readTranscriptItems(2);
+    if (items.length) {{
+      const last = items[items.length - 1];
+      if (last && last.role === 'assistant' && last.text && last.text.length <= 400) {{
+        const matched = classifyFailureText(last.text);
+        if (matched) {{
+          return {{ ...matched, selector: null }};
+        }}
       }}
     }}
     return null;
@@ -1230,18 +1334,61 @@ pub fn build_bridge_init_script(
     const selectors = custom.concat(
       adapter === 'chatgpt'
         ? ['button[data-testid="stop-button"]', 'button[aria-label*="Stop" i]']
-        : [
-            'button[aria-label*="Stop" i]',
-            'button[aria-label*="停止"]',
-            'button[mattooltip*="Stop" i]',
-            'button[mattooltip*="停止"]',
-            'button[data-test-id*="stop" i]',
-            'button[data-testid*="stop" i]',
-            '.stop-button',
-          ]
+        : adapter === 'gemini'
+          ? [
+              'button[aria-label="Stop response"]',
+              'button[aria-label*="Stop response" i]',
+              'button[aria-label*="停止回答"]',
+              'button[aria-label*="Stop" i]',
+              'button[aria-label*="停止"]',
+              'button[mattooltip*="Stop" i]',
+              'button[mattooltip*="停止"]',
+              'button[data-test-id*="stop" i]',
+              'button[data-testid*="stop" i]',
+              '.stop-button',
+            ]
+          : [
+              'button[aria-label*="Stop" i]',
+              'button[aria-label*="停止"]',
+              'button[mattooltip*="Stop" i]',
+              'button[mattooltip*="停止"]',
+              'button[data-test-id*="stop" i]',
+              'button[data-testid*="stop" i]',
+              '.stop-button',
+            ]
     );
     for (const el of queryAllDeep(selectors)) {{
       if (isVisible(el) && !isDisabled(el)) return el;
+    }}
+    return null;
+  }}
+
+  function findBusyIndicator() {{
+    const custom = Array.isArray(customRules.busy_selectors) ? customRules.busy_selectors : [];
+    const selectors = custom.length
+      ? custom
+      : [
+          'mat-progress-bar:not([mode="determinate"])',
+          'mat-spinner',
+          'mat-progress-spinner',
+          '[role="progressbar"]:not([aria-valuenow="100"])',
+        ];
+    const deferred = isLayoutDeferred();
+    for (const el of queryAllDeep(selectors)) {{
+      if (!isVisible(el)) continue;
+      // Never treat live-region containers or determinate bars as active generation spinners.
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (cls.includes('hotline-card-live-region')) continue;
+      if (el.tagName.toLowerCase() === 'mat-progress-bar' && String(el.getAttribute('mode') || '').toLowerCase() === 'determinate') {{
+        continue;
+      }}
+      if (!deferred) {{
+        try {{
+          const r = el.getBoundingClientRect();
+          if (r.width < 2 || r.height < 2) continue;
+        }} catch (_) {{ continue; }}
+      }}
+      return el;
     }}
     return null;
   }}
@@ -1301,15 +1448,81 @@ pub fn build_bridge_init_script(
     return null;
   }}
 
+  function getModeToggles() {{
+    if (customRules && customRules.mode_toggles && typeof customRules.mode_toggles === 'object' && !Array.isArray(customRules.mode_toggles)) {{
+      const keys = Object.keys(customRules.mode_toggles);
+      if (keys.length) return customRules.mode_toggles;
+    }}
+    const adapter = detectAdapter();
+    if (adapter === 'gemini') {{
+      return {{
+        chat: 'chat-spark-toggle gem-segmented-button:nth-of-type(1) button',
+        task: 'chat-spark-toggle gem-segmented-button:nth-of-type(2) button',
+      }};
+    }}
+    return {{}};
+  }}
+
+  function getModePickerSelectors() {{
+    const custom = Array.isArray(customRules.mode_picker_selectors) ? customRules.mode_picker_selectors : [];
+    if (custom.length) return custom;
+    const adapter = detectAdapter();
+    if (adapter === 'gemini') {{
+      return ['button[data-test-id="bard-mode-menu-button"]'];
+    }}
+    return [];
+  }}
+
+  function detectPageMode() {{
+    const toggles = getModeToggles();
+    const available = [];
+    let activeMode = null;
+    for (const [id, sel] of Object.entries(toggles)) {{
+      if (!sel || typeof sel !== 'string') continue;
+      const el = querySelectorDeep(sel);
+      if (!el) continue;
+      const ariaPressed = el.getAttribute('aria-pressed');
+      const pressed = ariaPressed === 'true'
+        ? true
+        : (ariaPressed === 'false' ? false : (el.getAttribute('aria-selected') === 'true'));
+      if (pressed && !activeMode) activeMode = id;
+      available.push({{
+        id,
+        pressed: !!pressed,
+        visible: isVisible(el),
+        selector: cssPath(el),
+        text: normText(el.innerText || el.textContent).slice(0, 60),
+      }});
+    }}
+    return {{ page_mode: activeMode, available_modes: available }};
+  }}
+
   function detectModelAndSteps() {{
     let modelLabel = null;
     let steps = null;
-    const headerScope = document.querySelector('header, nav, [role="banner"]') || document.body;
-    const headerText = normText(headerScope ? headerScope.innerText : '').slice(0, 600);
-    const mModel = headerText.match(/Gemini\s+[A-Za-z0-9.+-]+(?:\s+[A-Za-z0-9.+-]+)?/i)
-      || headerText.match(/ChatGPT\s+[A-Za-z0-9.+-]+/i)
-      || headerText.match(/Claude\s+[A-Za-z0-9.+-]+/i);
-    if (mModel) modelLabel = mModel[0].trim();
+    for (const sel of getModePickerSelectors()) {{
+      const el = querySelectorDeep(sel);
+      if (!el || !isVisible(el)) continue;
+      const aria = normText(el.getAttribute('aria-label'));
+      const mCur = aria.match(/currently\s+([^,.)]+)/i) || aria.match(/当前[为：:\s]*([^,，.)]+)/);
+      if (mCur && mCur[1]) {{
+        modelLabel = mCur[1].trim();
+        break;
+      }}
+      const txt = normText(el.innerText || el.textContent);
+      if (txt) {{
+        modelLabel = txt.slice(0, 80);
+        break;
+      }}
+    }}
+    if (!modelLabel) {{
+      const headerScope = document.querySelector('header, nav, [role="banner"]') || document.body;
+      const headerText = normText(headerScope ? headerScope.innerText : '').slice(0, 600);
+      const mModel = headerText.match(/Gemini\s+[A-Za-z0-9.+-]+(?:\s+[A-Za-z0-9.+-]+)?/i)
+        || headerText.match(/ChatGPT\s+[A-Za-z0-9.+-]+/i)
+        || headerText.match(/Claude\s+[A-Za-z0-9.+-]+/i);
+      if (mModel) modelLabel = mModel[0].trim();
+    }}
     const bodyHead = normText(document.body ? document.body.innerText : '').slice(0, 2000);
     const mSteps = bodyHead.match(/\b(\d+\s*\/\s*\d+\s*steps?)\b/i);
     if (mSteps) steps = mSteps[1].replace(/\s+/g, ' ');
@@ -1369,31 +1582,84 @@ pub fn build_bridge_init_script(
 
   function computeState() {{
     if (isLoginRequiredPage()) {{
-      return {{ state: 'login_required', approval: null, blocker: null, stopBtn: null }};
+      return {{ state: 'login_required', approval: null, blocker: null, waitingUser: null, failure: null, stopBtn: null }};
     }}
     const approval = findApprovalPrompt();
     if (approval) {{
-      return {{ state: 'awaiting_approval', approval, blocker: null, stopBtn: findStopButton() }};
+      return {{ state: 'awaiting_approval', approval, blocker: null, waitingUser: null, failure: null, stopBtn: findStopButton() }};
     }}
     const blocker = detectCaptchaOrQuota();
     if (blocker) {{
-      return {{ state: 'awaiting_approval', approval: null, blocker, stopBtn: findStopButton() }};
+      return {{ state: 'awaiting_approval', approval: null, blocker, waitingUser: null, failure: null, stopBtn: findStopButton() }};
+    }}
+    const waitingUser = detectWaitingForUser();
+    if (waitingUser) {{
+      return {{ state: 'awaiting_user_input', approval: null, blocker: null, waitingUser, failure: null, stopBtn: findStopButton() }};
     }}
     const stopBtn = findStopButton();
     if (stopBtn) {{
-      return {{ state: 'thinking', approval: null, blocker: null, stopBtn }};
+      return {{ state: 'thinking', approval: null, blocker: null, waitingUser: null, failure: null, stopBtn }};
     }}
-    const busy = querySelectorDeep('[aria-busy="true"], mat-progress-bar');
-    if (busy && isVisible(busy)) {{
-      return {{ state: 'thinking', approval: null, blocker: null, stopBtn: null }};
+    const busy = findBusyIndicator();
+    if (busy) {{
+      return {{ state: 'thinking', approval: null, blocker: null, waitingUser: null, failure: null, stopBtn: null }};
     }}
-    return {{ state: 'idle', approval: null, blocker: null, stopBtn: null }};
+    const failure = detectFailure();
+    if (failure) {{
+      return {{ state: 'failed', approval: null, blocker: null, waitingUser: null, failure, stopBtn: null }};
+    }}
+    return {{ state: 'idle', approval: null, blocker: null, waitingUser: null, failure: null, stopBtn: null }};
+  }}
+
+  function deriveTurnOutcome(stObj) {{
+    if (!stObj) return {{ outcome: 'success', failure_code: null, failure_reason: null, waiting_summary: null }};
+    if (stObj.state === 'failed') {{
+      return {{
+        outcome: 'failed',
+        failure_code: (stObj.failure && stObj.failure.failure_code) || 'generation_error',
+        failure_reason: (stObj.failure && stObj.failure.failure_reason) || 'Page reported an error',
+        waiting_summary: null,
+      }};
+    }}
+    if (stObj.state === 'awaiting_user_input') {{
+      return {{
+        outcome: 'awaiting_user_input',
+        failure_code: null,
+        failure_reason: null,
+        waiting_summary: (stObj.waitingUser && stObj.waitingUser.summary) || 'Waiting for user input',
+      }};
+    }}
+    if (stObj.state === 'awaiting_approval') {{
+      return {{
+        outcome: 'awaiting_approval',
+        failure_code: null,
+        failure_reason: null,
+        waiting_summary: (stObj.approval && stObj.approval.summary) || (stObj.blocker && stObj.blocker.summary) || null,
+      }};
+    }}
+    if (stObj.state === 'login_required') {{
+      return {{
+        outcome: 'failed',
+        failure_code: 'login_required',
+        failure_reason: 'Login required on ' + (location.hostname || 'page'),
+        waiting_summary: null,
+      }};
+    }}
+    return {{
+      outcome: 'success',
+      failure_code: null,
+      failure_reason: null,
+      waiting_summary: null,
+    }};
   }}
 
   function buildReadState(limit) {{
-    const {{ state, approval, blocker }} = computeState();
+    const stObj = computeState();
+    const {{ state, approval, blocker, waitingUser, failure }} = stObj;
     const {{ modelLabel, steps }} = detectModelAndSteps();
+    const {{ page_mode, available_modes }} = detectPageMode();
     const composer = findComposer();
+    const outcomeInfo = deriveTurnOutcome(stObj);
     return {{
       page_id: PAGE_ID,
       url: location.href,
@@ -1401,6 +1667,12 @@ pub fn build_bridge_init_script(
       host: location.hostname || '',
       adapter: detectAdapter(),
       state,
+      outcome: state === 'thinking' ? null : outcomeInfo.outcome,
+      failure_code: failure ? failure.failure_code : null,
+      failure_reason: failure ? failure.failure_reason : null,
+      waiting_summary: waitingUser ? waitingUser.summary : null,
+      page_mode,
+      available_modes,
       intervention_phase: interventionPhase,
       model_label: modelLabel,
       steps,
@@ -1422,7 +1694,13 @@ pub fn build_bridge_init_script(
         selector: blocker.selector,
         buttons: [],
         blocked_reason: blocker.kind,
-      }} : null),
+      }} : (waitingUser ? {{
+        summary: waitingUser.summary,
+        kind: 'awaiting_user_input',
+        selector: waitingUser.selector,
+        buttons: [],
+        blocked_reason: 'awaiting_user_input_never_yolo',
+      }} : null)),
       active_rules: customRules,
       items: readTranscriptItems(limit),
     }};
@@ -1956,6 +2234,52 @@ pub fn build_bridge_init_script(
     return {{ ok: true, injection_id: injectionId, cleanup_invoked: false }};
   }}
 
+  function scoreFileInputForUpload(inputEl, filename, mimeType) {{
+    if (!inputEl || inputEl.disabled) return -1000;
+    const accept = String(inputEl.getAttribute('accept') || '').trim().toLowerCase();
+    if (!accept || accept === '*/*') return 30;
+    const extMatch = /\.([a-z0-9]+)$/i.exec(String(filename || ''));
+    const ext = extMatch ? ('.' + extMatch[1].toLowerCase()) : '';
+    const mime = String(mimeType || '').toLowerCase();
+    const mimePrefix = mime.includes('/') ? (mime.split('/')[0] + '/*') : '';
+    const tokens = accept.split(',').map(s => s.trim()).filter(Boolean);
+    let best = -50;
+    for (const tok of tokens) {{
+      if (ext && tok === ext) best = Math.max(best, 100);
+      else if (mime && tok === mime) best = Math.max(best, 95);
+      else if (mimePrefix && tok === mimePrefix) best = Math.max(best, 80);
+      else if (tok === '*/*') best = Math.max(best, 30);
+    }}
+    return best;
+  }}
+
+  function readAttachmentChips() {{
+    const sels = [
+      'button[aria-label^="close " i]',
+      'uploader-file-preview',
+      '[data-test-id*="file-preview" i]',
+      '[data-test-id*="attachment" i]',
+      '[data-testid*="attachment" i]',
+      '[class*="file-preview" i]',
+      '[class*="attachment-chip" i]',
+      '[class*="file-chip" i]',
+    ];
+    const out = [];
+    const seen = new Set();
+    for (const el of queryAllDeep(sels)) {{
+      if (!isVisible(el)) continue;
+      const sel = cssPath(el);
+      if (seen.has(sel)) continue;
+      seen.add(sel);
+      out.push({{
+        text: normText(el.innerText || el.textContent).slice(0, 120),
+        aria_label: normText(el.getAttribute('aria-label')).slice(0, 120),
+        selector: sel,
+      }});
+    }}
+    return out;
+  }}
+
   async function handleAction(action, payload) {{
     payload = payload || {{}};
     if (action === 'set_yolo') {{
@@ -1967,6 +2291,151 @@ pub fn build_bridge_init_script(
       customRules = (payload.rules && typeof payload.rules === 'object') ? payload.rules : {{}};
       tickObserver();
       return {{ ok: true, active_rules: customRules }};
+    }}
+    if (action === 'set_mode') {{
+      const requested = String(payload.mode || '').trim();
+      if (!requested) return {{ ok: false, error: 'mode is required' }};
+      const toggles = getModeToggles();
+      const matchedKey = Object.keys(toggles).find(k => k.toLowerCase() === requested.toLowerCase());
+      const selector = payload.selector ? String(payload.selector) : (matchedKey ? toggles[matchedKey] : '');
+      const modeName = matchedKey || requested;
+      if (!selector) {{
+        return {{
+          ok: false,
+          error: 'unknown mode `' + requested + '` (no matching selector in customRules.mode_toggles)',
+          mode: requested,
+          available_modes: detectPageMode().available_modes,
+        }};
+      }}
+      const el = querySelectorDeep(selector);
+      if (!el) {{
+        return {{
+          ok: false,
+          error: 'mode toggle element not found for selector: ' + selector,
+          mode: modeName,
+          selector,
+          available_modes: detectPageMode().available_modes,
+        }};
+      }}
+      if (isDisabled(el)) {{
+        return {{ ok: false, error: 'mode toggle button is disabled', mode: modeName, selector }};
+      }}
+      const readPressed = (node) => {{
+        if (!node) return false;
+        const ap = node.getAttribute('aria-pressed');
+        if (ap === 'true') return true;
+        if (ap === 'false') return false;
+        return node.getAttribute('aria-selected') === 'true';
+      }};
+      const beforePressed = readPressed(el);
+      if (beforePressed) {{
+        return {{
+          ok: true,
+          mode: modeName,
+          changed: false,
+          verified: true,
+          before_pressed: true,
+          after_pressed: true,
+          selector: cssPath(el),
+          page_mode: detectPageMode().page_mode || modeName,
+          model_label: detectModelAndSteps().modelLabel,
+        }};
+      }}
+      clickElement(el);
+      let afterPressed = false;
+      for (let attempt = 0; attempt < 10; attempt++) {{
+        await new Promise(r => setTimeout(r, 100));
+        const fresh = querySelectorDeep(selector) || el;
+        afterPressed = readPressed(fresh);
+        if (afterPressed) break;
+      }}
+      const modeState = detectPageMode();
+      return {{
+        ok: true,
+        mode: modeName,
+        changed: true,
+        verified: afterPressed,
+        before_pressed: beforePressed,
+        after_pressed: afterPressed,
+        selector: cssPath(querySelectorDeep(selector) || el),
+        page_mode: modeState.page_mode,
+        available_modes: modeState.available_modes,
+        model_label: detectModelAndSteps().modelLabel,
+      }};
+    }}
+    if (action === 'upload_file') {{
+      const filename = String(payload.filename || 'upload.bin');
+      const mimeType = String(payload.mime_type || 'application/octet-stream');
+      const dataB64 = String(payload.data_b64 || '');
+      let inputEl = null;
+      if (payload.selector) {{
+        inputEl = querySelectorDeep(String(payload.selector));
+      }} else {{
+        const candidates = queryAllDeep(['input[type="file"]']);
+        let bestScore = -9999;
+        for (const cand of candidates) {{
+          const sc = scoreFileInputForUpload(cand, filename, mimeType);
+          if (sc > bestScore) {{
+            bestScore = sc;
+            inputEl = cand;
+          }}
+        }}
+      }}
+      if (!inputEl || inputEl.tagName.toLowerCase() !== 'input' || String(inputEl.getAttribute('type') || '').toLowerCase() !== 'file') {{
+        return {{
+          ok: false,
+          error: payload.selector
+            ? ('file input not found for selector: ' + payload.selector)
+            : 'no <input type="file"> found on page',
+        }};
+      }}
+      const binStr = atob(dataB64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+      const file = new File([bytes], filename, {{ type: mimeType, lastModified: Date.now() }});
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const beforeChips = readAttachmentChips();
+      const beforeChipKeys = new Set(beforeChips.map(c => c.selector + '|' + c.text + '|' + c.aria_label));
+      const beforeFp = domFingerprint();
+      const filesSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files')?.set;
+      if (filesSetter) {{
+        filesSetter.call(inputEl, dt.files);
+      }} else {{
+        inputEl.files = dt.files;
+      }}
+      const assignedCount = inputEl.files ? inputEl.files.length : 0;
+      inputEl.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
+      inputEl.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }}));
+      let afterChips = beforeChips;
+      let newChips = [];
+      for (let attempt = 0; attempt < 8; attempt++) {{
+        await new Promise(r => setTimeout(r, 150));
+        afterChips = readAttachmentChips();
+        newChips = afterChips.filter(c => !beforeChipKeys.has(c.selector + '|' + c.text + '|' + c.aria_label));
+        if (newChips.length > 0) break;
+      }}
+      const stem = filename.replace(/\.[^.]+$/, '').toLowerCase();
+      const chipMatchedName = afterChips.some(c =>
+        (c.text + ' ' + c.aria_label).toLowerCase().includes(filename.toLowerCase())
+        || (stem.length >= 3 && (c.text + ' ' + c.aria_label).toLowerCase().includes(stem))
+      );
+      return {{
+        ok: true,
+        uploaded: assignedCount > 0,
+        filename,
+        mime_type: mimeType,
+        size_bytes: bytes.length,
+        matched_input_selector: cssPath(inputEl),
+        matched_accept: inputEl.getAttribute('accept') || '',
+        files_assigned: assignedCount,
+        change_dispatched: true,
+        dom_changed: domFingerprint() !== beforeFp,
+        chip_detected: newChips.length > 0 || chipMatchedName,
+        attachment_chips: afterChips,
+        new_attachment_chips: newChips,
+        upload_in_progress: !!findBusyIndicator(),
+      }};
     }}
     if (action === 'audit_log') {{
       return {{ ok: true, count: auditLog.length, entries: auditLog.slice(-50) }};
@@ -2207,17 +2676,26 @@ pub fn build_bridge_init_script(
         }});
       }}
 
-      const {{ state, approval, blocker }} = computeState();
+      const stObj = computeState();
+      const {{ state, approval, blocker, waitingUser, failure }} = stObj;
       const now = Date.now();
 
       // Built-in Human Intervention Probe state machine:
       // idle -> pending_intervention -> resolved
-      if (approval || blocker || state === 'login_required') {{
-        const summary = approval ? approval.summary : (blocker ? blocker.summary : 'Login required on ' + location.hostname);
+      // Hard invariant: `awaiting_user_input` (e.g. Gemini Task asking the user
+      // a domain question) is NEVER auto-clicked by YOLO.
+      if (approval || blocker || waitingUser || state === 'login_required') {{
+        const summary = approval
+          ? approval.summary
+          : (blocker
+            ? blocker.summary
+            : (waitingUser ? waitingUser.summary : 'Login required on ' + location.hostname));
         const sig = summary.slice(0, 200);
         const cookieYoloBtn = (blocker && blocker.kind === 'cookie_consent' && customRules.allow_cookie_accept === true)
           ? blocker.acceptBtn : null;
-        const canYoloClick = yoloEnabled && !isBlockedYoloOrigin()
+        const canYoloClick = state !== 'awaiting_user_input'
+          && yoloEnabled
+          && !isBlockedYoloOrigin()
           && ((!!approval && !!approval.approveBtn && !approval.blockedReason) || !!cookieYoloBtn);
         const yoloTargetBtn = (approval && approval.approveBtn) || cookieYoloBtn;
         const yoloMatchedRule = (approval && approval.matchedRule) || (cookieYoloBtn ? 'cookie_consent_allow' : 'default_allowlist');
@@ -2255,16 +2733,23 @@ pub fn build_bridge_init_script(
           lastApprovalAt = now;
           const kindLabel = state === 'login_required'
             ? 'login_wall'
-            : (blocker ? blocker.kind : 'approval_prompt');
+            : (state === 'awaiting_user_input'
+              ? 'awaiting_user_input'
+              : (blocker ? blocker.kind : 'approval_prompt'));
           report('approval_needed', null, {{
             needs_user: true,
             intervention_kind: kindLabel,
+            yolo_blocked: state === 'awaiting_user_input' ? true : undefined,
             summary: summary.slice(0, 500),
-            selector: approval && approval.approveBtn ? cssPath(approval.approveBtn) : (blocker ? blocker.selector : null),
+            selector: approval && approval.approveBtn
+              ? cssPath(approval.approveBtn)
+              : (blocker ? blocker.selector : (waitingUser ? waitingUser.selector : null)),
             buttons: approval ? approval.buttons : ((blocker && blocker.buttons) || []),
-            blocked_reason: approval
-              ? (approval.blockedReason || (isBlockedYoloOrigin() ? 'blocked_origin' : (!yoloEnabled ? 'yolo_off' : 'no_allowlisted_button')))
-              : kindLabel,
+            blocked_reason: state === 'awaiting_user_input'
+              ? 'awaiting_user_input_never_yolo'
+              : (approval
+                ? (approval.blockedReason || (isBlockedYoloOrigin() ? 'blocked_origin' : (!yoloEnabled ? 'yolo_off' : 'no_allowlisted_button')))
+                : kindLabel),
             yolo_origin_blocked: isBlockedYoloOrigin(),
             url: curUrl,
             title: curTitle,
@@ -2275,31 +2760,44 @@ pub fn build_bridge_init_script(
         interventionPhase = 'resolved';
       }}
 
-      // Distinguish streaming generation (thinking) vs real DOM idle.
+      // Distinguish streaming generation (thinking) vs real turn completion / DOM idle.
       if (state === 'thinking') {{
         hadActivitySinceIdle = true;
         domIdleEmittedForBurst = false;
       }}
       const idleThresholdMs = Math.max(1000, Math.min(Number(customRules.idle_ms) || 3000, 30000));
-      if (lastState === 'thinking' && state === 'idle') {{
+      if (lastState === 'thinking' && state !== 'thinking') {{
         const items = readTranscriptItems(4);
         const lastReply = items.length ? items[items.length - 1].text.slice(0, 1200) : '';
+        const outcomeInfo = deriveTurnOutcome(stObj);
+        const {{ modelLabel }} = detectModelAndSteps();
+        const {{ page_mode }} = detectPageMode();
         domIdleEmittedForBurst = true;
         hadActivitySinceIdle = false;
         report('turn_done', null, {{
           state,
+          outcome: outcomeInfo.outcome,
+          failure_code: outcomeInfo.failure_code,
+          failure_reason: outcomeInfo.failure_reason,
+          waiting_summary: outcomeInfo.waiting_summary,
+          page_mode,
+          model_label: modelLabel,
           url: curUrl,
           title: curTitle,
           last_reply: lastReply,
           quiet_ms: now - lastDomMutationAt,
           timestamp: new Date().toISOString(),
         }});
-      }} else if (state === 'idle' && hadActivitySinceIdle && !domIdleEmittedForBurst && (now - lastDomMutationAt) >= idleThresholdMs) {{
+      }} else if ((state === 'idle' || state === 'failed') && hadActivitySinceIdle && !domIdleEmittedForBurst && (now - lastDomMutationAt) >= idleThresholdMs) {{
         domIdleEmittedForBurst = true;
         hadActivitySinceIdle = false;
         const items = readTranscriptItems(3);
+        const outcomeInfo = deriveTurnOutcome(stObj);
         report('dom_idle', null, {{
           state,
+          outcome: outcomeInfo.outcome,
+          failure_code: outcomeInfo.failure_code,
+          failure_reason: outcomeInfo.failure_reason,
           url: curUrl,
           title: curTitle,
           quiet_ms: now - lastDomMutationAt,
@@ -2311,8 +2809,15 @@ pub fn build_bridge_init_script(
       if (state !== lastState) {{
         lastState = state;
         const {{ modelLabel, steps }} = detectModelAndSteps();
+        const {{ page_mode }} = detectPageMode();
+        const outcomeInfo = deriveTurnOutcome(stObj);
         report('state', null, {{
           state,
+          outcome: state === 'thinking' ? null : outcomeInfo.outcome,
+          failure_code: failure ? failure.failure_code : null,
+          failure_reason: failure ? failure.failure_reason : null,
+          waiting_summary: waitingUser ? waitingUser.summary : null,
+          page_mode,
           intervention_phase: interventionPhase,
           url: curUrl,
           title: curTitle,
@@ -3325,6 +3830,7 @@ pub async fn page_session_action(
         "audit_log",
         "set_yolo",
         "set_rules",
+        "set_mode",
     ];
     if !ALLOWED_ACTIONS.contains(&action.as_str()) {
         return Err(format!("unsupported page action `{action}`"));
@@ -3502,22 +4008,7 @@ pub async fn page_session_read_download(
     let raw = std::fs::read(&rec.path).map_err(|e| format!("failed to read download: {e}"))?;
     let truncated = raw.len() > cap;
     let slice = if truncated { &raw[..cap] } else { &raw[..] };
-    let lower_name = rec.filename.to_ascii_lowercase();
-    let mime = if lower_name.ends_with(".png") {
-        "image/png"
-    } else if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower_name.ends_with(".webp") {
-        "image/webp"
-    } else if lower_name.ends_with(".json") {
-        "application/json"
-    } else if lower_name.ends_with(".csv") {
-        "text/csv"
-    } else if lower_name.ends_with(".txt") || lower_name.ends_with(".md") || lower_name.ends_with(".log") {
-        "text/plain"
-    } else {
-        "application/octet-stream"
-    };
+    let mime = guess_mime_from_filename(&rec.filename);
     let is_image = mime.starts_with("image/");
     if !is_image {
         if let Ok(text) = std::str::from_utf8(slice) {
@@ -3541,6 +4032,214 @@ pub async fn page_session_read_download(
         "truncated": truncated,
         "content": b64,
     }))
+}
+
+fn guess_mime_from_filename(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
+    } else if lower.ends_with(".tsv") {
+        "text/tab-separated-values"
+    } else if lower.ends_with(".md") {
+        "text/markdown"
+    } else if lower.ends_with(".txt")
+        || lower.ends_with(".log")
+        || lower.ends_with(".rs")
+        || lower.ends_with(".py")
+        || lower.ends_with(".js")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".sh")
+    {
+        "text/plain"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".xml") {
+        "application/xml"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[tauri::command]
+pub async fn page_session_upload_file(
+    window: tauri::Webview,
+    state: tauri::State<'_, Arc<PageSessionState>>,
+    page_id: String,
+    root_id: Option<String>,
+    rel_path: Option<String>,
+    download_id: Option<String>,
+    selector: Option<String>,
+    filename: Option<String>,
+    mime_type: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    require_business_window(&window)?;
+    let page_id = sanitize_page_id(&page_id)?;
+    let parent_label = window.label().to_string();
+    let profile = crate::require_profile_for_label(window.app_handle(), &parent_label)?;
+
+    let (child_label, nonce, download_rec) = {
+        let idx = state.by_owner_and_page.lock().unwrap();
+        let Some(label) = idx.get(&(parent_label.clone(), page_id)).cloned() else {
+            return Err("page session not open in this window".to_string());
+        };
+        let entries = state.entries.lock().unwrap();
+        let Some(entry) = entries.get(&label) else {
+            return Err("page session entry missing".to_string());
+        };
+        let dl = download_id.as_deref().and_then(|did| {
+            entry
+                .downloads
+                .iter()
+                .find(|d| d.id == did || d.filename == did)
+                .cloned()
+        });
+        (label, entry.nonce.clone(), dl)
+    };
+
+    let (data_b64, resolved_name, size_bytes) = if let Some(did) = download_id.as_deref() {
+        let rec = download_rec
+            .ok_or_else(|| format!("download `{did}` not found on this page session"))?;
+        let path_str = rec.path.clone();
+        let raw = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&path_str)
+                .map_err(|e| format!("failed to stat download file: {e}"))?;
+            if meta.len() > MAX_UPLOAD_FILE_BYTES {
+                return Err(format!(
+                    "download file is {} bytes, over the {MAX_UPLOAD_FILE_BYTES}-byte upload cap",
+                    meta.len()
+                ));
+            }
+            std::fs::read(&path_str).map_err(|e| format!("failed to read download file: {e}"))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        use base64::Engine as _;
+        let len = raw.len() as u64;
+        (
+            base64::engine::general_purpose::STANDARD.encode(&raw),
+            rec.filename,
+            len,
+        )
+    } else {
+        let root_id_str = root_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "page_session_upload_file requires either (root_id + rel_path) from a granted local directory or download_id".to_string()
+            })?
+            .to_string();
+        let rel = rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "rel_path is required when uploading from a granted local directory".to_string())?
+            .to_string();
+        let grant = crate::agent::grant_for_root(&profile.id, &root_id_str).await?;
+        let rel_for_read = rel.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            omtn_agent::fs_read_bounded(&grant, &rel_for_read, MAX_UPLOAD_FILE_BYTES)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let inferred_name = std::path::Path::new(&rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("upload.bin")
+            .to_string();
+        (out.data_b64, inferred_name, out.size)
+    };
+
+    let final_name = sanitize_download_filename(
+        filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&resolved_name),
+    );
+    let final_mime = mime_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| guess_mime_from_filename(&final_name).to_string());
+
+    let child = window
+        .app_handle()
+        .get_webview(&child_label)
+        .ok_or_else(|| "page session webview not found".to_string())?;
+
+    let req_id = format!(
+        "req-{}-{}",
+        Instant::now().elapsed().as_nanos(),
+        &generate_nonce()[..12]
+    );
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut pending = state.pending.lock().unwrap();
+        pending.insert((child_label.clone(), req_id.clone()), tx);
+    }
+
+    let payload_val = serde_json::json!({
+        "filename": final_name,
+        "mime_type": final_mime,
+        "size_bytes": size_bytes,
+        "data_b64": data_b64,
+        "selector": selector.unwrap_or_default(),
+    });
+    if let Err(err) = dispatch_eval_action(&child, &nonce, &req_id, "upload_file", &payload_val) {
+        state
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&(child_label.clone(), req_id));
+        return Err(err);
+    }
+
+    let wait_ms = timeout_ms
+        .unwrap_or(DEFAULT_ACTION_TIMEOUT_MS)
+        .clamp(1000, MAX_ACTION_TIMEOUT_MS);
+
+    match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err("page session upload cancelled (webview closed)".to_string()),
+        Err(_) => {
+            state
+                .pending
+                .lock()
+                .unwrap()
+                .remove(&(child_label, req_id));
+            Err(format!("page session upload timed out after {wait_ms}ms"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -3812,5 +4511,84 @@ mod tests {
         assert!(script.contains("login_page_requires_user"));
         assert!(script.contains("login_form_input"));
         assert!(script.contains("login_flow_action"));
+    }
+
+    #[test]
+    fn bridge_script_tightens_deferred_layout_mode_api_six_states_and_upload() {
+        let script = build_bridge_init_script(
+            "page_gemini_v2",
+            "0123456789abcdef",
+            true,
+            &serde_json::json!({}),
+        );
+        // P0: isLayoutDeferred must NOT trigger on document.hidden alone
+        let deferred_fn = script
+            .split("function isLayoutDeferred()")
+            .nth(1)
+            .and_then(|s| s.split("function isSubtreeSkipped").next())
+            .expect("isLayoutDeferred body present");
+        assert!(
+            !deferred_fn.contains("document.hidden"),
+            "isLayoutDeferred must not key off document.hidden alone"
+        );
+        assert!(deferred_fn.contains("r.width < 1 && r.height < 1"));
+
+        // P0: busy fallback excludes decorative aria-busy containers and determinate bars
+        assert!(script.contains("function findBusyIndicator()"));
+        assert!(script.contains("hotline-card-live-region"));
+        assert!(script.contains("mat-progress-bar:not([mode=\"determinate\"])"));
+        assert!(script.contains("button[aria-label=\"Stop response\"]"));
+
+        // A: mode toggles + mode picker + idempotent set_mode
+        assert!(script.contains("function getModeToggles()"));
+        assert!(script.contains("function detectPageMode()"));
+        assert!(script.contains("chat-spark-toggle gem-segmented-button:nth-of-type(2) button"));
+        assert!(script.contains("button[data-test-id=\"bard-mode-menu-button\"]"));
+        assert!(script.contains("if (action === 'set_mode')"));
+
+        // B: 6 states, 4 failure codes, awaiting_user_input never YOLO, rich turn_done
+        assert!(script.contains("function detectWaitingForUser()"));
+        assert!(script.contains("spark-waiting-for-user-banner"));
+        assert!(script.contains("function detectFailure()"));
+        assert!(script.contains("quota_or_rate_limit"));
+        assert!(script.contains("safety_blocked"));
+        assert!(script.contains("network_error"));
+        assert!(script.contains("generation_error"));
+        assert!(script.contains("awaiting_user_input_never_yolo"));
+        assert!(script.contains("state !== 'awaiting_user_input'"));
+        assert!(script.contains("function deriveTurnOutcome(stObj)"));
+
+        // C: real input[type="file"] upload with accept scoring + chip check
+        assert!(script.contains("function scoreFileInputForUpload(inputEl, filename, mimeType)"));
+        assert!(script.contains("if (action === 'upload_file')"));
+        assert!(script.contains("HTMLInputElement.prototype, 'files'"));
+    }
+
+    #[test]
+    fn guess_mime_from_filename_covers_upload_and_download_types() {
+        assert_eq!(guess_mime_from_filename("export.csv"), "text/csv");
+        assert_eq!(guess_mime_from_filename("notes.md"), "text/markdown");
+        assert_eq!(guess_mime_from_filename("main.py"), "text/plain");
+        assert_eq!(guess_mime_from_filename("lib.rs"), "text/plain");
+        assert_eq!(guess_mime_from_filename("shot.png"), "image/png");
+        assert_eq!(guess_mime_from_filename("spec.pdf"), "application/pdf");
+        assert_eq!(guess_mime_from_filename("archive.zip"), "application/zip");
+        assert_eq!(guess_mime_from_filename("data.json"), "application/json");
+        assert_eq!(guess_mime_from_filename("blob.unknown"), "application/octet-stream");
+    }
+
+    #[test]
+    fn fs_read_bounded_enforces_grant_boundary_and_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("probe.txt");
+        std::fs::write(&file_path, b"line1\nline2\nline3\n").unwrap();
+        let grant = omtn_agent::FsGrant {
+            path: dir.path().to_string_lossy().to_string(),
+            mode: omtn_agent::FsGrantMode::Read,
+        };
+        let ok = omtn_agent::fs_read_bounded(&grant, "probe.txt", 1024).unwrap();
+        assert_eq!(ok.size, 18);
+        assert!(omtn_agent::fs_read_bounded(&grant, "../escape.txt", 1024).is_err());
+        assert!(omtn_agent::fs_read_bounded(&grant, "probe.txt", 5).is_err());
     }
 }

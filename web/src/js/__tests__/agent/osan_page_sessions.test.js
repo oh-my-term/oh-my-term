@@ -152,14 +152,14 @@ function makeMockApp() {
 }
 
 describe('Osan Page Session tools & event bus', () => {
-    it('registers the page_sessions tool group and all 16 tools', () => {
+    it('registers the page_sessions tool group and all 17 tools', () => {
         const group = TOOL_GROUPS.find((g) => g.id === 'page_sessions');
         expect(group).toBeTruthy();
         expect(group.tools).toEqual([
             'page_session_create', 'page_session_close', 'page_session_read',
             'page_dom_snapshot', 'page_wait_for',
             'page_click', 'page_type', 'page_press', 'page_screenshot',
-            'page_eval', 'page_downloads',
+            'page_eval', 'page_downloads', 'page_upload_file',
             'page_inject_script', 'page_eject_script', 'page_list_scripts',
             'page_session_prompt', 'page_session_control',
         ]);

@@ -225,7 +225,7 @@ where
     .map_err(|e| e.to_string())?
 }
 
-async fn grant_for_root(profile_id: &str, root_id: &str) -> Result<omtn_agent::FsGrant, String> {
+pub(crate) async fn grant_for_root(profile_id: &str, root_id: &str) -> Result<omtn_agent::FsGrant, String> {
     read_grants(profile_id)
         .await?
         .get(root_id)

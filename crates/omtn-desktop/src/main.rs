@@ -9817,6 +9817,7 @@ fn main() {
             page_session::page_session_list,
             page_session::page_session_downloads,
             page_session::page_session_read_download,
+            page_session::page_session_upload_file,
             page_session::page_session_report,
         ]))
         .setup(move |app| {

@@ -510,8 +510,13 @@
             yolo: !!rec.yolo,
             rules: rec.rules || {},
             page_state: rec.page_state || 'idle',
+            page_mode: rec.page_mode || '',
             model_label: rec.model_label || '',
             steps: rec.steps || '',
+            outcome: rec.outcome || null,
+            failure_code: rec.failure_code || null,
+            failure_reason: rec.failure_reason || null,
+            waiting_summary: rec.waiting_summary || null,
             last_title: rec.last_title || '',
             auto_approved_count: rec.auto_approved_count || 0,
             downloads_count: rec.downloads_count || 0,
@@ -634,9 +639,25 @@
             rec.page_state = payload.state;
             changed = true;
         }
+        if (typeof payload.page_mode === 'string' && payload.page_mode !== rec.page_mode) {
+            rec.page_mode = payload.page_mode;
+            changed = true;
+        }
         if (typeof payload.model_label === 'string' && payload.model_label !== rec.model_label) {
             rec.model_label = payload.model_label;
             changed = true;
+        }
+        if (typeof payload.outcome === 'string' || payload.outcome === null) {
+            rec.outcome = payload.outcome;
+        }
+        if (typeof payload.failure_code === 'string' || payload.failure_code === null) {
+            rec.failure_code = payload.failure_code;
+        }
+        if (typeof payload.failure_reason === 'string' || payload.failure_reason === null) {
+            rec.failure_reason = payload.failure_reason;
+        }
+        if (typeof payload.waiting_summary === 'string' || payload.waiting_summary === null) {
+            rec.waiting_summary = payload.waiting_summary;
         }
         if (typeof payload.steps === 'string') {
             rec.steps = payload.steps;
@@ -646,7 +667,9 @@
             changed = true;
         }
         if (kind === 'approval_needed') {
-            rec.page_state = 'awaiting_approval';
+            rec.page_state = payload.intervention_kind === 'awaiting_user_input'
+                ? 'awaiting_user_input'
+                : 'awaiting_approval';
             rec.pending_approval = payload;
             changed = true;
         } else if (kind === 'yolo_approved') {
@@ -671,11 +694,11 @@
                 count: rec.auto_approved_count,
             }));
         } else if (kind === 'turn_done' || kind === 'dom_idle') {
-            rec.page_state = 'idle';
-            rec.pending_approval = null;
+            rec.page_state = typeof payload.state === 'string' && payload.state ? payload.state : 'idle';
+            if (rec.page_state === 'idle') rec.pending_approval = null;
             if (payload.last_reply) rec.last_reply = String(payload.last_reply);
             changed = true;
-            if (rec.close_policy === 'auto_on_complete' || rec.close_policy === 'auto_on_idle') {
+            if (rec.page_state === 'idle' && (rec.close_policy === 'auto_on_complete' || rec.close_policy === 'auto_on_idle')) {
                 setTimeout(() => { void this.deletePageSession(pageId); }, 1500);
             }
         } else if (kind === 'download_finished') {
@@ -1747,6 +1770,40 @@
             pageId: sessionId,
             downloadId: String(downloadId || ''),
             maxBytes,
+        });
+    }
+
+    async _pageUploadFile(sessionId, {
+        rootId = null,
+        relPath = null,
+        downloadId = null,
+        selector = '',
+        filename = '',
+        mimeType = '',
+        timeoutMs = 15000,
+    } = {}) {
+        const rec = this._getPageSessionRec(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageSessionsSupported()) {
+            throw new Error('Embedded Page Session file upload requires desktop native shell (omtn-desktop)');
+        }
+        if (!this._pageNativeOpen?.has(sessionId)) {
+            const opened = await this._ensureNativePageOpen(sessionId);
+            if (!opened) {
+                const detail = this._pageLastOpenError?.get(sessionId);
+                throw new Error(`Failed to open native page session "${sessionId}"${detail ? `: ${detail}` : ''}`);
+            }
+            await new Promise(r => setTimeout(r, 400));
+        }
+        return this._pageInvoke('page_session_upload_file', {
+            pageId: sessionId,
+            rootId: rootId || null,
+            relPath: relPath || null,
+            downloadId: downloadId || null,
+            selector: selector || null,
+            filename: filename || null,
+            mimeType: mimeType || null,
+            timeoutMs,
         });
     }
 

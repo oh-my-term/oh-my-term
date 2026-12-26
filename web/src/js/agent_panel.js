@@ -7845,25 +7845,21 @@
         // leak into the next live turnEnd (nested folds; review P1-B).
         this._agentReplaying = true;
         let lastUserTs = 0;
-        let turnNodes = [];
-        const flushTurn = () => {
-            if (!turnNodes.length) return;
-            const live = turnNodes.filter((n) => n && n.isConnected);
-            turnNodes = [];
+        // Match ACP (`acp_view.js`): fold contiguous tool/thought runs while
+        // keeping every assistant prose message expanded at top level.
+        let processRun = [];
+        const flushProcessRun = (followedByAssistant) => {
+            if (!processRun.length) return;
+            const live = processRun.filter((n) => n && n.isConnected);
+            processRun = [];
             if (!live.length) return;
-            const last = live[live.length - 1];
-            const hasFinalReply = last && last.classList.contains('agent-msg-assistant');
-            const intermediate = hasFinalReply ? live.slice(0, -1) : live;
-            if (hasFinalReply && intermediate.length >= 1) {
-                const hasProcess = intermediate.some((n) => n.classList.contains('agent-tool')
-                    || n.classList.contains('agent-thinking'));
-                if (hasProcess || intermediate.length >= 2) {
-                    this._agentFoldNodes(intermediate, { mode: 'turn_summary' });
-                }
-            } else if (!hasFinalReply && intermediate.length >= 2) {
-                this._agentFoldNodes(intermediate, { mode: 'tool_chain' });
+            if (followedByAssistant) {
+                this._agentFoldNodes(live, { mode: 'turn_summary' });
+            } else if (live.length >= 2) {
+                this._agentFoldNodes(live, { mode: 'tool_chain' });
             }
         };
+        const flushTurn = () => flushProcessRun(false);
         try {
             for (const m of messages || []) {
                 // Aggregate an assistant message's text blocks into ONE
@@ -7876,12 +7872,12 @@
                     if (thinking) {
                         const thinkEl = this._agentThinkingNode(thinking);
                         this._agentAppendTranscriptNode(document.getElementById('agentTranscript'), thinkEl);
-                        turnNodes.push(thinkEl);
+                        processRun.push(thinkEl);
                     }
                     if (text) {
+                        flushProcessRun(true);
                         const durMs = (m._ts && lastUserTs && m._ts > lastUserTs) ? m._ts - lastUserTs : 0;
-                        const msgEl = this._agentAppendMessage('assistant', text, { ts: m._ts, durationMs: durMs });
-                        if (msgEl) turnNodes.push(msgEl);
+                        this._agentAppendMessage('assistant', text, { ts: m._ts, durationMs: durMs });
                     }
                     if (m._ts) this._agentReplayToolBaseTs = m._ts;
                 }
@@ -7905,7 +7901,7 @@
                         }
                     } else if (b.type === 'tool_use') {
                         const card = this._agentAppendToolStart(b);
-                        if (card) turnNodes.push(card);
+                        if (card) processRun.push(card);
                     } else if (b.type === 'tool_result') {
                         // replayed tool duration ≈ the tool_result row's _ts
                         // minus the owning assistant's _ts (second-precision
@@ -8402,9 +8398,10 @@
                         durationMs: this._agentTurnUserTs ? ts - this._agentTurnUserTs : 0,
                     });
                 }
-                if (!this._agentReplaying && msgNode && this._agentTurnNodes
-                    && !this._agentTurnNodes.includes(msgNode)) {
-                    this._agentTurnNodes.push(msgNode);
+                // Match ACP: seal any preceding tool/thought run above this
+                // assistant message and keep assistant prose expanded at top level.
+                if (!this._agentReplaying) {
+                    this._agentSealLiveProcessSegment();
                 }
             } else {
                 const node = delta.closest('.agent-msg');
@@ -8415,10 +8412,10 @@
         }
         const durMs = this._agentTurnUserTs ? ts - this._agentTurnUserTs : 0;
         if (text) {
-            const msgNode = this._agentAppendMessage('assistant', text, { ts, durationMs: durMs });
-            if (!this._agentReplaying && msgNode && this._agentTurnNodes) {
-                this._agentTurnNodes.push(msgNode);
+            if (!this._agentReplaying) {
+                this._agentSealLiveProcessSegment();
             }
+            this._agentAppendMessage('assistant', text, { ts, durationMs: durMs });
         }
     }
 
@@ -9378,7 +9375,7 @@
             const q = String(filterInput.value || '').trim().toLowerCase();
             let shown = 0;
             for (const chat of chats) {
-                const title = String(chat.title || this._agentT('agent_untitled_chat') || 'Untitled');
+                const title = String(chat.title || this._agentT('acp_history_untitled') || 'Untitled');
                 const preview = String(chat.preview || '');
                 const model = String(chat.model || '');
                 if (q) {
@@ -9428,11 +9425,14 @@
                     top.appendChild(b);
                 }
                 const ts = chat.updated_at || chat.created_at;
-                if (ts && typeof this._agentRelativeTime === 'function') {
-                    const timeEl = document.createElement('span');
-                    timeEl.className = 'osan-scope-check-device';
-                    timeEl.textContent = this._agentRelativeTime(ts);
-                    top.appendChild(timeEl);
+                if (ts) {
+                    const fmt = this._agentFmtTs(ts);
+                    if (fmt) {
+                        const timeEl = document.createElement('span');
+                        timeEl.className = 'osan-scope-check-device';
+                        timeEl.textContent = fmt;
+                        top.appendChild(timeEl);
+                    }
                 }
                 const sub = document.createElement('div');
                 sub.className = 'osan-scope-check-sub';
@@ -9745,8 +9745,31 @@
         return group;
     }
 
+    _agentSealLiveProcessSegment(opts = {}) {
+        const nodes = (this._agentTurnNodes || []).filter((n) => n && n.isConnected
+            && (n.classList.contains('agent-tool') || n.classList.contains('agent-thinking')));
+        const group = this._agentLiveFoldGroup && this._agentLiveFoldGroup.isConnected
+            ? this._agentLiveFoldGroup : null;
+        this._agentTurnNodes = [];
+        this._agentLiveFoldGroup = null;
+        if (!nodes.length) return;
+        const turnFailed = !!opts.turnFailed;
+        if (!group) {
+            this._agentFoldNodes(nodes, { mode: 'turn_summary', turnFailed });
+        } else {
+            group.dataset.foldMode = 'turn_summary';
+            if (turnFailed) group.dataset.turnFailed = '1';
+            const itemsHost = group.querySelector('.agent-fold-items');
+            for (const node of nodes) {
+                if (node.parentNode !== itemsHost) itemsHost.appendChild(node);
+            }
+            this._agentRefreshFoldGroup(group);
+        }
+    }
+
     _agentUpdateLiveFoldGroup() {
-        const nodes = (this._agentTurnNodes || []).filter((n) => n && n.isConnected);
+        const nodes = (this._agentTurnNodes || []).filter((n) => n && n.isConnected
+            && (n.classList.contains('agent-tool') || n.classList.contains('agent-thinking')));
         if (nodes.length < 2) return;
         let group = this._agentLiveFoldGroup;
         if (!group || !group.isConnected) {
@@ -9764,40 +9787,21 @@
     }
 
     _agentFinalizeTurnFold(outcome) {
-        const nodes = (this._agentTurnNodes || []).filter((n) => n && n.isConnected);
+        const nodes = (this._agentTurnNodes || []).filter((n) => n && n.isConnected
+            && (n.classList.contains('agent-tool') || n.classList.contains('agent-thinking')));
         const turnFailed = !!(outcome && outcome.status === 'error');
         if (!nodes.length) return;
-        const last = nodes[nodes.length - 1];
-        const hasFinalReply = last && last.classList.contains('agent-msg-assistant')
-            && !last.closest('.agent-fold-group');
-        const intermediate = hasFinalReply ? nodes.slice(0, -1) : nodes;
-        let group = this._agentLiveFoldGroup && this._agentLiveFoldGroup.isConnected
+        const group = this._agentLiveFoldGroup && this._agentLiveFoldGroup.isConnected
             ? this._agentLiveFoldGroup : null;
-        if (hasFinalReply && intermediate.length >= 1) {
-            const hasProcess = intermediate.some((n) => n.classList.contains('agent-tool')
-                || n.classList.contains('agent-thinking'));
-            if (hasProcess || intermediate.length >= 2) {
-                if (!group) {
-                    this._agentFoldNodes(intermediate, { mode: 'turn_summary', turnFailed });
-                } else {
-                    group.dataset.foldMode = 'turn_summary';
-                    if (turnFailed) group.dataset.turnFailed = '1';
-                    const itemsHost = group.querySelector('.agent-fold-items');
-                    for (const node of intermediate) {
-                        if (node.parentNode !== itemsHost) itemsHost.appendChild(node);
-                    }
-                    this._agentRefreshFoldGroup(group);
-                }
-            }
-        } else if (group) {
+        if (group) {
             if (turnFailed) group.dataset.turnFailed = '1';
             const itemsHost = group.querySelector('.agent-fold-items');
-            for (const node of intermediate) {
+            for (const node of nodes) {
                 if (node.parentNode !== itemsHost) itemsHost.appendChild(node);
             }
             this._agentRefreshFoldGroup(group);
-        } else if (intermediate.length >= 2) {
-            this._agentFoldNodes(intermediate, { mode: 'tool_chain', turnFailed });
+        } else if (nodes.length >= 2) {
+            this._agentFoldNodes(nodes, { mode: 'tool_chain', turnFailed });
         }
     }
 

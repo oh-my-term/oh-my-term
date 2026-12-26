@@ -38,7 +38,7 @@ export const TOOL_GROUPS = [
             'page_session_create', 'page_session_close', 'page_session_read',
             'page_dom_snapshot', 'page_wait_for',
             'page_click', 'page_type', 'page_press', 'page_screenshot',
-            'page_eval', 'page_downloads',
+            'page_eval', 'page_downloads', 'page_upload_file',
             'page_inject_script', 'page_eject_script', 'page_list_scripts',
             'page_session_prompt', 'page_session_control',
         ],
@@ -5382,7 +5382,7 @@ function registerPageSessionTools(registry, { app, state }) {
 
     registry.register({
         name: 'page_session_read',
-        description: 'Read high-level state of an authorized Page Session: URL, title, adapter, state (idle|thinking|awaiting_approval|login_required), model_label, steps, YOLO flag, auto_approved_count, pending_approval, recent_audit_log, and recent conversation items.',
+        description: 'Read high-level state of an authorized Page Session: URL, title, adapter, state (idle|thinking|awaiting_approval|awaiting_user_input|failed|login_required), outcome, failure_code, failure_reason, waiting_summary, page_mode (e.g. chat|task), available_modes, model_label, steps, YOLO flag, auto_approved_count, pending_approval, recent_audit_log, and recent conversation items.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
@@ -5660,6 +5660,70 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
     });
 
     registry.register({
+        name: 'page_upload_file',
+        description: 'Upload a local file (from a granted Osan directory via path/root_id, or a previously captured page download via download_id) into a real <input type="file"> on an authorized Page Session. Automatically picks the best matching file input by `accept` attribute (or uses explicit `selector`), assigns `HTMLInputElement.files` via DataTransfer, dispatches input+change events, and verifies attachment chips.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                path: { type: 'string', description: 'Local file path inside a granted directory (relative or absolute within a granted folder from file_roots). Mutually exclusive with download_id.' },
+                root_id: { type: 'string', description: 'Optional local grant root_id from file_roots.' },
+                download_id: { type: 'string', description: 'Optional download id or filename previously captured on this Page Session to re-upload.' },
+                selector: { type: 'string', description: 'Optional explicit CSS selector for the target <input type="file">.' },
+                filename: { type: 'string', description: 'Optional override filename presented to the page.' },
+                mime_type: { type: 'string', description: 'Optional override MIME type (inferred from filename if omitted).' },
+                timeout_ms: { type: 'number', description: 'Optional upload timeout in ms (default 15000).' },
+            },
+            required: ['session_id'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_upload_file');
+            if (!app || typeof app._pageUploadFile !== 'function') {
+                throw new Error('page_upload_file: not available in this host');
+            }
+            const downloadId = args.download_id ? String(args.download_id).trim() : '';
+            if (downloadId) {
+                return await callWithSignal(() => app._pageUploadFile(sid, {
+                    downloadId,
+                    selector: args.selector ? String(args.selector) : '',
+                    filename: args.filename ? String(args.filename) : '',
+                    mimeType: args.mime_type ? String(args.mime_type) : '',
+                    timeoutMs: Number(args.timeout_ms) || 15000,
+                }), signal);
+            }
+            const rawPath = args.path ? String(args.path).trim() : '';
+            if (!rawPath) {
+                throw new Error('page_upload_file: either `path` (from a granted local directory) or `download_id` is required');
+            }
+            const mods = typeof window !== 'undefined' ? window.__omtAgentWorkspace : null;
+            const invoke = typeof window !== 'undefined' && typeof window.__omtInvoke === 'function'
+                ? window.__omtInvoke : null;
+            if (!mods || !invoke) {
+                throw new Error('page_upload_file: local directory grants require the desktop native shell (omtn-desktop)');
+            }
+            const target = await resolveLocalGrantTarget(
+                mods,
+                invoke,
+                state,
+                { root_id: args.root_id, path: rawPath },
+                signal,
+                { write: false },
+            );
+            return await callWithSignal(() => app._pageUploadFile(sid, {
+                rootId: target.grant.root_id,
+                relPath: target.relPath,
+                selector: args.selector ? String(args.selector) : '',
+                filename: args.filename ? String(args.filename) : '',
+                mimeType: args.mime_type ? String(args.mime_type) : '',
+                timeoutMs: Number(args.timeout_ms) || 15000,
+            }), signal);
+        },
+    });
+
+    registry.register({
         name: 'page_inject_script',
         description: 'Inject a JS probe or monkeypatch script into an authorized Page Session (bound to its origin, max 64 KiB, SHA-256 audited). Injected scripts can push custom events onto Osan\'s event bus via `window.__omt.emit(name, payload)` (received by watch_subscribe `page_script_event`) and may return a cleanup function invoked on eject. Set `persist: true` to auto-reinstall across page navigations/reloads on the same origin.',
         risk: 'dangerous',
@@ -5756,7 +5820,7 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
 
     registry.register({
         name: 'page_session_control',
-        description: 'Control an authorized Page Session: show/focus a background or detached page in UI (show, focus), demote to background (hide), toggle YOLO mode (set_yolo), hot-update site adapter/YOLO rules (set_rules), approve/deny a pending prompt, stop generation, navigate/reload/back/forward, or read the YOLO auto-click audit_log.',
+        description: 'Control an authorized Page Session: show/focus a background or detached page in UI (show, focus), demote to background (hide), toggle YOLO mode (set_yolo), switch site mode such as Chat/Task idempotently (set_mode), hot-update site adapter/YOLO rules (set_rules), approve/deny a pending prompt, stop generation, navigate/reload/back/forward, or read the YOLO auto-click audit_log.',
         risk: 'mutating',
         input_schema: {
             type: 'object',
@@ -5764,14 +5828,16 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
                 session_id: { type: 'string', description: 'Authorized Page Session id.' },
                 action: {
                     type: 'string',
-                    enum: ['show', 'focus', 'hide', 'set_yolo', 'set_rules', 'approve', 'deny', 'stop', 'navigate', 'reload', 'back', 'forward', 'audit_log'],
+                    enum: ['show', 'focus', 'hide', 'set_yolo', 'set_mode', 'set_rules', 'approve', 'deny', 'stop', 'navigate', 'reload', 'back', 'forward', 'audit_log'],
                 },
                 open_in_split: { type: 'boolean', description: 'For show/focus: prefer placing in an available Split View cell when Split View is active (default true).' },
                 value: { type: 'boolean', description: 'For set_yolo: true/false.' },
+                mode: { type: 'string', description: 'For set_mode: target mode id from customRules.mode_toggles (e.g. "task" or "chat"). Idempotent if already active.' },
+                selector: { type: 'string', description: 'For set_mode: optional CSS selector override for the mode toggle button.' },
                 url: { type: 'string', description: 'For navigate: target http(s) URL.' },
                 rules: {
                     type: 'object',
-                    description: 'For set_rules: custom adapter/YOLO rules ({ adapter?, approval_container_selectors?, approve_button_texts?, deny_button_texts?, keyword_patterns?, extra_deny_patterns?, allow_legal_accept?, allow_send_click?, composer_selectors?, send_button_selectors?, stop_button_selectors?, message_selectors?, idle_ms? }).',
+                    description: 'For set_rules: custom adapter/YOLO rules ({ adapter?, approval_container_selectors?, approve_button_texts?, deny_button_texts?, keyword_patterns?, extra_deny_patterns?, allow_legal_accept?, allow_send_click?, allow_cookie_accept?, composer_selectors?, send_button_selectors?, stop_button_selectors?, busy_selectors?, waiting_user_selectors?, error_selectors?, mode_toggles?, mode_picker_selectors?, message_selectors?, idle_ms? }).',
                 },
             },
             required: ['session_id', 'action'],
@@ -5800,6 +5866,12 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
             if (act === 'set_yolo') {
                 const enabled = await callWithSignal(() => app._pageSetYolo(sid, !!args.value), signal);
                 return { ok: true, session_id: sid, yolo: enabled };
+            }
+            if (act === 'set_mode') {
+                return await callWithSignal(() => app._pageRunAction(sid, 'set_mode', {
+                    mode: String(args.mode || ''),
+                    selector: args.selector ? String(args.selector) : '',
+                }), signal);
             }
             if (act === 'set_rules') {
                 const rules = await callWithSignal(() => app._pageSetRules(sid, args.rules || {}), signal);

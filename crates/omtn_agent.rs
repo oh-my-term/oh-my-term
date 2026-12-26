@@ -1203,6 +1203,40 @@ pub fn fs_read(grant: &FsGrant, rel: &str, max_bytes: Option<u64>) -> Result<FsR
     })
 }
 
+/// Read an existing file inside a granted root up to an explicit caller cap
+/// (max 20 MiB), used by binary/upload channels such as `page_session_upload_file`
+/// that stay strictly within granted directories without raising the 1 MiB text
+/// tool cap of `fs_read`.
+pub fn fs_read_bounded(
+    grant: &FsGrant,
+    rel: &str,
+    max_bytes: u64,
+) -> Result<FsReadOut, String> {
+    const HARD_CAP: u64 = 20 * 1024 * 1024;
+    if max_bytes == 0 || max_bytes > HARD_CAP {
+        return Err(format!(
+            "bounded fs read max_bytes must be 1..={HARD_CAP} (got {max_bytes})"
+        ));
+    }
+    let path = fs_resolve_existing(grant, rel)?;
+    let metadata =
+        std::fs::metadata(&path).map_err(|e| format!("agent fs read metadata failed: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("agent fs read target is not a file: {rel:?}"));
+    }
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "file is {} bytes, over the {max_bytes}-byte upload cap",
+            metadata.len()
+        ));
+    }
+    let data = std::fs::read(&path).map_err(|e| format!("agent fs read failed: {e}"))?;
+    Ok(FsReadOut {
+        data_b64: b64_encode(&data),
+        size: data.len() as u64,
+    })
+}
+
 /// Write a file inside the grant (read_write grants only). Atomic: temp file
 /// in the target directory + rename, so a reader never sees a torn file.
 pub fn fs_write(
