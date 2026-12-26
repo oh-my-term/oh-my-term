@@ -1718,4 +1718,120 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
 
         localStorage.removeItem('omt_agent_enabled');
     });
+
+    it('delivers page_* watch events via _agentNotifyPageEvent, isolates per-window recovery snapshots, relays locked-chat events cross-window, and auto-watches timed-out acp_session_prompt', async () => {
+        const { fragmentClass, readSource } = await import('../helpers/source.js');
+        const AppClass = fragmentClass(readSource('js/utils.js'), readSource('js/agent_panel.js'));
+        // 1) _agentNotifyPageEvent dispatches page_turn_done / page_dom_idle / page_download to registered watchers
+        const app = new AppClass();
+        const delivered = [];
+        app._agentState = {
+            sessionId: 'chat-page-watch',
+            running: false,
+            sessions: [{ id: 'chat-page-watch', title: 'Page Watch' }],
+            harness: {
+                state: { running: false },
+                sendUserMessage: (txt) => { delivered.push(txt); return Promise.resolve(); },
+            },
+        };
+        app._agentRenderWatchBadge = vi.fn();
+        app._agentRenderSessionList = vi.fn();
+        app._agentWindowStateKey = () => 'split:win-a';
+
+        const reg = app._agentRegisterWatcher({
+            chatId: 'chat-page-watch',
+            sessionId: 'page_test_1',
+            events: ['page_turn_done', 'page_dom_idle', 'page_download'],
+            once: true,
+            timeoutMs: 60000,
+            note: 'verify page payload',
+        });
+        expect(reg.watch_id).toBeTruthy();
+
+        app._agentNotifyPageEvent('page_test_1', 'turn_done', {
+            url: 'https://gemini.google.com/app/test',
+            last_reply: '42 lines',
+            quiet_ms: 1200,
+        });
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]).toContain('[event: page_turn_done]');
+        expect(delivered[0]).toContain('42 lines');
+        expect(delivered[0]).toContain('verify page payload');
+        expect(app._agentListWatchers('chat-page-watch')).toHaveLength(0);
+
+        // 2) Per-window recovery snapshots do not clobber each other across windows
+        localStorage.removeItem('omt_agent_recovery_v1');
+        app._agentRegisterWatcher({
+            chatId: 'chat-page-watch',
+            sessionId: 'page_test_2',
+            events: ['page_turn_done'],
+            timeoutMs: 60000,
+        });
+        const winB = new AppClass();
+        winB._agentWindowStateKey = () => 'split:win-b';
+        winB._agentState = { sessionId: null, running: false, sessions: [] };
+        // Window B has 0 watchers and saves its empty snapshot: must NOT wipe Window A's snapshot
+        winB._agentSaveRecoverySnapshot();
+        const snap = JSON.parse(localStorage.getItem('omt_agent_recovery_v1'));
+        expect(snap.by_window['split:win-a'].entries).toHaveLength(1);
+        expect(snap.by_window['split:win-a'].entries[0].watches[0].session_id).toBe('page_test_2');
+        expect(snap.by_window['split:win-b']).toBeUndefined();
+
+        // 3) Cross-window deliverEvent relay delivers to the window holding the chat harness
+        const relayed = [];
+        winB._agentState = {
+            sessionId: 'chat-owned-in-b',
+            running: false,
+            sessions: [{ id: 'chat-owned-in-b', title: 'Owned B' }],
+            harness: {
+                state: { running: false },
+                sendUserMessage: (txt) => { relayed.push(txt); return Promise.resolve(); },
+            },
+        };
+        winB._agentEnabled = () => true;
+        await winB._agentOnMessage({
+            type: 'deliverEvent',
+            chatId: 'chat-owned-in-b',
+            promptText: '[event: watch_timeout] relayed wakeup',
+            noticeLabel: 'gemini-probe',
+            eventKind: 'watch_timeout',
+        });
+        expect(relayed).toEqual(['[event: watch_timeout] relayed wakeup']);
+
+        // 4) acp_session_prompt auto-registers watch_subscribe when wait=true times out on a busy ACP session
+        const acpApp = new AppClass();
+        acpApp._agentState = { sessionId: 'chat-acp-auto', running: true, sessions: [] };
+        acpApp._agentRenderWatchBadge = vi.fn();
+        acpApp._agentRenderSessionList = vi.fn();
+        acpApp._agentWindowStateKey = () => 'split:win-acp';
+        acpApp.sessions = [{ id: 'dev1~acp1', name: 'Agy', session_kind: 'acp', agent_state: 'idle' }];
+        const acpView = { agentState: 'idle', items: [], queuedPrompts: [], pendingPerms: new Map() };
+        acpApp.terminals = { 'dev1~acp1': { isAcp: true, ws: { readyState: 1 }, acpView, e2eReady: true } };
+        acpApp._sendInput = vi.fn((_sid, _payload, _ws, onSettled) => {
+            acpView.agentState = 'thinking';
+            if (onSettled) onSettled();
+            return true;
+        });
+
+        const state = { createdSessions: new Map(), plan: [], scope: { mode: 'scoped', deviceIds: [], sessionIds: ['dev1~acp1'] } };
+        const toolReg = toolsMod.createBuiltinTools({ app: acpApp, state });
+        const promptRes = await toolReg.execute('acp_session_prompt', {
+            session_id: 'dev1~acp1',
+            text: 'long task',
+            wait: true,
+            timeout_ms: 1000,
+        }, { scope: state.scope, agent: { sessionId: 'chat-acp-auto' } });
+
+        expect(promptRes.ok).toBe(true);
+        expect(promptRes.result.timed_out).toBe(true);
+        expect(promptRes.result.auto_watch).toBeTruthy();
+        expect(promptRes.result.auto_watch.reused).toBe(false);
+        expect(promptRes.result.auto_watch.events).toContain('acp_turn_done');
+        expect(acpApp._agentListWatchers('chat-acp-auto')).toHaveLength(1);
+
+        // Clean up timers
+        app._agentClearWatchersForChat('chat-page-watch');
+        acpApp._agentClearWatchersForChat('chat-acp-auto');
+        localStorage.removeItem('omt_agent_recovery_v1');
+    });
 });

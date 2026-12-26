@@ -3567,7 +3567,7 @@ export function createBuiltinTools({ app, state }) {
 
     registry.register({
         name: 'acp_session_prompt',
-        description: 'Send a prompt to an authorized ACP coding-agent session. By default waits until the turn finishes (or awaits permission / times out) and returns the assistant reply.',
+        description: 'Send a prompt to an authorized ACP coding-agent session. By default waits until the turn finishes (or awaits permission / times out) and returns the assistant reply. For tasks expected to take >30s, prefer wait=false + watch_subscribe(["acp_turn_done", "acp_permission_needed", "acp_error"]). When wait=true times out while the session is still active, an async watcher is automatically registered by default so Osan is woken when the turn completes.',
         risk: 'mutating',
         timeout_ms: 305000,
         cancel_note: 'The prompt may still be running in the ACP session; inspect with acp_session_read or cancel with acp_session_control.',
@@ -3578,6 +3578,7 @@ export function createBuiltinTools({ app, state }) {
                 text: { type: 'string', description: 'prompt text to send to the ACP agent' },
                 wait: { type: 'boolean', description: 'wait for turn completion (default true)' },
                 timeout_ms: { type: 'number', description: 'max wait ms (default 60000, max 300000)' },
+                auto_watch_on_timeout: { type: 'boolean', description: 'Automatically register watch_subscribe(acp_turn_done/acp_permission_needed/acp_error/session_ended) if wait=true times out while the session is still running (default true).' },
             },
             required: ['session_id', 'text'],
         },
@@ -3687,15 +3688,56 @@ export function createBuiltinTools({ app, state }) {
                 }
                 await sleep(300, signal);
             }
-            return {
+            const finalState = view.agentState || 'unknown';
+            const timeoutResult = {
                 sent: true,
                 session_id: sid,
                 turn_id: targetTurnId || null,
-                state: view.agentState || 'unknown',
+                state: finalState,
                 reply: '',
                 timed_out: true,
                 duration_ms: Date.now() - startedAt,
             };
+            if (args.auto_watch_on_timeout !== false
+                && busyStates.includes(finalState)
+                && app && typeof app._agentRegisterWatcher === 'function') {
+                const chatId = (ctx && ctx.agent && ctx.agent.sessionId)
+                    || (app._agentState && app._agentState.sessionId) || '';
+                if (chatId) {
+                    const existing = (typeof app._agentListWatchers === 'function' ? app._agentListWatchers(chatId) : [])
+                        .find((w) => w && w.session_id === sid && Array.isArray(w.events) && w.events.includes('acp_turn_done'));
+                    if (existing) {
+                        timeoutResult.auto_watch = {
+                            watch_id: existing.watch_id,
+                            reused: true,
+                            events: existing.events,
+                        };
+                    } else {
+                        try {
+                            const w = app._agentRegisterWatcher({
+                                chatId,
+                                sessionId: sid,
+                                events: ['acp_turn_done', 'acp_permission_needed', 'acp_error', 'session_ended'],
+                                checkIntervalMs: 300000,
+                                timeoutMs: 1800000,
+                                once: true,
+                                note: `Follow up on timed-out acp_session_prompt (${targetTurnId || clientReqId}): read the completed reply with acp_session_read and continue.`,
+                            });
+                            timeoutResult.auto_watch = {
+                                watch_id: w.watch_id,
+                                reused: false,
+                                events: w.events,
+                                check_interval_ms: w.check_interval_ms,
+                                timeout_ms: w.timeout_ms,
+                            };
+                        } catch (_) { /* best effort */ }
+                    }
+                    if (timeoutResult.auto_watch) {
+                        timeoutResult.hint = 'An async watcher is now active for this ACP turn; end your turn to wait without polling and you will be woken automatically on completion, permission prompt, error, or watchdog check-in.';
+                    }
+                }
+            }
+            return timeoutResult;
         },
     });
 

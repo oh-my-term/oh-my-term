@@ -10367,6 +10367,16 @@
             if (chatId && this._agentState.lockedId === chatId) await this._agentShowLockedChat(chatId);
         } else if (message.type === 'scopeUpdated') {
             if (chatId && message.scope) this._agentApplyExternalScopeUpdate(chatId, message.scope);
+        } else if (message.type === 'deliverEvent') {
+            if (chatId && message.promptText) {
+                this._agentDeliverEventLocally(
+                    chatId,
+                    String(message.promptText),
+                    String(message.noticeLabel || ''),
+                    String(message.eventKind || 'event'),
+                    String(message.noticeKey || 'agent_watch_fired_notice'),
+                );
+            }
         }
     }
 
@@ -13013,8 +13023,9 @@
     }
 
     _agentNotifyPageEvent(pageId, kind, payload = {}) {
-        if (!pageId || !this._agentWatchersBySession) return;
-        const watchers = Array.from(this._agentWatchersBySession.get(pageId) || []);
+        if (!pageId) return;
+        const watchers = Array.from(this._agentWatcherMap().values())
+            .filter((w) => w && w.sessionId === pageId);
         if (!watchers.length) return;
         const ts = (payload && payload.timestamp) || new Date().toISOString();
         for (const w of watchers) {
@@ -13114,7 +13125,7 @@
         );
     }
 
-    _agentDeliverEventPrompt(chatId, promptText, noticeLabel, eventKind, noticeKey = 'agent_watch_fired_notice') {
+    _agentDeliverEventLocally(chatId, promptText, noticeLabel, eventKind, noticeKey = 'agent_watch_fired_notice') {
         const deliver = (harness) => {
             if (!harness) return false;
             // If /goal yielded while waiting for this event/timer, reactivate it
@@ -13147,8 +13158,7 @@
 
         // 1. Active chat on screen
         if (this._agentState && this._agentState.sessionId === chatId && this._agentState.harness) {
-            deliver(this._agentState.harness);
-            return true;
+            return deliver(this._agentState.harness);
         }
         // 2. Background chat already alive in _agentRunMap
         const bgRun = this._agentRunMap().get(chatId);
@@ -13159,7 +13169,14 @@
             }));
             return true;
         }
-        // 3. Inactive chat: wake in background (or notify if lock/store unavailable)
+        return false;
+    }
+
+    _agentDeliverEventPrompt(chatId, promptText, noticeLabel, eventKind, noticeKey = 'agent_watch_fired_notice') {
+        if (this._agentDeliverEventLocally(chatId, promptText, noticeLabel, eventKind, noticeKey)) {
+            return true;
+        }
+        // 3. Inactive chat: wake in background (or forward via BroadcastChannel if another window holds the lock)
         void this._agentWakeChatForEvent(chatId, promptText, noticeLabel, eventKind, noticeKey);
         return true;
     }
@@ -13404,6 +13421,20 @@
             return true;
         } catch (e) {
             if (release) release();
+            // If another open window currently holds the exclusive Web Lock for
+            // this chat, relay the event prompt over BroadcastChannel so the
+            // owning window delivers it directly instead of dropping it silently.
+            if (e && String(e.message || e).includes('chat lock unavailable')) {
+                const relayed = this._agentPost({
+                    type: 'deliverEvent',
+                    chatId,
+                    promptText,
+                    noticeLabel: sessionLabel,
+                    eventKind,
+                    noticeKey,
+                });
+                if (relayed) return true;
+            }
             console.warn('Osan watcher wake failed:', e);
             return false;
         }
@@ -14335,12 +14366,39 @@
             const entries = Array.from(byChat.values()).filter(
                 (e) => e.was_running || e.goal || e.watches.length > 0 || e.crons.length > 0
             );
-            if (!entries.length) {
+            const winKey = this._agentWindowStateKey();
+            const now = Date.now();
+            const maxAgeMs = 24 * 60 * 60 * 1000;
+            let byWindow = {};
+            try {
+                const raw = localStorage.getItem('omt_agent_recovery_v1');
+                const prev = raw ? JSON.parse(raw) : null;
+                if (prev && prev.by_window && typeof prev.by_window === 'object' && !Array.isArray(prev.by_window)) {
+                    for (const [k, slot] of Object.entries(prev.by_window)) {
+                        if (slot && Array.isArray(slot.entries) && slot.entries.length
+                            && (!slot.updated_at || now - slot.updated_at <= maxAgeMs)) {
+                            byWindow[k] = slot;
+                        }
+                    }
+                } else if (prev && Array.isArray(prev.entries) && prev.entries.length
+                    && (!prev.updated_at || now - prev.updated_at <= maxAgeMs)) {
+                    byWindow.__legacy__ = { updated_at: prev.updated_at || now, entries: prev.entries };
+                }
+            } catch (_) { byWindow = {}; }
+
+            if (entries.length) {
+                byWindow[winKey] = { updated_at: now, entries };
+            } else {
+                delete byWindow[winKey];
+            }
+
+            if (!Object.keys(byWindow).length) {
                 localStorage.removeItem('omt_agent_recovery_v1');
             } else {
                 localStorage.setItem('omt_agent_recovery_v1', JSON.stringify({
-                    updated_at: Date.now(),
-                    entries,
+                    version: 2,
+                    updated_at: now,
+                    by_window: byWindow,
                 }));
             }
         } catch (_) { /* best effort */ }
@@ -14390,15 +14448,45 @@
             const raw = localStorage.getItem('omt_agent_recovery_v1');
             snap = raw ? JSON.parse(raw) : null;
         } catch (_) { snap = null; }
-        if (!snap || !Array.isArray(snap.entries) || !snap.entries.length) return;
-        if (snap.updated_at && Date.now() - snap.updated_at > 24 * 60 * 60 * 1000) {
+        if (!snap || typeof snap !== 'object') return;
+        const now = Date.now();
+        const maxAgeMs = 24 * 60 * 60 * 1000;
+        const winKey = this._agentWindowStateKey();
+        let rawEntries = [];
+        if (snap.by_window && typeof snap.by_window === 'object' && !Array.isArray(snap.by_window)) {
+            const remaining = {};
+            for (const [k, slot] of Object.entries(snap.by_window)) {
+                if (!slot || !Array.isArray(slot.entries) || !slot.entries.length) continue;
+                if (slot.updated_at && now - slot.updated_at > maxAgeMs) continue;
+                if (k === winKey || k === '__legacy__') {
+                    rawEntries.push(...slot.entries);
+                } else {
+                    remaining[k] = slot;
+                }
+            }
+            try {
+                if (Object.keys(remaining).length) {
+                    localStorage.setItem('omt_agent_recovery_v1', JSON.stringify({
+                        version: 2,
+                        updated_at: now,
+                        by_window: remaining,
+                    }));
+                } else {
+                    localStorage.removeItem('omt_agent_recovery_v1');
+                }
+            } catch (_) {}
+        } else if (Array.isArray(snap.entries) && snap.entries.length) {
+            if (!snap.updated_at || now - snap.updated_at <= maxAgeMs) {
+                rawEntries = snap.entries;
+            }
             try { localStorage.removeItem('omt_agent_recovery_v1'); } catch (_) {}
+        } else {
             return;
         }
-        try { localStorage.removeItem('omt_agent_recovery_v1'); } catch (_) {}
+        if (!rawEntries.length) return;
 
         const knownIds = new Set((this._agentState && this._agentState.sessions || []).map((m) => m.id));
-        const targets = snap.entries.filter((e) => e && e.chat_id && knownIds.has(e.chat_id));
+        const targets = rawEntries.filter((e) => e && e.chat_id && knownIds.has(e.chat_id));
         if (!targets.length) return;
 
         for (const rec of targets) {
