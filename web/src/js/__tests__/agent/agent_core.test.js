@@ -318,6 +318,87 @@ describe('execution and recovery boundaries', () => {
         expect(await harness._compact()).toBe(false);
         expect(harness.messages).toHaveLength(2);
     });
+    it('flattens tool_use/tool_result history into a single plain-text user compaction prompt with active goal & scope', async () => {
+        let captured = null;
+        const { harness } = setup({ stream: async (req) => {
+            captured = req;
+            return { blocks: [{ type: 'text', text: '## Goal\nKeep Gemini page session orchestrated.\n## Next Steps\nVerify DOM probe.' }] };
+        } });
+        harness.goal = { text: 'Orchestrate Gemini page session', status: 'active' };
+        harness.scope = { mode: 'scoped', deviceIds: ['dev-1'], sessionIds: ['page_abc'] };
+        harness.messages = [
+            { role: 'user', blocks: [{ type: 'text', text: 'Initial goal: treat Gemini web page as an agent session' }] },
+            { role: 'assistant', blocks: [{ type: 'tool_use', id: 'tc1', name: 'acp_session_read', input: { session_id: 's1' } }] },
+            { role: 'user', blocks: [{ type: 'tool_result', tool_use_id: 'tc1', content: '{"state":"idle"}' }] },
+            { role: 'user', blocks: [{ type: 'text', text: 'recent turn' }] },
+        ];
+        harness._messageSeqs = [1, 2, 3, 4];
+        harness.config.compactKeepRecentTokens = 1;
+        expect(await harness._compact()).toBe(true);
+        // Must send a single plain-text user turn (never raw tool_use/tool_result blocks with tools:[])
+        expect(captured.tools).toEqual([]);
+        expect(captured.messages).toHaveLength(1);
+        expect(captured.messages[0].role).toBe('user');
+        expect(captured.messages[0].blocks.every((b) => b.type === 'text')).toBe(true);
+        const prompt = captured.messages[0].blocks[0].text;
+        expect(prompt).toContain('Orchestrate Gemini page session');
+        expect(prompt).toContain('page_abc');
+        expect(prompt).toContain('Initial goal: treat Gemini web page as an agent session');
+        expect(prompt).toContain('[tool_call acp_session_read:');
+        expect(prompt).toContain('[tool_result (ok):');
+        expect(prompt).toContain('do NOT call any tools');
+    });
+    it('retries once and rejects leaked DSML/tool-call markup from compaction summarizer without dropping history', async () => {
+        const dsml = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="js_run">\n<｜｜DSML｜｜ parameter name="code">return 1;</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>';
+        let calls = 0;
+        const failed = [];
+        const { harness } = setup({
+            stream: async () => {
+                calls += 1;
+                return { blocks: [{ type: 'text', text: dsml }] };
+            },
+            ui: { onCompact_failed: (ev) => failed.push(ev) },
+        });
+        harness.messages = [msg('important goal'), msg('recent')];
+        harness._messageSeqs = [1, 2];
+        harness.config.compactKeepRecentTokens = 1;
+        expect(await harness._compact()).toBe(false);
+        expect(calls).toBe(2); // initial attempt + 1 corrective retry
+        expect(harness.messages).toHaveLength(2); // history preserved intact!
+        expect(failed).toHaveLength(1);
+    });
+    it('recovers when compaction retry replaces leaked DSML markup with a real summary', async () => {
+        let calls = 0;
+        const { harness } = setup({ stream: async () => {
+            calls += 1;
+            return calls === 1
+                ? { blocks: [{ type: 'text', text: '<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="js_run"></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>' }] }
+                : { blocks: [{ type: 'text', text: '## Goal\nRecovered valid summary.' }] };
+        } });
+        harness.messages = [msg('important goal'), msg('recent')];
+        harness._messageSeqs = [1, 2];
+        harness.config.compactKeepRecentTokens = 1;
+        expect(await harness._compact()).toBe(true);
+        expect(calls).toBe(2);
+        expect(harness.messages[0].blocks[0].text).toContain('Recovered valid summary.');
+    });
+    it('merges multiple mid-turn steered messages into a single user message on drain', async () => {
+        let calls = 0;
+        let harnessRef = null;
+        const { harness } = setup({ stream: async () => {
+            calls += 1;
+            if (calls === 1) {
+                harnessRef.steer('first follow-up');
+                harnessRef.steer('second follow-up');
+            }
+            return { blocks: [{ type: 'text', text: 'ok ' + calls }] };
+        } });
+        harnessRef = harness;
+        await harness.sendUserMessage('start');
+        const userMsgs = harness.messages.filter((m) => m.role === 'user');
+        expect(userMsgs).toHaveLength(2);
+        expect(userMsgs[1].blocks[0].text).toBe('first follow-up\n\nsecond follow-up');
+    });
     it('honors a stop while persisting the next goal round', async () => {
         let calls = 0;
         let seq = 0;

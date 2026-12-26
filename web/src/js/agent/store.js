@@ -277,6 +277,17 @@ export function summaryMessage(summary) {
     return { role: 'user', blocks: [{ type: 'text', text: summaryText(summary) }] };
 }
 
+// Mirror core.js isMalformedCompactionSummary(): ignore stored compact rows
+// whose summary is empty or leaked raw tool-call markup (e.g. DeepSeek DSML)
+// so broken compaction records cannot hide prior conversation history on reload.
+const MALFORMED_COMPACTION_RE = /<[｜|]{1,2}\s*DSML\s*[｜|]{1,2}|<\/?\s*tool_call\b|<\/?\s*function_calls\b|<invoke\s+name=|<\|tool_call/i;
+function isUsableCompactionSummary(summary) {
+    if (typeof summary !== 'string') return false;
+    const trimmed = summary.trim();
+    if (!trimmed) return false;
+    return !MALFORMED_COMPACTION_RE.test(trimmed);
+}
+
 // Replay event rows into the harness state. Compaction overlay: the LAST
 // compact event's first_kept_seq (the seq of the first KEPT message — written
 // by the harness at compaction time) truncates history with a summary
@@ -319,12 +330,11 @@ export function rebuildTranscript(events) {
                 break;
             case 'compact':
                 // The LAST compact event owns the kept-window pointer — as
-                // long as it carries a summary that says something.
-                // _compact() never stores one without (an empty summary is not
-                // installed either), and a record that lost its summary must
-                // not feed an empty one back and drop the older history with
-                // it (review round 3): it reads as "no compaction happened".
-                if (ev.payload && typeof ev.payload.summary === 'string' && ev.payload.summary.trim()) {
+                // long as it carries a usable summary (non-empty and not
+                // leaked tool-call markup). A corrupted or empty summary must
+                // not drop the older history with it: it reads as "no
+                // compaction happened".
+                if (ev.payload && isUsableCompactionSummary(ev.payload.summary)) {
                     compaction = ev.payload;
                     firstKeptSeq = ev.payload.first_kept_seq || ev.seq;
                     lastUsage = null;

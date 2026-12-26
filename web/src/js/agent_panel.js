@@ -1266,6 +1266,7 @@
         }
         const n = items.length || Number(count) || 0;
         if (!n) {
+            this._agentClearInsertChoice?.();
             bar.hidden = true;
             bar.textContent = '';
             return;
@@ -1302,9 +1303,9 @@
             mergeBtn.type = 'button';
             mergeBtn.className = 'acp-queue-insert-all-btn';
             mergeBtn.textContent = this._agentT('acp_queue_insert_all');
+            mergeBtn.title = this._agentT('acp_queue_insert_all_hint');
             mergeBtn.addEventListener('click', () => {
-                harness?.prioritizeSteerItem?.(null, { mergeAll: true });
-                this._agentSetQueueStatus();
+                this._agentRequestQueueInsert(harness, null, { mergeAll: true });
             });
             hdr.append(title, mergeBtn);
             bar.appendChild(hdr);
@@ -1372,11 +1373,11 @@
             const nowBtn = document.createElement('button');
             nowBtn.type = 'button';
             nowBtn.className = 'acp-queue-now-btn';
-            nowBtn.textContent = this._agentT('acp_send_now');
-            nowBtn.hidden = !!q.prioritized;
+            nowBtn.textContent = q.prioritized
+                ? this._agentT('acp_insert_change')
+                : this._agentT('acp_send_now');
             nowBtn.addEventListener('click', () => {
-                harness?.prioritizeSteerItem?.(q.queue_id);
-                this._agentSetQueueStatus();
+                this._agentRequestQueueInsert(harness, q, { mergeAll: false });
             });
 
             const rmBtn = document.createElement('button');
@@ -1403,6 +1404,171 @@
             }
             bar.appendChild(row);
         }
+    }
+
+    _agentClearInsertChoice() {
+        if (this._agentInsertDialog) {
+            this._agentInsertDialog.remove();
+            this._agentInsertDialog = null;
+        }
+    }
+
+    _agentShowInsertChoice(harness, q, { mergeAll = false } = {}) {
+        if (!harness || !q) return;
+        this._agentClearInsertChoice();
+        const host = document.getElementById('agentView') || document.body;
+        if (!host) return;
+        const backdrop = document.createElement('div');
+        backdrop.className = 'acp-attach-modal-backdrop acp-popup agent-insert-choice-backdrop';
+        const dialog = document.createElement('div');
+        dialog.className = 'acp-attach-modal acp-insert-choice';
+        const title = this._agentT('acp_insert_choice');
+        dialog.setAttribute('role', 'alertdialog');
+        dialog.setAttribute('aria-modal', 'true');
+        dialog.setAttribute('aria-label', title);
+
+        const titleEl = document.createElement('strong');
+        titleEl.textContent = title;
+        const previewEl = document.createElement('div');
+        previewEl.className = 'acp-queue-text';
+        previewEl.textContent = q.text || q.full_text || '';
+        const warnEl = document.createElement('div');
+        warnEl.textContent = this._agentT('acp_insert_warning');
+
+        const actions = document.createElement('div');
+        actions.className = 'acp-insert-actions';
+        const waitBtn = document.createElement('button');
+        waitBtn.type = 'button';
+        waitBtn.className = 'acp-restart-btn primary';
+        waitBtn.textContent = this._agentT('acp_insert_wait');
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'acp-stop-btn';
+        stopBtn.textContent = this._agentT('acp_insert_stop');
+
+        const close = () => {
+            if (this._agentInsertDialog === backdrop) this._agentInsertDialog = null;
+            backdrop.remove();
+        };
+        waitBtn.addEventListener('click', close);
+        stopBtn.addEventListener('click', () => {
+            if (stopBtn.disabled) return;
+            stopBtn.disabled = true;
+            close();
+            if (!harness.state || !harness.state.running) {
+                this._agentDrainAndDispatchSteer(harness, { mode: mergeAll ? 'all' : 'head' });
+                return;
+            }
+            harness._drainQueuedOnStop = mergeAll ? 'all' : 'head';
+            this._agentSetActivity?.('agent_activity_stopping');
+            harness.requestStop();
+        });
+        backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+        dialog.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') { e.stopPropagation(); close(); }
+            if (e.key === 'Tab') {
+                e.preventDefault();
+                (e.target === waitBtn && !stopBtn.disabled ? stopBtn : waitBtn).focus();
+            }
+        });
+        actions.append(waitBtn, stopBtn);
+        dialog.append(titleEl, previewEl, warnEl, actions);
+        backdrop.appendChild(dialog);
+        this._agentInsertDialog = backdrop;
+        host.appendChild(backdrop);
+        try { waitBtn.focus({ preventScroll: true }); } catch (_) {}
+    }
+
+    _agentRequestQueueInsert(harness, q, { mergeAll = false } = {}) {
+        if (!harness) return;
+        const isRunning = !!(harness.state && harness.state.running);
+        if (mergeAll) {
+            harness.prioritizeSteerItem?.(null, { mergeAll: true });
+        } else if (q && q.queue_id) {
+            harness.prioritizeSteerItem?.(q.queue_id);
+        }
+        this._agentSetQueueStatus();
+        if (!isRunning) {
+            // When idle/stopped, clicking Insert sends the queued message right
+            // away instead of forcing the user to click Edit and re-send.
+            if (typeof harness.sendUserMessage === 'function') {
+                this._agentDrainAndDispatchSteer(harness, { mode: mergeAll ? 'all' : 'head' });
+            }
+            return;
+        }
+        const items = typeof harness.listSteerQueue === 'function' ? harness.listSteerQueue() : [];
+        const target = items[0] || q;
+        if (target) {
+            this._agentShowInsertChoice(harness, target, { mergeAll });
+        }
+    }
+
+    _agentDrainAndDispatchSteer(harness, { mode = 'all' } = {}) {
+        if (!harness || (harness.state && harness.state.running)) return false;
+        const mergeAll = mode !== 'head';
+        let next = null;
+        if (typeof harness.drainSteerQueue === 'function') {
+            next = harness.drainSteerQueue({ mergeAll });
+        } else if (Array.isArray(harness._steerQueue) && harness._steerQueue.length) {
+            if (mergeAll && harness._steerQueue.length >= 2) {
+                const texts = [];
+                const atts = [];
+                for (const entry of harness._steerQueue) {
+                    if (entry && typeof entry === 'object') {
+                        if (entry.text) texts.push(String(entry.text));
+                        if (Array.isArray(entry.attachments)) atts.push(...entry.attachments);
+                    } else if (entry) {
+                        texts.push(String(entry));
+                    }
+                }
+                harness._steerQueue = [];
+                next = { text: texts.join('\n\n'), attachments: atts.length ? atts : null };
+            } else {
+                const raw = harness._steerQueue.shift();
+                next = (raw && typeof raw === 'object')
+                    ? { text: String(raw.text || ''), attachments: raw.attachments || null }
+                    : { text: String(raw || ''), attachments: null };
+            }
+        }
+        this._agentSetQueueStatus();
+        if (!next || (!next.text && !(next.attachments && next.attachments.length))) return false;
+        const blocked = typeof harness.imageBlocker === 'function' && next.attachments
+            ? harness.imageBlocker(next.attachments) : null;
+        if (blocked) {
+            this._agentRecallMessageToComposer?.(next.text);
+            if (Array.isArray(next.attachments) && next.attachments.length && this._agentState) {
+                this._agentState.attachments = (this._agentState.attachments || []).concat(next.attachments);
+                this._agentRenderAttachments?.();
+            }
+            this._agentShowImageRefusal?.(blocked);
+            return false;
+        }
+        let turn;
+        try {
+            turn = next.attachments
+                ? harness.sendUserMessage(next.text, { attachments: next.attachments })
+                : harness.sendUserMessage(next.text);
+        } catch (e) {
+            this._agentRecallMessageToComposer?.(next.text);
+            this.showMessageGuard?.(String((e && e.message) || e));
+            return false;
+        }
+        harness._agentPanelTurnPromise = turn;
+        Promise.resolve(turn).then(() => {
+            if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+        }, (e) => {
+            if (harness._agentPanelTurnPromise === turn) harness._agentPanelTurnPromise = null;
+            if (this._agentCurrentHarness && this._agentCurrentHarness() !== harness) return;
+            if (this._agentActivityTools) this._agentActivityTools.clear();
+            this._agentSetActivity?.(null);
+            this._agentRecallMessageToComposer?.(next.text);
+            if (Array.isArray(next.attachments) && next.attachments.length && this._agentState) {
+                this._agentState.attachments = (this._agentState.attachments || []).concat(next.attachments);
+                this._agentRenderAttachments?.();
+            }
+            this.showMessageGuard?.(String((e && e.message) || e));
+        });
+        return true;
     }
 
     // Keep the activity indicator driven by harness lifecycle events. The
@@ -7062,6 +7228,14 @@
     _agentStop() {
         const harness = this._agentCurrentHarness();
         if (harness) {
+            if (Array.isArray(harness._steerQueue) && harness._steerQueue.length > 0 && !harness._drainQueuedOnStop) {
+                // Match ACP session behavior: stopping the active turn while
+                // queued prompts are waiting immediately dispatches them once
+                // the cancelled turn finishes (instead of stranding them in the
+                // queue bar until the user clicks Edit and re-sends).
+                harness._drainQueuedOnStop = 'all';
+            }
+            this._agentClearInsertChoice?.();
             this._agentSetActivity('agent_activity_stopping');
             harness.requestStop();
         }
@@ -7087,6 +7261,7 @@
     }
 
     _agentOnTurnEnd(outcome) {
+        this._agentClearInsertChoice?.();
         this._agentSetRunning(false);
         if (this._agentActivityTools) this._agentActivityTools.clear();
         this._agentSetActivity(null);
@@ -7103,7 +7278,20 @@
         this._agentTurnNodes = [];
         this._agentLiveFoldGroup = null;
         this._agentShowOutcome(outcome);
-        this._agentSetQueueStatus(0);
+        const harness = this._agentCurrentHarness ? this._agentCurrentHarness() : null;
+        const drainMode = harness && harness._drainQueuedOnStop ? harness._drainQueuedOnStop : null;
+        if (harness) harness._drainQueuedOnStop = null;
+        const status = outcome && outcome.status;
+        const hasQueued = !!(harness && Array.isArray(harness._steerQueue) && harness._steerQueue.length > 0);
+        if (hasQueued && !harness._agentUiDetached && (
+            (status === 'stopped' && drainMode)
+            || status === 'done'
+            || status === 'waiting_event'
+        )) {
+            this._agentDrainAndDispatchSteer(harness, { mode: drainMode || 'all' });
+            return;
+        }
+        this._agentSetQueueStatus();
         this._agentUpdateStatus();
     }
 

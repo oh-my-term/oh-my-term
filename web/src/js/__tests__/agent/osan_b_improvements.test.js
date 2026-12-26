@@ -453,6 +453,7 @@ describe('Bug 4: Osan panel queue UI reuses ACP queue card UI with expand, edit,
             app: {},
             state: { createdSessions: new Map(), plan: [] },
         });
+        harness.state.running = true;
         harness.steer('First long queued instruction that definitely exceeds thirty-six characters\nwith a second line');
         harness.steer('Second urgent note');
 
@@ -475,22 +476,93 @@ describe('Bug 4: Osan panel queue UI reuses ACP queue card UI with expand, edit,
         bar.querySelector('.acp-queue-expand-btn').click();
         expect(bar.querySelector('pre.acp-queue-detail')?.textContent).toContain('with a second line');
 
-        // Prioritize 2nd item -> moves to front & marks prioritized
+        // Prioritize 2nd item while running -> moves to front, marks prioritized, opens ACP insert choice modal
         bar.querySelectorAll('.acp-queue-row')[1].querySelector('.acp-queue-now-btn').click();
         expect(harness.listSteerQueue()[0].full_text).toBe('Second urgent note');
         expect(harness.listSteerQueue()[0].prioritized).toBe(true);
+        const choiceDialog = document.querySelector('.acp-insert-choice');
+        expect(choiceDialog).toBeTruthy();
+        // Choosing "Wait until this turn ends" closes modal and keeps Options button visible
+        choiceDialog.querySelector('.acp-restart-btn').click();
+        expect(document.querySelector('.acp-insert-choice')).toBeNull();
+        expect(bar.querySelectorAll('.acp-queue-row')[0].querySelector('.acp-queue-now-btn').textContent).toBe('acp_insert_change');
 
-        // Merge all -> combines into 1 prioritized item
+        // Merge all while running -> combines into 1 prioritized item and opens choice modal
         bar.querySelector('.acp-queue-insert-all-btn').click();
         expect(harness.listSteerQueue().length).toBe(1);
         expect(harness.listSteerQueue()[0].full_text).toContain('Second urgent note');
         expect(harness.listSteerQueue()[0].full_text).toContain('First long queued instruction');
+        document.querySelector('.acp-insert-choice .acp-restart-btn').click();
 
         // Edit recalls text to #agentInput and empties queue
         bar.querySelector('.acp-queue-edit-btn').click();
         expect(document.getElementById('agentInput').value).toContain('Second urgent note');
         expect(harness.listSteerQueue().length).toBe(0);
         expect(bar.hidden).toBe(true);
+    });
+
+    it('interrupts and dispatches queued prompt when clicking Insert -> Interrupt and send, and auto-dispatches on Stop', () => {
+        const sent = [];
+        const harness = new coreMod.AgentHarness({
+            profile: { id: 'p1', name: 'Test', protocol: 'anthropic', base_url: 'https://api.anthropic.com', model: 'claude' },
+            registry: new toolsMod.ToolRegistry(),
+            deps: { provider: providerMod, store: storeMod, perm: permMod },
+            app: {},
+            state: { createdSessions: new Map(), plan: [] },
+        });
+        harness.state.running = true;
+        harness.requestStop = vi.fn(() => { harness.state.stopRequested = true; });
+        harness.sendUserMessage = vi.fn((text, opts) => {
+            sent.push({ text, opts });
+            return Promise.resolve({ status: 'done' });
+        });
+        harness.steer('Queued A');
+        harness.steer('Queued B');
+
+        const app = new AgentPanelMixin();
+        app._agentCurrentHarness = () => harness;
+        app._agentState = { attachments: [], running: true };
+        app._agentSetActivity = vi.fn();
+        app._agentSetRunning = vi.fn((r) => { harness.state.running = r; });
+        app._agentFinalizeDelta = vi.fn(() => null);
+        app._agentFinalizeTurnFold = vi.fn();
+        app._agentShowOutcome = vi.fn();
+        app._agentUpdateStatus = vi.fn();
+        app._agentT = (k, vars) => (vars && vars.n !== undefined ? `${k}:${vars.n}` : k);
+
+        app._agentSetQueueStatus();
+        const bar = document.getElementById('agentQueueStatus');
+        // Click Insert on Queued B -> choose "Interrupt and send"
+        bar.querySelectorAll('.acp-queue-row')[1].querySelector('.acp-queue-now-btn').click();
+        document.querySelector('.acp-insert-choice .acp-stop-btn').click();
+        expect(harness.requestStop).toHaveBeenCalledTimes(1);
+        expect(harness._drainQueuedOnStop).toBe('head');
+
+        // Simulate stopped turn completing -> Queued B immediately dispatches ("自动上屏"), Queued A remains queued
+        harness.state.running = false;
+        app._agentOnTurnEnd({ status: 'stopped' });
+        expect(sent).toHaveLength(1);
+        expect(sent[0].text).toBe('Queued B');
+        expect(harness.listSteerQueue().map((q) => q.full_text)).toEqual(['Queued A']);
+
+        // Now simulate running again with 2 queued items, and clicking Stop button directly
+        harness.state.running = true;
+        harness.steer('Queued C');
+        app._agentStop();
+        expect(harness._drainQueuedOnStop).toBe('all');
+        harness.state.running = false;
+        app._agentOnTurnEnd({ status: 'stopped' });
+        expect(sent).toHaveLength(2);
+        expect(sent[1].text).toBe('Queued A\n\nQueued C');
+        expect(harness.listSteerQueue()).toHaveLength(0);
+
+        // Idle Insert sends immediately without requiring Edit
+        harness.steer('Idle item');
+        app._agentSetQueueStatus();
+        bar.querySelector('.acp-queue-now-btn').click();
+        expect(sent).toHaveLength(3);
+        expect(sent[2].text).toBe('Idle item');
+        expect(harness.listSteerQueue()).toHaveLength(0);
     });
 });
 
