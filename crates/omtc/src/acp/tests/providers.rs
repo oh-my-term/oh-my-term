@@ -459,7 +459,134 @@ fn stderr_classifier_returns_only_safe_categories() {
         classify_stderr_line("HTTP 401 Unauthorized Bearer sk-live-secret"),
         Some("auth_failed")
     );
+    assert_eq!(
+        classify_stderr_line("Error: ENOSPC: System limit for number of file watchers reached, watch '/private/path'"),
+        Some("fs_watcher_limit")
+    );
+    assert_eq!(
+        classify_stderr_line("Error: EMFILE: too many open files, open '/private/secret'"),
+        Some("open_files_limit")
+    );
+    assert_eq!(
+        classify_stderr_line("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory"),
+        Some("out_of_memory")
+    );
     assert_eq!(classify_stderr_line("random debug output with token=abc"), None);
+}
+
+#[test]
+fn format_acp_rpc_error_message_preserves_data_details_without_duplication() {
+    assert_eq!(
+        session::format_acp_rpc_error_message(&json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": { "details": "Claude Code process exited with code 1" }
+        })),
+        "Internal error: Claude Code process exited with code 1"
+    );
+    assert_eq!(
+        session::format_acp_rpc_error_message(&json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": { "error": { "message": "503 Service Unavailable" } }
+        })),
+        "Internal error: 503 Service Unavailable"
+    );
+    assert_eq!(
+        session::format_acp_rpc_error_message(&json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": "Authentication required"
+        })),
+        "Internal error: Authentication required"
+    );
+    assert_eq!(
+        session::format_acp_rpc_error_message(&json!({
+            "code": -32603,
+            "message": "Internal error: Not logged in",
+            "data": { "details": "Not logged in" }
+        })),
+        "Internal error: Not logged in"
+    );
+    assert_eq!(
+        session::format_acp_rpc_error_message(&json!({
+            "code": -32603,
+            "message": "Internal error",
+            "data": {}
+        })),
+        "Internal error"
+    );
+    let collapsed = session::format_acp_rpc_error_message(&json!({
+        "code": -32603,
+        "message": "Internal error",
+        "data": { "details": "first line\n   second\tline" }
+    }));
+    assert_eq!(collapsed, "Internal error: first line second line");
+    assert_eq!(
+        classify_startup_auth_issue(
+            "claude",
+            false,
+            &format!(
+                "ACP 'session/new' error: {}",
+                session::format_acp_rpc_error_message(&json!({
+                    "code": -32603,
+                    "message": "Internal error",
+                    "data": { "details": "Failed to authenticate: OAuth session expired and could not be refreshed" }
+                }))
+            )
+        ),
+        Some("agent_login")
+    );
+}
+
+#[tokio::test]
+async fn session_new_internal_error_surfaces_data_details_in_turn_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("claude_err_details.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req["method"]
+    reply = {"jsonrpc": "2.0", "id": req["id"]}
+    if method == "initialize":
+        reply["result"] = {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "Claude Code", "version": "0.16.2"}}
+    elif method == "session/new":
+        reply["error"] = {
+            "code": -32603,
+            "message": "Internal error",
+            "data": {"details": "Claude Code process exited with code 1"},
+        }
+    print(json.dumps(reply), flush=True)
+"#,
+    )
+    .unwrap();
+    let mgr = Arc::new(AcpManager::new_with_store_dir(dir.path().join("sessions")));
+    let (tx, mut rx) = mpsc::channel(64);
+    let _session = mgr
+        .create_session_with_descriptor(
+            "claude-err".into(),
+            "Claude Code".into(),
+            dir.path().to_string_lossy().into_owned(),
+            python_agent("claude", "Claude Code", &script),
+            String::new(),
+            HashMap::new(),
+            Some(tx),
+        )
+        .await
+        .unwrap();
+    let event = wait_for_wake_event(&mut rx, "claude", "session/new internal error", |e| {
+        e["type"] == "turn_error"
+    })
+    .await;
+    assert_eq!(
+        event["message"],
+        "ACP 'session/new' error: Internal error: Claude Code process exited with code 1"
+    );
 }
 
 #[test]

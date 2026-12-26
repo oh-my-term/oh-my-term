@@ -1,5 +1,46 @@
 use super::*;
 
+fn extract_rpc_error_detail(err_val: &Value) -> Option<&str> {
+    let data = err_val.get("data")?;
+    for candidate in [
+        data.as_str(),
+        data.get("details").and_then(Value::as_str),
+        data.get("detail").and_then(Value::as_str),
+        data.get("message").and_then(Value::as_str),
+        data.pointer("/error/message").and_then(Value::as_str),
+        data.get("error").and_then(Value::as_str),
+        data.get("reason").and_then(Value::as_str),
+    ] {
+        if let Some(s) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub(in crate::acp) fn format_acp_rpc_error_message(err_val: &Value) -> String {
+    let Some(raw_msg) = err_val.get("message").and_then(Value::as_str) else {
+        return truncate_str(&err_val.to_string(), 512);
+    };
+    let msg = raw_msg.trim();
+    if msg.is_empty() {
+        return truncate_str(&err_val.to_string(), 512);
+    }
+    let Some(raw_detail) = extract_rpc_error_detail(err_val) else {
+        return msg.to_string();
+    };
+    let detail_compact = raw_detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if detail_compact.is_empty()
+        || msg
+            .to_ascii_lowercase()
+            .contains(&detail_compact.to_ascii_lowercase())
+    {
+        return msg.to_string();
+    }
+    let detail_bounded = truncate_str(&detail_compact, 512);
+    format!("{msg}: {detail_bounded}")
+}
+
 impl AcpSession {
     async fn send_json_line_checked(
         &self,
@@ -165,16 +206,12 @@ impl AcpSession {
         match res {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(err_val)) => {
-                let msg = err_val
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| err_val.to_string());
                 if method == "session/load"
                     && err_val.pointer("/data/details").and_then(Value::as_str) == Some("Session not found")
                 {
                     return Err(ACP_SESSION_NOT_FOUND.into());
                 }
+                let msg = format_acp_rpc_error_message(&err_val);
                 Err(format!("ACP '{method}' error: {msg}"))
             }
             Err(_) => {

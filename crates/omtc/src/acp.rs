@@ -1442,6 +1442,16 @@ fn classify_stderr_line(line: &str) -> Option<&'static str> {
         || lower.contains("eai_again")
     {
         Some("network_error")
+    } else if lower.contains("enospc")
+        || lower.contains("system limit for number of file watchers reached")
+    {
+        Some("fs_watcher_limit")
+    } else if lower.contains("emfile") || lower.contains("too many open files") {
+        Some("open_files_limit")
+    } else if lower.contains("javascript heap out of memory")
+        || lower.contains("fatal error: reached heap limit")
+    {
+        Some("out_of_memory")
     } else {
         None
     }

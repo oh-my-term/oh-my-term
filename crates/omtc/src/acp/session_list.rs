@@ -325,11 +325,7 @@ pub(crate) async fn list_agent_sessions_ephemeral(
                 continue;
             }
             if let Some(err) = obj.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ACP RPC error");
-                return Err(msg.to_string());
+                return Err(super::session::format_acp_rpc_error_message(err));
             }
             return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
         }
