@@ -1100,23 +1100,48 @@
 
             failureKey = 'settings_sources_save_failed';
             setStatus(this.t('settings_mirror_saving'), false);
-            if (omtaWrite) {
-                const saved = await omtaWrite('omta_update_set_config', { config: {
-                    update_enabled: true,
-                    manifest_url: mirror.omtaManifest,
-                    allow_http: allowHttp,
-                    pinned_pubkey_b64: pubkey || '',
-                } });
-                this._applyOmtaUpdateConfig(saved);
-                done.omta = true;
-            }
-            if (omtnEditable) {
-                const settings = await omtnWrite('omtn_update_check_set', {
-                    catalogUrl: mirror.omtnCatalog,
-                    pubkeyB64: pubkey || '',
-                });
-                this._refillOmtnFromSettings(settings);
-                done.omtn = true;
+            const mirrorListEl = document.querySelector('[data-mirror-list]');
+            if (mirrorListEl) mirrorListEl.classList.add('is-mirror-switching');
+            try {
+                if (omtaWrite && this._shellInfo?.mirror_unified_apply === true) {
+                    const unified = await omtaWrite('mirror_update_channel_set', {
+                        omtaConfig: {
+                            update_enabled: true,
+                            manifest_url: mirror.omtaManifest,
+                            allow_http: allowHttp,
+                            pinned_pubkey_b64: pubkey || '',
+                        },
+                        omtnCatalogUrl: omtnEditable ? mirror.omtnCatalog : null,
+                        omtnPubkeyB64: omtnEditable ? (pubkey || '') : null,
+                    });
+                    if (unified?.omta) this._applyOmtaUpdateConfig(unified.omta);
+                    done.omta = true;
+                    if (omtnEditable) {
+                        if (unified?.omtn) this._refillOmtnFromSettings(unified.omtn);
+                        done.omtn = true;
+                    }
+                } else {
+                    if (omtaWrite) {
+                        const saved = await omtaWrite('omta_update_set_config', { config: {
+                            update_enabled: true,
+                            manifest_url: mirror.omtaManifest,
+                            allow_http: allowHttp,
+                            pinned_pubkey_b64: pubkey || '',
+                        } });
+                        this._applyOmtaUpdateConfig(saved);
+                        done.omta = true;
+                    }
+                    if (omtnEditable) {
+                        const settings = await omtnWrite('omtn_update_check_set', {
+                            catalogUrl: mirror.omtnCatalog,
+                            pubkeyB64: pubkey || '',
+                        });
+                        this._refillOmtnFromSettings(settings);
+                        done.omtn = true;
+                    }
+                }
+            } finally {
+                if (mirrorListEl) mirrorListEl.classList.remove('is-mirror-switching');
             }
 
             // omtc is a local declaration for the Add-Device command; the
@@ -2009,6 +2034,36 @@
         </details>`;
     }
 
+    _isOmtaVersionDowngrade(targetVersion, currentVersion) {
+        const parse = (v) => {
+            const m = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(String(v || '').trim().replace(/^v/i, ''));
+            if (!m) return null;
+            return { major: +m[1], minor: +m[2], patch: +m[3], pre: m[4] ? m[4].split('.') : [] };
+        };
+        const t = parse(targetVersion);
+        const c = parse(currentVersion);
+        if (!t || !c) return false;
+        if (t.major !== c.major) return t.major < c.major;
+        if (t.minor !== c.minor) return t.minor < c.minor;
+        if (t.patch !== c.patch) return t.patch < c.patch;
+        if (c.pre.length && !t.pre.length) return false; // 5.12.2 > 5.12.2-beta.1
+        if (!c.pre.length && t.pre.length) return true;  // 5.12.2-beta.1 < 5.12.2
+        const n = Math.max(t.pre.length, c.pre.length);
+        for (let i = 0; i < n; i += 1) {
+            if (i >= t.pre.length) return true;
+            if (i >= c.pre.length) return false;
+            const a = t.pre[i];
+            const b = c.pre[i];
+            if (a === b) continue;
+            const aNum = /^\d+$/.test(a);
+            const bNum = /^\d+$/.test(b);
+            if (aNum && bNum) return Number(a) < Number(b);
+            if (aNum !== bNum) return aNum; // numeric identifiers have lower precedence than non-numeric
+            return a < b;
+        }
+        return false;
+    }
+
     _bindOmtaVersionPicker(root) {
         const button = root?.querySelector?.('[data-omta-install]');
         if (!button) return;
@@ -2028,12 +2083,34 @@
             }
             button.disabled = field.disabled = true;
             try {
-                if (!await this.showConfirm(this.t('target_install'), this.t('target_confirm', {version}))) return;
+                const currentVer = String(this._omtaCurrentVersion || '');
+                const isDowngrade = this._isOmtaVersionDowngrade(version, currentVer);
+                const sourceUrl = this._omtaSavedManifestUrl || this._resolveMirror?.(this._readDefaultMirrorId?.())?.omtaManifest || '';
+                if (isDowngrade) {
+                    const ok = await this.showConfirm(
+                        this.t('target_downgrade_title'),
+                        this.t('target_downgrade_confirm', {
+                            version,
+                            current: currentVer || '—',
+                            source: sourceUrl || '—',
+                        }),
+                    );
+                    if (!ok) return;
+                }
                 if (!this._developerMode() || !button.isConnected) return;
                 report(this.t('settings_omta_checking'));
                 const result = await invoke('omta_update_version', {version});
                 if (result?.state === 'update_ready' && result.latest_version !== version) throw new Error(this.t('target_mismatch'));
-                await this._offerOmtaHotSwap(result, report, invoke);
+                // Single-confirm flow: if user already confirmed the explicit
+                // downgrade prompt above, activate immediately without popping
+                // a second modal; for upgrades/same-train installs, show ONE
+                // consolidated dialog containing source URL, Ed25519 signature
+                // status, target version, and reload scope.
+                await this._offerOmtaHotSwap(result, report, invoke, {
+                    skipConfirm: isDowngrade,
+                    sourceUrl,
+                    signatureVerified: true,
+                });
             } catch (e) {
                 const msg = String(e?.message || e);
                 report(/not found|unknown command|not allowed|unrecognized command/i.test(msg) && /omta_update_version/i.test(msg)
@@ -2932,6 +3009,7 @@
                 } catch (_) { /* best-effort; status below reflects native */ }
             }
             const status = await invoke('omta_update_get_status');
+            if (status?.current_version) this._omtaCurrentVersion = String(status.current_version);
             if (document.getElementById('settOmtaStatus') !== statusRow) return;
             this._setOmtaUpdateStatus(this._omtaResultMessage(status));
         } catch (error) {
@@ -3016,16 +3094,23 @@
     // catch asks the shell for its real state, because a verify failure has
     // already QUARANTINED the download (telling the user "restart to apply"
     // would send them into a pointless restart).
-    async _offerOmtaHotSwap(result, setStatus, invoke) {
+    async _offerOmtaHotSwap(result, setStatus, invoke, opts = {}) {
         setStatus(this._omtaResultMessage(result), false);
         if (!result || result.state !== 'update_ready') return;
         const version = result.latest_version || result.current_version || '';
-        const confirmed = await this.showConfirm(
-            this.t('settings_omta_switch_now_title', { version }),
-            this.t('settings_omta_switch_now_body', { version }),
-            this.t('settings_omta_switch_now_label'),
-        );
-        if (!confirmed) return; // keep the "downloaded, activates on restart" status
+        if (!opts.skipConfirm) {
+            const summaryLines = [];
+            if (opts.sourceUrl) summaryLines.push(this.t('settings_omta_switch_meta_source', { source: opts.sourceUrl }));
+            if (opts.signatureVerified) summaryLines.push(this.t('settings_omta_switch_meta_sig'));
+            if (result.bundle_size) summaryLines.push(this.t('settings_omta_switch_meta_size', { size: `${(result.bundle_size / 1024 / 1024).toFixed(2)} MiB` }));
+            summaryLines.push(this.t('settings_omta_switch_now_body', { version }));
+            const confirmed = await this.showConfirm(
+                this.t('settings_omta_switch_now_title', { version }),
+                summaryLines.join('\n'),
+                this.t('settings_omta_switch_now_label'),
+            );
+            if (!confirmed) return; // keep the "downloaded, activates on restart" status
+        }
         try {
             await invoke('omta_update_activate_now');
             this._saveWorkspaceForReload?.();

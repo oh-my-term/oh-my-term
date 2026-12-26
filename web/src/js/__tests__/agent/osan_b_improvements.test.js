@@ -416,7 +416,7 @@ describe('Bug 3: omt_console_logs relaxed scope filter preserves unattributed lo
                 { id: 'foreign-sess-1', name: 'other-secret', device_id: 'dev-foreign-1', session_kind: 'acp' },
             ],
             allDevices: [
-                { id: 'dev-auth-1', name: 'mbp-aniu' },
+                { id: 'dev-auth-1', name: 'laptop-a' },
                 { id: 'dev-foreign-1', name: 'prod-box' },
             ],
         };
@@ -1254,5 +1254,118 @@ describe('ACP Split View stuck reconnecting bar on P2P recovery & Osan request b
         app._p2pRecoverReconnectUi('acp-pane-1');
         expect(setReconnectState).toHaveBeenCalledWith(null);
         expect(app._resetSessionLoading).toHaveBeenCalledWith('acp-pane-1', { hideOverlay: true });
+    });
+});
+
+describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-bottom / composer gradient (C)', () => {
+    const SettingsMixin = loadMixinClass('settings.js');
+
+    it('B: uses unified mirror_update_channel_set on mirror_unified_apply shell without double popups', async () => {
+        localStorage.clear();
+        document.body.innerHTML = '<div data-mirror-list><div data-mirror-status></div></div>';
+        const calls = [];
+        const app = new SettingsMixin();
+        app.t = (k) => k;
+        app.showToast = vi.fn();
+        app._shellInfo = { desktop_shell: true, mobile_shell: false, contract_version: 6, mirror_unified_apply: true };
+        app._resolveMirror = () => ({
+            id: 'custom:mirror',
+            name: 'gpu',
+            omtaManifest: 'https://mirror.example.test/share/omtd/dist/omta-update.json',
+            omtnCatalog: 'https://mirror.example.test/share/omtd/dist/metainfo.json',
+            omtc: 'https://mirror.example.test/share/omtd/dist',
+        });
+        const invoke = async (cmd, args) => {
+            calls.push([cmd, args]);
+            if (cmd === 'omta_update_get_config') return { allow_http: false };
+            if (cmd === 'mirror_update_channel_set') return { omta: { manifest_url: args.omtaConfig.manifest_url }, omtn: { catalog_url: args.omtnCatalogUrl } };
+            return {};
+        };
+        app._omtaUpdateBridge = () => invoke;
+        app._omtaValidateBridge = () => invoke;
+        app._omtnUpdateBridge = () => invoke;
+        app._applyOmtaUpdateConfig = vi.fn();
+        app._refillOmtnFromSettings = vi.fn();
+        app._refreshOmtcDerivedUi = vi.fn();
+        app._rerenderMirrorPanel = vi.fn();
+        app._mirrorDisplayName = (m) => m.name;
+
+        const ok = await app._applyDefaultMirror('custom:mirror');
+        expect(ok).toBe(true);
+        expect(calls.map((c) => c[0])).toEqual([
+            'omta_update_get_config',
+            'omta_update_channel_validate',
+            'omtn_update_channel_validate',
+            'mirror_update_channel_set',
+        ]);
+        expect(calls.map((c) => c[0])).not.toContain('omta_update_set_config');
+        expect(calls.map((c) => c[0])).not.toContain('omtn_update_check_set');
+    });
+
+    it('B: target version install shows ONE consolidated confirm on upgrade and ONE downgrade confirm on downgrade', async () => {
+        const makePickerApp = (currentVer) => {
+            document.body.innerHTML = `
+                <div id="picker">
+                    <input data-omta-version value="" />
+                    <button data-omta-install>Install</button>
+                    <span data-target-status></span>
+                </div>
+            `;
+            const app = new SettingsMixin();
+            app.t = (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k);
+            app._developerMode = () => true;
+            app._omtaCurrentVersion = currentVer;
+            app._omtaSavedManifestUrl = 'https://mirror.example.test/share/omtd/dist/omta-update.json';
+            app.showConfirm = vi.fn(async () => false); // stop before reload
+            const invoked = [];
+            const invoke = vi.fn(async (cmd, args) => {
+                invoked.push([cmd, args]);
+                if (cmd === 'omta_update_version') {
+                    return { state: 'update_ready', latest_version: args.version, current_version: currentVer };
+                }
+                return {};
+            });
+            app._omtaUpdateBridge = () => invoke;
+            app._bindOmtaVersionPicker(document.getElementById('picker'));
+            return { app, invoked, root: document.getElementById('picker') };
+        };
+
+        // 1) Upgrade (5.12.2-beta.8 -> 5.12.2-beta.12): 0 pre-download confirm, 1 post-verify consolidated confirm
+        const up = makePickerApp('5.12.2-beta.8');
+        up.root.querySelector('[data-omta-version]').value = '5.12.2-beta.12';
+        await up.root.querySelector('[data-omta-install]').onclick();
+        expect(up.invoked).toEqual([['omta_update_version', { version: '5.12.2-beta.12' }]]);
+        expect(up.app.showConfirm).toHaveBeenCalledTimes(1);
+        const body = up.app.showConfirm.mock.calls[0][1];
+        expect(body).toContain('settings_omta_switch_meta_source');
+        expect(body).toContain('settings_omta_switch_meta_sig');
+
+        // 2) Downgrade (5.12.2-beta.12 -> 5.12.1): 1 explicit downgrade confirm BEFORE download; no 2nd modal!
+        const down = makePickerApp('5.12.2-beta.12');
+        down.app.showConfirm = vi.fn(async () => true);
+        down.app._saveWorkspaceForReload = vi.fn();
+        // Suppress actual jsdom reload error
+        const origLoc = window.location;
+        down.root.querySelector('[data-omta-version]').value = '5.12.1';
+        await down.root.querySelector('[data-omta-install]').onclick().catch(() => {});
+        expect(down.app.showConfirm).toHaveBeenCalledTimes(1);
+        expect(down.app.showConfirm.mock.calls[0][0]).toBe('target_downgrade_title');
+        expect(down.invoked.map((c) => c[0])).toEqual(['omta_update_version', 'omta_update_activate_now']);
+        void origLoc;
+    });
+
+    it('C: styles jump-to-bottom as frosted pill, floats working slot with gradient fade, and keeps input boxes opaque', () => {
+        const css = readFileSync(join(JS_DIR, '..', 'styles.css'), 'utf-8');
+        // ACP jump-bottom & working slot & gradient mask
+        expect(css).toMatch(/\.acp-jump-bottom-btn\s*\{[^}]*backdrop-filter:\s*blur\(10px\)/s);
+        expect(css).toMatch(/\.acp-working-slot\s*\{[^}]*position:\s*absolute[^}]*background:\s*transparent/s);
+        expect(css).toMatch(/\.acp-stream-stage::after\s*\{[^}]*linear-gradient\(to bottom,\s*transparent,\s*var\(--omt-bg\)\)/s);
+        expect(css).toMatch(/\.acp-composer\s*\{[^}]*border-top:\s*0[^}]*background:\s*transparent/s);
+        expect(css).toMatch(/\.acp-composer-box\s*\{[^}]*background:\s*var\(--omt-input-bg\)/s);
+        // Osan scroll-bottom & gradient mask & opaque box
+        expect(css).toMatch(/\.agent-scroll-bottom\s*\{[^}]*backdrop-filter:\s*blur\(10px\)/s);
+        expect(css).toMatch(/\.agent-transcript-wrap::after\s*\{[^}]*linear-gradient\(to bottom,\s*transparent,\s*var\(--omt-bg\)\)/s);
+        expect(css).toMatch(/\.agent-composer\s*\{[^}]*border-top:\s*0[^}]*background:\s*transparent/s);
+        expect(css).toMatch(/\.agent-composer-box\s*\{[^}]*background:\s*var\(--omt-input-bg\)/s);
     });
 });

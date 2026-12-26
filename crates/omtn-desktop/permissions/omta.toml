@@ -43,6 +43,7 @@ commands.allow = [
     "proxy_config_get",
     "proxy_config_set",
     "omta_update_set_config",
+    "mirror_update_channel_set",
     "omta_update_check",
     "omta_update_version",
     "omta_update_probe",

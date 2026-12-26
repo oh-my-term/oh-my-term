@@ -71,6 +71,10 @@ pub const SENSITIVE_CONFIRM_KINDS: &[&str] = &[
     // above (#128/#189): a source redirect or a pin (re)root, first set
     // included, never silently applicable from renderer JS.
     "omtn-update-channel-change",
+    // Unified mirror switch (omta + omtn atomically in one native confirm when
+    // trust weakens: pubkey rotation or HTTP downgrade; HTTPS mirror switches
+    // preserving the exact pinned Ed25519 key apply without duplicate prompts).
+    "mirror-update-channel-change",
     "export-identity",
     // Adopting a backup's private key replaces the trust anchor — same
     // gesture red line as the export (issue #178).
@@ -166,6 +170,7 @@ const FIRST_SET_CONFIRM_KINDS: &[&str] = &[
     // caller uses prepare_forced, and a silent first pin must stay
     // impossible even if a future caller reaches for plain `prepare`.
     "omtn-update-channel-change",
+    "mirror-update-channel-change",
     "agent-secret-store",
     "agent-fs-grant",
     "agent-mcp-server",

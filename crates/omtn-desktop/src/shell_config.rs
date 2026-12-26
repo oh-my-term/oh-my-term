@@ -158,6 +158,10 @@ pub struct ShellInfo {
     /// probed and switched silently without a native confirmation dialog when
     /// the pinned signing key and HTTPS-only policy are unchanged.
     pub official_mirror_auto: bool,
+    /// `mirror_update_channel_set` — atomic single-confirm mirror switch for
+    /// omta + omtn (silent when keeping the exact same Ed25519 pin over HTTPS;
+    /// one consolidated confirm window on pubkey change or HTTP downgrade).
+    pub mirror_unified_apply: bool,
     /// Issue #18: the shell can host multiple isolated omts profiles. omta
     /// shows the Server/Profile entry only when this is true; older pages
     /// ignore the field.
@@ -465,6 +469,7 @@ pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
         omtn_store_update_check: cfg!(feature = "app-store"),
         app_store_managed: cfg!(feature = "app-store"),
         official_mirror_auto: true,
+        mirror_unified_apply: !cfg!(feature = "app-store"),
         agent: AgentCaps {
             secrets: true,
             http: true,

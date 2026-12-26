@@ -130,6 +130,7 @@ export function readShellInfo(win = globalThis.window) {
         // verify probe (mobile shells ship it from the 4.2.35 train; desktop
         // has it from contract 6 and the add form gates on that instead).
         omta_channel_validate: raw.omta_channel_validate === true,
+        mirror_unified_apply: raw.mirror_unified_apply === true,
         official_mirror_auto: raw.official_mirror_auto === true,
         // Files tab save bridge (save_file_begin/write/commit/abort/open/
         // reveal, oh-my-term#30).
