@@ -9371,18 +9371,73 @@
         const el = document.getElementById('agentPlan');
         if (!el) return;
         const steps = Array.isArray(plan) ? plan : [];
+        this._agentLastPlan = steps;
         if (!steps.length) {
+            this._agentPlanExpanded = false;
             el.style.display = 'none';
+            el.textContent = '';
             return;
         }
+        const expanded = !!this._agentPlanExpanded;
+        const doneCount = steps.filter((s) => s && s.status === 'completed').length;
+        const total = steps.length;
+        const currentStep = steps.find((s) => s && s.status === 'in_progress')
+            || steps.find((s) => s && s.status !== 'completed')
+            || steps[steps.length - 1];
+        const markFor = (st) => (st === 'completed' ? '☑' : st === 'in_progress' ? '◐' : '☐');
+
         el.textContent = '';
-        for (const step of steps) {
-            const row = document.createElement('div');
-            row.className = 'agent-plan-step';
-            const mark = step.status === 'completed' ? '☑' : step.status === 'in_progress' ? '◐' : '☐';
-            row.textContent = mark + ' ' + step.step;
-            if (step.status === 'completed') row.classList.add('agent-plan-done');
-            el.appendChild(row);
+        el.classList.toggle('is-expanded', expanded);
+
+        const summary = document.createElement('button');
+        summary.type = 'button';
+        summary.className = 'agent-plan-summary';
+        summary.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+
+        const curIcon = document.createElement('span');
+        curIcon.className = 'agent-plan-cur-icon' + (currentStep?.status === 'in_progress' ? ' is-active' : '');
+        curIcon.textContent = markFor(currentStep?.status);
+
+        const curText = document.createElement('span');
+        curText.className = 'agent-plan-cur-text';
+        const curLabel = String(currentStep?.step || '');
+        curText.textContent = curLabel;
+        curText.title = curLabel;
+
+        const progress = document.createElement('span');
+        progress.className = 'agent-plan-progress';
+        progress.textContent = `${doneCount}/${total}`;
+
+        const caret = document.createElement('span');
+        caret.className = 'agent-plan-caret';
+        caret.setAttribute('aria-hidden', 'true');
+        caret.textContent = expanded ? '▾' : '▸';
+
+        summary.append(curIcon, curText, progress, caret);
+        summary.addEventListener('click', () => {
+            this._agentPlanExpanded = !this._agentPlanExpanded;
+            this._agentRenderPlan(this._agentLastPlan || steps);
+        });
+        el.appendChild(summary);
+
+        if (expanded) {
+            const list = document.createElement('div');
+            list.className = 'agent-plan-list';
+            for (const step of steps) {
+                const row = document.createElement('div');
+                row.className = 'agent-plan-step';
+                if (step.status === 'completed') row.classList.add('agent-plan-done');
+                else if (step.status === 'in_progress') row.classList.add('agent-plan-active');
+                const icon = document.createElement('span');
+                icon.className = 'agent-plan-step-icon';
+                icon.textContent = markFor(step.status);
+                const text = document.createElement('span');
+                text.className = 'agent-plan-step-text';
+                text.textContent = String(step.step || '');
+                row.append(icon, text);
+                list.appendChild(row);
+            }
+            el.appendChild(list);
         }
         el.style.display = 'block';
     }

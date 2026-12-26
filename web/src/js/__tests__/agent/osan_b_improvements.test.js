@@ -564,6 +564,38 @@ describe('Bug 4: Osan panel queue UI reuses ACP queue card UI with expand, edit,
         expect(sent[2].text).toBe('Idle item');
         expect(harness.listSteerQueue()).toHaveLength(0);
     });
+
+    it('collapses Osan plan card by default showing only the active stage and expands on click', () => {
+        document.body.innerHTML = '<div id="agentPlan" class="agent-plan" style="display:none"></div>';
+        const app = new AgentPanelMixin();
+        const plan = [
+            { step: 'Step 1 done', status: 'completed' },
+            { step: 'Step 2 done', status: 'completed' },
+            { step: 'Step 3 waiting approval', status: 'in_progress' },
+            { step: 'Step 4 release', status: 'pending' },
+        ];
+        app._agentRenderPlan(plan);
+        const el = document.getElementById('agentPlan');
+        expect(el.style.display).toBe('block');
+        const summary = el.querySelector('.agent-plan-summary');
+        expect(summary.getAttribute('aria-expanded')).toBe('false');
+        expect(el.querySelector('.agent-plan-cur-text').textContent).toBe('Step 3 waiting approval');
+        expect(el.querySelector('.agent-plan-progress').textContent).toBe('2/4');
+        // Collapsed by default: full list is not mounted
+        expect(el.querySelector('.agent-plan-list')).toBeNull();
+
+        // Click to expand full plan list
+        summary.click();
+        expect(el.querySelector('.agent-plan-summary').getAttribute('aria-expanded')).toBe('true');
+        const rows = el.querySelectorAll('.agent-plan-step');
+        expect(rows.length).toBe(4);
+        expect(rows[0].classList.contains('agent-plan-done')).toBe(true);
+        expect(rows[2].classList.contains('agent-plan-active')).toBe(true);
+
+        // Click again to collapse
+        el.querySelector('.agent-plan-summary').click();
+        expect(el.querySelector('.agent-plan-list')).toBeNull();
+    });
 });
 
 describe('Split View synthetic @device/* TOFU modal & non-silent rejection', () => {

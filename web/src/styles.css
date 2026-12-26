@@ -9099,11 +9099,41 @@ svg[stroke="currentColor"] {
         .agent-caps { font-size: 11px; color: var(--omt-subtle); margin: 4px 0; overflow-wrap: anywhere; }
         .agent-plan {
             border: 1px solid var(--omt-border); border-left: 3px solid var(--omt-info);
-            border-radius: 9px; padding: 8px 12px; flex-shrink: 0;
-            margin: 8px clamp(16px, 3vw, 32px) 0;
+            border-radius: 9px; padding: 5px 10px; flex-shrink: 0;
+            margin: 6px clamp(16px, 3vw, 32px) 0;
             background: var(--omt-surface); font-size: 12px;
         }
-        .agent-plan-step { color: var(--omt-text); }
+        .agent-plan-summary {
+            display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0;
+            border: 0; background: transparent; padding: 1px 0; cursor: pointer;
+            color: var(--omt-text); font: inherit; text-align: left;
+        }
+        .agent-plan-cur-icon { flex: 0 0 auto; color: var(--omt-muted); }
+        .agent-plan-cur-icon.is-active { color: var(--omt-accent); }
+        .agent-plan-cur-text {
+            flex: 1 1 auto; min-width: 0; overflow: hidden;
+            text-overflow: ellipsis; white-space: nowrap; font-weight: 500;
+        }
+        .agent-plan-progress {
+            flex: 0 0 auto; padding: 1px 6px; border-radius: 999px;
+            background: var(--omt-border-soft); color: var(--omt-muted);
+            font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+        }
+        .agent-plan-caret { flex: 0 0 auto; color: var(--omt-muted); font-size: 11px; }
+        .agent-plan-list {
+            display: flex; flex-direction: column; gap: 4px;
+            margin-top: 6px; padding-top: 6px;
+            border-top: 1px solid var(--omt-border-soft);
+            max-height: min(32vh, 220px); overflow-y: auto;
+        }
+        .agent-plan-step {
+            display: flex; align-items: baseline; gap: 6px;
+            color: var(--omt-text); line-height: 1.4;
+        }
+        .agent-plan-step-icon { flex: 0 0 auto; }
+        .agent-plan-step-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+        .agent-plan-active { font-weight: 600; }
+        .agent-plan-active .agent-plan-step-icon { color: var(--omt-accent); }
         .agent-plan-done { color: var(--omt-subtle); text-decoration: line-through; }
         .agent-modal-host {
             position: fixed; inset: 0; z-index: 120; align-items: center;
