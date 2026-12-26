@@ -1639,6 +1639,9 @@
         if (canRenameDevice) html += item('ctx-device-rename', 'device_action_rename');
         if (canSession && canManageAccountDevice && !d._cachedAt) html += item('ctx-device-authorize', 'device_action_authorize_pubkey');
         html += `<div class="ctx-item ctx-submenu-trigger" data-act="ctx-device-move-to-group" aria-haspopup="menu" aria-expanded="false">${this.escHtml(this._deviceT('session_context_move_to_group'))}<span aria-hidden="true">›</span></div>`;
+        if (this._agentEnabled?.() && d) {
+            html += item('ctx-device-grant-osan', 'osan_grant_menu_entry');
+        }
         html += item('ctx-device-info', 'device_ctx_info');
         html += item('ctx-device-settings', 'device_ctx_settings');
         if (canManageAccountDevice) html += `<div class="ctx-item ctx-divider${revoked ? '' : ' danger'}" data-act="${revoked ? 'ctx-device-resume' : 'ctx-device-revoke'}">${this.escHtml(this._deviceT(revoked ? 'device_action_resume' : 'device_action_revoke'))}</div>`;
@@ -4714,6 +4717,11 @@
                     if (d) this.authorizePubkeyForDevice(d.id, this._deviceDisplayNameOf(d));
                 },
                 'ctx-device-move-to-group': () => this.showDeviceMoveToGroupMenu(),
+                'ctx-device-grant-osan': () => {
+                    const d = this._deviceContextDevice();
+                    this.hideDeviceContextMenu();
+                    if (d) void this.openAgentGrantTargetDialog?.({ kind: 'device', id: d.id, name: this._deviceDisplayNameOf(d) });
+                },
                 'ctx-device-info': () => {
                     const id = this._deviceContextId;
                     this.hideDeviceContextMenu();

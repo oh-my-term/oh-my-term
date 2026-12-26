@@ -2712,7 +2712,8 @@
         const canManageDirectOffline = isLocalDirect || (isAccountDirect && !accountOffline);
         for (const item of menu.querySelectorAll('[data-act]')) {
             if (['ctx-session-info', 'ctx-locate-device', 'ctx-device-info', 'ctx-session-colors', 'ctx-detach',
-                'ctx-open-in-normal-view', 'ctx-open-in-split-view', 'ctx-device-trust'].includes(item.dataset.act)) continue;
+                'ctx-open-in-normal-view', 'ctx-open-in-split-view', 'ctx-device-trust',
+                'ctx-session-grant-osan', 'ctx-device-grant-osan'].includes(item.dataset.act)) continue;
             if (canManageDirectOffline && (item.dataset.act === 'ctx-device-delete' || item.dataset.act === 'ctx-device-settings')) continue;
             item.removeAttribute('data-act');
             item.setAttribute('aria-disabled', 'true');
@@ -5322,6 +5323,9 @@
         if (session && this._agentCanAskFromSession?.()) {
             html += `<div class="ctx-item" data-act="ctx-ask-osan">${this._sessionTHtml('session_context_ask_osan')}</div>`;
         }
+        if (session && this._agentEnabled?.()) {
+            html += `<div class="ctx-item" data-act="ctx-session-grant-osan">${this._sessionTHtml('osan_grant_menu_entry')}</div>`;
+        }
         html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-move-to-group" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_move_to_group')}<span aria-hidden="true">›</span></button>`;
         if (session) {
             html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-session-colors"
@@ -5447,6 +5451,9 @@
         }
         if (session && this._agentCanAskFromSession?.()) {
             html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-ask-osan">${this._sessionTHtml('session_context_ask_osan')}</button>`;
+        }
+        if (session && this._agentEnabled?.()) {
+            html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-session-grant-osan">${this._sessionTHtml('osan_grant_menu_entry')}</button>`;
         }
         html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-move-to-group" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_move_to_group')}<span aria-hidden="true">›</span></button>`;
         if (includeColors && session) {
@@ -6520,6 +6527,27 @@
                     this.hideContextMenu();
                     this.closeNavDropdown?.();
                     if (sid) return this.openAgentForSession?.(sid);
+                },
+                'ctx-session-grant-osan': () => {
+                    const sid = this.contextSessionId;
+                    this.hideContextMenu();
+                    this.closeNavDropdown?.();
+                    if (!sid) return;
+                    const listed = (this.sessions || []).find(s => s && s.id === sid);
+                    const sess = this._sessionWithMetadata?.(listed) || listed;
+                    const name = sess && typeof this._sessionDisplayName === 'function'
+                        ? this._sessionDisplayName(sess)
+                        : (sess?.name || sid);
+                    const devName = sess?.device_id
+                        ? (typeof this._deviceDisplayName === 'function' ? this._deviceDisplayName(sess.device_id) : '')
+                        : '';
+                    return this.openAgentGrantTargetDialog?.({
+                        kind: 'session',
+                        id: sid,
+                        name,
+                        deviceId: sess?.device_id || '',
+                        deviceName: devName,
+                    });
                 },
                 'ctx-move-to-group': (el, event) => this.showMoveToGroupMenu({
                     keyboard: event?.detail === 0,

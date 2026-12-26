@@ -1566,4 +1566,156 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
         host.remove();
         localStorage.removeItem(newKey);
     });
+
+    it('Grant to Osan context menu: appears only when Osan enabled, has SVG icons, filters chats, updates scope, and syncs across windows', async () => {
+        const { fragmentClass, readSource } = await import('../helpers/source.js');
+        const AppClass = fragmentClass(
+            readSource('js/utils.js'),
+            readSource('js/sessions.js'),
+            readSource('js/devices.js'),
+            readSource('js/agent_panel.js'),
+        );
+        document.body.innerHTML = readSource('body.html');
+
+        const app = new AppClass();
+        app.t = (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k);
+        app._sessionT = app.t;
+        app._sessionTHtml = (k) => k;
+        app._deviceT = app.t;
+        app._agentT = app.t;
+        app._setMenuAnchor = () => {};
+        app._clearMenuAnchor = () => {};
+        app._cancelLongPress = () => {};
+        app._bindContextMenuHoverSubmenus = () => {};
+        app._positionToolbarSessionMenu = () => false;
+        app._directDeviceProfileId = () => null;
+        app._deviceUiPrefs = () => ({ deviceGroups: {}, groupOrder: [] });
+        app._deviceGroupOf = () => '';
+        app._deviceGroupOrderSort = (a, b) => a.localeCompare(b);
+        app.terminals = {};
+        app.sessions = [
+            { id: 'd1~s1', device_id: 'd1', name: 'Build Session', status: 'running', session_kind: 'acp' },
+        ];
+        app.allDevices = [
+            { id: 'd1', name: 'laptop-b', status: 'active', connected: true },
+        ];
+        app.devices = app.allDevices;
+
+        // 1) Disabled Osan -> no Grant to Osan entries
+        localStorage.removeItem('omt_agent_enabled');
+        app.showDeviceContextMenu('d1', 10, 10);
+        expect(document.querySelector('#deviceContextMenu [data-act="ctx-device-grant-osan"]')).toBeNull();
+        app.showContextMenu('d1~s1', 10, 10);
+        expect(document.querySelector('#contextMenu [data-act="ctx-session-grant-osan"]')).toBeNull();
+
+        // 2) Enabled Osan -> entries appear with SVG icons on device & session menus (and stay enabled offline)
+        localStorage.setItem('omt_agent_enabled', '1');
+        app.showDeviceContextMenu('d1', 10, 10);
+        const devItem = document.querySelector('#deviceContextMenu [data-act="ctx-device-grant-osan"]');
+        expect(devItem).not.toBeNull();
+        expect(devItem.querySelector('svg')).not.toBeNull();
+
+        app.showContextMenu('d1~s1', 10, 10);
+        const sessItem = document.querySelector('#contextMenu [data-act="ctx-session-grant-osan"]');
+        expect(sessItem).not.toBeNull();
+        expect(sessItem.querySelector('svg')).not.toBeNull();
+
+        // 3) Grant dialog: filter by name/ID, toggle grant/revoke, persist to store, sync locally & broadcast cross-window
+        const metas = new Map([
+            ['chat-a', { id: 'chat-a', title: 'Dragon Ball Coord', preview: 'inspect shots', updated_at: 2000, scope: { mode: 'scoped', deviceIds: [], sessionIds: [] } }],
+            ['chat-b', { id: 'chat-b', title: 'Release Ops', preview: 'beta build', updated_at: 3000, pinned: true, scope: { mode: 'scoped', deviceIds: [], sessionIds: ['d1~s1'] } }],
+            ['chat-all', { id: 'chat-all', title: 'Global Admin', preview: 'full', updated_at: 1000, scope: { mode: 'all', deviceIds: [], sessionIds: [] } }],
+        ]);
+        const updatedPatches = [];
+        app._agentStore = {
+            listMetas: async () => Array.from(metas.values()),
+            getMeta: async (id) => metas.get(id),
+            updateMeta: async (id, patch) => {
+                const next = Object.assign({}, metas.get(id), patch);
+                metas.set(id, next);
+                updatedPatches.push({ id, patch });
+                return next;
+            },
+        };
+        const posted = [];
+        app._agentPost = (msg) => { posted.push(msg); return true; };
+        const localScopes = [];
+        app._agentState = {
+            sessionId: 'chat-a',
+            sessionMeta: metas.get('chat-a'),
+            sessions: Array.from(metas.values()),
+            harness: { setScope: (sc) => localScopes.push(sc) },
+        };
+        app._agentRenderScopeBadge = vi.fn();
+        app._agentRenderSessionList = vi.fn();
+        app.showToast = vi.fn();
+
+        // Drive the modal asynchronously
+        const dialogPromise = app.openAgentGrantTargetDialog({
+            kind: 'session',
+            id: 'd1~s1',
+            name: 'Build Session',
+            deviceId: 'd1',
+            deviceName: 'laptop-b',
+        });
+        await new Promise((r) => setTimeout(r, 15));
+
+        const filter = document.querySelector('.osan-grant-modal-body .osan-scope-filter');
+        expect(filter).not.toBeNull();
+        // Initially 3 chats visible; chat-all checkbox is checked & disabled; chat-b is checked; chat-a is unchecked
+        const allRow = document.querySelector('[data-chat-id="chat-all"] input');
+        expect(allRow.checked).toBe(true);
+        expect(allRow.disabled).toBe(true);
+        expect(document.querySelector('[data-chat-id="chat-b"] input').checked).toBe(true);
+        expect(document.querySelector('[data-chat-id="chat-a"] input').checked).toBe(false);
+
+        // Filter to "dragon" -> only chat-a remains
+        filter.value = 'dragon';
+        filter.dispatchEvent(new Event('input', { bubbles: true }));
+        expect(document.querySelectorAll('.osan-grant-modal-body [data-chat-id]')).toHaveLength(1);
+        expect(document.querySelector('[data-chat-id="chat-a"]')).not.toBeNull();
+
+        // Check chat-a to grant
+        const cbA = document.querySelector('[data-chat-id="chat-a"] input');
+        cbA.checked = true;
+        cbA.dispatchEvent(new Event('change', { bubbles: true }));
+
+        // Clear filter and uncheck chat-b to revoke
+        filter.value = '';
+        filter.dispatchEvent(new Event('input', { bubbles: true }));
+        const cbB = document.querySelector('[data-chat-id="chat-b"] input');
+        cbB.checked = false;
+        cbB.dispatchEvent(new Event('change', { bubbles: true }));
+
+        // Click primary Save button
+        const saveBtn = Array.from(document.querySelectorAll('.agent-modal button')).find((b) => b.textContent === 'agent_save');
+        expect(saveBtn).not.toBeNull();
+        saveBtn.click();
+
+        const changed = await dialogPromise;
+        expect(changed).toBe(true);
+        expect(metas.get('chat-a').scope.sessionIds).toContain('d1~s1');
+        expect(metas.get('chat-b').scope.sessionIds).not.toContain('d1~s1');
+        expect(localScopes.at(-1).sessionIds).toContain('d1~s1');
+        expect(posted.some((m) => m.type === 'scopeUpdated' && m.chatId === 'chat-a')).toBe(true);
+        expect(posted.some((m) => m.type === 'scopeUpdated' && m.chatId === 'chat-b')).toBe(true);
+
+        // 4) Remote standalone Osan window receiving scopeUpdated applies immediately to its harness
+        const remoteScopes = [];
+        const remoteWin = new AppClass();
+        remoteWin._agentState = {
+            sessionId: 'chat-a',
+            sessionMeta: { id: 'chat-a', scope: { mode: 'scoped', deviceIds: [], sessionIds: [] } },
+            sessions: [{ id: 'chat-a', scope: { mode: 'scoped', deviceIds: [], sessionIds: [] } }],
+            harness: { setScope: (sc) => remoteScopes.push(sc) },
+        };
+        remoteWin._agentRenderScopeBadge = vi.fn();
+        remoteWin._agentRenderSessionList = vi.fn();
+        await remoteWin._agentOnMessage({ type: 'scopeUpdated', chatId: 'chat-a', scope: { mode: 'scoped', deviceIds: ['d1'], sessionIds: ['d1~s1'] } });
+        expect(remoteScopes).toHaveLength(1);
+        expect(remoteScopes[0].deviceIds).toEqual(['d1']);
+        expect(remoteScopes[0].sessionIds).toEqual(['d1~s1']);
+
+        localStorage.removeItem('omt_agent_enabled');
+    });
 });

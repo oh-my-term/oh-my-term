@@ -9191,6 +9191,271 @@
         this._agentRenderSessionList();
     }
 
+    async _agentEnsureStoreHandle() {
+        if (this._agentStore) return this._agentStore;
+        const mods = this._agentMods && this._agentMods();
+        if (!mods || !mods.store || typeof mods.store.openAgentDb !== 'function') return null;
+        if (!this._agentDb) this._agentDb = await mods.store.openAgentDb();
+        this._agentStore = new mods.store.AgentStore(this._agentDb);
+        return this._agentStore;
+    }
+
+    _agentApplyExternalScopeUpdate(chatId, nextScope) {
+        if (!chatId || !nextScope) return;
+        const normalize = (window.__omtAgentStore && window.__omtAgentStore.normalizeScope)
+            || ((s) => s || { mode: 'scoped', deviceIds: [], sessionIds: [] });
+        const normalized = normalize(nextScope);
+        const state = this._agentState;
+        const run = this._agentRunMap && this._agentRunMap().get(chatId);
+        if (run && run.harness && typeof run.harness.setScope === 'function') {
+            run.harness.setScope(normalized);
+        }
+        if (run && run.meta) run.meta.scope = normalized;
+        if (!state) return;
+        if (Array.isArray(state.sessions)) {
+            const idx = state.sessions.findIndex((m) => m && m.id === chatId);
+            if (idx >= 0) state.sessions[idx] = Object.assign({}, state.sessions[idx], { scope: normalized });
+        }
+        if (state.draftMeta && state.draftMeta.id === chatId) {
+            state.draftMeta.scope = normalized;
+        }
+        if (state.sessionId === chatId) {
+            if (state.harness && typeof state.harness.setScope === 'function') {
+                state.harness.setScope(normalized);
+            }
+            if (state.sessionMeta) state.sessionMeta.scope = normalized;
+            this._agentRenderScopeBadge?.(normalized);
+        }
+        this._agentRenderSessionList?.();
+    }
+
+    async openAgentGrantTargetDialog(target) {
+        if (!this._agentEnabled() || !target || !target.id) return false;
+        const kind = target.kind === 'device' ? 'device' : 'session';
+        const targetId = String(target.id);
+        const targetName = String(target.name || targetId);
+        const targetDeviceId = kind === 'device' ? targetId : String(target.deviceId || '');
+        const targetDeviceName = String(target.deviceName || '');
+        const normalize = (window.__omtAgentStore && window.__omtAgentStore.normalizeScope)
+            || ((s) => s || { mode: 'scoped', deviceIds: [], sessionIds: [] });
+
+        let store = null;
+        let metas = [];
+        try {
+            store = await this._agentEnsureStoreHandle();
+            if (store && typeof store.listMetas === 'function') {
+                metas = await store.listMetas();
+            }
+        } catch (e) {
+            this.showToast?.(String(e && e.message || e), 2600);
+            return false;
+        }
+        const byId = new Map();
+        for (const m of (metas || [])) {
+            if (m && m.id && !m.archived) byId.set(m.id, m);
+        }
+        if (this._agentState?.draftMeta?.id && !byId.has(this._agentState.draftMeta.id)) {
+            byId.set(this._agentState.draftMeta.id, this._agentState.draftMeta);
+        }
+        const chats = Array.from(byId.values()).sort((a, b) => {
+            if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+            return (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
+        });
+
+        const initialGranted = new Set();
+        const allAccessIds = new Set();
+        const viaDeviceIds = new Set();
+        for (const m of chats) {
+            const sc = normalize(m.scope);
+            if (sc.mode === 'all') {
+                allAccessIds.add(m.id);
+            } else if (kind === 'device') {
+                if (sc.deviceIds.includes(targetId)) initialGranted.add(m.id);
+            } else {
+                if (sc.sessionIds.includes(targetId)) initialGranted.add(m.id);
+                if (targetDeviceId && sc.deviceIds.includes(targetDeviceId)) viaDeviceIds.add(m.id);
+            }
+        }
+        const selected = new Set(initialGranted);
+
+        const body = document.createElement('div');
+        body.className = 'osan-scope-modal-body osan-grant-modal-body';
+
+        const card = document.createElement('div');
+        card.className = 'osan-grant-target-card';
+        const cardTop = document.createElement('div');
+        cardTop.className = 'osan-scope-check-top';
+        const kindPill = document.createElement('span');
+        kindPill.className = 'osan-grant-kind-pill';
+        kindPill.textContent = this._agentT(kind === 'device' ? 'osan_grant_target_device' : 'osan_grant_target_session');
+        const nameEl = document.createElement('span');
+        nameEl.className = 'osan-scope-check-label';
+        nameEl.textContent = targetName;
+        nameEl.title = targetName;
+        cardTop.append(kindPill, nameEl);
+        if (kind === 'session' && targetDeviceName) {
+            const devEl = document.createElement('span');
+            devEl.className = 'osan-scope-check-device';
+            devEl.textContent = targetDeviceName;
+            cardTop.appendChild(devEl);
+        }
+        const cardSub = document.createElement('div');
+        cardSub.className = 'osan-scope-check-sub';
+        cardSub.appendChild(this._agentCreateIdChip(targetId));
+        card.append(cardTop, cardSub);
+        body.appendChild(card);
+
+        const hint = document.createElement('p');
+        hint.className = 'osan-scope-notice osan-grant-hint';
+        hint.textContent = this._agentT('osan_grant_hint');
+        body.appendChild(hint);
+
+        const filterInput = document.createElement('input');
+        filterInput.type = 'search';
+        filterInput.className = 'osan-scope-filter';
+        filterInput.placeholder = this._agentT('osan_grant_filter_placeholder');
+        filterInput.setAttribute('aria-label', filterInput.placeholder);
+        body.appendChild(filterInput);
+
+        const listEl = document.createElement('div');
+        listEl.className = 'osan-scope-check-list';
+        body.appendChild(listEl);
+
+        const renderChats = () => {
+            listEl.textContent = '';
+            if (!chats.length) {
+                const empty = document.createElement('div');
+                empty.className = 'osan-scope-empty';
+                empty.textContent = this._agentT('osan_grant_empty_chats');
+                listEl.appendChild(empty);
+                return;
+            }
+            const q = String(filterInput.value || '').trim().toLowerCase();
+            let shown = 0;
+            for (const chat of chats) {
+                const title = String(chat.title || this._agentT('agent_untitled_chat') || 'Untitled');
+                const preview = String(chat.preview || '');
+                const model = String(chat.model || '');
+                if (q) {
+                    const hay = `${title} ${chat.id} ${preview} ${model}`.toLowerCase();
+                    if (!hay.includes(q)) continue;
+                }
+                shown += 1;
+                const isAll = allAccessIds.has(chat.id);
+                const isChecked = isAll || selected.has(chat.id);
+                const row = document.createElement('label');
+                row.className = 'osan-scope-check-row' + (isChecked ? ' is-requested' : '');
+                row.dataset.chatId = chat.id;
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = isChecked;
+                cb.disabled = isAll;
+                if (!isAll) {
+                    cb.addEventListener('change', () => {
+                        if (cb.checked) selected.add(chat.id);
+                        else selected.delete(chat.id);
+                        row.classList.toggle('is-requested', cb.checked);
+                    });
+                }
+                const info = document.createElement('div');
+                info.className = 'osan-scope-check-info';
+                const top = document.createElement('div');
+                top.className = 'osan-scope-check-top';
+                const lbl = document.createElement('span');
+                lbl.className = 'osan-scope-check-label';
+                lbl.textContent = title;
+                lbl.title = title;
+                top.appendChild(lbl);
+                if (isAll) {
+                    const b = document.createElement('span');
+                    b.className = 'osan-scope-req-badge';
+                    b.textContent = this._agentT('osan_grant_badge_all');
+                    top.appendChild(b);
+                } else if (viaDeviceIds.has(chat.id)) {
+                    const b = document.createElement('span');
+                    b.className = 'osan-scope-req-badge';
+                    b.textContent = this._agentT('osan_grant_badge_via_device');
+                    top.appendChild(b);
+                } else if (initialGranted.has(chat.id)) {
+                    const b = document.createElement('span');
+                    b.className = 'osan-scope-req-badge';
+                    b.textContent = this._agentT('osan_grant_badge_granted');
+                    top.appendChild(b);
+                }
+                const ts = chat.updated_at || chat.created_at;
+                if (ts && typeof this._agentRelativeTime === 'function') {
+                    const timeEl = document.createElement('span');
+                    timeEl.className = 'osan-scope-check-device';
+                    timeEl.textContent = this._agentRelativeTime(ts);
+                    top.appendChild(timeEl);
+                }
+                const sub = document.createElement('div');
+                sub.className = 'osan-scope-check-sub';
+                sub.appendChild(this._agentCreateIdChip(chat.id));
+                info.append(top, sub);
+                row.append(cb, info);
+                listEl.appendChild(row);
+            }
+            if (!shown) {
+                const empty = document.createElement('div');
+                empty.className = 'osan-scope-empty';
+                empty.textContent = this._agentT('osan_grant_filter_empty');
+                listEl.appendChild(empty);
+            }
+        };
+        filterInput.addEventListener('input', renderChats);
+        renderChats();
+
+        const ok = await this._agentModal(this._agentT('osan_grant_modal_title'), [body], [
+            { label: this._agentT('agent_cancel'), value: false, cancel: true },
+            { label: this._agentT('agent_save'), value: true, kind: 'primary' },
+        ], {
+            onMount: () => { try { filterInput.focus(); } catch (_) {} },
+        });
+        if (!ok) return false;
+
+        let changedCount = 0;
+        for (const chat of chats) {
+            if (allAccessIds.has(chat.id)) continue;
+            const was = initialGranted.has(chat.id);
+            const now = selected.has(chat.id);
+            if (was === now) continue;
+            const isDraftOnly = this._agentState?.draftMeta?.id === chat.id
+                && (!store || !(await store.getMeta(chat.id)));
+            const freshMeta = isDraftOnly
+                ? this._agentState.draftMeta
+                : ((store && await store.getMeta(chat.id)) || chat);
+            const cur = normalize(freshMeta.scope);
+            if (cur.mode === 'all') continue;
+            const devSet = new Set(cur.deviceIds);
+            const sessSet = new Set(cur.sessionIds);
+            if (kind === 'device') {
+                if (now) devSet.add(targetId);
+                else devSet.delete(targetId);
+            } else {
+                if (now) sessSet.add(targetId);
+                else sessSet.delete(targetId);
+            }
+            const nextScope = normalize({
+                mode: 'scoped',
+                deviceIds: Array.from(devSet),
+                sessionIds: Array.from(sessSet),
+            });
+            if (!isDraftOnly && store && typeof store.updateMeta === 'function') {
+                await store.updateMeta(chat.id, { scope: nextScope });
+            }
+            this._agentApplyExternalScopeUpdate(chat.id, nextScope);
+            this._agentPost({ type: 'scopeUpdated', chatId: chat.id, scope: nextScope });
+            changedCount += 1;
+        }
+        if (changedCount > 0) {
+            this.showToast?.(this._agentT('osan_grant_saved_toast', { count: changedCount }), 2200);
+        } else {
+            this.showToast?.(this._agentT('osan_grant_no_change_toast'), 1600);
+        }
+        return changedCount > 0;
+    }
+
     // ACP-style collapsible process / tool-chain fold group.
     _agentCreateFoldGroup(mode = 'tool_chain') {
         const wrap = document.createElement('div');
@@ -9925,6 +10190,8 @@
             if (!this._agentState) return;
             void this._agentRefreshSessionList();
             if (chatId && this._agentState.lockedId === chatId) await this._agentShowLockedChat(chatId);
+        } else if (message.type === 'scopeUpdated') {
+            if (chatId && message.scope) this._agentApplyExternalScopeUpdate(chatId, message.scope);
         }
     }
 

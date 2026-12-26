@@ -19982,6 +19982,29 @@ select:not([hidden]) {
     max-height: 62vh;
     overflow-y: auto;
 }
+.osan-grant-target-card {
+    padding: 8px 10px;
+    border: 1px solid var(--omt-border);
+    border-radius: 8px;
+    background: var(--omt-surface-2, var(--omt-surface));
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.osan-grant-kind-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--omt-accent-soft);
+    color: var(--omt-accent);
+    flex: 0 0 auto;
+}
+.osan-grant-hint {
+    margin: 0;
+}
 .osan-scope-mode-row {
     display: grid;
     grid-template-columns: 1fr 1fr;
