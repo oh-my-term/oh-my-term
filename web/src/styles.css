@@ -22967,12 +22967,132 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
 }
 .page-session-bar {
     display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 8px;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
     border-bottom: 1px solid var(--omt-border-soft);
     background: var(--omt-surface);
     flex: 0 0 auto;
+}
+.page-bar-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+.page-bar-row-meta {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    row-gap: 4px;
+}
+.page-bar-meta-left,
+.page-bar-meta-center,
+.page-bar-meta-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+.page-bar-meta-left { flex: 1 1 auto; }
+.page-bar-meta-center { flex: 0 1 auto; flex-wrap: wrap; }
+.page-bar-meta-right { flex: 0 0 auto; }
+.page-preset-icon {
+    font-size: 13px;
+    line-height: 1;
+    flex: 0 0 auto;
+}
+.page-bar-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--omt-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 180px;
+    cursor: text;
+}
+.page-bar-name-input {
+    height: 22px;
+    width: 150px;
+    padding: 0 6px;
+    border: 1px solid var(--omt-accent);
+    border-radius: 5px;
+    background: var(--omt-bg);
+    color: var(--omt-text);
+    font-size: 12px;
+}
+.page-bar-group,
+.page-bar-preset,
+.page-bar-partition {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--omt-border-soft);
+    color: var(--omt-muted);
+    white-space: nowrap;
+}
+.page-bar-preset {
+    text-transform: lowercase;
+    background: color-mix(in srgb, var(--omt-accent) 12%, transparent);
+    color: var(--omt-accent);
+}
+.page-bar-id-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 6px;
+    border: 1px solid var(--omt-border-soft);
+    border-radius: 5px;
+    background: transparent;
+    color: var(--omt-muted);
+    font-size: 10.5px;
+    font-family: var(--omt-mono, monospace);
+    cursor: pointer;
+    white-space: nowrap;
+}
+.page-bar-id-btn:hover { color: var(--omt-text); border-color: var(--omt-border-strong); background: var(--omt-surface-hover); }
+.page-local-badge,
+.split-pane-page-local,
+.session-page-local-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--omt-accent) 32%, var(--omt-border-soft));
+    background: color-mix(in srgb, var(--omt-accent) 10%, transparent);
+    color: var(--omt-text);
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.session-page-local-chip {
+    height: auto;
+    margin-left: 6px;
+    padding: 1px 5px;
+    font-size: 10px;
+    vertical-align: middle;
+}
+.page-local-help-btn {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--omt-muted);
+}
+.page-local-hint-banner {
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--omt-accent) 9%, var(--omt-bg));
+    border: 1px solid color-mix(in srgb, var(--omt-accent) 26%, var(--omt-border-soft));
+    color: var(--omt-text);
+    font-size: 11.5px;
+    line-height: 1.45;
 }
 .page-bar-btn {
     display: inline-grid;
@@ -23012,27 +23132,69 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
     background: var(--omt-border-soft);
     color: var(--omt-text);
 }
+.page-state-pill.is-idle { background: var(--omt-border-soft); color: var(--omt-muted); }
 .page-state-pill.is-approval { background: #ffb454; color: #1c1405; }
 .page-state-pill.is-thinking { background: var(--omt-accent-soft); color: var(--omt-accent); }
 .page-state-pill.is-login { background: var(--omt-danger-bg); color: var(--omt-danger); }
-.page-yolo-btn {
+.page-yolo-btn,
+.split-pane-page-yolo {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     flex: 0 0 auto;
-    height: 26px;
+    height: 24px;
     padding: 0 9px;
     border: 1px solid var(--omt-border-strong);
-    border-radius: 13px;
-    background: transparent;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--omt-border-soft) 55%, transparent);
     color: var(--omt-muted);
     font-size: 11px;
     font-weight: 700;
     letter-spacing: .03em;
     cursor: pointer;
+    transition: background .15s ease, color .15s ease, border-color .15s ease, box-shadow .15s ease;
 }
-.page-yolo-btn:hover { color: var(--omt-text); border-color: var(--omt-accent); }
-.page-yolo-btn.is-active {
+.page-yolo-btn:hover,
+.split-pane-page-yolo:hover { color: var(--omt-text); border-color: var(--omt-accent); }
+.page-yolo-btn.is-active,
+.split-pane-page-yolo.is-active {
     background: var(--omt-accent);
     border-color: var(--omt-accent);
     color: var(--omt-accent-ink);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--omt-accent) 45%, transparent);
+}
+.page-yolo-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--omt-accent-ink) 22%, transparent);
+    color: var(--omt-accent-ink);
+    font-size: 10px;
+    font-weight: 800;
+}
+.split-pane-page-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--omt-muted);
+    flex: 0 0 auto;
+}
+.split-pane-page-dot.state-idle { background: #22c55e; }
+.split-pane-page-dot.state-thinking { background: var(--omt-accent); }
+.split-pane-page-dot.state-awaiting_approval { background: #ffb454; }
+.split-pane-page-dot.state-login_required { background: var(--omt-danger, #ef4444); }
+.split-pane-page-yolo {
+    height: 20px;
+    padding: 0 7px;
+    font-size: 10.5px;
+}
+.split-pane.is-page-pane .page-session-bar {
+    border-top: 0;
 }
 .page-session-viewport {
     position: relative;

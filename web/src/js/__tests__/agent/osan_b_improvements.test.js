@@ -940,6 +940,214 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         expect(hidden.result.visible).toBe(false);
         expect(hidden.result.display_mode).toBe('background');
     });
+
+    it('hands off Page Session from standalone Osan agent_window into live main window Split View (with centered standalone fallback when no main window exists)', async () => {
+        const agentCalls = [];
+        const mainCalls = [];
+        const agentInvoke = vi.fn(async (cmd, args) => {
+            agentCalls.push({ cmd, args });
+            return { page_id: args.pageId, visible: !!args.bounds?.visible };
+        });
+        const mainInvoke = vi.fn(async (cmd, args) => {
+            mainCalls.push({ cmd, args });
+            return { page_id: args.pageId, visible: !!args.bounds?.visible };
+        });
+
+        // 1) No main window alive: agent_window falls back to centered standalone window (not 48,48) + toast.
+        const agentOnly = makeUiPageApp(agentInvoke, { agentWindow: true });
+        agentOnly.showToast = vi.fn();
+        const crNoMain = await agentOnly.createPageSession({
+            url: 'https://gemini.google.com/app/conv-1',
+            name: 'Gemini No Main',
+            visible: true,
+            openInSplit: true,
+        });
+        expect(crNoMain.display_mode).toBe('standalone_window');
+        const openNoMain = agentCalls.find((c) => c.cmd === 'page_session_open');
+        expect(openNoMain.args.bounds.standalone).toBe(true);
+        expect(openNoMain.args.bounds.x).not.toBe(48);
+        expect(agentOnly.showToast).toHaveBeenCalledWith('page_handoff_fallback_standalone');
+
+        // 2) Live main window with Split View exists: agent_window writes handoff request -> main window consumes -> docks in Split View!
+        const splitView = { panes: new Map(), full: false };
+        const mainWin = makeUiPageApp(mainInvoke, { agentWindow: false, splitView });
+        mainWin.showToast = vi.fn();
+        const agentWin = makeUiPageApp(agentInvoke, { agentWindow: true });
+        // Restore main window heartbeat after makeUiPageApp cleared localStorage
+        mainWin._writeMainWindowPageHeartbeat();
+        agentWin.showToast = vi.fn();
+
+        const createPromise = agentWin.createPageSession({
+            url: 'https://gemini.google.com/app/conv-2',
+            name: 'Gemini Handoff',
+            preset: 'gemini',
+            partition: 'work',
+            group_name: 'Research',
+            visible: true,
+            openInSplit: true,
+        });
+        // BroadcastChannel delivers immediately in-process; if running in an environment
+        // without BroadcastChannel, fall back to manual localStorage consumption.
+        await new Promise((r) => setTimeout(r, 20));
+        await mainWin._consumePendingPageHandoff();
+
+        const crHandoff = await createPromise;
+        expect(crHandoff.attached).toBe(true);
+        expect(crHandoff.display_mode).toBe('split_pane');
+        expect(splitView.panes.has(crHandoff.id)).toBe(true);
+        expect(mainWin.showToast).toHaveBeenCalled();
+        expect(agentWin.showToast).toHaveBeenCalled();
+
+        // 3) Unified Page Control Bar inside Split View exposes all required metadata & controls
+        const entry = mainWin.terminals[crHandoff.id];
+        expect(entry).toBeTruthy();
+        const bar = entry.pageView.bar;
+        expect(bar.querySelector('.page-bar-name').textContent).toBe('Gemini Handoff');
+        expect(bar.querySelector('.page-bar-group').textContent).toBe('Research');
+        expect(bar.querySelector('.page-bar-id-btn').textContent).toContain(crHandoff.id.slice(0, 10));
+        expect(bar.querySelector('.page-bar-preset').textContent).toBe('gemini');
+        expect(bar.querySelector('.page-bar-partition').textContent).toBe('work');
+        expect(bar.querySelector('.page-local-badge').textContent).toBe('page_local_label');
+        expect(bar.querySelector('.page-copy-url-btn')).toBeTruthy();
+        expect(bar.querySelector('.page-local-help-btn')).toBeTruthy();
+        expect(bar.querySelector('.page-yolo-btn').classList.contains('is-off')).toBe(true);
+
+        // Toggle ? help banner
+        expect(bar.querySelector('.page-local-hint-banner').hidden).toBe(true);
+        bar.querySelector('.page-local-help-btn').click();
+        expect(bar.querySelector('.page-local-hint-banner').hidden).toBe(false);
+
+        // Toggle YOLO ON + verify auto-approved count badge renders distinctly
+        await mainWin._pageSetYolo(crHandoff.id, true);
+        mainWin._handleNativePageEvent({
+            page_id: crHandoff.id,
+            kind: 'yolo_approved',
+            payload: { button_text: 'Allow', auto_approved_count: 3 },
+        });
+        expect(bar.querySelector('.page-yolo-btn').classList.contains('is-active')).toBe(true);
+        expect(bar.querySelector('.page-yolo-count').textContent).toBe('3');
+
+        // Inline double-click rename updates record & bar
+        bar.querySelector('.page-bar-name').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        const renameInput = bar.querySelector('.page-bar-name-input');
+        expect(renameInput.hidden).toBe(false);
+        renameInput.value = 'Gemini Renamed';
+        renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        expect(mainWin._getPageSessionRec(crHandoff.id).name).toBe('Gemini Renamed');
+        expect(bar.querySelector('.page-bar-name').textContent).toBe('Gemini Renamed');
+    });
+
+    it('renders local badge on sidebar page rows and page-specific controls in Split View pane header', () => {
+        const SessionsMixin = loadMixinClass('sessions.js');
+        const sessApp = new SessionsMixin();
+        sessApp.t = (k) => k;
+        sessApp._sessionT = (k) => k;
+        sessApp.escHtml = (s) => String(s ?? '');
+        sessApp.escAttr = (s) => String(s ?? '');
+        sessApp._isSessionAttached = () => false;
+        sessApp._sessionSignedNameState = () => ({ verified: true });
+        sessApp._pageLocalBadgeTooltip = () => 'Local · Test-MacBook';
+        sessApp.currentSessionId = null;
+
+        const pageRow = {
+            id: 'page_abc12345_xyz',
+            name: 'Gemini Carbon',
+            session_kind: 'page',
+            is_local_page: true,
+            status: 'running',
+            preset: 'gemini',
+            url: 'https://gemini.google.com/app/c1',
+            yolo: true,
+            auto_approved_count: 2,
+            visible: true,
+        };
+        expect(sessApp._sessionDeviceName(pageRow)).toBe('page_local_label');
+        const html = sessApp._renderSessionItem(pageRow);
+        expect(html).toContain('is-page-session');
+        expect(html).toContain('session-page-local-chip');
+        expect(html).toContain('Local · Test-MacBook');
+        expect(html).toContain('YOLO · 2');
+
+        // Split View pane header: hides terminal-only buttons, shows page status dot + YOLO toggle + Local badge
+        const SplitViewMixin = loadMixinClass('split_view.js');
+        document.body.innerHTML = '<span id="menuSessionLabel"></span>';
+        const svApp = new SplitViewMixin();
+        svApp.t = (k) => k;
+        svApp._isAcpSession = () => false;
+        svApp._isPageSession = (sid) => sid === pageRow.id;
+        svApp._getPageSessionRec = (sid) => (sid === pageRow.id ? { ...pageRow, page_state: 'awaiting_approval' } : null);
+        svApp._pageLocalBadgeTooltip = () => 'Local · Test-MacBook';
+        svApp._splitName = () => pageRow.name;
+        svApp._splitSession = () => pageRow;
+        svApp._sessionStatusBadges = () => '';
+        svApp.getDeviceName = () => '';
+        svApp._syncSessionFontControl = () => {};
+        svApp._splitClearReconnect = () => {};
+        svApp._splitCloseMinimized = () => {};
+        svApp._syncNavDropdown = () => {};
+        svApp._splitSyncKeyboardMode = () => {};
+        svApp.terminals = {};
+        svApp.currentSessionId = pageRow.id;
+        const fontEl = document.createElement('div');
+        const fontZero = document.createElement('button');
+        fontZero.dataset.adjust = '0';
+        fontZero.textContent = '100%';
+        fontEl.appendChild(fontZero);
+        const pane = {
+            sid: pageRow.id,
+            minimized: false,
+            element: document.createElement('div'),
+            name: document.createElement('span'),
+            title: document.createElement('div'),
+            expand: document.createElement('button'),
+            badges: document.createElement('span'),
+            badgesHtml: '',
+            subTerm: document.createElement('button'),
+            pageStatusDot: document.createElement('span'),
+            pageYolo: document.createElement('button'),
+            pageLocalBadge: document.createElement('span'),
+            files: document.createElement('button'),
+            nav: document.createElement('button'),
+            fontToggle: document.createElement('button'),
+            font: fontEl,
+            freeze: document.createElement('button'),
+            frozenBadge: document.createElement('span'),
+            terminal: document.createElement('div'),
+            preview: document.createElement('div'),
+            previewMessage: document.createElement('div'),
+            locate: document.createElement('button'),
+            retry: document.createElement('button'),
+            transfer: document.createElement('button'),
+        };
+        svApp._splitView = {
+            target: document.createElement('span'),
+            quota: document.createElement('span'),
+            minimizedToggle: document.createElement('button'),
+            minimizedLabel: document.createElement('span'),
+            minimizedCount: document.createElement('span'),
+            minimizedMenu: document.createElement('div'),
+            broadcastToggle: document.createElement('button'),
+            keyboardToggle: document.createElement('button'),
+            connection: { restricted: false, live: null, transferring: false },
+            filePanels: new Map(),
+            panes: new Map([[pageRow.id, pane]]),
+        };
+        svApp._renderSplitChrome();
+        expect(pane.element.classList.contains('is-page-pane')).toBe(true);
+        expect(pane.files.hidden).toBe(true);
+        expect(pane.nav.hidden).toBe(true);
+        expect(pane.fontToggle.hidden).toBe(true);
+        expect(pane.font.hidden).toBe(true);
+        expect(pane.freeze.hidden).toBe(true);
+        expect(pane.pageStatusDot.hidden).toBe(false);
+        expect(pane.pageStatusDot.className).toContain('state-awaiting_approval');
+        expect(pane.pageYolo.hidden).toBe(false);
+        expect(pane.pageYolo.classList.contains('is-active')).toBe(true);
+        expect(pane.pageYolo.textContent).toContain('2');
+        expect(pane.pageLocalBadge.hidden).toBe(false);
+        expect(pane.pageLocalBadge.textContent).toBe('page_local_label');
+        expect(pane.pageLocalBadge.title).toBe('Local · Test-MacBook');
+    });
 });
 
 describe('ACP Split View stuck reconnecting bar on P2P recovery & Osan request body too large recovery', () => {

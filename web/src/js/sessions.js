@@ -2897,6 +2897,9 @@
     }
 
     _sessionDeviceName(row) {
+        if (row?.session_kind === 'page' || row?.is_local_page) {
+            return this._sessionT('page_local_label');
+        }
         const id = row?.device_id;
         if (id) {
             if (this._sessionDeviceIndex?.devices !== this.devices || this._sessionDeviceIndex?.all !== this.allDevices) {
@@ -4336,10 +4339,13 @@
         const acpIconHtml = isAcp
             ? (window.__omtAcpView?.renderAgentLogoHtml?.(s.agent_id, 13) || '✦')
             : '';
+        const pageLocalTip = isPage
+            ? (this._pageLocalBadgeTooltip?.() || this._sessionT('page_local_badge_tooltip'))
+            : '';
         const acpBadge = isAcp
             ? `<span class="session-acp-chip" title="${this.escAttr(s.agent_name || s.agent_id || 'ACP')}">${acpIconHtml}<span class="session-acp-chip-name">${this.escHtml(s.agent_name || s.agent_id || 'ACP')}</span></span>`
             : (isPage
-                ? `<span class="session-page-chip${s.yolo ? ' is-yolo' : ''}" title="${this.escAttr(s.url || 'Page Session')}">${this.escHtml((s.visible === false ? 'BG · ' : '') + (s.yolo ? 'PAGE · YOLO' : 'PAGE'))}</span>`
+                ? `<span class="session-page-local-chip" title="${this.escAttr(pageLocalTip)}">${this.escHtml(this._sessionT('page_local_label'))}</span><span class="session-page-chip${s.yolo ? ' is-yolo' : ''}" title="${this.escAttr(s.url || 'Page Session')}">${this.escHtml((s.visible === false ? 'BG · ' : '') + (s.yolo ? (s.auto_approved_count > 0 ? `YOLO · ${s.auto_approved_count}` : 'YOLO') : (s.preset && s.preset !== 'custom' ? String(s.preset).toUpperCase() : 'PAGE')))}</span>`
                 : '');
         return `<div class="session-item ${isActive ? 'active' : ''}${isAcp ? ' is-acp-session' : ''}${isPage ? ' is-page-session' : ''}" data-session-id="${id}" data-group="${this.escAttr(s.group_name || '')}"
             data-act="session-item" data-arg-id="${id}">

@@ -1968,6 +1968,17 @@
         close.classList.add('split-pane-close');
         pane.subTerm = this._splitIconButton('viewTabSubTerm', 'sub_term_toggle', (ev) => this._splitOpenSubTerm(sid, ev?.currentTarget || pane.subTerm));
         pane.subTerm.classList.add('split-pane-subterm');
+        pane.pageStatusDot = this._splitElement('span', 'split-pane-page-dot');
+        pane.pageStatusDot.hidden = true;
+        pane.pageYolo = this._splitButton('YOLO', () => {
+            const rec = this._getPageSessionRec?.(sid);
+            if (rec && typeof this._pageSetYolo === 'function') {
+                void this._pageSetYolo(sid, !rec.yolo);
+            }
+        }, 'split-pane-page-yolo');
+        pane.pageYolo.hidden = true;
+        pane.pageLocalBadge = this._splitElement('span', 'split-pane-page-local');
+        pane.pageLocalBadge.hidden = true;
         pane.files = this._splitIconButton('viewTabFiles', 'files', () => this._splitOpenFiles(sid));
         pane.files.classList.add('split-pane-files');
         pane.freeze = this._splitButton('', () => this._splitToggleFreeze(sid), 'split-icon-button freeze-btn');
@@ -1986,7 +1997,7 @@
         pane.fontToggle.setAttribute('aria-label', pane.fontToggle.title);
         pane.fontToggle.setAttribute('aria-expanded', 'false');
         const actions = this._splitElement('div', 'split-pane-actions');
-        actions.append(pane.subTerm, pane.files, pane.freeze, pane.nav, pane.fontToggle, pane.font);
+        actions.append(pane.subTerm, pane.pageStatusDot, pane.pageYolo, pane.pageLocalBadge, pane.files, pane.freeze, pane.nav, pane.fontToggle, pane.font);
         const windowActions = this._splitElement('div', 'split-pane-window-actions');
         windowActions.append(minimize, pane.expand, close);
         pane.header.append(pane.title, actions, windowActions);
@@ -2210,10 +2221,47 @@
             pane.transfer.disabled = !!view.connection.transferring;
             const isAcp = !!this._isAcpSession?.(pane.sid);
             const isPage = !!this._isPageSession?.(pane.sid);
+            pane.element.classList.toggle('is-page-pane', isPage);
             if (pane.subTerm) {
                 pane.subTerm.hidden = !isAcp;
                 pane.subTerm.disabled = !isAcp || preview || entry?.ws?.readyState !== WebSocket.OPEN;
                 pane.subTerm.setAttribute('aria-pressed', String(Boolean(view.subTermPanels?.has(pane.sid))));
+            }
+            if (pane.pageStatusDot) {
+                pane.pageStatusDot.hidden = !isPage;
+                if (isPage) {
+                    const pRec = this._getPageSessionRec?.(pane.sid) || session;
+                    const st = pRec?.page_state || 'idle';
+                    pane.pageStatusDot.className = 'split-pane-page-dot state-' + st;
+                    const stKey = st === 'awaiting_approval' ? 'page_state_approval'
+                        : st === 'thinking' ? 'page_state_thinking'
+                            : st === 'login_required' ? 'page_state_login' : 'page_state_idle';
+                    const stLabel = this.t(stKey);
+                    pane.pageStatusDot.title = stLabel;
+                    pane.pageStatusDot.setAttribute('aria-label', stLabel);
+                }
+            }
+            if (pane.pageYolo) {
+                pane.pageYolo.hidden = !isPage;
+                if (isPage) {
+                    const pRec = this._getPageSessionRec?.(pane.sid) || session;
+                    const on = !!pRec?.yolo;
+                    const count = Number(pRec?.auto_approved_count) || 0;
+                    pane.pageYolo.classList.toggle('is-active', on);
+                    pane.pageYolo.classList.toggle('is-off', !on);
+                    pane.pageYolo.setAttribute('aria-pressed', String(on));
+                    pane.pageYolo.title = this.t('page_yolo_tooltip');
+                    pane.pageYolo.textContent = on
+                        ? (count > 0 ? `${this.t('page_yolo_on')} · ${count}` : this.t('page_yolo_on'))
+                        : this.t('page_yolo_off');
+                }
+            }
+            if (pane.pageLocalBadge) {
+                pane.pageLocalBadge.hidden = !isPage;
+                if (isPage) {
+                    pane.pageLocalBadge.textContent = this.t('page_local_label');
+                    pane.pageLocalBadge.title = this._pageLocalBadgeTooltip?.() || this.t('page_local_badge_tooltip');
+                }
             }
             if (pane.files) pane.files.hidden = isPage;
             if (pane.nav) pane.nav.hidden = isPage;

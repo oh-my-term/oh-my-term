@@ -11,6 +11,275 @@
         return pid === 'default' ? 'omt_page_sessions_v1' : `omt_page_sessions_v1:${pid}`;
     }
 
+    _pageHandoffKeys() {
+        const pid = this._shellInfo?.profile?.id || 'default';
+        const suffix = pid === 'default' ? '' : `:${pid}`;
+        return {
+            heartbeat: `omt_page_main_window_v1${suffix}`,
+            request: `omt_page_handoff_req_v1${suffix}`,
+            ack: `omt_page_handoff_ack_v1${suffix}`,
+            channel: `omt_page_handoff_ch_v1${suffix}`,
+        };
+    }
+
+    _pageLocalHostName() {
+        const s = this._shellInfo || {};
+        return String(s.hostname || s.device_name || s.host || '').trim();
+    }
+
+    _pageLocalBadgeTooltip() {
+        const label = this._pageT('page_local_label');
+        const host = this._pageLocalHostName();
+        return host ? `${label} · ${host}` : this._pageT('page_local_badge_tooltip');
+    }
+
+    _pageShortSessionId(sessionId) {
+        const s = String(sessionId || '');
+        if (s.length <= 14) return s;
+        return s.slice(0, 13);
+    }
+
+    _pagePresetIcon(preset) {
+        switch (String(preset || '').toLowerCase()) {
+            case 'gemini': return '✦';
+            case 'chatgpt': return '◎';
+            case 'claude': return '◈';
+            default: return '🌐';
+        }
+    }
+
+    _copyPageText(text, toastKey) {
+        const val = String(text || '').trim();
+        if (!val) return false;
+        const done = () => {
+            if (toastKey) this.showToast?.(this._pageT(toastKey));
+        };
+        try {
+            const bridgeCopy = window.__omtShellBridge?.copyText;
+            if (typeof bridgeCopy === 'function') {
+                Promise.resolve(bridgeCopy(val)).then(done, () => {});
+                return true;
+            }
+        } catch (_) { /* fall through */ }
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(val).then(done, () => {
+                this._copyPageTextFallback(val, done);
+            });
+            return true;
+        }
+        return this._copyPageTextFallback(val, done);
+    }
+
+    _copyPageTextFallback(val, done) {
+        try {
+            if (typeof document !== 'undefined' && document.body) {
+                const ta = document.createElement('textarea');
+                ta.value = val;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand?.('copy');
+                ta.remove();
+            }
+            done?.();
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    _writeMainWindowPageHeartbeat() {
+        if (this._isAgentOnlyWindow()) return;
+        const keys = this._pageHandoffKeys();
+        this._pageWindowId ||= ('win_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6));
+        try {
+            localStorage.setItem(keys.heartbeat, JSON.stringify({
+                window_id: this._pageWindowId,
+                ts: Date.now(),
+                has_split: Boolean(this._splitView),
+            }));
+        } catch (_) { /* ignore */ }
+    }
+
+    _clearMainWindowPageHeartbeat() {
+        if (this._isAgentOnlyWindow() || !this._pageWindowId) return;
+        const keys = this._pageHandoffKeys();
+        try {
+            const raw = localStorage.getItem(keys.heartbeat);
+            const parsed = raw ? JSON.parse(raw) : null;
+            if (parsed && parsed.window_id === this._pageWindowId) {
+                localStorage.removeItem(keys.heartbeat);
+            }
+        } catch (_) { /* ignore */ }
+    }
+
+    _hasLiveMainWindowForPageHandoff() {
+        const keys = this._pageHandoffKeys();
+        try {
+            const raw = localStorage.getItem(keys.heartbeat);
+            if (!raw) return false;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed.ts !== 'number') return false;
+            if (parsed.window_id && parsed.window_id === this._pageWindowId) return false;
+            return (Date.now() - parsed.ts) < 10000;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    _writePageHandoffAck(ack) {
+        const keys = this._pageHandoffKeys();
+        try {
+            localStorage.setItem(keys.ack, JSON.stringify(ack));
+        } catch (_) { /* ignore */ }
+        try {
+            this._pageHandoffChannel?.postMessage?.({ kind: 'ack', ack });
+        } catch (_) { /* ignore */ }
+    }
+
+    async _consumePendingPageHandoff() {
+        // Only a window with Split View or a normal terminal surface consumes handoffs.
+        if (this._isAgentOnlyWindow()) return false;
+        if (!this._splitView && typeof this.connectTerminal !== 'function') return false;
+        const keys = this._pageHandoffKeys();
+        let req = null;
+        try {
+            const raw = localStorage.getItem(keys.request);
+            req = raw ? JSON.parse(raw) : null;
+        } catch (_) {
+            return false;
+        }
+        if (!req || req.type !== 'open_in_main' || !req.id || !req.session_id) return false;
+        // Ignore stale handoff requests older than 15 seconds.
+        if (typeof req.requested_at === 'number' && (Date.now() - req.requested_at) > 15000) return false;
+        this._consumedPageHandoffIds ||= new Set();
+        if (this._consumedPageHandoffIds.has(req.id)) return false;
+        this._consumedPageHandoffIds.add(req.id);
+        if (this._consumedPageHandoffIds.size > 64) {
+            const oldest = this._consumedPageHandoffIds.values().next().value;
+            this._consumedPageHandoffIds.delete(oldest);
+        }
+
+        // Pull latest session record written by the requesting window before mounting.
+        this._syncLocalPageSessionsFromStorage();
+        this._mergeLocalPageSessions();
+        try {
+            const shown = await this.showPageSession(req.session_id, {
+                openInSplit: req.open_in_split !== false,
+                focus: req.focus !== false,
+                fromHandoff: true,
+            });
+            const ok = Boolean(shown && shown.ok && shown.display_mode !== 'standalone_window');
+            this._writePageHandoffAck({
+                id: req.id,
+                session_id: req.session_id,
+                ok,
+                display_mode: shown?.display_mode || 'split_pane',
+                acked_at: Date.now(),
+            });
+            if (ok) {
+                const rec = this._getPageSessionRec(req.session_id);
+                this.showToast?.(this._pageT('page_handoff_received_toast', {
+                    name: rec?.name || req.session_id,
+                }));
+            }
+            return ok;
+        } catch (err) {
+            this._writePageHandoffAck({
+                id: req.id,
+                session_id: req.session_id,
+                ok: false,
+                error: String((err && err.message) || err),
+                acked_at: Date.now(),
+            });
+            return false;
+        }
+    }
+
+    async _requestMainWindowPageHandoff(sessionId, { openInSplit = true, focus = true, timeoutMs = 1200 } = {}) {
+        if (!this._hasLiveMainWindowForPageHandoff()) {
+            return { handedOff: false, reason: 'no_main_window' };
+        }
+        const keys = this._pageHandoffKeys();
+        const reqId = 'hoff_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+        const req = {
+            id: reqId,
+            type: 'open_in_main',
+            session_id: sessionId,
+            open_in_split: !!openInSplit,
+            focus: !!focus,
+            requested_at: Date.now(),
+        };
+        return await new Promise((resolve) => {
+            let settled = false;
+            let pollTimer = null;
+            let timeoutTimer = null;
+            const cleanup = () => {
+                if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+                if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+                if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+                    window.removeEventListener('storage', onStorage);
+                }
+                if (this._pageHandoffChannel && typeof this._pageHandoffChannel.removeEventListener === 'function') {
+                    this._pageHandoffChannel.removeEventListener('message', onMsg);
+                }
+                try {
+                    const curRaw = localStorage.getItem(keys.request);
+                    const cur = curRaw ? JSON.parse(curRaw) : null;
+                    if (cur && cur.id === reqId) localStorage.removeItem(keys.request);
+                } catch (_) { /* ignore */ }
+            };
+            const finish = (result) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(result);
+            };
+            const checkAck = (candidate) => {
+                let ack = candidate || null;
+                if (!ack) {
+                    try {
+                        const raw = localStorage.getItem(keys.ack);
+                        ack = raw ? JSON.parse(raw) : null;
+                    } catch (_) { ack = null; }
+                }
+                if (ack && ack.id === reqId) {
+                    if (ack.ok) {
+                        finish({ handedOff: true, display_mode: ack.display_mode || 'split_pane' });
+                    } else {
+                        finish({ handedOff: false, reason: ack.error || 'handoff_rejected' });
+                    }
+                }
+            };
+            const onStorage = (ev) => {
+                if (ev.key === null || ev.key === keys.ack) checkAck();
+            };
+            const onMsg = (ev) => {
+                if (ev?.data?.kind === 'ack') checkAck(ev.data.ack);
+            };
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('storage', onStorage);
+            }
+            if (this._pageHandoffChannel && typeof this._pageHandoffChannel.addEventListener === 'function') {
+                this._pageHandoffChannel.addEventListener('message', onMsg);
+            }
+            // Write request to dedicated single-writer key (never races with omt_page_sessions_v1).
+            try {
+                localStorage.setItem(keys.request, JSON.stringify(req));
+            } catch (_) {
+                finish({ handedOff: false, reason: 'storage_error' });
+                return;
+            }
+            try {
+                this._pageHandoffChannel?.postMessage?.({ kind: 'request', req });
+            } catch (_) { /* ignore */ }
+            pollTimer = setInterval(() => checkAck(), 60);
+            timeoutTimer = setTimeout(() => finish({ handedOff: false, reason: 'timeout' }), timeoutMs);
+            checkAck();
+        });
+    }
+
     _pageSessionPresets() {
         return [
             {
@@ -271,14 +540,41 @@
         this._pageEventCallbacks = new Set();
         this._loadLocalPageSessions();
         this._mergeLocalPageSessions();
+        const handoffKeys = this._pageHandoffKeys();
+
+        if (!this._isAgentOnlyWindow()) {
+            this._writeMainWindowPageHeartbeat();
+            this._pageHeartbeatInterval = setInterval(() => this._writeMainWindowPageHeartbeat(), 3000);
+        }
+
+        if (typeof BroadcastChannel === 'function') {
+            try {
+                this._pageHandoffChannel = new BroadcastChannel(handoffKeys.channel);
+                this._pageHandoffChannel.addEventListener('message', (ev) => {
+                    if (ev?.data?.kind === 'request') {
+                        void this._consumePendingPageHandoff();
+                    }
+                });
+            } catch (_) { /* ignore */ }
+        }
 
         if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
             window.addEventListener('storage', (ev) => {
+                if (ev.key === handoffKeys.request) {
+                    void this._consumePendingPageHandoff();
+                    return;
+                }
                 if (ev.key !== null && ev.key !== 'omt_page_sessions_v1') return;
                 this._syncLocalPageSessionsFromStorage();
                 this._mergeLocalPageSessions();
                 this.renderSessionList?.();
+                for (const sid of (this._pageSessionsById?.keys() || [])) {
+                    this._updatePageViewChrome(sid);
+                }
+                this._renderSplitChrome?.();
             });
+            window.addEventListener('beforeunload', () => this._clearMainWindowPageHeartbeat());
+            window.addEventListener('pagehide', () => this._clearMainWindowPageHeartbeat());
         }
 
         if (typeof window !== 'undefined' && typeof window.__omtListenEvent === 'function') {
@@ -304,10 +600,16 @@
                 });
             }
             this._pageReconcileInterval = setInterval(() => {
+                if (!this._isAgentOnlyWindow()) {
+                    void this._consumePendingPageHandoff();
+                }
                 if (this._pageNativeOpen && this._pageNativeOpen.size > 0) {
                     this._syncPageSessionsBounds();
                 }
             }, 350);
+        }
+        if (!this._isAgentOnlyWindow()) {
+            void this._consumePendingPageHandoff();
         }
     }
 
@@ -537,15 +839,28 @@
         return !!(entry && entry.isPage && this.currentSessionId === sessionId);
     }
 
-    async _openPageStandaloneWindow(sessionId, { focus = true } = {}) {
+    _computeCenteredStandaloneBounds(rec) {
+        const vp = rec?.viewport || {};
+        const availW = (typeof window !== 'undefined' && (window.innerWidth || window.screen?.availWidth)) || 1440;
+        const availH = (typeof window !== 'undefined' && (window.innerHeight || window.screen?.availHeight)) || 900;
+        const defaultW = Math.round(Math.min(1280, Math.max(820, availW * 0.72)));
+        const defaultH = Math.round(Math.min(860, Math.max(580, availH * 0.78)));
+        const width = Math.max(480, Math.min(Number(vp.width) || defaultW, Math.max(defaultW, availW - 48)));
+        const height = Math.max(360, Math.min(Number(vp.height) || defaultH, Math.max(defaultH, availH - 48)));
+        const x = Math.max(24, Math.round((availW - width) / 2));
+        const y = Math.max(24, Math.round((availH - height) / 2));
+        return { x, y, width, height };
+    }
+
+    async _openPageStandaloneWindow(sessionId, { focus = true, reason = '' } = {}) {
         const rec = this._getPageSessionRec(sessionId);
         if (!rec) return { ok: false, attached: false, display_mode: 'background' };
-        const vp = rec.viewport || { width: 1280, height: 800 };
+        const centered = this._computeCenteredStandaloneBounds(rec);
         const bounds = {
-            x: 48,
-            y: 48,
-            width: vp.width || 1280,
-            height: vp.height || 800,
+            x: centered.x,
+            y: centered.y,
+            width: centered.width,
+            height: centered.height,
             visible: true,
             standalone: true,
             focus: !!focus,
@@ -568,7 +883,17 @@
             this._upsertLocalPageSession(rec);
             this._syncPageRowInSessions(rec);
             this.renderSessionList?.();
-            return { ok: true, session_id: sessionId, visible: true, attached: true, display_mode: 'standalone_window' };
+            if (reason === 'no_main_window' || reason === 'timeout' || reason === 'handoff_rejected') {
+                this.showToast?.(this._pageT('page_handoff_fallback_standalone'));
+            }
+            return {
+                ok: true,
+                session_id: sessionId,
+                visible: true,
+                attached: true,
+                display_mode: 'standalone_window',
+                ...(reason ? { handoff_fallback: reason } : {}),
+            };
         }
         return {
             ok: false,
@@ -580,7 +905,7 @@
         };
     }
 
-    async showPageSession(sessionId, { openInSplit = true, focus = true } = {}) {
+    async showPageSession(sessionId, { openInSplit = true, focus = true, forceStandalone = false, fromHandoff = false } = {}) {
         const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         this._pageStandaloneOpen ||= new Set();
@@ -590,15 +915,18 @@
         this._syncPageRowInSessions(rec);
         this.renderSessionList?.();
 
-        // Standalone Osan window has no terminal/Split View surface; present a real
-        // decorated native window immediately so the user can interact & log in.
-        if (this._isAgentOnlyWindow()) {
+        if (forceStandalone) {
+            if (this._splitViewForSession?.(sessionId)) {
+                this._splitRemovePane?.(sessionId);
+            }
             return await this._openPageStandaloneWindow(sessionId, { focus });
         }
 
-        // If the user is in fullscreen Agent mode inside a normal window, dock Osan
-        // beside the terminal/Split View so the newly shown page pane isn't occluded.
-        if (typeof document !== 'undefined' && document.body?.classList?.contains('agent-mode')) {
+        // If the user is in fullscreen Agent mode inside a window that has Split View
+        // or terminal surface, dock Osan beside it so the page pane is immediately visible.
+        if (!this._isAgentOnlyWindow()
+            && typeof document !== 'undefined'
+            && document.body?.classList?.contains('agent-mode')) {
             if (typeof this._agentSetPlacement === 'function') {
                 this._agentSetPlacement('docked');
             } else if (typeof this.setView === 'function') {
@@ -609,6 +937,8 @@
         this._pageStandaloneOpen.delete(sessionId);
         let mountedInUi = false;
         let displayMode = 'terminal_pane';
+        // Always try Split View first whenever available (even in agent_window if
+        // Split View is present in that window).
         if (this._splitView) {
             if (this._splitView.expandedPane && this._splitView.expandedPane.sid !== sessionId) {
                 this._splitTogglePaneExpansion?.(this._splitView.expandedPane);
@@ -626,7 +956,7 @@
             const pane = this._splitPane?.(sessionId);
             mountedInUi = !!(pane && !pane.minimized);
             displayMode = mountedInUi ? 'split_pane' : 'standalone_window';
-        } else if (typeof this.connectTerminal === 'function') {
+        } else if (!this._isAgentOnlyWindow() && typeof this.connectTerminal === 'function') {
             this.connectTerminal(sessionId);
             mountedInUi = !!(this.terminals?.[sessionId]?.isPage && this.currentSessionId === sessionId);
             displayMode = mountedInUi ? 'terminal_pane' : 'standalone_window';
@@ -637,7 +967,7 @@
             if (this._pageSessionsSupported()) {
                 await this._syncPageSessionsBounds({ focusSessionId: focus ? sessionId : null });
                 // If viewport is still occluded/zero-sized (e.g. Split View hidden or narrow
-                // layout), fall back to a visible standalone native window so the user sees it.
+                // layout), fall back to a centered standalone native window so the user sees it.
                 const lastB = this._pageLastBounds?.get(sessionId);
                 if (!this._pageNativeOpen?.has(sessionId) || !lastB || !lastB.visible) {
                     return await this._openPageStandaloneWindow(sessionId, { focus });
@@ -646,6 +976,7 @@
             this._upsertLocalPageSession(rec);
             this._syncPageRowInSessions(rec);
             this.renderSessionList?.();
+            this._renderSplitChrome?.();
             return {
                 ok: true,
                 session_id: sessionId,
@@ -655,7 +986,35 @@
             };
         }
 
-        // Split View was full or terminal surface unavailable: show as standalone native window.
+        // No local Split View / terminal surface (e.g. standalone Osan window):
+        // hand off to the main window to dock into Split View first; only fall back
+        // to a centered standalone window if no main window is open or it fails.
+        if (!fromHandoff) {
+            const handoff = await this._requestMainWindowPageHandoff(sessionId, { openInSplit, focus });
+            if (handoff.handedOff) {
+                // Close any hidden local WebView opened by this window so only main window owns it.
+                if (this._pageNativeOpen?.has(sessionId)) {
+                    await this._closeNativePageSession(sessionId);
+                }
+                rec.display_mode = handoff.display_mode || 'split_pane';
+                rec.updated_at = new Date().toISOString();
+                this._upsertLocalPageSession(rec);
+                this._syncPageRowInSessions(rec);
+                this.renderSessionList?.();
+                this.showToast?.(this._pageT('page_handoff_sent_toast', { name: rec.name }));
+                return {
+                    ok: true,
+                    session_id: sessionId,
+                    visible: true,
+                    attached: true,
+                    display_mode: rec.display_mode,
+                    handed_off: true,
+                };
+            }
+            return await this._openPageStandaloneWindow(sessionId, { focus, reason: handoff.reason || '' });
+        }
+
+        // Main window itself could not mount in Split View: fall back to centered standalone window.
         return await this._openPageStandaloneWindow(sessionId, { focus });
     }
 
@@ -780,6 +1139,20 @@
         if (msg) msg.textContent = message;
     }
 
+    _renamePageSession(sessionId, newName) {
+        const rec = this._getPageSessionRec(sessionId);
+        const trimmed = String(newName || '').trim();
+        if (!rec || !trimmed || trimmed === rec.name) return false;
+        rec.name = trimmed;
+        rec.updated_at = new Date().toISOString();
+        this._upsertLocalPageSession(rec);
+        this._syncPageRowInSessions(rec);
+        this._updatePageViewChrome(sessionId);
+        this.renderSessionList?.();
+        this._renderSplitChrome?.();
+        return true;
+    }
+
     _createPageTerminalEntry(sessionId) {
         const rec = this._pageSessionsById?.get(sessionId) || this.sessions?.find(s => s && s.id === sessionId);
         const terminalRoot = this._splitPane?.(sessionId)?.terminal || document.getElementById('terminal');
@@ -803,6 +1176,107 @@
             });
             return b;
         };
+
+        // ---- Row 1: Primary card header (identity, ID, preset/partition, state, YOLO, local badge) ----
+        const metaRow = document.createElement('div');
+        metaRow.className = 'page-bar-row page-bar-row-meta';
+
+        const metaLeft = document.createElement('div');
+        metaLeft.className = 'page-bar-meta-left';
+        const presetIconEl = document.createElement('span');
+        presetIconEl.className = 'page-preset-icon';
+        presetIconEl.setAttribute('aria-hidden', 'true');
+        presetIconEl.textContent = this._pagePresetIcon(rec?.preset);
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'page-bar-name';
+        nameEl.textContent = rec?.name || 'Page Session';
+        nameEl.title = this._pageT('page_rename_hint');
+        const nameInput = document.createElement('input');
+        nameInput.type = 'text';
+        nameInput.className = 'page-bar-name-input';
+        nameInput.hidden = true;
+        nameInput.setAttribute('aria-label', this._pageT('page_name_label'));
+        const finishRename = (commit) => {
+            if (nameInput.hidden) return;
+            const next = nameInput.value.trim();
+            nameInput.hidden = true;
+            nameEl.hidden = false;
+            if (commit && next) this._renamePageSession(sessionId, next);
+        };
+        nameEl.addEventListener('dblclick', (ev) => {
+            ev.stopPropagation();
+            const cur = this._getPageSessionRec(sessionId);
+            nameInput.value = cur?.name || nameEl.textContent || '';
+            nameEl.hidden = true;
+            nameInput.hidden = false;
+            nameInput.focus();
+            nameInput.select();
+        });
+        nameInput.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); finishRename(true); }
+            else if (ev.key === 'Escape') { ev.preventDefault(); finishRename(false); }
+        });
+        nameInput.addEventListener('blur', () => finishRename(true));
+
+        const groupBadge = document.createElement('span');
+        groupBadge.className = 'page-bar-group';
+        groupBadge.textContent = rec?.group_name || 'Web Pages';
+        metaLeft.append(presetIconEl, nameEl, nameInput, groupBadge);
+
+        const metaCenter = document.createElement('div');
+        metaCenter.className = 'page-bar-meta-center';
+        const idCopyBtn = document.createElement('button');
+        idCopyBtn.type = 'button';
+        idCopyBtn.className = 'page-bar-id-btn';
+        idCopyBtn.textContent = `${this._pageShortSessionId(sessionId)} ⧉`;
+        idCopyBtn.title = `${this._pageT('page_copy_id')}: ${sessionId}`;
+        idCopyBtn.setAttribute('aria-label', `${this._pageT('page_copy_id')}: ${sessionId}`);
+        idCopyBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            this._copyPageText(sessionId, 'page_copy_id_toast');
+        });
+        const presetBadge = document.createElement('span');
+        presetBadge.className = 'page-bar-preset';
+        presetBadge.textContent = String(rec?.preset || 'custom');
+        const partitionBadge = document.createElement('span');
+        partitionBadge.className = 'page-bar-partition';
+        partitionBadge.textContent = String(rec?.partition || 'default');
+        metaCenter.append(idCopyBtn, presetBadge, partitionBadge);
+
+        const metaRight = document.createElement('div');
+        metaRight.className = 'page-bar-meta-right';
+        const statePill = document.createElement('span');
+        statePill.className = 'page-state-pill';
+
+        const yoloBtn = document.createElement('button');
+        yoloBtn.type = 'button';
+        yoloBtn.className = 'page-yolo-btn' + (rec?.yolo ? ' is-active' : '');
+        yoloBtn.title = this._pageT('page_yolo_tooltip');
+        yoloBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const cur = this._getPageSessionRec(sessionId);
+            void this._pageSetYolo(sessionId, !(cur?.yolo));
+        });
+
+        const localBadge = document.createElement('span');
+        localBadge.className = 'page-local-badge';
+        localBadge.textContent = this._pageT('page_local_label');
+        localBadge.title = this._pageLocalBadgeTooltip();
+
+        const helpBtn = mkBtn('?', this._pageT('page_local_sync_hint'), 'page-local-help-btn', () => {
+            localHintBanner.hidden = !localHintBanner.hidden;
+            helpBtn.setAttribute('aria-expanded', String(!localHintBanner.hidden));
+            this._schedulePageBoundsSync();
+        });
+        helpBtn.setAttribute('aria-expanded', 'false');
+
+        metaRight.append(statePill, yoloBtn, localBadge, helpBtn);
+        metaRow.append(metaLeft, metaCenter, metaRight);
+
+        // ---- Row 2: Compact browser bar (nav + URL + Copy Link + Pop-out + External) ----
+        const navRow = document.createElement('div');
+        navRow.className = 'page-bar-row page-bar-row-nav';
 
         const backBtn = mkBtn('‹', this._pageT('page_nav_back'), 'page-nav-btn', () => {
             void this._pageNavigateHistory(sessionId, 'back');
@@ -829,28 +1303,33 @@
         });
         urlForm.appendChild(urlInput);
 
-        const statePill = document.createElement('span');
-        statePill.className = 'page-state-pill';
-        statePill.hidden = true;
-
-        const yoloBtn = document.createElement('button');
-        yoloBtn.type = 'button';
-        yoloBtn.className = 'page-yolo-btn' + (rec?.yolo ? ' is-active' : '');
-        yoloBtn.title = this._pageT('page_yolo_tooltip');
-        yoloBtn.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            const cur = this._pageSessionsById?.get(sessionId);
-            void this._pageSetYolo(sessionId, !(cur?.yolo));
+        const copyUrlBtn = mkBtn('⧉', this._pageT('page_copy_url'), 'page-copy-url-btn', () => {
+            const cur = this._getPageSessionRec(sessionId);
+            const target = cur?.url || urlInput.value;
+            this._copyPageText(target, 'page_copy_url_toast');
         });
 
+        const popoutBtn = mkBtn('❐', this._pageT('page_popout_window'), 'page-popout-btn', () => {
+            void this.showPageSession(sessionId, { forceStandalone: true, focus: true });
+        });
+        popoutBtn.hidden = !this._pageSessionsSupported();
+
         const extBtn = mkBtn('↗', this._pageT('page_open_external'), 'page-ext-btn', () => {
-            const cur = this._pageSessionsById?.get(sessionId);
+            const cur = this._getPageSessionRec(sessionId);
             const target = cur?.url || urlInput.value;
             if (typeof this.openExternalUrl === 'function') this.openExternalUrl(target);
             else window.open(target, '_blank', 'noopener,noreferrer');
         });
 
-        bar.append(backBtn, fwdBtn, reloadBtn, urlForm, statePill, yoloBtn, extBtn);
+        navRow.append(backBtn, fwdBtn, reloadBtn, urlForm, copyUrlBtn, popoutBtn, extBtn);
+
+        // ---- Optional expandable Row 3: Concise local-only sync explanation ----
+        const localHintBanner = document.createElement('div');
+        localHintBanner.className = 'page-local-hint-banner';
+        localHintBanner.hidden = true;
+        localHintBanner.textContent = this._pageT('page_local_sync_hint');
+
+        bar.append(metaRow, navRow, localHintBanner);
 
         const viewport = document.createElement('div');
         viewport.className = 'page-session-viewport';
@@ -868,7 +1347,7 @@
             openBtn.className = 'modal-btn primary';
             openBtn.textContent = this._pageT('page_open_external');
             openBtn.addEventListener('click', () => {
-                const cur = this._pageSessionsById?.get(sessionId);
+                const cur = this._getPageSessionRec(sessionId);
                 window.open(cur?.url || urlInput.value, '_blank', 'noopener,noreferrer');
             });
             fallback.appendChild(openBtn);
@@ -888,7 +1367,19 @@
             sessionId,
             el,
             bar,
+            presetIconEl,
+            nameEl,
+            nameInput,
+            groupBadge,
+            idCopyBtn,
+            presetBadge,
+            partitionBadge,
+            localBadge,
+            helpBtn,
+            localHintBanner,
             urlInput,
+            copyUrlBtn,
+            popoutBtn,
             statePill,
             yoloBtn,
             viewport,
@@ -946,31 +1437,52 @@
         const rec = this._pageSessionsById?.get(sessionId);
         const pv = this.terminals?.[sessionId]?.pageView;
         if (!rec || !pv) return;
+        if (pv.presetIconEl) pv.presetIconEl.textContent = this._pagePresetIcon(rec.preset);
+        if (pv.nameEl && pv.nameInput?.hidden !== false) pv.nameEl.textContent = rec.name || 'Page Session';
+        if (pv.groupBadge) {
+            const g = String(rec.group_name || '').trim();
+            pv.groupBadge.textContent = g;
+            pv.groupBadge.hidden = !g;
+        }
+        if (pv.presetBadge) pv.presetBadge.textContent = String(rec.preset || 'custom');
+        if (pv.partitionBadge) pv.partitionBadge.textContent = String(rec.partition || 'default');
+        if (pv.localBadge) {
+            pv.localBadge.textContent = this._pageT('page_local_label');
+            pv.localBadge.title = this._pageLocalBadgeTooltip();
+        }
         if (document.activeElement !== pv.urlInput && pv.urlInput.value !== rec.url) {
             pv.urlInput.value = rec.url;
         }
         pv.yoloBtn.classList.toggle('is-active', !!rec.yolo);
+        pv.yoloBtn.classList.toggle('is-off', !rec.yolo);
         pv.yoloBtn.setAttribute('aria-pressed', String(!!rec.yolo));
-        const count = rec.auto_approved_count || 0;
-        pv.yoloBtn.textContent = rec.yolo
-            ? (count > 0 ? `YOLO · ${count}` : 'YOLO ON')
-            : 'YOLO';
+        const count = Number(rec.auto_approved_count) || 0;
+        pv.yoloBtn.textContent = '';
+        const yoloLabel = document.createElement('span');
+        yoloLabel.className = 'page-yolo-label';
+        yoloLabel.textContent = rec.yolo ? this._pageT('page_yolo_on') : this._pageT('page_yolo_off');
+        pv.yoloBtn.appendChild(yoloLabel);
+        if (rec.yolo && count > 0) {
+            const badge = document.createElement('span');
+            badge.className = 'page-yolo-count';
+            badge.textContent = String(count);
+            pv.yoloBtn.appendChild(badge);
+        }
 
         const st = rec.page_state || 'idle';
+        pv.statePill.hidden = false;
         if (st === 'awaiting_approval') {
-            pv.statePill.hidden = false;
             pv.statePill.className = 'page-state-pill is-approval';
             pv.statePill.textContent = this._pageT('page_state_approval');
         } else if (st === 'thinking') {
-            pv.statePill.hidden = false;
             pv.statePill.className = 'page-state-pill is-thinking';
             pv.statePill.textContent = rec.steps || this._pageT('page_state_thinking');
         } else if (st === 'login_required') {
-            pv.statePill.hidden = false;
             pv.statePill.className = 'page-state-pill is-login';
             pv.statePill.textContent = this._pageT('page_state_login');
         } else {
-            pv.statePill.hidden = true;
+            pv.statePill.className = 'page-state-pill is-idle';
+            pv.statePill.textContent = this._pageT('page_state_idle');
         }
     }
 
@@ -1094,14 +1606,15 @@
     }
 
     async _pageSetYolo(sessionId, enabled) {
-        const rec = this._pageSessionsById?.get(sessionId);
+        const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         rec.yolo = !!enabled;
         rec.updated_at = new Date().toISOString();
-        this._saveLocalPageSessions();
+        this._upsertLocalPageSession(rec);
         this._syncPageRowInSessions(rec);
         this._updatePageViewChrome(sessionId);
         this.renderSessionList?.();
+        this._renderSplitChrome?.();
         if (this._pageSessionsSupported() && this._pageNativeOpen?.has(sessionId)) {
             await this._pageInvoke('page_session_set_yolo', { pageId: sessionId, enabled: rec.yolo });
         }

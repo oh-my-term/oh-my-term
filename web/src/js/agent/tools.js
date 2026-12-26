@@ -5533,6 +5533,7 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
                 return await callWithSignal(() => app.showPageSession(sid, {
                     openInSplit: args.open_in_split !== false,
                     focus: true,
+                    forceStandalone: args.standalone === true,
                 }), signal);
             }
             if (act === 'hide') {
