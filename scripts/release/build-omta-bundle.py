@@ -13,6 +13,8 @@ import gzip
 import hashlib
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -67,6 +69,32 @@ def tar_header(name: str, size: int) -> tarfile.TarInfo:
     return header
 
 
+def compress_deterministic_gzip(tar_bytes: bytes) -> bytes:
+    """Losslessly compress deterministic tar bytes into RFC 1952 gzip.
+
+    Prefers ``pigz -11 -n -p 1`` (single-threaded Zopfli with no filename or
+    mtime header) when available: 100% standard gzip, bit-for-bit reproducible,
+    and saves ~100 KB over zlib level 9 on the assembled HTML bundle so it
+    stays comfortably below omta-updater's 2 MiB ``BUNDLE_BYTES_CAP``.
+    Falls back to Python's stdlib ``gzip`` (level 9, mtime=0) if ``pigz`` is
+    not installed.
+    """
+    pigz = shutil.which("pigz")
+    if pigz and os.environ.get("OMTA_BUNDLE_NO_PIGZ") != "1":
+        proc = subprocess.run(
+            [pigz, "-11", "-n", "-p", "1", "-c"],
+            input=tar_bytes,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=9, mtime=0) as gz:
+        gz.write(tar_bytes)
+    return buf.getvalue()
+
+
 def build(source: Path, output: Path) -> None:
     assets = read_assets(source)
     files_sha256 = "".join(
@@ -75,14 +103,17 @@ def build(source: Path, output: Path) -> None:
     ).encode("utf-8")
     entries = [*assets, ("FILES.sha256", files_sha256)]
 
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for name, payload in entries:
+            archive.addfile(tar_header(name, len(payload)), io.BytesIO(payload))
+    gz_bytes = compress_deterministic_gzip(tar_buf.getvalue())
+
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
     try:
         with os.fdopen(fd, "wb") as raw:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
-                with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-                    for name, payload in entries:
-                        archive.addfile(tar_header(name, len(payload)), io.BytesIO(payload))
+            raw.write(gz_bytes)
         os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, output)
     except BaseException:
