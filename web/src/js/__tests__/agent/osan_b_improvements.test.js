@@ -248,6 +248,8 @@ describe('B3: reproducible 10-turn cache telemetry & web_assets_baseline clarity
         const st = await reg.execute('osan_status', {}, { scope: { mode: 'all', deviceIds: [], sessionIds: [] } });
         expect(st.ok).toBe(true);
         expect(st.result.host.web_assets_baseline).toBe('5.12.1');
+        expect(st.result.host.web_assets_source).toBe('ota');
+        expect(st.result.host.web_assets_version).toBe('5.12.2-beta.4');
         expect(st.result.host.omtn_version).toBe('5.12.2-beta.4');
         expect(st.result.host.omta_version).toBe('5.12.2-beta.4');
         expect(st.result.host.web_assets_baseline_note).toContain('baseline');
@@ -255,8 +257,22 @@ describe('B3: reproducible 10-turn cache telemetry & web_assets_baseline clarity
         const diag = await reg.execute('omt_diagnose', {}, { scope: { mode: 'all', deviceIds: [], sessionIds: [] } });
         expect(diag.ok).toBe(true);
         expect(diag.result.app.web_assets_baseline).toBe('5.12.1');
+        expect(diag.result.app.web_assets_source).toBe('ota');
+        expect(diag.result.app.web_assets_version).toBe('5.12.2-beta.4');
         expect(diag.result.app.omtn_version).toBe('5.12.2-beta.4');
         expect(diag.result.app.omta_version).toBe('5.12.2-beta.4');
+
+        // Bundled .app fallback (no OTA override) explicitly reports web_assets_source = 'bundled'
+        app._omtaSource = 'bundled';
+        app._omtaCurrentVersion = '5.13.0-beta.4';
+        globalThis.__OMT_WEB_ASSETS_VERSION__ = '5.13.0-beta.4';
+        const stBundled = await reg.execute('osan_status', {}, { scope: { mode: 'all', deviceIds: [], sessionIds: [] } });
+        expect(stBundled.result.host.web_assets_source).toBe('bundled');
+        expect(stBundled.result.host.web_assets_version).toBe('5.13.0-beta.4');
+        const diagBundled = await reg.execute('omt_diagnose', {}, { scope: { mode: 'all', deviceIds: [], sessionIds: [] } });
+        expect(diagBundled.result.app.web_assets_source).toBe('bundled');
+        expect(diagBundled.result.app.web_assets_version).toBe('5.13.0-beta.4');
+        globalThis.__OMT_WEB_ASSETS_VERSION__ = '5.12.1';
     });
 });
 
@@ -852,7 +868,11 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         document.body.className = agentMode ? 'agent-mode' : '';
         document.body.innerHTML = '<div id="terminal"></div>';
         const app = new PageSessionsMixin();
-        app._shellInfo = { desktop_shell: true, agent_window: agentWindow, capabilities: { page_sessions: true } };
+        // Real omtn-desktop ALWAYS sets capability `_shellInfo.agent_window = true` in every
+        // window (main, split, and standalone Osan). Only `_agentDesktopWindow` (set for `?agent=1`)
+        // distinguishes a standalone Osan-only window.
+        app._shellInfo = { desktop_shell: true, agent_window: true, capabilities: { page_sessions: true } };
+        app._agentDesktopWindow = !!agentWindow;
         app._pageSessionsSupported = () => true;
         app._pageInvoke = invokeMock;
         app.sessions = [];
@@ -1003,8 +1023,13 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         // 2) Live main window with Split View exists: agent_window writes handoff request -> main window consumes -> docks in Split View!
         const splitView = { panes: new Map(), full: false };
         const mainWin = makeUiPageApp(mainInvoke, { agentWindow: false, splitView });
+        // Regression guard for Issue 4: main/split windows have capability `_shellInfo.agent_window === true`
+        // yet MUST NOT be treated as agent-only windows.
+        expect(mainWin._shellInfo.agent_window).toBe(true);
+        expect(mainWin._isAgentOnlyWindow()).toBe(false);
         mainWin.showToast = vi.fn();
         const agentWin = makeUiPageApp(agentInvoke, { agentWindow: true });
+        expect(agentWin._isAgentOnlyWindow()).toBe(true);
         // Restore main window heartbeat after makeUiPageApp cleared localStorage
         mainWin._writeMainWindowPageHeartbeat();
         agentWin.showToast = vi.fn();
@@ -1067,6 +1092,43 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         expect(mainWin._getPageSessionRec(crHandoff.id).name).toBe('Gemini Renamed');
         expect(bar.querySelector('.page-bar-name').textContent).toBe('Gemini Renamed');
+    });
+
+    it('recovers a hibernated/recoverable page session via showPageSession without getting stuck', async () => {
+        const calls = [];
+        const invoke = vi.fn(async (cmd, args) => {
+            calls.push({ cmd, args });
+            return { page_id: args.pageId, visible: !!args.bounds?.visible };
+        });
+        const splitView = { panes: new Map(), full: false };
+        const mainWin = makeUiPageApp(invoke, { agentWindow: false, splitView });
+        expect(mainWin._isAgentOnlyWindow()).toBe(false);
+
+        const sid = 'page_hibernated_rec1';
+        localStorage.setItem('omt_page_sessions_v1', JSON.stringify([{
+            id: sid,
+            name: 'Hibernated Gemini',
+            url: 'https://gemini.google.com/app',
+            preset: 'gemini',
+            partition: 'default',
+            background: true,
+            page_state: 'hibernated',
+            recoverable: true,
+        }]));
+        mainWin._loadLocalPageSessions();
+        mainWin._mergeLocalPageSessions();
+        const beforeRow = mainWin.sessions.find((s) => s.id === sid);
+        expect(beforeRow.recoverable).toBe(true);
+        expect(mainWin._isPageSessionAttachedToUi(sid)).toBe(false);
+
+        const shown = await mainWin.showPageSession(sid, { openInSplit: true, focus: true });
+        expect(shown.ok).toBe(true);
+        expect(shown.attached).toBe(true);
+        expect(shown.display_mode).toBe('split_pane');
+        expect(calls.some((c) => c.cmd === 'page_session_open' && c.args.pageId === sid)).toBe(true);
+        const afterRow = mainWin.sessions.find((s) => s.id === sid);
+        expect(afterRow.recoverable).toBe(false);
+        expect(mainWin._isPageSessionAttachedToUi(sid)).toBe(true);
     });
 
     it('renders local badge on sidebar page rows and page-specific controls in Split View pane header', () => {

@@ -3010,6 +3010,7 @@
             }
             const status = await invoke('omta_update_get_status');
             if (status?.current_version) this._omtaCurrentVersion = String(status.current_version);
+            if (status?.source) this._omtaSource = String(status.source);
             if (document.getElementById('settOmtaStatus') !== statusRow) return;
             this._setOmtaUpdateStatus(this._omtaResultMessage(status));
         } catch (error) {

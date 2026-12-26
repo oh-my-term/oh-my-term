@@ -3224,7 +3224,14 @@
         const shell = this._shellInfo || {};
         const baselineVer = (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || '—';
         const omtnVer = shell.omtn_version || '—';
-        const omtaVer = this._omtaCurrentVersion || '—';
+        const omtaVer = this._omtaCurrentVersion
+            || (typeof globalThis !== 'undefined' && globalThis.__OMT_OMTA_CURRENT_VERSION__)
+            || '—';
+        const webSource = this._omtaSource
+            || (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_SOURCE__)
+            || (shell.desktop_shell || shell.mobile_shell
+                ? (omtaVer !== '—' && baselineVer !== '—' && omtaVer !== baselineVer ? 'ota' : 'bundled')
+                : 'web');
         const ringCount = (typeof window !== 'undefined' && window.__omtDebugLog && typeof window.__omtDebugLog.getRecent === 'function')
             ? (window.__omtDebugLog.getRecent(1000)?.totalEntries || 0)
             : 0;
@@ -3250,6 +3257,7 @@
         };
         addDiagRow('omtn_version', omtnVer, shell.platform ? `(${shell.platform})` : '');
         addDiagRow('web_assets_baseline', baselineVer, this._agentT('osan_settings_baseline_note'));
+        addDiagRow('web_assets_source', webSource);
         if (omtaVer && omtaVer !== '—') addDiagRow('omta_version', omtaVer);
         addDiagRow(
             this._agentT('osan_settings_diag_caps'),
@@ -3276,6 +3284,7 @@
             const summary = JSON.stringify({
                 omtn_version: omtnVer,
                 web_assets_baseline: baselineVer,
+                web_assets_source: webSource,
                 omta_version: omtaVer,
                 platform: shell.platform || null,
                 window_key: this._agentWindowStateKey(),

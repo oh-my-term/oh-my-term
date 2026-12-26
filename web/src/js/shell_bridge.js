@@ -398,6 +398,12 @@ export async function notifyOmtaReady(win = globalThis.window) {
     try {
         const status = await invoke('omta_update_get_status');
         version = String((status && status.current_version) || '').trim();
+        if (win) {
+            if (version) win.__OMT_OMTA_CURRENT_VERSION__ = version;
+            if (status && typeof status.source === 'string' && status.source.trim()) {
+                win.__OMT_WEB_ASSETS_SOURCE__ = status.source.trim();
+            }
+        }
     } catch (_) {
         // 老壳没有该 command —— 落到注入全局（老壳不 OTA，全局不会 stale）。
     }

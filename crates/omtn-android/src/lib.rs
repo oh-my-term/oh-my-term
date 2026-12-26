@@ -2150,6 +2150,7 @@ async fn omta_check_target(
             latest_version: None,
             built_at: None,
             message: "omta is up to date".to_string(),
+            source: None,
         },
         omta_updater::InstallOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -2157,6 +2158,7 @@ async fn omta_check_target(
             latest_version: Some(version.clone()),
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
+            source: None,
         },
         omta_updater::InstallOutcome::UpdateReady {
             new_version,
@@ -2168,6 +2170,7 @@ async fn omta_check_target(
             latest_version: Some(new_version.clone()),
             built_at: Some(built_at),
             message: format!("omta {new_version} will activate after restart"),
+            source: None,
         },
     })
 }
@@ -2267,6 +2270,7 @@ async fn omta_update_probe(
             latest_version: None,
             built_at: None,
             message: "omta is up to date".to_string(),
+            source: None,
         },
         omta_updater::ProbeOutcome::UpdateReady {
             new_version,
@@ -2277,6 +2281,7 @@ async fn omta_update_probe(
             latest_version: Some(new_version.clone()),
             built_at: Some(built_at),
             message: format!("omta {new_version} is staged and awaiting activation"),
+            source: None,
         },
         omta_updater::ProbeOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -2284,6 +2289,7 @@ async fn omta_update_probe(
             latest_version: Some(version.clone()),
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
+            source: None,
         },
         omta_updater::ProbeOutcome::Available {
             new_version,
@@ -2294,6 +2300,7 @@ async fn omta_update_probe(
             latest_version: Some(new_version.clone()),
             built_at: Some(built_at),
             message: format!("omta {new_version} is available"),
+            source: None,
         },
     })
 }

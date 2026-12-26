@@ -53,6 +53,8 @@ pub struct OmtaUpdateStatus {
     pub latest_version: Option<String>,
     pub built_at: Option<i64>,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Pure presentation mapping from the updater state machine to [`OmtaUpdateStatus`].
@@ -71,6 +73,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
                 latest_version: state.pending_version.clone(),
                 built_at: state.pending_built_at,
                 message: format!("omta {pending} will activate after restart"),
+                source: None,
             }
         }
         omta_updater::StateMachine::RolledBack => {
@@ -84,6 +87,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
                 latest_version: state.failed_version.clone(),
                 built_at: None,
                 message: format!("omta {failed} is quarantined after a failed health check"),
+                source: None,
             }
         }
         omta_updater::StateMachine::HealthCheck => OmtaUpdateStatus {
@@ -95,6 +99,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
                 "omta {} is undergoing its startup health check",
                 state.current_version
             ),
+            source: None,
         },
         // Active | Swapping — normal operation.
         _ => OmtaUpdateStatus {
@@ -103,6 +108,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
             latest_version: None,
             built_at: None,
             message: "omta updates are enabled".to_string(),
+            source: None,
         },
     }
 }
@@ -294,6 +300,13 @@ impl ServeLedger {
                 serve.source == ServedEntrySource::Active
                     && READY_REPORTING_ENTRIES.contains(&serve.entry.as_str())
             })
+    }
+
+    fn latest_source_for(&self, generation: u64, reporter: &str) -> Option<ServedEntrySource> {
+        self.page_serves
+            .get(&generation)
+            .and_then(|pages| pages.get(reporter))
+            .map(|serve| serve.source)
     }
 }
 
@@ -487,6 +500,17 @@ impl OmtaRuntime {
         self.generation_mirror
             .store(rs.generation, std::sync::atomic::Ordering::Release);
         rs.generation
+    }
+
+    /// Query whether `reporter` was last served from the active OTA directory
+    /// or the build-embedded fallback in the current generation.
+    pub fn served_source_for(&self, reporter: &str) -> Option<ServedEntrySource> {
+        let generation = self.current_generation_unlocked();
+        let ledger = self
+            .served
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ledger.latest_source_for(generation, reporter)
     }
 
     pub fn snapshot(&self) -> Result<omta_updater::State, String> {
@@ -1891,6 +1915,40 @@ mod tests {
         let s = omta_update_status_from_state(&rb);
         assert_eq!(s.state, "quarantined");
         assert_eq!(s.latest_version.as_deref(), Some("3.43.15"));
+    }
+
+    #[test]
+    fn served_source_for_distinguishes_active_ota_and_bundled_fallback() {
+        let temp = TempDir::new().unwrap();
+        let runtime = OmtaRuntime::initialize(temp.path(), "5.13.0-beta.4", None, None).unwrap();
+        assert_eq!(runtime.served_source_for("main"), None);
+
+        let gen = runtime.current_generation_unlocked();
+        let load1 = runtime.begin_omta_load("main");
+        runtime.record_served_entry(
+            load1,
+            gen,
+            "main",
+            "terminal.html",
+            ServedEntrySource::BundledFallback,
+        );
+        assert_eq!(
+            runtime.served_source_for("main"),
+            Some(ServedEntrySource::BundledFallback)
+        );
+
+        let load2 = runtime.begin_omta_load("main");
+        runtime.record_served_entry(
+            load2,
+            gen,
+            "main",
+            "terminal.html",
+            ServedEntrySource::Active,
+        );
+        assert_eq!(
+            runtime.served_source_for("main"),
+            Some(ServedEntrySource::Active)
+        );
     }
 
     #[test]

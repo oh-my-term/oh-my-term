@@ -6785,21 +6785,38 @@ fn apply_confirmed_mirror_channel(payload: &serde_json::Value) -> Result<(), Str
 }
 
 #[tauri::command]
-async fn omta_update_get_status(app: tauri::AppHandle) -> Result<OmtaUpdateStatus, String> {
+async fn omta_update_get_status(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<OmtaUpdateStatus, String> {
     if cfg!(feature = "app-store") {
         return Ok(OmtaUpdateStatus {
             state: "up_to_date".to_string(),
-            current_version: omt_common::version::WEB_ASSETS.to_string(),
+            current_version: shell_config::bundled_web_assets_version().to_string(),
             latest_version: None,
             built_at: None,
             message: String::new(),
+            source: Some("bundled".to_string()),
         });
     }
     let runtime = app.state::<omtn_shell::OmtaRuntime>().inner().clone();
+    let reporter = window.label().to_string();
+    let app_data_dir = app.path().app_data_dir().ok();
     tauri::async_runtime::spawn_blocking(move || {
-        runtime
-            .snapshot()
-            .map(|s| omtn_shell::omta_update_status_from_state(&s))
+        let state = runtime.snapshot()?;
+        let mut status = omtn_shell::omta_update_status_from_state(&state);
+        let source = match runtime.served_source_for(&reporter) {
+            Some(omtn_shell::ServedEntrySource::Active) => "ota",
+            Some(omtn_shell::ServedEntrySource::BundledFallback) => "bundled",
+            None => {
+                let active_exists = app_data_dir
+                    .as_deref()
+                    .is_some_and(|dir| dir.join("web/active/terminal.html").is_file());
+                if active_exists { "ota" } else { "bundled" }
+            }
+        };
+        status.source = Some(source.to_string());
+        Ok(status)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -6845,6 +6862,7 @@ async fn omta_check_target(
             latest_version: None,
             built_at: None,
             message: "omta is up to date".to_string(),
+            source: None,
         },
         omta_updater::InstallOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -6852,6 +6870,7 @@ async fn omta_check_target(
             latest_version: Some(version.clone()),
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
+            source: None,
         },
         omta_updater::InstallOutcome::UpdateReady {
             new_version,
@@ -6863,6 +6882,7 @@ async fn omta_check_target(
             latest_version: Some(new_version.clone()),
             built_at: Some(built_at),
             message: format!("omta {new_version} will activate after restart"),
+            source: None,
         },
     })
 }
@@ -6890,6 +6910,7 @@ async fn omta_update_probe(
             latest_version: None,
             built_at: None,
             message: "omta is up to date".to_string(),
+            source: None,
         },
         omta_updater::ProbeOutcome::UpdateReady {
             new_version,
@@ -6900,6 +6921,7 @@ async fn omta_update_probe(
             latest_version: Some(new_version.clone()),
             built_at: Some(built_at),
             message: format!("omta {new_version} is staged and awaiting activation"),
+            source: None,
         },
         omta_updater::ProbeOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -6907,6 +6929,7 @@ async fn omta_update_probe(
             latest_version: Some(version.clone()),
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
+            source: None,
         },
         omta_updater::ProbeOutcome::Available {
             new_version,
@@ -6917,6 +6940,7 @@ async fn omta_update_probe(
             latest_version: Some(new_version.clone()),
             built_at: Some(built_at),
             message: format!("omta {new_version} is available"),
+            source: None,
         },
     })
 }
@@ -7722,7 +7746,7 @@ async fn omta_update_activate_now(
         let rollback_app = app_handle.clone();
         omtn_shell::spawn_omta_health_watchdog(
             runtime.inner(),
-            omt_common::version::WEB_ASSETS,
+            shell_config::bundled_web_assets_version(),
             window_generation,
             OMTA_HEALTH_CHECK_DEADLINE_SECS,
             // Hot swap always leaves active/ present; a missing dir here would
@@ -7762,7 +7786,7 @@ async fn omta_ready(
     // while Locked; if the health check is still pending after that, tell
     // the page (false) so it re-sends.
     if cfg!(feature = "app-store") {
-        return Ok(version == omt_common::version::WEB_ASSETS);
+        return Ok(version == shell_config::bundled_web_assets_version());
     }
     let runtime = window.state::<omtn_shell::OmtaRuntime>().inner().clone();
     // Page-level binding (codex round-3/round-4 review): the health check may
@@ -9884,7 +9908,7 @@ fn main() {
                     .and_then(|config| config.pinned_pubkey_b64);
                 let runtime = omtn_shell::OmtaRuntime::initialize(
                     &app_data_dir,
-                    omt_common::version::WEB_ASSETS,
+                    shell_config::bundled_web_assets_version(),
                     None,
                     pinned_pubkey_b64.as_deref(),
                 )
@@ -9899,7 +9923,7 @@ fn main() {
                     let window_generation = runtime.current_generation().unwrap_or(0);
                     omtn_shell::spawn_omta_health_watchdog(
                         &runtime,
-                        omt_common::version::WEB_ASSETS,
+                        shell_config::bundled_web_assets_version(),
                         window_generation,
                         OMTA_HEALTH_CHECK_DEADLINE_SECS,
                         false,

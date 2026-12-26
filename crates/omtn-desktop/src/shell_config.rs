@@ -420,6 +420,19 @@ pub fn omtn_build_version() -> &'static str {
     omt_common::version::PROJECT
 }
 
+/// The bundled web assets version embedded into this omtn binary. Beta builds
+/// pass `OMT_WEB_ASSETS_VERSION` at compile time (matching the version stamped
+/// into `web/static/*.html` by `make assemble`) so embedded-fallback diagnostics
+/// never falsely report an older release baseline like `5.12.1`.
+pub fn bundled_web_assets_version() -> &'static str {
+    if let Some(v) = option_env!("OMT_WEB_ASSETS_VERSION") {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    omt_common::version::WEB_ASSETS
+}
+
 /// Per-window shell info. `profile` is the window's bound profile (issue #18);
 /// the capability bits themselves stay uniform across profiles.
 pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {

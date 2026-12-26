@@ -848,7 +848,17 @@
     }
 
     _isAgentOnlyWindow() {
-        return !!(this._shellInfo && this._shellInfo.agent_window === true);
+        // `_shellInfo.agent_window` is the desktop capability flag ("shell can open a
+        // standalone Osan window") and is `true` in EVERY desktop window (including main
+        // and split terminal windows). A standalone Osan window is identified strictly by
+        // `_agentDesktopWindow === true` (set by app.js for `?agent=1`) or the URL query.
+        if (this._agentDesktopWindow === true) return true;
+        try {
+            if (typeof location !== 'undefined' && typeof location.search === 'string') {
+                return /[?&]agent=1(&|$)/.test(location.search);
+            }
+        } catch (_) { /* ignore */ }
+        return false;
     }
 
     _isPageSessionAttachedToUi(sessionId) {

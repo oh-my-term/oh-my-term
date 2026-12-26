@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -119,11 +119,39 @@ pub struct PageSessionState {
     entries: Mutex<HashMap<String, PageEntry>>, // keyed by webview_label
     by_owner_and_page: Mutex<HashMap<(String, String), String>>, // (parent_window, page_id) -> webview_label
     pending: Mutex<HashMap<(String, String), oneshot::Sender<serde_json::Value>>>, // (webview_label, request_id)
+    /// Per-label async mutex so concurrent `page_session_open` calls for the
+    /// same `(parent_window, page_id)` serialize instead of racing into
+    /// `WebviewWindowBuilder::build()` with a duplicate label.
+    open_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Labels currently being destroyed programmatically via
+    /// `remove_child_webview` so the window's `CloseRequested` handler lets the
+    /// teardown proceed instead of calling `api.prevent_close()`.
+    allowing_close: Mutex<HashSet<String>>,
 }
 
 impl PageSessionState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn open_lock_for(&self, label: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.open_locks.lock().unwrap();
+        locks
+            .entry(label.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn allow_close(&self, label: &str) {
+        self.allowing_close.lock().unwrap().insert(label.to_string());
+    }
+
+    fn clear_allow_close(&self, label: &str) {
+        self.allowing_close.lock().unwrap().remove(label);
+    }
+
+    fn is_close_allowed(&self, label: &str) -> bool {
+        self.allowing_close.lock().unwrap().contains(label)
     }
 }
 
@@ -2886,6 +2914,156 @@ fn compute_overlay_screen_pos(
     (bounds.x.max(0.0), bounds.y.max(0.0))
 }
 
+/// On macOS, `NSWindowOcclusionState` reports occluded (`document.hidden === true`)
+/// whenever a page window is hidden (`orderOut:`), parked off-screen, covered by
+/// another window, or while the Mac screen is locked (`CGSSessionScreenIsLocked`).
+/// WebKit then suppresses `requestAnimationFrame` and throttles timers, stalling
+/// heavy SPAs like Gemini during bootstrap (`readyState: "loading"`, `bodyLen: 0`).
+///
+/// Empirical mbp (macOS 27 arm64) verification across modes:
+/// 1. `orderOut:` (`visible: false`) -> `nsVis=false, occVis=false, hidden=true` (stalls SPA)
+/// 2. Off-screen `orderBack:` alone (`x = maxX + 10000`) -> `nsVis=true, occVis=false, hidden=true`
+/// 3. On-screen `alphaValue = 0.01` + `orderBack:` alone -> `nsVis=true, occVis=false, hidden=true`
+/// 4. Off-screen `orderBack:` + `ignoresMouseEvents = true` + disabling WebKit's
+///    window occlusion detection (`_setWindowOcclusionDetectionEnabled:NO`) and
+///    hidden-page timer/process suppression -> `nsVis=true, hidden=false, visibilityState="visible"`
+///    with full `rAF` execution even off-screen and even while the Mac screen is locked.
+///
+/// Every private WebKit selector is guarded by `respondsToSelector:` so a future
+/// macOS WebKit change degrades cleanly instead of crashing.
+#[cfg(target_os = "macos")]
+fn configure_macos_page_webview_unthrottled(child_win: &tauri::WebviewWindow) {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{msg_send, sel};
+
+    let _ = child_win.with_webview(|platform_wv| unsafe {
+        let wv_ptr = platform_wv.inner().cast::<AnyObject>();
+        if wv_ptr.is_null() {
+            return;
+        }
+        let wv: &AnyObject = &*wv_ptr;
+        let sel_occ = sel!(_setWindowOcclusionDetectionEnabled:);
+        let has_occ: Bool = msg_send![wv, respondsToSelector: sel_occ];
+        if has_occ.as_bool() {
+            let _: () = msg_send![wv, _setWindowOcclusionDetectionEnabled: Bool::NO];
+        }
+        let cfg: *mut AnyObject = msg_send![wv, configuration];
+        if cfg.is_null() {
+            return;
+        }
+        let prefs: *mut AnyObject = msg_send![&*cfg, preferences];
+        if prefs.is_null() {
+            return;
+        }
+        let prefs_ref: &AnyObject = &*prefs;
+        let sel_suppress = sel!(_setPageVisibilityBasedProcessSuppressionEnabled:);
+        let has_suppress: Bool = msg_send![prefs_ref, respondsToSelector: sel_suppress];
+        if has_suppress.as_bool() {
+            let _: () = msg_send![prefs_ref, _setPageVisibilityBasedProcessSuppressionEnabled: Bool::NO];
+        }
+        let sel_throttle = sel!(_setHiddenPageDOMTimerThrottlingEnabled:);
+        let has_throttle: Bool = msg_send![prefs_ref, respondsToSelector: sel_throttle];
+        if has_throttle.as_bool() {
+            let _: () = msg_send![prefs_ref, _setHiddenPageDOMTimerThrottlingEnabled: Bool::NO];
+        }
+        let sel_auto_inc = sel!(_setHiddenPageDOMTimerThrottlingAutoIncreases:);
+        let has_auto_inc: Bool = msg_send![prefs_ref, respondsToSelector: sel_auto_inc];
+        if has_auto_inc.as_bool() {
+            let _: () = msg_send![prefs_ref, _setHiddenPageDOMTimerThrottlingAutoIncreases: Bool::NO];
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_macos_page_webview_unthrottled(_child_win: &tauri::WebviewWindow) {}
+
+/// Park a background (`visible: false`) Page Session window without killing WebKit's
+/// active rendering pipeline on macOS: place it 10,000pt past the rightmost screen,
+/// disable shadows and mouse hit-testing (`ignoresMouseEvents = true`), and order it
+/// to the back (`orderBack:`) without stealing focus.
+#[cfg(target_os = "macos")]
+fn park_page_window_background(child_win: &tauri::WebviewWindow) -> Result<(), String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSScreen, NSWindow};
+    use objc2_foundation::{NSPoint, NSRect};
+
+    let win_clone = child_win.clone();
+    child_win
+        .with_webview(move |_| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                let _ = win_clone.hide();
+                return;
+            };
+            let Ok(raw_win) = win_clone.ns_window() else {
+                let _ = win_clone.hide();
+                return;
+            };
+            let ns_win_ptr = raw_win.cast::<NSWindow>();
+            if ns_win_ptr.is_null() {
+                let _ = win_clone.hide();
+                return;
+            }
+            let screens = NSScreen::screens(mtm);
+            let mut max_x: f64 = 1440.0;
+            for screen in screens.iter() {
+                let vf = screen.visibleFrame();
+                let right = vf.origin.x + vf.size.width;
+                if right.is_finite() && right > max_x {
+                    max_x = right;
+                }
+            }
+            // SAFETY: executing on the AppKit main thread via `with_webview`, and
+            // `win_clone` keeps the `NSWindow` alive for the duration of this closure.
+            unsafe {
+                let ns_win: &NSWindow = &*ns_win_ptr;
+                let mut frame: NSRect = ns_win.frame();
+                if frame.size.width < 320.0 {
+                    frame.size.width = 1280.0;
+                }
+                if frame.size.height < 200.0 {
+                    frame.size.height = 800.0;
+                }
+                frame.origin = NSPoint::new(max_x + 10_000.0, 0.0);
+                ns_win.setIgnoresMouseEvents(true);
+                ns_win.setHasShadow(false);
+                ns_win.setAlphaValue(1.0);
+                ns_win.setFrame_display(frame, false);
+                ns_win.orderBack(None);
+            }
+        })
+        .map_err(|e| format!("background park failed: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn park_page_window_background(child_win: &tauri::WebviewWindow) -> Result<(), String> {
+    child_win.hide().map_err(|e| format!("hide failed: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn restore_page_window_foreground(child_win: &tauri::WebviewWindow) {
+    use objc2_app_kit::NSWindow;
+
+    let win_clone = child_win.clone();
+    let _ = child_win.with_webview(move |_| {
+        let Ok(raw_win) = win_clone.ns_window() else {
+            return;
+        };
+        let ns_win_ptr = raw_win.cast::<NSWindow>();
+        if ns_win_ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let ns_win: &NSWindow = &*ns_win_ptr;
+            ns_win.setIgnoresMouseEvents(false);
+            ns_win.setAlphaValue(1.0);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restore_page_window_foreground(_child_win: &tauri::WebviewWindow) {}
+
 fn apply_bounds(
     app: &tauri::AppHandle,
     parent_label: &str,
@@ -2893,9 +3071,10 @@ fn apply_bounds(
     bounds: &PageBounds,
 ) -> Result<(), String> {
     if !bounds.visible || bounds.width < 4.0 || bounds.height < 4.0 {
-        child_win.hide().map_err(|e| format!("hide failed: {e}"))?;
+        park_page_window_background(child_win)?;
         return Ok(());
     }
+    restore_page_window_foreground(child_win);
     let _ = child_win.set_decorations(bounds.standalone);
     let _ = child_win.set_shadow(bounds.standalone);
     let _ = child_win.set_resizable(bounds.standalone);
@@ -3031,62 +3210,88 @@ pub async fn page_session_open(
     let yolo_flag = yolo.unwrap_or(false);
     let rules_val = rules.unwrap_or_else(|| serde_json::json!({}));
 
+    // Serialize concurrent opens for the same `(parent_window, page_id)` so a
+    // second caller waits and reuses the live window rather than racing into
+    // `WebviewWindowBuilder::build()` with a duplicate label.
+    let open_lock = state.open_lock_for(&child_label);
+    let _open_guard = open_lock.lock().await;
+
     if let Some(existing_win) = window.app_handle().get_webview_window(&child_label) {
-        apply_bounds(window.app_handle(), &parent_label, &existing_win, &bounds)?;
-        let (nonce, needs_nav) = {
-            let mut entries = state.entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(&child_label) {
-                let needs_nav = entry.url != parsed_url.as_str();
-                entry.yolo = yolo_flag;
-                entry.rules = rules_val.clone();
-                entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
-                entry.standalone = bounds.standalone;
-                if needs_nav {
-                    entry.url = parsed_url.to_string();
+        let has_entry = state.entries.lock().unwrap().contains_key(&child_label);
+        if has_entry {
+            apply_bounds(window.app_handle(), &parent_label, &existing_win, &bounds)?;
+            let (nonce, needs_nav) = {
+                let mut entries = state.entries.lock().unwrap();
+                if let Some(entry) = entries.get_mut(&child_label) {
+                    let needs_nav = entry.url != parsed_url.as_str();
+                    entry.yolo = yolo_flag;
+                    entry.rules = rules_val.clone();
+                    entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
+                    entry.standalone = bounds.standalone;
+                    if needs_nav {
+                        entry.url = parsed_url.to_string();
+                    }
+                    (entry.nonce.clone(), needs_nav)
+                } else {
+                    (String::new(), false)
                 }
-                (entry.nonce.clone(), needs_nav)
-            } else {
-                (String::new(), false)
+            };
+            if needs_nav {
+                let _ = existing_win.navigate(parsed_url.clone());
             }
-        };
-        if needs_nav {
-            let _ = existing_win.navigate(parsed_url.clone());
-        }
-        if !nonce.is_empty() {
-            if let Some(existing_wv) = window.app_handle().get_webview(&child_label) {
-                let _ = dispatch_eval_action(
-                    &existing_wv,
-                    &nonce,
-                    "",
-                    "set_yolo",
-                    &serde_json::json!({ "enabled": yolo_flag }),
-                );
-                let _ = dispatch_eval_action(
-                    &existing_wv,
-                    &nonce,
-                    "",
-                    "set_rules",
-                    &serde_json::json!({ "rules": rules_val }),
-                );
+            if !nonce.is_empty() {
+                if let Some(existing_wv) = window.app_handle().get_webview(&child_label) {
+                    let _ = dispatch_eval_action(
+                        &existing_wv,
+                        &nonce,
+                        "",
+                        "set_yolo",
+                        &serde_json::json!({ "enabled": yolo_flag }),
+                    );
+                    let _ = dispatch_eval_action(
+                        &existing_wv,
+                        &nonce,
+                        "",
+                        "set_rules",
+                        &serde_json::json!({ "rules": rules_val }),
+                    );
+                }
             }
-        }
-        let entries = state.entries.lock().unwrap();
-        if let Some(e) = entries.get(&child_label) {
-            return Ok(PageSessionSummary {
-                page_id: e.page_id.clone(),
-                webview_label: e.webview_label.clone(),
-                parent_window: e.parent_window.clone(),
-                url: e.url.clone(),
-                title: e.title.clone(),
-                yolo: e.yolo,
-                partition: e.partition.clone(),
-                state: e.state.clone(),
-                auto_approved_count: e.auto_approved_count,
-                downloads_count: e.downloads.len(),
-                visible: e.visible,
-            });
+            let entries = state.entries.lock().unwrap();
+            if let Some(e) = entries.get(&child_label) {
+                return Ok(PageSessionSummary {
+                    page_id: e.page_id.clone(),
+                    webview_label: e.webview_label.clone(),
+                    parent_window: e.parent_window.clone(),
+                    url: e.url.clone(),
+                    title: e.title.clone(),
+                    yolo: e.yolo,
+                    partition: e.partition.clone(),
+                    state: e.state.clone(),
+                    auto_approved_count: e.auto_approved_count,
+                    downloads_count: e.downloads.len(),
+                    visible: e.visible,
+                });
+            }
+        } else {
+            // Orphaned zombie window (still in Tauri's manager without a matching
+            // `state.entries` record, e.g. after a previous teardown or recovery).
+            // Destroy it programmatically before recreating so `builder.build()`
+            // never collides with `a webview with label '...' already exists`.
+            state.allow_close(&child_label);
+            let _ = existing_win.destroy();
+            for _ in 0..25 {
+                if window.app_handle().get_webview_window(&child_label).is_none()
+                    && window.app_handle().get_webview(&child_label).is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            state.clear_allow_close(&child_label);
         }
     }
+    state.clear_allow_close(&child_label);
 
     {
         let map = state.by_owner_and_page.lock().unwrap();
@@ -3232,8 +3437,15 @@ pub async fn page_session_open(
         .build()
         .map_err(|e| format!("failed to create page session webview window: {e}"))?;
 
+    // Disable macOS WKWebView window occlusion throttling so background or
+    // screen-locked Page Sessions keep `document.hidden === false` and finish
+    // heavy SPA hydration instead of stalling at `readyState: "loading"`.
+    configure_macos_page_webview_unthrottled(&child);
+
     // If a user clicks the window close button on a standalone decorated Page Session
-    // window, demote it cleanly to hidden background mode instead of killing the live session.
+    // window, demote it cleanly to background mode instead of killing the live session.
+    // Programmatic teardown (`remove_child_webview`) sets `allowing_close` and calls
+    // `destroy()`, bypassing this interception so closed windows never leak as zombies.
     {
         let close_win = child.clone();
         let close_state = Arc::clone(&state);
@@ -3242,8 +3454,11 @@ pub async fn page_session_open(
         let close_page_id = page_id.clone();
         child.on_window_event(move |event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if close_state.is_close_allowed(&close_child_label) {
+                    return;
+                }
                 api.prevent_close();
-                let _ = close_win.hide();
+                let _ = park_page_window_background(&close_win);
                 if let Some(entry) = close_state.entries.lock().unwrap().get_mut(&close_child_label) {
                     entry.visible = false;
                     entry.standalone = false;
@@ -3263,7 +3478,7 @@ pub async fn page_session_open(
     }
 
     if !is_visible {
-        let _ = child.hide();
+        let _ = park_page_window_background(&child);
     } else if bounds.standalone || bounds.focus {
         let _ = child.set_focus();
     }
@@ -3917,13 +4132,18 @@ pub async fn page_session_close(
 ) -> Result<(), String> {
     require_business_window(&window)?;
     let page_id = sanitize_page_id(&page_id)?;
-    let child_label = {
+    let parent_label = window.label().to_string();
+    let expected_label = make_child_webview_label(&parent_label, &page_id);
+    // Serialize with any in-flight `page_session_open` for the same label.
+    let open_lock = state.open_lock_for(&expected_label);
+    let _open_guard = open_lock.lock().await;
+    let mapped_label = {
         let mut idx = state.by_owner_and_page.lock().unwrap();
-        idx.remove(&(window.label().to_string(), page_id))
+        idx.remove(&(parent_label, page_id))
     };
-    let Some(label) = child_label else {
-        return Ok(());
-    };
+    let label = mapped_label.unwrap_or(expected_label);
+    // Idempotent: still destroy any orphaned window or state record even if
+    // `by_owner_and_page` was already cleared.
     remove_child_webview(window.app_handle(), &state, &label);
     Ok(())
 }
@@ -4310,13 +4530,21 @@ pub fn page_session_report(
 }
 
 fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label: &str) {
+    // Allow teardown through `CloseRequested` AND call `destroy()` (not `close()`,
+    // which in Tauri v2 dispatches `CloseRequested` and gets intercepted by
+    // `api.prevent_close()`).
+    state.allow_close(label);
     let removed = state.entries.lock().unwrap().remove(label);
+    {
+        let mut idx = state.by_owner_and_page.lock().unwrap();
+        idx.retain(|_, v| v != label);
+    }
     {
         let mut pending = state.pending.lock().unwrap();
         pending.retain(|(l, _), _| l != label);
     }
     if let Some(win) = app.get_webview_window(label) {
-        let _ = win.close();
+        let _ = win.destroy();
     } else if let Some(wv) = app.get_webview(label) {
         let _ = wv.close();
     }
@@ -4377,6 +4605,65 @@ mod tests {
         assert!(script.contains("function isCssHidden(el)"));
         assert!(script.contains("hidden_window_layout_fallback: isLayoutDeferred()"));
         assert!(script.contains("const visible = isRoot ? !isCssHidden(el) : isVisible(el);"));
+    }
+
+    #[test]
+    fn page_session_state_programmatic_close_flag_and_open_locks() {
+        let state = PageSessionState::new();
+        let label_a = make_child_webview_label("terminal-split-3-abc", "page_a");
+        let label_b = make_child_webview_label("terminal-split-3-abc", "page_b");
+
+        // User close stays intercepted until programmatic teardown marks `allow_close`.
+        assert!(!state.is_close_allowed(&label_a));
+        state.allow_close(&label_a);
+        assert!(state.is_close_allowed(&label_a));
+        assert!(!state.is_close_allowed(&label_b));
+        state.clear_allow_close(&label_a);
+        assert!(!state.is_close_allowed(&label_a));
+
+        // Same label returns the exact same Arc mutex (serializes concurrent opens),
+        // while distinct labels get independent mutexes.
+        let lock_a1 = state.open_lock_for(&label_a);
+        let lock_a2 = state.open_lock_for(&label_a);
+        let lock_b = state.open_lock_for(&label_b);
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+    }
+
+    #[tokio::test]
+    async fn page_session_open_lock_serializes_concurrent_calls_for_same_label() {
+        let state = Arc::new(PageSessionState::new());
+        let label = make_child_webview_label("terminal-split-3-abc", "page_race_1");
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let s1 = Arc::clone(&state);
+        let l1 = label.clone();
+        let e1 = Arc::clone(&events);
+        let t1 = tokio::spawn(async move {
+            let lock = s1.open_lock_for(&l1);
+            let _g = lock.lock().await;
+            e1.lock().unwrap().push("t1_enter");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            e1.lock().unwrap().push("t1_exit");
+        });
+
+        // Give t1 a head start to acquire the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let s2 = Arc::clone(&state);
+        let l2 = label.clone();
+        let e2 = Arc::clone(&events);
+        let t2 = tokio::spawn(async move {
+            let lock = s2.open_lock_for(&l2);
+            let _g = lock.lock().await;
+            e2.lock().unwrap().push("t2_enter");
+            e2.lock().unwrap().push("t2_exit");
+        });
+
+        t1.await.unwrap();
+        t2.await.unwrap();
+        let seq = events.lock().unwrap().clone();
+        assert_eq!(seq, vec!["t1_enter", "t1_exit", "t2_enter", "t2_exit"]);
     }
 
     #[test]

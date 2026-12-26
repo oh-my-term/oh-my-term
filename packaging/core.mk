@@ -14,7 +14,13 @@ OMTA_NEXT_PUBKEY_B64 ?= $(OMT_RELEASE_PUBKEY_B64)
 
 VERSION := $(shell sed -n 's/^pub const CLIENT: &str = "\([^"]*\)".*/\1/p' crates/omt-common/src/version.rs)
 PROJECT_VERSION := $(shell sed -n 's/^pub const PROJECT: &str = "\([^"]*\)".*/\1/p' crates/omt-common/src/version.rs)
-WEB_ASSETS_VERSION := $(shell sed -n 's/^pub const WEB_ASSETS: &str = "\([^"]*\)".*/\1/p' crates/omt-common/src/version.rs)
+_RAW_WEB_ASSETS_VERSION := $(shell sed -n 's/^pub const WEB_ASSETS: &str = "\([^"]*\)".*/\1/p' crates/omt-common/src/version.rs)
+# When building a prerelease omtn binary via `make PROJECT_VERSION=X.Y.Z-beta.N ...`
+# without an explicit `WEB_ASSETS_VERSION`, inherit the prerelease version so
+# both the assembled HTML (`__OMT_WEB_ASSETS_VERSION__`) and Rust
+# `OMT_WEB_ASSETS_VERSION` report the beta instead of falling back to the old
+# release baseline constant. Normal dev/release builds keep `version.rs` intact.
+WEB_ASSETS_VERSION := $(if $(filter %-%,$(PROJECT_VERSION)),$(PROJECT_VERSION),$(_RAW_WEB_ASSETS_VERSION))
 OMTN_CONTRACT := $(shell sed -n 's/^pub const OMTN_CONTRACT: u32 = \([0-9][0-9]*\);.*/\1/p' crates/omt-common/src/version.rs)
 
 dist-assets: assemble

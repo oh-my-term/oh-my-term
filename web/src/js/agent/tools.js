@@ -2747,16 +2747,28 @@ export function createBuiltinTools({ app, state }) {
                     auth_ok: p.authOk !== false,
                 }))
                 : undefined;
+            const webBaseline = (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null;
+            const omtaVer = (app && app._omtaCurrentVersion)
+                || (typeof globalThis !== 'undefined' && globalThis.__OMT_OMTA_CURRENT_VERSION__)
+                || null;
+            const hasNativeShell = !!(app && app._shellInfo && (app._shellInfo.desktop_shell || app._shellInfo.mobile_shell));
+            const webSource = (app && app._omtaSource)
+                || (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_SOURCE__)
+                || (hasNativeShell
+                    ? (omtaVer && webBaseline && omtaVer !== webBaseline ? 'ota' : 'bundled')
+                    : 'web');
+            const webVersion = webSource === 'ota' && omtaVer ? omtaVer : (webBaseline || omtaVer || null);
             const out = {
                 scope: scope.mode === 'scoped'
                     ? { mode: 'scoped', devices: scope.deviceIds.length, sessions: scope.sessionIds.length }
                     : { mode: 'all' },
                 app: {
-                    web_assets_baseline: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
-                    web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
-                    web_assets_baseline_note: 'Compile-time release baseline (beta OTA mirrors do not bump this constant; inspect omta_version / omtn_version)',
+                    web_assets_baseline: webBaseline,
+                    web_assets_version: webVersion,
+                    web_assets_source: webSource,
+                    web_assets_baseline_note: 'Compile-time release baseline (beta OTA mirrors do not bump this constant; inspect web_assets_source / omta_version / omtn_version)',
                     omtn_version: (app && app._shellInfo && app._shellInfo.omtn_version) || null,
-                    omta_version: (app && app._omtaCurrentVersion) || null,
+                    omta_version: omtaVer,
                     shell_platform: (app && app._shellInfo && app._shellInfo.platform) || null,
                     desktop_shell: !!(app && app._shellInfo && app._shellInfo.desktop_shell),
                     mobile_shell: !!(app && app._shellInfo && app._shellInfo.mobile_shell),
@@ -4431,14 +4443,25 @@ function registerSelfTools(registry, { app, state }) {
             out.transport = (caps.http && caps.secrets && profile && profile.secret_name)
                 ? 'omtn (provider key stays in the native shell)'
                 : 'direct (requests are sent from the page)';
+            const webBaseline = (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null;
+            const omtaVer = (app && app._omtaCurrentVersion)
+                || (typeof globalThis !== 'undefined' && globalThis.__OMT_OMTA_CURRENT_VERSION__)
+                || null;
+            const webSource = (app && app._omtaSource)
+                || (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_SOURCE__)
+                || (shell
+                    ? (omtaVer && webBaseline && omtaVer !== webBaseline ? 'ota' : 'bundled')
+                    : 'web');
+            const webVersion = webSource === 'ota' && omtaVer ? omtaVer : (webBaseline || omtaVer || null);
             out.host = {
                 native_shell: !!shell,
                 omtn_version: (shell && shell.omtn_version) || null,
-                omta_version: (app && app._omtaCurrentVersion) || null,
+                omta_version: omtaVer,
                 platform: (shell && shell.platform) || null,
-                web_assets_baseline: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
-                web_assets_version: (typeof globalThis !== 'undefined' && globalThis.__OMT_WEB_ASSETS_VERSION__) || null,
-                web_assets_baseline_note: 'Compile-time release baseline (beta OTA mirrors do not bump this constant; inspect omta_version / omtn_version)',
+                web_assets_baseline: webBaseline,
+                web_assets_version: webVersion,
+                web_assets_source: webSource,
+                web_assets_baseline_note: 'Compile-time release baseline (beta OTA mirrors do not bump this constant; inspect web_assets_source / omta_version / omtn_version)',
                 capabilities: {
                     secrets: !!caps.secrets, http: !!caps.http, fs: !!caps.fs, mcp: !!caps.mcp, bash: !!caps.bash,
                     page_sessions: !!(shell && shell.page_sessions),
