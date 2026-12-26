@@ -399,6 +399,9 @@ impl AcpSession {
                     }));
                     self.notify_catalog();
                 }
+                if goal_updated {
+                    self.goal_changed.notify_waiters();
+                }
                 if goal_updated || synced_title.is_some() {
                     let _ = self.persist_to_disk();
                 }

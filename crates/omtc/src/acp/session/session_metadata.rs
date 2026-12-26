@@ -359,26 +359,130 @@ impl AcpSession {
             if let GoalCommand::Set(ref objective) = cmd {
                 params["objective"] = Value::String(objective.clone());
             }
-            match self
-                .send_rpc_request_checked("_session/goal", params, Some(RPC_TIMEOUT), child_gen, |_| Ok(()))
-                .await
-            {
-                Ok(_) => {
-                    self.apply_local_goal_state(&cmd, Some("codex_rpc"));
-                    return;
+            let start_goal_rev = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .goal_rev;
+            let started_ms = now_ms();
+            let long_running_rpc = matches!(cmd, GoalCommand::Set(_) | GoalCommand::Resume);
+
+            if !long_running_rpc {
+                match self
+                    .send_rpc_request_checked("_session/goal", params, Some(RPC_TIMEOUT), child_gen, |_| Ok(()))
+                    .await
+                {
+                    Ok(_) => {
+                        self.apply_local_goal_state_if_unchanged(&cmd, Some("codex_rpc"), start_goal_rev);
+                        return;
+                    }
+                    Err(err) if err.contains("-32601") || err.to_ascii_lowercase().contains("method not found") => {
+                        // Fall through to standard `/goal` slash prompt when adapter lacks `_session/goal`.
+                    }
+                    Err(err) => {
+                        let cur_goal = self.state.lock().unwrap_or_else(|e| e.into_inner()).active_goal.clone();
+                        self.emit_event(json!({ "type": "goal_update", "goal": cur_goal }));
+                        self.emit_event(json!({
+                            "type": "turn_error",
+                            "client_req_id": client_req_id,
+                            "message": format!("Failed to update Codex goal: {err}"),
+                        }));
+                        return;
+                    }
                 }
-                Err(err) if err.contains("-32601") || err.to_ascii_lowercase().contains("method not found") => {
-                    // Fall through to standard `/goal` slash prompt when adapter lacks `_session/goal`.
-                }
-                Err(err) => {
-                    let cur_goal = self.state.lock().unwrap_or_else(|e| e.into_inner()).active_goal.clone();
-                    self.emit_event(json!({ "type": "goal_update", "goal": cur_goal }));
-                    self.emit_event(json!({
-                        "type": "turn_error",
-                        "client_req_id": client_req_id,
-                        "message": format!("Failed to update Codex goal: {err}"),
-                    }));
-                    return;
+            } else {
+                // `codex-acp`'s `runGoalSet` keeps `_session/goal` (`set`/`resume`)
+                // open until any started or already-running turn finishes, even though
+                // `threadGoalSet` succeeds and emits `session_info_update` within ms.
+                // Run the RPC without a 30s timeout and return as soon as either the
+                // RPC finishes or `session_info_update` confirms the matching goal.
+                let rpc_session = Arc::clone(self);
+                let (rpc_tx, mut rpc_rx) = tokio::sync::oneshot::channel();
+                let cmd_for_bg = cmd.clone();
+                let rpc_task = tokio::spawn(async move {
+                    let res = rpc_session
+                        .send_rpc_request_checked("_session/goal", params, None, child_gen, |_| Ok(()))
+                        .await;
+                    if let Err(late_res) = rpc_tx.send(res) {
+                        match late_res {
+                            Ok(_) => {
+                                rpc_session.apply_local_goal_state_if_unchanged(
+                                    &cmd_for_bg,
+                                    Some("codex_rpc"),
+                                    start_goal_rev,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    sid = %rpc_session.id,
+                                    error = %err,
+                                    "background Codex _session/goal RPC ended after goal confirmation"
+                                );
+                            }
+                        }
+                    }
+                });
+
+                let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
+                loop {
+                    let notified = self.goal_changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.goal_confirmed_since(start_goal_rev, &cmd) {
+                        return;
+                    }
+                    tokio::select! {
+                        rpc_res = &mut rpc_rx => {
+                            match rpc_res {
+                                Ok(Ok(_)) => {
+                                    self.apply_local_goal_state_if_unchanged(&cmd, Some("codex_rpc"), start_goal_rev);
+                                    return;
+                                }
+                                Ok(Err(err)) if err.contains("-32601") || err.to_ascii_lowercase().contains("method not found") => {
+                                    // Fall through to standard `/goal` slash prompt when adapter lacks `_session/goal`.
+                                    break;
+                                }
+                                Ok(Err(err)) => {
+                                    let cur_goal = self.state.lock().unwrap_or_else(|e| e.into_inner()).active_goal.clone();
+                                    self.emit_event(json!({ "type": "goal_update", "goal": cur_goal }));
+                                    self.emit_event(json!({
+                                        "type": "turn_error",
+                                        "client_req_id": client_req_id,
+                                        "message": format!("Failed to update Codex goal: {err}"),
+                                    }));
+                                    return;
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        _ = notified.as_mut() => {}
+                        _ = tokio::time::sleep_until(deadline) => {
+                            // If a turn is actively running and the goal already matches
+                            // (e.g. re-submitting an identical active goal where codex-acp's
+                            // `sameThreadGoalSnapshot` suppresses duplicate `session_info_update`),
+                            // keep waiting in the background without emitting a false timeout.
+                            let accepted_while_busy = {
+                                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.child_gen == child_gen
+                                    && st.running
+                                    && (st.goal_rev != start_goal_rev
+                                        || ((st.active_turn_id.is_some() || st.last_activity_ms >= started_ms)
+                                            && goal_state_matches_command(&st.active_goal, &cmd)))
+                            };
+                            if accepted_while_busy {
+                                return;
+                            }
+                            rpc_task.abort();
+                            let cur_goal = self.state.lock().unwrap_or_else(|e| e.into_inner()).active_goal.clone();
+                            self.emit_event(json!({ "type": "goal_update", "goal": cur_goal }));
+                            self.emit_event(json!({
+                                "type": "turn_error",
+                                "client_req_id": client_req_id,
+                                "message": "Failed to update Codex goal: ACP request '_session/goal' timed out",
+                            }));
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -426,6 +530,28 @@ impl AcpSession {
         }
     }
 
+    fn goal_confirmed_since(&self, start_goal_rev: u64, cmd: &GoalCommand) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.goal_rev != start_goal_rev && goal_state_matches_command(&st.active_goal, cmd)
+    }
+
+    fn apply_local_goal_state_if_unchanged(
+        &self,
+        cmd: &GoalCommand,
+        source: Option<&str>,
+        start_goal_rev: u64,
+    ) {
+        let unchanged = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .goal_rev
+            == start_goal_rev;
+        if unchanged {
+            self.apply_local_goal_state(cmd, source);
+        }
+    }
+
     fn apply_local_goal_state(&self, cmd: &GoalCommand, source: Option<&str>) {
         let now = now_ms();
         {
@@ -452,5 +578,17 @@ impl AcpSession {
             st.set_active_goal(next);
         }
         let _ = self.persist_to_disk();
+    }
+}
+
+fn goal_state_matches_command(goal: &Option<AcpGoalState>, cmd: &GoalCommand) -> bool {
+    match (goal, cmd) {
+        (Some(g), GoalCommand::Set(objective)) => {
+            g.objective.trim() == truncate_str(objective.trim(), 4096) && g.status == "active"
+        }
+        (Some(g), GoalCommand::Resume) => g.status == "active",
+        (Some(g), GoalCommand::Pause) => g.status == "paused",
+        (None, GoalCommand::Clear) => true,
+        _ => false,
     }
 }

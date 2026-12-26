@@ -1201,6 +1201,7 @@ pub(crate) struct AcpSession {
     wake_task_active: AtomicBool,
     persist_lock: StdMutex<()>,
     dispatch_changed: Notify,
+    goal_changed: Notify,
     auto_retry_cancel: Arc<Notify>,
     auto_retry_now: Arc<Notify>,
     cwd_canonical: StdMutex<Option<PathBuf>>,

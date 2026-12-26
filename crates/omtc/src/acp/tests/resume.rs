@@ -454,6 +454,131 @@ for raw in sys.stdin:
         session.kill().await;
     }
 
+    #[tokio::test]
+    async fn codex_goal_set_confirms_on_session_info_update_when_rpc_waits_for_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd_str = dir.path().to_str().unwrap().to_string();
+        let script = dir.path().join("mock_codex_long_goal.py");
+        let py = r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+pending_set_id = None
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentInfo": {"name": "CodexTest", "version": "1.0.0"}, "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "codex-long-1"}})
+    elif method == "_session/goal":
+        sid = params.get("sessionId", "")
+        action = params.get("action", "")
+        obj = params.get("objective", "")
+        if action == "set":
+            # Simulate codex-acp's runGoalSet: immediately push session_info_update
+            # for the active goal, but hold the `_session/goal` RPC response open
+            # until the active turn finishes (simulated here when `clear` arrives).
+            pending_set_id = mid
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "session_info_update", "_meta": {"jetbrains": {"air": {"version": 1, "goal": {"objective": obj, "status": "active"}}}}}}})
+        elif action == "clear":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "session_info_update", "_meta": {"jetbrains": {"air": {"version": 1, "goal": None}}}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+            # Now release the stale earlier `set` RPC response; it must NOT resurrect the cleared goal.
+            if pending_set_id is not None:
+                send({"jsonrpc": "2.0", "id": pending_set_id, "result": {}})
+                pending_set_id = None
+"#;
+        std::fs::write(&script, py).unwrap();
+        let mgr = Arc::new(AcpManager::new(None));
+        let desc = python_agent("codex", "CodexTest", &script);
+        let (tx, mut rx) = mpsc::channel(128);
+        let (session, _) = mgr
+            .create_session_with_descriptor_checked(
+                "acp-codex-goal-long-1".into(),
+                "Codex Long Goal".into(),
+                cwd_str,
+                desc,
+                String::new(),
+                AcpPermissionMode::Yolo,
+                None,
+                None,
+                HashMap::new(),
+                Some((tx.clone(), 0)),
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                let v = decode_event(&msg);
+                if v["event"]["type"] == "session_ready" {
+                    break;
+                }
+            }
+        }
+
+        // Must complete promptly via session_info_update even though `_session/goal` RPC never replied yet.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            session.handle_viewer_command(
+                ViewerCommand::SetGoal {
+                    goal: "Build custom engine".into(),
+                    action: None,
+                },
+                &tx,
+            ),
+        )
+        .await
+        .expect("SetGoal should confirm promptly via session_info_update without waiting for turn completion");
+
+        {
+            let st = session.state.lock().unwrap();
+            let g = st.active_goal.as_ref().expect("active_goal confirmed via session_info_update");
+            assert_eq!(g.objective, "Build custom engine");
+            assert_eq!(g.status, "active");
+        }
+
+        // Clearing releases the stale earlier `set` RPC; verify active_goal stays None and no turn_error was emitted.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            session.handle_viewer_command(
+                ViewerCommand::SetGoal {
+                    goal: String::new(),
+                    action: Some("clear".into()),
+                },
+                &tx,
+            ),
+        )
+        .await
+        .expect("Clear should succeed promptly");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            session.state.lock().unwrap().active_goal.is_none(),
+            "late resolution of earlier _session/goal must not resurrect cleared goal"
+        );
+        while let Ok(msg) = rx.try_recv() {
+            let v = decode_event(&msg);
+            assert_ne!(
+                v["event"]["type"], "turn_error",
+                "must not emit false turn_error for long-running Codex _session/goal: {v}"
+            );
+        }
+        session.kill().await;
+    }
+
 #[test]
 fn detect_goal_completion_marker_ignores_code_and_reads_protocol_comments() {
     assert_eq!(
