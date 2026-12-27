@@ -4233,6 +4233,44 @@ mod tests {
             fresh["omtn_startup_check_enabled"],
             serde_json::json!(false)
         );
+
+        // Unified mirror commit must refuse if omta baseline drifted since confirm,
+        // and require_no_confirm=true must block custom non-official mirror bypass.
+        let mut drifted_omta = serde_json::json!({
+            "omta_manifest_url": "https://other.example.com/omta-update.json",
+        });
+        let drift_err = apply_confirmed_mirror_channel_to_value(
+            &mut drifted_omta,
+            &serde_json::json!({
+                "omta_config": { "update_enabled": true, "manifest_url": "https://custom.example.com/omta-update.json", "allow_http": false },
+                "expected_omta": { "manifest_url": null, "allow_http": false, "pinned_pubkey_b64": BUILTIN_OMTA_PUBKEY_B64 },
+            }),
+            false,
+        )
+        .expect_err("drifted omta baseline must refuse");
+        assert!(drift_err.contains("changed since confirmation"), "err: {drift_err}");
+
+        let mut custom_direct = serde_json::json!({});
+        let baseline_omta = omtn_shell::validate_update_config(
+            read_omta_update_config_from_value(&custom_direct),
+            None,
+            BUILTIN_OMTA_PUBKEY_B64,
+        )
+        .unwrap();
+        let direct_err = apply_confirmed_mirror_channel_to_value(
+            &mut custom_direct,
+            &serde_json::json!({
+                "omta_config": { "update_enabled": true, "manifest_url": "https://custom.example.com/omta-update.json", "allow_http": false },
+                "expected_omta": {
+                    "manifest_url": baseline_omta.manifest_url,
+                    "allow_http": baseline_omta.allow_http,
+                    "pinned_pubkey_b64": baseline_omta.pinned_pubkey_b64,
+                },
+            }),
+            true,
+        )
+        .expect_err("custom non-official mirror must not bypass confirm");
+        assert!(direct_err.contains("gate check"), "err: {direct_err}");
     }
 
     /// gitea#27: the self-update check reads the signed catalog from the
@@ -6683,7 +6721,16 @@ async fn mirror_update_channel_set(
     let omtn_pin_changed = candidate_omtn
         .as_ref()
         .is_some_and(|c| c.pubkey_b64.as_deref() != current_omtn.pubkey_b64.as_deref());
-    let trust_weakened = omta_pin_changed || omtn_pin_changed || omta_http_downgrade;
+    // Reuse the exact channel trust gates from omta_update_set_config and
+    // omtn_update_check_set: official HTTPS mirrors with identical pinned keys
+    // switch silently; any non-official origin, pubkey rotation, or HTTP
+    // downgrade goes through ONE consolidated native confirmation covering both.
+    let omta_needs_confirm =
+        omtn_shell::update_channel_confirm_required(&current_omta, &validated_omta);
+    let omtn_needs_confirm = candidate_omtn
+        .as_ref()
+        .is_some_and(|c| omtn_channel_change_requires_confirm(&current_omtn, c));
+    let needs_confirm = omta_needs_confirm || omtn_needs_confirm;
 
     let payload = serde_json::json!({
         "omta_config": normalized_omta,
@@ -6704,8 +6751,16 @@ async fn mirror_update_channel_set(
         })),
     });
 
-    if trust_weakened {
+    if needs_confirm {
         let mut fields = vec![
+            omtn_confirm::ConfirmField {
+                label: "nc_channel_url_current".to_string(),
+                value: current_omta
+                    .manifest_url
+                    .clone()
+                    .unwrap_or_else(|| "nc_value_none".to_string()),
+                value_is_key: current_omta.manifest_url.is_none(),
+            },
             omtn_confirm::ConfirmField {
                 label: "nc_channel_url_manifest".to_string(),
                 value: validated_omta
@@ -6717,12 +6772,17 @@ async fn mirror_update_channel_set(
         ];
         if let Some(c) = &candidate_omtn {
             fields.push(omtn_confirm::ConfirmField {
+                label: "nc_omtn_url_current".to_string(),
+                value: current_omtn.catalog_url.clone(),
+                value_is_key: false,
+            });
+            fields.push(omtn_confirm::ConfirmField {
                 label: "nc_omtn_url_new".to_string(),
                 value: c.catalog_url.clone(),
                 value_is_key: false,
             });
         }
-        if omta_pin_changed || omtn_pin_changed {
+        if omta_pin_changed {
             fields.push(omtn_confirm::ConfirmField {
                 label: "nc_channel_key_current".to_string(),
                 value: current_omta.pinned_pubkey_b64.clone().unwrap_or_default(),
@@ -6731,6 +6791,21 @@ async fn mirror_update_channel_set(
             fields.push(omtn_confirm::ConfirmField {
                 label: "nc_channel_key_new".to_string(),
                 value: validated_omta.pinned_pubkey_b64.clone().unwrap_or_default(),
+                value_is_key: false,
+            });
+        }
+        if omtn_pin_changed {
+            fields.push(omtn_confirm::ConfirmField {
+                label: "nc_omtn_key_current".to_string(),
+                value: current_omtn.pubkey_b64.clone().unwrap_or_default(),
+                value_is_key: false,
+            });
+            fields.push(omtn_confirm::ConfirmField {
+                label: "nc_omtn_key_new".to_string(),
+                value: candidate_omtn
+                    .as_ref()
+                    .and_then(|c| c.pubkey_b64.clone())
+                    .unwrap_or_default(),
                 value_is_key: false,
             });
         }
@@ -6756,7 +6831,10 @@ async fn mirror_update_channel_set(
         wait_for_confirm_decision(&app, rx, "update channel change declined or not applied")
             .await?;
     } else {
-        apply_confirmed_mirror_channel(&payload)?;
+        // Direct apply (official mirrors only): re-verify baseline AND re-gate
+        // under the shared write lock so a concurrent custom-channel change
+        // cannot be silently bypassed.
+        apply_confirmed_mirror_channel_inner(&payload, true)?;
     }
     Ok(serde_json::json!({
         "omta": current_omta_update_config()?,
@@ -6766,22 +6844,86 @@ async fn mirror_update_channel_set(
 
 #[cfg(not(feature = "app-store"))]
 fn apply_confirmed_mirror_channel(payload: &serde_json::Value) -> Result<(), String> {
+    apply_confirmed_mirror_channel_inner(payload, false)
+}
+
+#[cfg(not(feature = "app-store"))]
+fn apply_confirmed_mirror_channel_inner(
+    payload: &serde_json::Value,
+    require_no_confirm: bool,
+) -> Result<(), String> {
     let _guard = omta_config_write_lock();
-    let now_omta = current_omta_update_config()?;
     let mut cfg = read_config();
+    apply_confirmed_mirror_channel_to_value(&mut cfg, payload, require_no_confirm)?;
+    write_config(&cfg)
+}
+
+#[cfg(not(feature = "app-store"))]
+fn apply_confirmed_mirror_channel_to_value(
+    cfg: &mut serde_json::Value,
+    payload: &serde_json::Value,
+    require_no_confirm: bool,
+) -> Result<(), String> {
+    let now_omta = omtn_shell::validate_update_config(
+        read_omta_update_config_from_value(cfg),
+        None,
+        BUILTIN_OMTA_PUBKEY_B64,
+    )?;
+    if let Some(exp) = payload.get("expected_omta").filter(|v| v.is_object()) {
+        let exp_url = exp.get("manifest_url").and_then(|v| v.as_str()).map(str::to_string);
+        let exp_http = exp.get("allow_http").and_then(|v| v.as_bool()).unwrap_or(false);
+        let exp_pin = exp
+            .get("pinned_pubkey_b64")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if exp_url != now_omta.manifest_url
+            || exp_http != now_omta.allow_http
+            || exp_pin != now_omta.pinned_pubkey_b64
+        {
+            return Err(
+                "omta update channel changed since confirmation — save declined, retry".to_string(),
+            );
+        }
+    }
     let replay_omta: omtn_shell::OmtaUpdateConfig =
         serde_json::from_value(payload["omta_config"].clone()).map_err(|e| e.to_string())?;
-    let replay_omta = normalize_submitted_manifest_url(replay_omta, &cfg);
+    let replay_omta = normalize_submitted_manifest_url(replay_omta, cfg);
+    if require_no_confirm {
+        let revalidated = validated_effective_submission(
+            replay_omta.clone(),
+            cfg,
+            now_omta.pinned_pubkey_b64.as_deref(),
+        )?;
+        if omtn_shell::update_channel_confirm_required(&now_omta, &revalidated) {
+            return Err(
+                "update channel changed since the gate check — save declined, retry".to_string(),
+            );
+        }
+    }
     let stored_omta = omtn_shell::validate_update_config(
         replay_omta,
         now_omta.pinned_pubkey_b64.as_deref(),
         BUILTIN_OMTA_PUBKEY_B64,
     )?;
     if let Some(omtn_part) = payload.get("omtn").filter(|v| v.is_object()) {
-        apply_confirmed_omtn_update_source_to_value(&mut cfg, omtn_part)?;
+        if require_no_confirm {
+            let now_omtn = omtn_channel_state_from_value(cfg);
+            let cand_omtn = resolve_omtn_channel_candidate(
+                cfg,
+                omtn_part["candidate"]["catalog_url"].as_str(),
+                omtn_part["candidate"]["pubkey_b64"].as_str(),
+            )?;
+            if omtn_channel_change_requires_confirm(&now_omtn, &cand_omtn) {
+                return Err(
+                    "omtn update channel changed since the gate check — save declined, retry"
+                        .to_string(),
+                );
+            }
+        }
+        apply_confirmed_omtn_update_source_to_value(cfg, omtn_part)?;
     }
-    write_omta_update_config_to_value(&mut cfg, &stored_omta);
-    write_config(&cfg)
+    write_omta_update_config_to_value(cfg, &stored_omta);
+    Ok(())
 }
 
 #[tauri::command]

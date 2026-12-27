@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -252,6 +255,38 @@ def validate(dist_dir: Path, pubkey_b64: str, target_version: str | None = None)
             )
         if hashlib.sha256(br_bytes).hexdigest() != br["sha256"]:
             raise ValidationError("bundle.brotli sha256 mismatch")
+        # Verify the Brotli companion decompresses to the exact same tar stream
+        # as the canonical gzip bundle so clients cannot receive divergent assets.
+        brotli_cli = shutil.which("brotli")
+        if brotli_cli:
+            cp = subprocess.run(
+                [brotli_cli, "-d", "-c"],
+                input=br_bytes,
+                capture_output=True,
+                check=False,
+            )
+            if cp.returncode != 0:
+                raise ValidationError(
+                    f"bundle.brotli decompression failed: {cp.stderr.decode('utf-8', errors='replace').strip()}"
+                )
+            br_tar = cp.stdout
+        else:
+            try:
+                import brotli as pybrotli  # type: ignore[import-not-found]
+            except ImportError as error:
+                raise ValidationError(
+                    "bundle.brotli present but neither `brotli` CLI nor Python `brotli` package is available to verify it"
+                ) from error
+            try:
+                br_tar = pybrotli.decompress(br_bytes)
+            except Exception as error:
+                raise ValidationError(f"bundle.brotli decompression failed: {error}") from error
+        try:
+            gz_tar = gzip.decompress(bundle_bytes)
+        except OSError as error:
+            raise ValidationError(f"gzip bundle decompression failed: {error}") from error
+        if br_tar != gz_tar:
+            raise ValidationError("bundle.brotli decompressed tar content differs from bundle.tar.gz")
 
     next_pubkey = decode_pubkey(manifest["next_pubkey"], "next_pubkey")
     if not isinstance(manifest["next_pubkey_hash"], str) or not SHA256.fullmatch(

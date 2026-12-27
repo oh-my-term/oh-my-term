@@ -2233,10 +2233,12 @@
                     const pRec = this._getPageSessionRec?.(pane.sid) || session;
                     const st = pRec?.page_state || 'idle';
                     pane.pageStatusDot.className = 'split-pane-page-dot state-' + st;
-                    const stKey = st === 'awaiting_approval' ? 'page_state_approval'
+                    const stKey = (st === 'awaiting_approval' || st === 'awaiting_user_input') ? 'page_state_approval'
                         : st === 'thinking' ? 'page_state_thinking'
                             : st === 'login_required' ? 'page_state_login' : 'page_state_idle';
-                    const stLabel = this.t(stKey);
+                    const stLabel = st === 'failed'
+                        ? (pRec?.failure_reason || pRec?.failure_code || 'failed')
+                        : (st === 'awaiting_user_input' && pRec?.waiting_summary ? pRec.waiting_summary : this.t(stKey));
                     pane.pageStatusDot.title = stLabel;
                     pane.pageStatusDot.setAttribute('aria-label', stLabel);
                 }

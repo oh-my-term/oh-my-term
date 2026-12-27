@@ -39,11 +39,16 @@ fn merge_leading_waiting_prompts(
     let mut texts: Vec<String> = Vec::new();
     let mut combined_len: usize = 0;
     let mut attachments: Vec<AcpPromptAttachment> = Vec::new();
-    let mut goal_rev = head.goal_rev;
+    let mut merged_req_ids: Vec<String> = Vec::new();
+    let goal_rev = head.goal_rev;
     let mut merge_count = 0usize;
 
     for item in queue.iter().skip(start) {
         if !can_auto_merge_prompt(item, active_provider) {
+            break;
+        }
+        // Do not merge prompts created across different /goal revisions.
+        if merge_count > 0 && item.goal_rev != goal_rev {
             break;
         }
         let trimmed = item.text.trim();
@@ -57,13 +62,25 @@ fn merge_leading_waiting_prompts(
         if merge_count > 0 && combined_len.saturating_add(add_len) > MAX_TEXT_FIELD_BYTES {
             break;
         }
+        if merge_count > 0
+            && attachments.len().saturating_add(item.attachments.len()) > MAX_ATTACHMENTS_PER_PROMPT
+        {
+            break;
+        }
         if !trimmed.is_empty() {
             texts.push(trimmed.to_string());
             combined_len = combined_len.saturating_add(add_len);
         }
         attachments.extend(item.attachments.clone());
-        if item.goal_rev.is_some() {
-            goal_rev = item.goal_rev;
+        if let Some(id) = item.client_req_id.as_ref()
+            && !merged_req_ids.contains(id)
+        {
+            merged_req_ids.push(id.clone());
+        }
+        for id in &item.merged_client_req_ids {
+            if !merged_req_ids.contains(id) {
+                merged_req_ids.push(id.clone());
+            }
         }
         merge_count += 1;
     }
@@ -78,7 +95,8 @@ fn merge_leading_waiting_prompts(
     combined.attachments = attachments;
     combined.goal_rev = goal_rev;
     combined.delivery_unknown = false;
-    combined.client_req_id = None;
+    combined.client_req_id = merged_req_ids.first().cloned();
+    combined.merged_client_req_ids = merged_req_ids;
 
     let mut next_queue = VecDeque::with_capacity(queue.len() - merge_count + 1);
     for (idx, item) in queue.iter().enumerate() {
@@ -181,7 +199,10 @@ impl AcpSession {
                 return Err("LLM provider switch in progress; wait before sending prompts.".into());
             }
             if let Some(request) = client_req_id.as_deref()
-                && (queue.iter().any(|entry| entry.client_req_id.as_deref() == Some(request))
+                && (queue.iter().any(|entry| {
+                    entry.client_req_id.as_deref() == Some(request)
+                        || entry.merged_client_req_ids.iter().any(|id| id == request)
+                })
                     || st.history.iter().any(|(event, _)| {
                         event.event["type"] == "user_message" && event.event["client_req_id"] == request
                     }))
@@ -206,6 +227,7 @@ impl AcpSession {
                 provider_id: st.provider_id.clone(),
                 provider_bound: true,
                 client_req_id,
+                merged_client_req_ids: Vec::new(),
             };
             if continuation {
                 queue.push_front(prompt);
@@ -885,21 +907,51 @@ impl AcpSession {
     pub(in crate::acp) async fn promote_all_queued_prompts(self: &Arc<Self>) {
         let result = self.commit_queue_mutation(false, |st, queue| {
             let mut texts = Vec::new();
+            let mut combined_len = 0usize;
             let mut attachments = Vec::new();
+            let mut merged_req_ids: Vec<String> = Vec::new();
             let mut kept = VecDeque::new();
             let mut template: Option<QueuedPrompt> = None;
             let mut merged_count = 0usize;
+            let mut overflowed = false;
             for item in queue.drain(..) {
-                if item.delivery_unknown {
+                if item.delivery_unknown || overflowed {
+                    kept.push_back(item);
+                    continue;
+                }
+                let trimmed = item.text.trim();
+                let add_len = if trimmed.is_empty() {
+                    0
+                } else if texts.is_empty() {
+                    trimmed.len()
+                } else {
+                    2 + trimmed.len()
+                };
+                if merged_count > 0
+                    && (combined_len.saturating_add(add_len) > MAX_TEXT_FIELD_BYTES
+                        || attachments.len().saturating_add(item.attachments.len())
+                            > MAX_ATTACHMENTS_PER_PROMPT)
+                {
+                    overflowed = true;
                     kept.push_back(item);
                     continue;
                 }
                 merged_count += 1;
-                let trimmed = item.text.trim();
                 if !trimmed.is_empty() {
                     texts.push(trimmed.to_string());
+                    combined_len = combined_len.saturating_add(add_len);
                 }
                 attachments.extend(item.attachments.clone());
+                if let Some(id) = item.client_req_id.as_ref()
+                    && !merged_req_ids.contains(id)
+                {
+                    merged_req_ids.push(id.clone());
+                }
+                for id in &item.merged_client_req_ids {
+                    if !merged_req_ids.contains(id) {
+                        merged_req_ids.push(id.clone());
+                    }
+                }
                 if template.is_none() {
                     template = Some(item);
                 }
@@ -915,7 +967,8 @@ impl AcpSession {
             combined.text = texts.join("\n\n");
             combined.attachments = attachments;
             combined.delivery_unknown = false;
-            combined.client_req_id = None;
+            combined.client_req_id = merged_req_ids.first().cloned();
+            combined.merged_client_req_ids = merged_req_ids;
             let pos = queue
                 .iter()
                 .take_while(|item| item.continuation && !item.delivery_unknown)

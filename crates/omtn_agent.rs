@@ -1219,8 +1219,10 @@ pub fn fs_read_bounded(
         ));
     }
     let path = fs_resolve_existing(grant, rel)?;
-    let metadata =
-        std::fs::metadata(&path).map_err(|e| format!("agent fs read metadata failed: {e}"))?;
+    let file = std::fs::File::open(&path).map_err(|e| format!("agent fs read failed: {e}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("agent fs read metadata failed: {e}"))?;
     if !metadata.is_file() {
         return Err(format!("agent fs read target is not a file: {rel:?}"));
     }
@@ -1230,7 +1232,16 @@ pub fn fs_read_bounded(
             metadata.len()
         ));
     }
-    let data = std::fs::read(&path).map_err(|e| format!("agent fs read failed: {e}"))?;
+    use std::io::Read as _;
+    let mut data = Vec::with_capacity((metadata.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("agent fs read failed: {e}"))?;
+    if (data.len() as u64) > max_bytes {
+        return Err(format!(
+            "file exceeded the {max_bytes}-byte upload cap while reading"
+        ));
+    }
     Ok(FsReadOut {
         data_b64: b64_encode(&data),
         size: data.len() as u64,

@@ -55,6 +55,7 @@ async fn cancel_queued_rolls_back_when_persist_fails() {
             provider_id: None,
             provider_bound: false,
             client_req_id: None,
+            merged_client_req_ids: Vec::new(),
         }],
         next_seq: 1,
         next_turn_id: 1,

@@ -1009,7 +1009,7 @@ pub fn build_bridge_init_script(
         }} catch (_) {{}}
       }}
     }}
-    const scope = container || (el && el.closest && el.closest('form, [role="dialog"], [role="alertdialog"]'));
+    const scope = container || (el && el.closest && el.closest('form, [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
     if (scope) {{
       try {{
         const sensitiveInput = scope.querySelector(
@@ -1017,6 +1017,27 @@ pub fn build_bridge_init_script(
         );
         if (sensitiveInput && isVisible(sensitiveInput)) return 'sensitive_form_input';
       }} catch (_) {{}}
+      // Also inspect the enclosing dialog/form body text so generic buttons
+      // ("Confirm" / "Continue") inside destructive, payment, auth, or legal
+      // modals cannot be auto-clicked by YOLO. Skip `negative_action` here
+      // because safe approval dialogs legitimately contain a sibling "Cancel" button.
+      const scopeText = normText(scope.innerText || scope.textContent).slice(0, 1500);
+      if (scopeText) {{
+        for (const rule of HARD_DENY_PATTERNS) {{
+          if (rule.reason === 'negative_action') continue;
+          if (rule.re.test(scopeText)) return rule.reason;
+        }}
+        if (!customRules.allow_legal_accept) {{
+          for (const re of LEGAL_DENY_PATTERNS) {{
+            if (re.test(scopeText)) return 'legal_terms';
+          }}
+        }}
+        for (const pat of customDeny) {{
+          try {{
+            if (pat && new RegExp(pat, 'i').test(scopeText)) return 'custom_deny:' + pat;
+          }} catch (_) {{}}
+        }}
+      }}
     }}
     return null;
   }}
@@ -1557,6 +1578,19 @@ pub fn build_bridge_init_script(
     return {{ modelLabel, steps }};
   }}
 
+  function sortDomOrder(nodes) {{
+    if (!Array.isArray(nodes) || nodes.length < 2) return nodes;
+    return nodes.slice().sort((a, b) => {{
+      if (a === b) return 0;
+      if (a && typeof a.compareDocumentPosition === 'function') {{
+        const pos = a.compareDocumentPosition(b);
+        if (pos & 4) return -1; // DOCUMENT_POSITION_FOLLOWING: b comes after a
+        if (pos & 2) return 1;  // DOCUMENT_POSITION_PRECEDING: b comes before a
+      }}
+      return 0;
+    }});
+  }}
+
   function readTranscriptItems(limit) {{
     const cap = Math.max(1, Math.min(Number(limit) || 20, 60));
     const adapter = detectAdapter();
@@ -1569,7 +1603,7 @@ pub fn build_bridge_init_script(
     }};
 
     if (custom.length) {{
-      const nodes = queryAllDeep(custom).filter(isVisible);
+      const nodes = sortDomOrder(queryAllDeep(custom).filter(isVisible));
       for (const n of nodes.slice(-cap)) {{
         const r = n.getAttribute('data-message-author-role') || n.getAttribute('data-role') || 'message';
         pushItem(r, n.innerText || n.textContent);
@@ -1577,7 +1611,7 @@ pub fn build_bridge_init_script(
       if (items.length) return items;
     }}
     if (adapter === 'chatgpt') {{
-      const nodes = queryAllDeep(['[data-message-author-role]']).filter(isVisible);
+      const nodes = sortDomOrder(queryAllDeep(['[data-message-author-role]']).filter(isVisible));
       for (const n of nodes.slice(-cap)) {{
         pushItem(n.getAttribute('data-message-author-role') || 'assistant', n.innerText || n.textContent);
       }}
@@ -1587,7 +1621,7 @@ pub fn build_bridge_init_script(
       const nodes = queryAllDeep([
         'user-query', 'model-response', '.user-query-container', '.response-container', 'message-content', '[data-message-author-role]'
       ]).filter(isVisible);
-      const deduped = nodes.filter(n => !nodes.some(other => other !== n && other.contains(n)));
+      const deduped = sortDomOrder(nodes.filter(n => !nodes.some(other => other !== n && other.contains(n))));
       for (const n of deduped.slice(-cap)) {{
         const tag = n.tagName.toLowerCase();
         const cls = (n.className && typeof n.className === 'string') ? n.className : '';
@@ -1597,7 +1631,7 @@ pub fn build_bridge_init_script(
       }}
       if (items.length) return items;
     }}
-    const articles = queryAllDeep(['article', '[role="article"]', '[data-message-author-role]']).filter(isVisible);
+    const articles = sortDomOrder(queryAllDeep(['article', '[role="article"]', '[data-message-author-role]']).filter(isVisible));
     for (const a of articles.slice(-cap)) {{
       pushItem(a.getAttribute('data-message-author-role') || 'message', a.innerText || a.textContent);
     }}
@@ -1612,10 +1646,6 @@ pub fn build_bridge_init_script(
     if (isLoginRequiredPage()) {{
       return {{ state: 'login_required', approval: null, blocker: null, waitingUser: null, failure: null, stopBtn: null }};
     }}
-    const approval = findApprovalPrompt();
-    if (approval) {{
-      return {{ state: 'awaiting_approval', approval, blocker: null, waitingUser: null, failure: null, stopBtn: findStopButton() }};
-    }}
     const blocker = detectCaptchaOrQuota();
     if (blocker) {{
       return {{ state: 'awaiting_approval', approval: null, blocker, waitingUser: null, failure: null, stopBtn: findStopButton() }};
@@ -1623,6 +1653,10 @@ pub fn build_bridge_init_script(
     const waitingUser = detectWaitingForUser();
     if (waitingUser) {{
       return {{ state: 'awaiting_user_input', approval: null, blocker: null, waitingUser, failure: null, stopBtn: findStopButton() }};
+    }}
+    const approval = findApprovalPrompt();
+    if (approval) {{
+      return {{ state: 'awaiting_approval', approval, blocker: null, waitingUser: null, failure: null, stopBtn: findStopButton() }};
     }}
     const stopBtn = findStopButton();
     if (stopBtn) {{
@@ -2931,7 +2965,9 @@ fn compute_overlay_screen_pos(
 ///
 /// Every private WebKit selector is guarded by `respondsToSelector:` so a future
 /// macOS WebKit change degrades cleanly instead of crashing.
-#[cfg(target_os = "macos")]
+/// Excluded from `app-store` builds so App Store static analysis never flags
+/// private WebKit selector literals.
+#[cfg(all(target_os = "macos", not(feature = "app-store")))]
 fn configure_macos_page_webview_unthrottled(child_win: &tauri::WebviewWindow) {
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{msg_send, sel};
@@ -2974,7 +3010,7 @@ fn configure_macos_page_webview_unthrottled(child_win: &tauri::WebviewWindow) {
     });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", not(feature = "app-store"))))]
 fn configure_macos_page_webview_unthrottled(_child_win: &tauri::WebviewWindow) {}
 
 /// Park a background (`visible: false`) Page Session window without killing WebKit's
@@ -3293,15 +3329,36 @@ pub async fn page_session_open(
     }
     state.clear_allow_close(&child_label);
 
-    {
-        let map = state.by_owner_and_page.lock().unwrap();
+    struct PageSlotGuard {
+        state: Arc<PageSessionState>,
+        key: Option<(String, String)>,
+    }
+    impl Drop for PageSlotGuard {
+        fn drop(&mut self) {
+            if let Some(key) = self.key.take() {
+                self.state.by_owner_and_page.lock().unwrap().remove(&key);
+            }
+        }
+    }
+
+    // Atomically reserve the per-window slot BEFORE `builder.build()` so
+    // concurrent `page_session_open` calls for different page IDs cannot bypass
+    // `MAX_PAGES_PER_WINDOW`. Dropped automatically if anything fails below.
+    let mut slot_guard = {
+        let mut map = state.by_owner_and_page.lock().unwrap();
         let count = map.keys().filter(|(owner, _)| owner == &parent_label).count();
         if count >= MAX_PAGES_PER_WINDOW {
             return Err(format!(
                 "maximum of {MAX_PAGES_PER_WINDOW} concurrent page sessions per window reached"
             ));
         }
-    }
+        let key = (parent_label.clone(), page_id.clone());
+        map.insert(key.clone(), child_label.clone());
+        PageSlotGuard {
+            state: Arc::clone(&state),
+            key: Some(key),
+        }
+    };
 
     let nonce = generate_nonce();
     let ephemeral_salt = format!("{page_id}-{}", &nonce[..12]);
@@ -3366,16 +3423,17 @@ pub async fn page_session_open(
                     true
                 }
                 tauri::webview::DownloadEvent::Finished { url, path, success } => {
+                    // Always remove the pending destination entry even when Tauri supplies `path`,
+                    // otherwise completed downloads leak in `pending_download_dest` forever.
+                    let pending_dest = dl_state
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get_mut(&dl_child_label)
+                        .and_then(|e| e.pending_download_dest.remove(url.as_str()));
                     let resolved = path
                         .filter(|p| !p.as_os_str().is_empty())
-                        .or_else(|| {
-                            dl_state
-                                .entries
-                                .lock()
-                                .unwrap()
-                                .get_mut(&dl_child_label)
-                                .and_then(|e| e.pending_download_dest.remove(url.as_str()))
-                        });
+                        .or(pending_dest);
                     let Some(final_path) = resolved else {
                         return true;
                     };
@@ -3453,6 +3511,10 @@ pub async fn page_session_open(
         let close_parent_label = parent_label.clone();
         let close_page_id = page_id.clone();
         child.on_window_event(move |event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                close_state.clear_allow_close(&close_child_label);
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if close_state.is_close_allowed(&close_child_label) {
                     return;
@@ -3523,10 +3585,8 @@ pub async fn page_session_open(
             },
         );
     }
-    {
-        let mut idx = state.by_owner_and_page.lock().unwrap();
-        idx.insert((parent_label, page_id), child_label);
-    }
+    // Slot was already reserved in `by_owner_and_page` before `builder.build()`; disarm guard.
+    slot_guard.key = None;
 
     Ok(summary)
 }
@@ -3778,6 +3838,11 @@ pub async fn page_session_inject_script(
         } else {
             current_origin
         };
+        if persist_flag && bound_origin.is_empty() {
+            return Err(
+                "cannot register persistent script on a page without an http(s) origin; wait for navigation or pass an explicit origin".to_string()
+            );
+        }
         let injection_id = format!("inj_{}", &generate_nonce()[..12]);
         let sha256 = sha256_hex(code.as_bytes());
         let ts = now_ms();
@@ -3828,6 +3893,12 @@ pub async fn page_session_inject_script(
         .unwrap()
         .insert((child_label.clone(), req_id.clone()), tx);
 
+    let rollback_script = |st: &PageSessionState, lbl: &str, inj_id: &str| {
+        if let Some(entry) = st.entries.lock().unwrap().get_mut(lbl) {
+            entry.scripts.remove(inj_id);
+        }
+    };
+
     if let Err(err) = dispatch_native_inject(
         &child,
         &nonce,
@@ -3837,21 +3908,31 @@ pub async fn page_session_inject_script(
         &bound_origin,
         &code,
     ) {
-        state.pending.lock().unwrap().remove(&(child_label, req_id));
+        state.pending.lock().unwrap().remove(&(child_label.clone(), req_id));
+        rollback_script(&state, &child_label, &info.injection_id);
         return Err(err);
     }
 
     let exec_res = match tokio::time::timeout(Duration::from_secs(10), rx).await {
         Ok(Ok(v)) => v,
-        Ok(Err(_)) => return Err("injection cancelled (webview closed)".to_string()),
+        Ok(Err(_)) => {
+            rollback_script(&state, &child_label, &info.injection_id);
+            return Err("injection cancelled (webview closed)".to_string());
+        }
         Err(_) => {
-            state.pending.lock().unwrap().remove(&(child_label, req_id));
+            state.pending.lock().unwrap().remove(&(child_label.clone(), req_id));
+            rollback_script(&state, &child_label, &info.injection_id);
             return Err("injection timed out waiting for page bridge".to_string());
         }
     };
 
+    let ok = exec_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        rollback_script(&state, &child_label, &info.injection_id);
+    }
+
     Ok(serde_json::json!({
-        "ok": exec_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        "ok": ok,
         "injection": info,
         "execution": exec_res,
     }))
@@ -3958,20 +4039,26 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
         return;
     };
     let loaded_origin = url_origin(loaded_url.as_str()).unwrap_or_default();
-    let to_run: Vec<(String, InjectedScriptInfo, String)> = {
+    let (live_sync, to_run): ((String, bool, serde_json::Value), Vec<(String, InjectedScriptInfo, String)>) = {
         let mut entries = state.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
             return;
         };
         entry.url = loaded_url.to_string();
+        // Prune one-shot (non-persistent) scripts from the previous document so
+        // they cannot linger in `entry.scripts` and exhaust MAX_INJECTED_SCRIPTS_PER_PAGE.
+        entry.scripts.retain(|_, s| s.info.persist);
         let nonce = entry.nonce.clone();
+        let live_yolo = entry.yolo;
+        let live_rules = entry.rules.clone();
         let mut list = Vec::new();
         let mut audit_adds = Vec::new();
         for s in entry.scripts.values() {
             if !s.info.persist {
                 continue;
             }
-            if !s.info.origin.is_empty() && s.info.origin != loaded_origin {
+            // Empty origin is never treated as a wildcard on navigation.
+            if s.info.origin.is_empty() || s.info.origin != loaded_origin {
                 audit_adds.push(ScriptAuditEntry {
                     timestamp_ms: now_ms(),
                     action: "blocked_cross_origin".to_string(),
@@ -4003,8 +4090,25 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
             let drain = entry.script_audit.len() - 100;
             entry.script_audit.drain(0..drain);
         }
-        list
+        ((nonce, live_yolo, live_rules), list)
     };
+    // Re-sync live YOLO flag and custom rules on every document load so changes
+    // made after `page_session_open` are never reverted to the baked init script values.
+    let (sync_nonce, live_yolo, live_rules) = live_sync;
+    let _ = dispatch_eval_action(
+        webview,
+        &sync_nonce,
+        "",
+        "set_yolo",
+        &serde_json::json!({ "enabled": live_yolo }),
+    );
+    let _ = dispatch_eval_action(
+        webview,
+        &sync_nonce,
+        "",
+        "set_rules",
+        &serde_json::json!({ "rules": live_rules }),
+    );
     for (nonce, info, code) in to_run {
         let _ = dispatch_native_inject(
             webview,
@@ -4225,9 +4329,24 @@ pub async fn page_session_read_download(
     let cap = max_bytes
         .unwrap_or(2 * 1024 * 1024)
         .clamp(1024, MAX_DOWNLOAD_READ_BYTES);
-    let raw = std::fs::read(&rec.path).map_err(|e| format!("failed to read download: {e}"))?;
-    let truncated = raw.len() > cap;
-    let slice = if truncated { &raw[..cap] } else { &raw[..] };
+    let path_str = rec.path.clone();
+    let (raw, truncated) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(&path_str)
+            .map_err(|e| format!("failed to read download: {e}"))?;
+        let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+        file.take((cap as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read download: {e}"))?;
+        let truncated = buf.len() > cap;
+        if truncated {
+            buf.truncate(cap);
+        }
+        Ok((buf, truncated))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let slice = &raw[..];
     let mime = guess_mime_from_filename(&rec.filename);
     let is_image = mime.starts_with("image/");
     if !is_image {
@@ -4348,8 +4467,12 @@ pub async fn page_session_upload_file(
         let rec = download_rec
             .ok_or_else(|| format!("download `{did}` not found on this page session"))?;
         let path_str = rec.path.clone();
-        let raw = tokio::task::spawn_blocking(move || {
-            let meta = std::fs::metadata(&path_str)
+        let raw = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            use std::io::Read as _;
+            let file = std::fs::File::open(&path_str)
+                .map_err(|e| format!("failed to open download file: {e}"))?;
+            let meta = file
+                .metadata()
                 .map_err(|e| format!("failed to stat download file: {e}"))?;
             if meta.len() > MAX_UPLOAD_FILE_BYTES {
                 return Err(format!(
@@ -4357,7 +4480,16 @@ pub async fn page_session_upload_file(
                     meta.len()
                 ));
             }
-            std::fs::read(&path_str).map_err(|e| format!("failed to read download file: {e}"))
+            let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_UPLOAD_FILE_BYTES as usize));
+            file.take(MAX_UPLOAD_FILE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed to read download file: {e}"))?;
+            if (buf.len() as u64) > MAX_UPLOAD_FILE_BYTES {
+                return Err(format!(
+                    "download file exceeded the {MAX_UPLOAD_FILE_BYTES}-byte upload cap while reading"
+                ));
+            }
+            Ok(buf)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -4550,6 +4682,12 @@ fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label:
     }
     if let Some(dir) = removed.and_then(|e| e.ephemeral_dir) {
         let _ = std::fs::remove_dir_all(dir);
+    }
+    // Prune unused per-label open_locks so long-running sessions creating/closing
+    // many ephemeral page sessions do not leak lock entries indefinitely.
+    {
+        let mut locks = state.open_locks.lock().unwrap();
+        locks.retain(|k, v| k != label || Arc::strong_count(v) > 1);
     }
 }
 
@@ -4877,5 +5015,31 @@ mod tests {
         assert_eq!(ok.size, 18);
         assert!(omtn_agent::fs_read_bounded(&grant, "../escape.txt", 1024).is_err());
         assert!(omtn_agent::fs_read_bounded(&grant, "probe.txt", 5).is_err());
+    }
+
+    #[test]
+    fn bridge_script_checks_container_body_for_hard_deny_and_sorts_transcript_in_dom_order() {
+        let script = build_bridge_init_script(
+            "page_hardening",
+            "0123456789abcdef",
+            true,
+            &serde_json::json!({}),
+        );
+        // Hard-deny inspects enclosing dialog/form text (skipping negative_action).
+        assert!(script.contains("const scopeText = normText(scope.innerText || scope.textContent).slice(0, 1500)"));
+        assert!(script.contains("if (rule.reason === 'negative_action') continue;"));
+        // Transcript nodes are sorted in true DOM order before slicing.
+        assert!(script.contains("function sortDomOrder(nodes)"));
+        assert!(script.contains("compareDocumentPosition"));
+        // computeState checks captcha/quota and waiting-for-user before generic approval modals.
+        let compute_fn = script
+            .split("function computeState()")
+            .nth(1)
+            .and_then(|s| s.split("function deriveTurnOutcome").next())
+            .expect("computeState present");
+        let idx_blocker = compute_fn.find("detectCaptchaOrQuota()").unwrap();
+        let idx_waiting = compute_fn.find("detectWaitingForUser()").unwrap();
+        let idx_approval = compute_fn.find("findApprovalPrompt()").unwrap();
+        assert!(idx_blocker < idx_approval && idx_waiting < idx_approval);
     }
 }

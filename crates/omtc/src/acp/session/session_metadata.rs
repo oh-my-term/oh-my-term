@@ -429,6 +429,12 @@ impl AcpSession {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     if self.goal_confirmed_since(start_goal_rev, &cmd) {
+                        if matches!(cmd, GoalCommand::Set(_)) {
+                            self.state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .unprompted_local = false;
+                        }
                         return;
                     }
                     tokio::select! {
@@ -465,9 +471,10 @@ impl AcpSession {
                                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                                 st.child_gen == child_gen
                                     && st.running
+                                    && goal_state_matches_command(&st.active_goal, &cmd)
                                     && (st.goal_rev != start_goal_rev
-                                        || ((st.active_turn_id.is_some() || st.last_activity_ms >= started_ms)
-                                            && goal_state_matches_command(&st.active_goal, &cmd)))
+                                        || st.active_turn_id.is_some()
+                                        || st.last_activity_ms >= started_ms)
                             };
                             if accepted_while_busy {
                                 return;
@@ -576,6 +583,9 @@ impl AcpSession {
                 }),
             };
             st.set_active_goal(next);
+            if source == Some("codex_rpc") || matches!(cmd, GoalCommand::Set(_)) {
+                st.unprompted_local = false;
+            }
         }
         let _ = self.persist_to_disk();
     }

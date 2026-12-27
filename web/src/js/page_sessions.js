@@ -627,9 +627,14 @@
         if (!rec) return;
 
         let changed = false;
-        if (payload.url && payload.url !== rec.url) {
+        // `download_finished` carries the file download URL in `payload.url`, not
+        // the page's navigation URL — never overwrite `rec.url` on download events.
+        if (kind !== 'download_finished' && payload.url && payload.url !== rec.url) {
             rec.url = String(payload.url);
             changed = true;
+        }
+        if (kind !== 'turn_done' && kind !== 'dom_idle') {
+            this._cancelPageAutoCloseTimer?.(pageId);
         }
         if (typeof payload.title === 'string' && payload.title !== rec.last_title) {
             rec.last_title = payload.title;
@@ -698,8 +703,22 @@
             if (rec.page_state === 'idle') rec.pending_approval = null;
             if (payload.last_reply) rec.last_reply = String(payload.last_reply);
             changed = true;
-            if (rec.page_state === 'idle' && (rec.close_policy === 'auto_on_complete' || rec.close_policy === 'auto_on_idle')) {
-                setTimeout(() => { void this.deletePageSession(pageId); }, 1500);
+            const shouldAutoClose = rec.page_state === 'idle' && (
+                (rec.close_policy === 'auto_on_complete' && kind === 'turn_done')
+                || (rec.close_policy === 'auto_on_idle' && (kind === 'turn_done' || kind === 'dom_idle'))
+            );
+            if (shouldAutoClose) {
+                this._cancelPageAutoCloseTimer?.(pageId);
+                this._pageAutoCloseTimers ||= new Map();
+                const expectedUpdated = rec.updated_at;
+                const timer = setTimeout(() => {
+                    this._pageAutoCloseTimers?.delete(pageId);
+                    const latest = this._pageSessionsById?.get(pageId);
+                    if (!latest || latest.page_state !== 'idle') return;
+                    if (expectedUpdated && latest.updated_at !== expectedUpdated && latest.page_state !== 'idle') return;
+                    void this.deletePageSession(pageId);
+                }, 1500);
+                this._pageAutoCloseTimers.set(pageId, timer);
             }
         } else if (kind === 'download_finished') {
             rec.downloads_count = (rec.downloads_count || 0) + 1;
@@ -1083,8 +1102,17 @@
         return { ok: true, session_id: sessionId, visible: false, attached: false, display_mode: 'background' };
     }
 
+    _cancelPageAutoCloseTimer(sessionId) {
+        const t = this._pageAutoCloseTimers?.get(sessionId);
+        if (t) {
+            clearTimeout(t);
+            this._pageAutoCloseTimers.delete(sessionId);
+        }
+    }
+
     async deletePageSession(sessionId) {
         if (!sessionId) return;
+        this._cancelPageAutoCloseTimer(sessionId);
         const timer = this._pageTimeoutTimers?.get(sessionId);
         if (timer) { clearTimeout(timer); this._pageTimeoutTimers.delete(sessionId); }
         await this._closeNativePageSession(sessionId);
@@ -1507,6 +1535,12 @@
         if (st === 'awaiting_approval') {
             pv.statePill.className = 'page-state-pill is-approval';
             pv.statePill.textContent = this._pageT('page_state_approval');
+        } else if (st === 'awaiting_user_input') {
+            pv.statePill.className = 'page-state-pill is-approval';
+            pv.statePill.textContent = rec.waiting_summary || this._pageT('page_state_approval');
+        } else if (st === 'failed') {
+            pv.statePill.className = 'page-state-pill is-error';
+            pv.statePill.textContent = rec.failure_reason || rec.failure_code || 'failed';
         } else if (st === 'thinking') {
             pv.statePill.className = 'page-state-pill is-thinking';
             pv.statePill.textContent = rec.steps || this._pageT('page_state_thinking');

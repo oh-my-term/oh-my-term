@@ -600,6 +600,40 @@ pub(crate) fn import_providers_at(
     Ok(count)
 }
 
+/// Returns `true` when `base` already carries an explicit API version segment
+/// (e.g. `/v1`, `/v3`, `/v4`, `/api/coding/paas/v4`, `/v1beta/openai`, `/openai/v1`)
+/// so callers should NOT unconditionally append `/v1`.
+pub(crate) fn base_url_has_api_version_suffix(base: &str) -> bool {
+    let trimmed = base.trim_end_matches('/');
+    let path = reqwest::Url::parse(trimmed)
+        .ok()
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|| trimmed.to_string());
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let is_ver_seg = |seg: &str| {
+        let lower = seg.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix('v') else {
+            return false;
+        };
+        let mut chars = rest.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_digit())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    };
+    if let Some(&last) = segments.last() {
+        if is_ver_seg(last) {
+            return true;
+        }
+        // e.g. Gemini OpenAI-compat `/v1beta/openai` or `/v1/openai`
+        if last.eq_ignore_ascii_case("openai")
+            && segments.len() >= 2
+            && is_ver_seg(segments[segments.len() - 2])
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) async fn test_provider_connection(
     id: Option<&str>,
     protocol_raw: &str,
@@ -644,13 +678,14 @@ pub(crate) async fn test_provider_connection(
 
     let started = std::time::Instant::now();
     let base = base_url.trim_end_matches('/');
+    let v1 = if base_url_has_api_version_suffix(base) {
+        ""
+    } else {
+        "/v1"
+    };
     let mut req = match protocol {
         LlmProtocol::Anthropic => {
-            let url = if base.ends_with("/v1") {
-                format!("{base}/messages")
-            } else {
-                format!("{base}/v1/messages")
-            };
+            let url = format!("{base}{v1}/messages");
             let target_model = model
                 .clone()
                 .unwrap_or_else(|| "claude-3-5-haiku-latest".to_string());
@@ -666,7 +701,6 @@ pub(crate) async fn test_provider_connection(
                 }))
         }
         LlmProtocol::Openai => {
-            let v1 = if base.ends_with("/v1") { "" } else { "/v1" };
             if let Some(ref target_model) = model {
                 let url = format!("{base}{v1}/chat/completions");
                 client
@@ -684,7 +718,6 @@ pub(crate) async fn test_provider_connection(
             }
         }
         LlmProtocol::OpenaiResponses => {
-            let v1 = if base.ends_with("/v1") { "" } else { "/v1" };
             if let Some(ref target_model) = model {
                 let url = format!("{base}{v1}/responses");
                 client

@@ -1,6 +1,6 @@
 use fs2::FileExt;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -1107,13 +1107,31 @@ pub(crate) fn read_codex_jsonl_replay_events(
     let Ok(file) = File::open(file_path) else {
         return Vec::new();
     };
-    let reader = BufReader::new(file);
-    let mut events: Vec<Value> = Vec::new();
+    const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
+    let mut reader = BufReader::new(file);
+    let mut events: VecDeque<Value> = VecDeque::with_capacity(max_events.min(2048));
+    let mut push_bounded = |ev: Value| {
+        if events.len() >= max_events {
+            events.pop_front();
+        }
+        events.push_back(ev);
+    };
     let mut turn_seq: u64 = 0;
     let mut active_turn_id = String::new();
+    let mut raw_line = Vec::new();
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
+    loop {
+        raw_line.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if raw_line.len() > MAX_JSONL_LINE_BYTES {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
             continue;
         };
         let trimmed = line.trim();
@@ -1154,7 +1172,7 @@ pub(crate) fn read_codex_jsonl_replay_events(
                         if let Some(ts) = ts_ms {
                             stamp_replay_event_ts(&mut ev, ts);
                         }
-                        events.push(ev);
+                        push_bounded(ev);
                     }
                     "assistant" => {
                         let mut ev = json!({
@@ -1166,7 +1184,7 @@ pub(crate) fn read_codex_jsonl_replay_events(
                         if let Some(ts) = ts_ms {
                             stamp_replay_event_ts(&mut ev, ts);
                         }
-                        events.push(ev);
+                        push_bounded(ev);
                     }
                     _ => {}
                 }
@@ -1185,7 +1203,7 @@ pub(crate) fn read_codex_jsonl_replay_events(
                 if let Some(ts) = ts_ms {
                     stamp_replay_event_ts(&mut ev, ts);
                 }
-                events.push(ev);
+                push_bounded(ev);
             }
             "function_call" | "custom_tool_call" => {
                 let Some(call_id) = payload
@@ -1210,7 +1228,7 @@ pub(crate) fn read_codex_jsonl_replay_events(
                 if let Some(ts) = ts_ms {
                     stamp_replay_event_ts(&mut ev, ts);
                 }
-                events.push(ev);
+                push_bounded(ev);
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let Some(call_id) = payload
@@ -1235,16 +1253,13 @@ pub(crate) fn read_codex_jsonl_replay_events(
                 if let Some(ts) = ts_ms {
                     stamp_replay_event_ts(&mut ev, ts);
                 }
-                events.push(ev);
+                push_bounded(ev);
             }
             _ => {}
         }
     }
 
-    if events.len() > max_events {
-        events.drain(0..(events.len() - max_events));
-    }
-    events
+    events.into_iter().collect()
 }
 
 fn find_codex_session_file(session_id: &str) -> Option<PathBuf> {

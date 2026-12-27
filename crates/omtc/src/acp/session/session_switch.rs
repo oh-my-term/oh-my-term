@@ -597,7 +597,7 @@ impl AcpSession {
                     st.previous_conversation = previous;
                     st.omt_name_pinned = pinned;
                     st.pending_agent_rename = None;
-                    st.unprompted_local = matches!(self.agent_id.as_str(), "claude" | "qoder");
+                    st.unprompted_local = matches!(self.agent_id.as_str(), "claude" | "codex" | "qoder");
                 }
                 let _ = self.persist_to_disk();
                 self.notify_catalog();

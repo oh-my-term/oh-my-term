@@ -294,12 +294,28 @@ impl AcpSession {
         }
 
         let mut reply = res?;
-        let resolved_sid = reply
+        let raw_sid = reply
             .get("sessionId")
             .or_else(|| reply.get("session_id"))
             .and_then(Value::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| spec.target_sid.clone());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let resolved_sid = if effective_fork {
+            match raw_sid {
+                Some(sid) if sid != spec.target_sid => sid,
+                Some(_) => {
+                    return Err(
+                        "ACP session/fork returned the unchanged source sessionId".into(),
+                    );
+                }
+                None => {
+                    return Err("ACP session/fork reply missing sessionId".into());
+                }
+            }
+        } else {
+            raw_sid.unwrap_or_else(|| spec.target_sid.clone())
+        };
 
         if effective_fork && !has_replayed {
             // ACP session/fork creates the branch without replaying prior messages.
@@ -368,11 +384,16 @@ impl AcpSession {
             }
 
             if !has_replayed && self.agent_id.eq_ignore_ascii_case("codex") {
-                let local_events = crate::acp_history_replay::read_codex_session_replay_events(
-                    &spec.target_sid,
-                    MAX_HISTORY_EVENTS,
-                    MAX_TEXT_FIELD_BYTES,
-                );
+                let target_sid = spec.target_sid.clone();
+                let local_events = tokio::task::spawn_blocking(move || {
+                    crate::acp_history_replay::read_codex_session_replay_events(
+                        &target_sid,
+                        MAX_HISTORY_EVENTS,
+                        MAX_TEXT_FIELD_BYTES,
+                    )
+                })
+                .await
+                .unwrap_or_default();
                 if !local_events.is_empty() {
                     if spec.buffered_replay {
                         replayed = local_events;
@@ -386,12 +407,18 @@ impl AcpSession {
             }
 
             if !has_replayed && self.is_claude_agent() {
-                let local_events = crate::acp_history_replay::read_claude_session_replay_events(
-                    &spec.target_sid,
-                    spec.cwd,
-                    MAX_HISTORY_EVENTS,
-                    MAX_TEXT_FIELD_BYTES,
-                );
+                let target_sid = spec.target_sid.clone();
+                let cwd = spec.cwd.to_string();
+                let local_events = tokio::task::spawn_blocking(move || {
+                    crate::acp_history_replay::read_claude_session_replay_events(
+                        &target_sid,
+                        &cwd,
+                        MAX_HISTORY_EVENTS,
+                        MAX_TEXT_FIELD_BYTES,
+                    )
+                })
+                .await
+                .unwrap_or_default();
                 if !local_events.is_empty() {
                     if spec.buffered_replay {
                         replayed = local_events;

@@ -476,7 +476,7 @@ async function resolveSessionForFileOp(app, state, ctx, args, signal) {
     let sid = String((args && args.session_id) || '').trim();
     const did = String((args && args.device_id) || '').trim();
     if (!sid && did) {
-        assertDeviceInScope(app, state, ctx, did);
+        assertDeviceInScope(state, ctx, did);
         const sessions = Array.isArray(app && app.sessions) ? app.sessions : [];
         const candidates = sessions.filter((s) => {
             const recDid = s && (s.device_id || (typeof s.id === 'string' && s.id.includes('~') ? s.id.split('~')[0] : ''));
@@ -1604,9 +1604,6 @@ export function isSessionInScope(scope, sessionId, deviceId, createdSessions = n
         // Never allow a stale createdSessions binding to override current device ownership.
         if (binding && binding.deviceId && binding.deviceId !== did) return false;
         return s.deviceIds.includes(did);
-    }
-    if (binding && binding.kind === 'page' && sid.startsWith('page_')) {
-        return true;
     }
     if (binding && binding.deviceId && s.deviceIds.includes(binding.deviceId)) {
         if (app && binding.pubkeyB64) {
@@ -2849,18 +2846,23 @@ export function createBuiltinTools({ app, state }) {
                 // 3) Text explicitly mentions a known UNAUTHORIZED session_id / device_id → drop.
                 // 4) Unattributed app/webview/runtime logs → keep with `attribution_unknown: true`.
                 const allowedSids = new Set(Array.from(scope.sessionIds || []).map(String));
-                const allowedDids = new Set(Array.from(scope.deviceIds || []).map(String));
+                const directAllowedDids = new Set(Array.from(scope.deviceIds || []).map(String));
+                const derivedDids = new Set(directAllowedDids);
                 if (state && state.createdSessions && typeof state.createdSessions.entries === 'function') {
                     for (const [sid, info] of state.createdSessions.entries()) {
-                        allowedSids.add(String(sid));
-                        if (info && info.deviceId) allowedDids.add(String(info.deviceId));
+                        const s = String(sid);
+                        const d = info && info.deviceId ? String(info.deviceId) : '';
+                        if (isSessionInScope(scope, s, d, state.createdSessions, app)) {
+                            allowedSids.add(s);
+                            if (d) derivedDids.add(d);
+                        }
                     }
                 }
                 const allowedNames = new Set();
                 for (const sid of allowedSids) {
                     const rec = findSessionRecord(app, sid);
-                    if (rec && rec.device_id) allowedDids.add(String(rec.device_id));
-                    else if (sid.includes('~')) allowedDids.add(sid.split('~')[0]);
+                    if (rec && rec.device_id) derivedDids.add(String(rec.device_id));
+                    else if (sid.includes('~')) derivedDids.add(sid.split('~')[0]);
                     if (rec && rec.name && String(rec.name).trim().length >= 3) {
                         allowedNames.add(String(rec.name).trim().toLowerCase());
                     }
@@ -2871,10 +2873,10 @@ export function createBuiltinTools({ app, state }) {
                 for (const d of allDevices) {
                     const did = String((d && (d.id || d.device_id)) || '').trim();
                     if (!did) continue;
-                    if (allowedDids.has(did)) {
+                    if (directAllowedDids.has(did)) {
                         const dname = String(d.name || d.device_name || '').trim().toLowerCase();
                         if (dname.length >= 3) allowedNames.add(dname);
-                    } else if (did.length >= 6) {
+                    } else if (!derivedDids.has(did) && did.length >= 6) {
                         foreignDidNeedles.push(did.toLowerCase());
                     }
                 }
@@ -2896,7 +2898,7 @@ export function createBuiltinTools({ app, state }) {
                     const tail = sid.includes('~') ? sid.split('~').pop() : '';
                     if (tail && tail.length >= 8) sidNeedles.push(tail.toLowerCase());
                 }
-                const didNeedles = Array.from(allowedDids).filter((d) => d.length >= 6).map((d) => d.toLowerCase());
+                const directDidNeedles = Array.from(directAllowedDids).filter((d) => d.length >= 6).map((d) => d.toLowerCase());
                 const nameNeedles = Array.from(allowedNames);
 
                 const kept = [];
@@ -2914,19 +2916,13 @@ export function createBuiltinTools({ app, state }) {
                     }
                     const edid = String(e.deviceId || e.device_id || '').trim();
                     if (edid) {
-                        if (allowedDids.has(edid)) kept.push(e);
+                        if (directAllowedDids.has(edid)) kept.push(e);
                         else droppedByScope += 1;
                         continue;
                     }
-                    const hay = String((e.text !== undefined ? e.text : e.message) || '').toLowerCase();
-                    if (hay && (
-                        sidNeedles.some((n) => hay.includes(n))
-                        || didNeedles.some((n) => hay.includes(n))
-                        || nameNeedles.some((n) => hay.includes(n))
-                    )) {
-                        kept.push(e);
-                        continue;
-                    }
+                    const hay = String((e.text !== undefined ? e.text : (e.message !== undefined ? e.message : e.msg)) || '').toLowerCase();
+                    // Check explicit unauthorized session/device references BEFORE matching
+                    // allowed needles so a sibling session on the same device never leaks.
                     if (hay && (
                         foreignSidNeedles.some((n) => hay.includes(n))
                         || foreignDidNeedles.some((n) => hay.includes(n))
@@ -2934,21 +2930,27 @@ export function createBuiltinTools({ app, state }) {
                         droppedByScope += 1;
                         continue;
                     }
-                    // Also drop logs mentioning a composite `<dev>~<sid>` token
-                    // belonging to an unknown/unlisted foreign session outside scope.
                     if (hay) {
                         const compositeTokens = hay.match(/[a-z0-9_-]{3,}~[a-z0-9_-]{4,}/g);
                         if (compositeTokens && compositeTokens.length) {
                             const anyUnauthorized = compositeTokens.some((tok) => {
                                 const devPart = tok.split('~')[0];
                                 return !sidNeedles.some((n) => tok.includes(n) || n.includes(tok))
-                                    && !didNeedles.some((d) => devPart === d);
+                                    && !directDidNeedles.some((d) => devPart === d);
                             });
                             if (anyUnauthorized) {
                                 droppedByScope += 1;
                                 continue;
                             }
                         }
+                    }
+                    if (hay && (
+                        sidNeedles.some((n) => hay.includes(n))
+                        || directDidNeedles.some((n) => hay.includes(n))
+                        || nameNeedles.some((n) => hay.includes(n))
+                    )) {
+                        kept.push(e);
+                        continue;
                     }
                     // Attribution cannot be determined: keep by default and tag explicitly.
                     kept.push({ ...e, attribution_unknown: true });
@@ -5722,8 +5724,8 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
                 throw new Error('page_upload_file: either `path` (from a granted local directory) or `download_id` is required');
             }
             const mods = typeof window !== 'undefined' ? window.__omtAgentWorkspace : null;
-            const invoke = typeof window !== 'undefined' && typeof window.__omtInvoke === 'function'
-                ? window.__omtInvoke : null;
+            const invoke = (app && typeof app._hostInvoke === 'function' ? app._hostInvoke : null)
+                || (typeof window !== 'undefined' && typeof window.__omtInvoke === 'function' ? window.__omtInvoke : null);
             if (!mods || !invoke) {
                 throw new Error('page_upload_file: local directory grants require the desktop native shell (omtn-desktop)');
             }

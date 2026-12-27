@@ -5594,7 +5594,8 @@
             },
             onSteer: (detail) => {
                 if (!current()) return;
-                this._agentFlashInput();
+                // Do not clear `agentInput` here: onSteer fires when queued items drain
+                // or change while the user may be typing their next message.
                 this._agentSetQueueStatus(detail && detail.queued);
             },
             onPlan: (detail) => { if (current()) this._agentRenderPlan(detail && detail.plan); },
@@ -5720,6 +5721,17 @@
 
     _agentShowActiveChat(harness, meta) {
         this._agentSetLocked(null);
+        // Clear previous chat's composer text & staged attachments before restoring
+        // the newly selected chat's draft so drafts never leak across chats/providers.
+        const activeInput = document.getElementById('agentInput');
+        if (activeInput) {
+            activeInput.value = '';
+            this._agentResizeInput(activeInput);
+        }
+        if (this._agentState) {
+            this._agentState.attachments = [];
+            this._agentRenderAttachments();
+        }
         this._agentUpdateChatTitle(meta);
         this._agentRenderScopeBadge(harness.scope);
         this._agentRenderTranscript(harness.messages);
@@ -9238,6 +9250,7 @@
         } else if (state.sessionId) {
             await this._agentUpdateMeta(state.sessionId, { scope: nextScope });
         }
+        this._agentPruneRevokedWatchers(state.sessionId, nextScope);
         this._agentRenderScopeBadge(nextScope);
         this._agentRenderSessionList();
     }
@@ -9277,6 +9290,7 @@
             if (state.sessionMeta) state.sessionMeta.scope = normalized;
             this._agentRenderScopeBadge?.(normalized);
         }
+        this._agentPruneRevokedWatchers(chatId, normalized);
         this._agentRenderSessionList?.();
     }
 
@@ -13093,10 +13107,48 @@
         }
     }
 
+    _agentIsSessionAuthorizedForChat(chatId, sessionId, overrideScope = null) {
+        if (!chatId || !sessionId) return false;
+        const toolsMod = this._agentMods && this._agentMods().tools;
+        const checkFn = toolsMod && typeof toolsMod.isSessionInScope === 'function' ? toolsMod.isSessionInScope : null;
+        if (!checkFn) return true;
+        const run = this._agentRunMap && this._agentRunMap().get(chatId);
+        const state = this._agentState;
+        const scope = overrideScope
+            || (run && run.harness && run.harness.scope)
+            || (run && run.meta && run.meta.scope)
+            || (state && state.sessionId === chatId && ((state.harness && state.harness.scope) || (state.sessionMeta && state.sessionMeta.scope)))
+            || (state && Array.isArray(state.sessions) && (state.sessions.find((m) => m && m.id === chatId) || {}).scope)
+            || null;
+        if (!scope) return true;
+        const rec = (this.sessions || []).find((s) => s && (s.id === sessionId || s.session_id === sessionId));
+        const did = (rec && rec.device_id) || (sessionId.includes('~') ? sessionId.split('~')[0] : '');
+        const created = run && run.harness && run.harness.state ? run.harness.state.createdSessions : null;
+        return checkFn(scope, sessionId, did, created, this);
+    }
+
+    _agentPruneRevokedWatchers(chatId, nextScope) {
+        if (!chatId || !nextScope || !this._agentWatchers) return;
+        for (const w of Array.from(this._agentWatcherMap().values())) {
+            if (w.chatId !== chatId) continue;
+            if (!this._agentIsSessionAuthorizedForChat(chatId, w.sessionId, nextScope)) {
+                this._agentUnregisterWatcher(w.id);
+            }
+        }
+    }
+
+    _agentNeutralizeUntrustedTag(text) {
+        return String(text ?? '').replace(/<\/tool_output\b/gi, '<\\/tool_output');
+    }
+
     _agentTriggerWatcher(watcher, eventKind, detail = {}, { keepAlive = false, forceRemove = false } = {}) {
         if (!watcher || !this._agentWatcherMap().has(watcher.id)) return false;
         const chatId = watcher.chatId;
         const sessionId = watcher.sessionId;
+        if (!this._agentIsSessionAuthorizedForChat(chatId, sessionId)) {
+            this._agentUnregisterWatcher(watcher.id);
+            return false;
+        }
         const note = watcher.note;
         if (forceRemove || (watcher.once && !keepAlive)) {
             this._agentUnregisterWatcher(watcher.id);
@@ -13105,19 +13157,23 @@
             this._agentArmWatcherCheckin(watcher);
         }
         const meta = this._agentResolveTargetMeta('', sessionId);
-        const sessLabel = meta.sessionName ? `${meta.sessionName} (${sessionId})` : sessionId;
-        const devPart = meta.deviceName ? ` on device "${meta.deviceName}"` : '';
-        const payloadJson = JSON.stringify(detail || {}, null, 2);
+        const safePayload = {
+            session_id: sessionId,
+            ...(meta.sessionName ? { session_name: meta.sessionName } : {}),
+            ...(meta.deviceName ? { device_name: meta.deviceName } : {}),
+            ...(detail && typeof detail === 'object' ? detail : {}),
+        };
+        const payloadJson = this._agentNeutralizeUntrustedTag(JSON.stringify(safePayload, null, 2));
         const lines = [];
         if (eventKind === 'watch_checkin') {
             const count = detail && detail.checkin_count ? ` #${detail.checkin_count}` : '';
-            lines.push(`[event: watch_checkin] Periodic watchdog check-in${count} for watched session "${sessLabel}"${devPart} (watcher remains active).`);
+            lines.push(`[event: watch_checkin] Periodic watchdog check-in${count} for watched session "${sessionId}" (watcher remains active).`);
         } else if (eventKind === 'watch_timeout') {
-            lines.push(`[event: watch_timeout] Watcher for session "${sessLabel}"${devPart} timed out before target events fired (watcher removed).`);
+            lines.push(`[event: watch_timeout] Watcher for session "${sessionId}" timed out before target events fired (watcher removed).`);
         } else {
-            lines.push(`[event: ${eventKind}] Watched session "${sessLabel}"${devPart} triggered "${eventKind}".`);
+            lines.push(`[event: ${eventKind}] Watched session "${sessionId}" triggered "${eventKind}".`);
         }
-        if (note) lines.push(`Context note: ${note}`);
+        if (note) lines.push(`Context note: ${this._agentNeutralizeUntrustedTag(note)}`);
         lines.push('<tool_output source="event" untrusted="true">');
         lines.push(payloadJson);
         lines.push('</tool_output>');
@@ -13239,8 +13295,10 @@
 
         const defaultMaxRuns = mode === 'delay' ? 1 : 20;
         const rawMaxRuns = Number(maxRuns);
-        const safeMaxRuns = Number.isInteger(rawMaxRuns) && rawMaxRuns > 0
-            ? Math.min(100, rawMaxRuns) : defaultMaxRuns;
+        // Delay mode is strictly one-shot; repeating reminders must use interval or cron.
+        const safeMaxRuns = mode === 'delay'
+            ? 1
+            : (Number.isInteger(rawMaxRuns) && rawMaxRuns > 0 ? Math.min(100, rawMaxRuns) : defaultMaxRuns);
         const defaultExpiresMs = mode === 'delay' ? safeDelayMs + 60000
             : (mode === 'interval' ? 14400000 : 86400000);
         const rawExpiresMs = Number(expiresMs);
@@ -13417,11 +13475,11 @@
             const profile = this._agentProfileForMeta(meta) || this._agentActiveProfile();
             if (!profile) { if (release) release(); return false; }
             const { harness } = await this._agentBuildHarness(chatId, meta, { profile });
-            this._agentRunMap().set(chatId, {
+            const runEntry = {
                 id: chatId, harness, meta, pendingAsks: [],
                 lock: release ? { release, name: 'omt-agent-session-' + chatId, held: true } : null,
-            });
-            await harness.loadSession(chatId);
+            };
+            this._agentRunMap().set(chatId, runEntry);
             const turn = harness.sendUserMessage(promptText);
             harness._agentPanelTurnPromise = turn;
             this._agentRenderSessionList();
@@ -13433,6 +13491,9 @@
             });
             return true;
         } catch (e) {
+            if (this._agentRunMap && this._agentRunMap().get(chatId)?.lock?.release === release) {
+                this._agentRunMap().delete(chatId);
+            }
             if (release) release();
             // If another open window currently holds the exclusive Web Lock for
             // this chat, relay the event prompt over BroadcastChannel so the
@@ -14126,14 +14187,12 @@
         const store = this._agentDraftStore();
         if (!store) return;
         try {
-            if (!text.trim() && !attachments.length) {
+            if (!attachments.length) {
                 await store.remove(key);
             } else {
-                await store.save(key, {
-                    text,
-                    attachments,
-                    updatedAt: Date.now(),
-                });
+                // `getAcpDraftStore().save(key, attachments)` requires an Array and
+                // deletes non-array payloads; text is persisted in localStorage above.
+                await store.save(key, attachments);
             }
         } catch (_) { /* best effort */ }
     }
@@ -14164,7 +14223,9 @@
         if (store) {
             try {
                 const snap = await store.load(this._agentDraftKey(cid));
-                if (snap && typeof snap === 'object') {
+                if (Array.isArray(snap)) {
+                    restoredAttachments = snap;
+                } else if (snap && typeof snap === 'object') {
                     if (typeof snap.text === 'string') restoredText = snap.text;
                     if (Array.isArray(snap.attachments)) restoredAttachments = snap.attachments;
                 }
@@ -14449,7 +14510,10 @@
         } else if (!this._agentState.sessionId) {
             await this._agentRestoreDraftFor('__new__');
         }
-        setTimeout(() => { void this._agentRecoverInterruptedSessions(); }, 1500);
+        setTimeout(() => {
+            if (typeof window === 'undefined') return;
+            void this._agentRecoverInterruptedSessions();
+        }, 1500);
     }
 
     async _agentRecoverInterruptedSessions() {

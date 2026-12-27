@@ -437,6 +437,8 @@ struct QueuedPrompt {
     provider_bound: bool,
     #[serde(default)]
     client_req_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    merged_client_req_ids: Vec<String>,
     #[serde(default)]
     delivery_unknown: bool,
     #[serde(default)]

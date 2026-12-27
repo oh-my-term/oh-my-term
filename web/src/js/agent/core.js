@@ -199,6 +199,7 @@ const SCOPE_SESSION_TOOLS = new Set([
     'page_screenshot',
     'page_eval',
     'page_downloads',
+    'page_upload_file',
     'page_inject_script',
     'page_eject_script',
     'page_list_scripts',
@@ -1154,6 +1155,17 @@ export class AgentHarness {
         if (this.state) {
             this.state.scope = this.scope;
             this.state.scopeRev = (this.state.scopeRev || 0) + 1;
+            // Prune createdSessions whose grant was explicitly revoked from scope
+            // so stale creation records cannot bypass scope revocation.
+            if (this.scope.mode === 'scoped' && this.state.createdSessions && typeof this.state.createdSessions.entries === 'function') {
+                for (const [sid, info] of Array.from(this.state.createdSessions.entries())) {
+                    const inSid = this.scope.sessionIds.includes(sid);
+                    const inDid = !!(info && info.deviceId && this.scope.deviceIds.includes(String(info.deviceId)));
+                    if (!inSid && !inDid) {
+                        this.state.createdSessions.delete(sid);
+                    }
+                }
+            }
         }
         // Immediately cancel and abandon any pending agent creations whose device
         // was just removed from scope so an in-flight E2E handshake cannot spawn it.
@@ -1266,17 +1278,29 @@ export class AgentHarness {
         if (!Array.isArray(this._steerQueue) || !this._steerQueue.length) return false;
         if (mergeAll && this._steerQueue.length >= 2) {
             const items = this.listSteerQueue();
-            const mergedText = items.map((i) => i.full_text).filter(Boolean).join('\n\n');
-            const mergedAtts = items.flatMap((i) => Array.isArray(i.attachments) ? i.attachments : []);
-            this._steerSeq = (this._steerSeq || 0) + 1;
-            this._steerQueue = [{
-                queue_id: 'sq-' + this._steerSeq,
-                text: mergedText,
-                attachments: mergedAtts.length ? mergedAtts : null,
-                prioritized: true,
-            }];
-            this._emitEvent('steer', { queued: this._steerQueue.length });
-            return true;
+            const mergedParts = [];
+            const mergedAtts = [];
+            let consumed = 0;
+            for (let i = 0; i < items.length; i += 1) {
+                const it = items[i];
+                const atts = Array.isArray(it.attachments) ? it.attachments : [];
+                if (consumed > 0 && mergedAtts.length + atts.length > MAX_USER_ATTACHMENTS) break;
+                if (it.full_text) mergedParts.push(it.full_text);
+                for (const a of atts) mergedAtts.push(a);
+                consumed += 1;
+            }
+            if (consumed >= 2) {
+                const remaining = this._steerQueue.slice(consumed);
+                this._steerSeq = (this._steerSeq || 0) + 1;
+                this._steerQueue = [{
+                    queue_id: 'sq-' + this._steerSeq,
+                    text: mergedParts.join('\n\n'),
+                    attachments: mergedAtts.length ? mergedAtts : null,
+                    prioritized: true,
+                }, ...remaining];
+                this._emitEvent('steer', { queued: this._steerQueue.length });
+                return true;
+            }
         }
         const idx = this._steerQueue.findIndex((entry, i) => {
             const id = (entry && typeof entry === 'object' && entry.queue_id) || ('sq-idx-' + i);
@@ -1307,13 +1331,24 @@ export class AgentHarness {
             return { queue_id: null, text: String(first || ''), attachments: null };
         }
         const items = this.listSteerQueue();
-        const mergedText = items.map((i) => i.full_text).filter(Boolean).join('\n\n');
-        const mergedAtts = items.flatMap((i) => Array.isArray(i.attachments) ? i.attachments : []);
-        this._steerQueue = [];
-        this._emitEvent('steer', { queued: 0 });
+        const mergedParts = [];
+        const mergedAtts = [];
+        let consumed = 0;
+        for (let i = 0; i < items.length; i += 1) {
+            const it = items[i];
+            const atts = Array.isArray(it.attachments) ? it.attachments : [];
+            // Respect MAX_USER_ATTACHMENTS per user turn; leave overflow items queued for next round.
+            if (consumed > 0 && mergedAtts.length + atts.length > MAX_USER_ATTACHMENTS) break;
+            if (it.full_text) mergedParts.push(it.full_text);
+            for (const a of atts) mergedAtts.push(a);
+            consumed += 1;
+        }
+        const firstId = items[0] ? items[0].queue_id : null;
+        this._steerQueue = this._steerQueue.slice(consumed);
+        this._emitEvent('steer', { queued: this._steerQueue.length });
         return {
-            queue_id: items[0] ? items[0].queue_id : null,
-            text: mergedText,
+            queue_id: firstId,
+            text: mergedParts.join('\n\n'),
             attachments: mergedAtts.length ? mergedAtts : null,
         };
     }
@@ -1654,6 +1689,25 @@ export class AgentHarness {
                 this._emitEvent('usage', this.contextUsage());
                 if (this.state.stopRequested) throw abortError();
                 if (this._isRunTokenLimitReached()) {
+                    // If the assistant emitted tool_use blocks on the turn that hit
+                    // the token budget, pair every unexecuted tool_use with an explicit
+                    // cancelled tool_result so subsequent summary/follow-up turns stay
+                    // valid for strict Anthropic/OpenAI tool-pairing providers.
+                    const unexecutedCalls = result.blocks.filter((b) => b.type === 'tool_use');
+                    if (unexecutedCalls.length) {
+                        const cancelledMsg = {
+                            role: 'user',
+                            blocks: unexecutedCalls.map((c) => ({
+                                type: 'tool_result',
+                                tool_use_id: c.id,
+                                content: 'Tool call skipped: run token limit reached.',
+                                is_error: true,
+                            })),
+                        };
+                        await this._persist('message', cancelledMsg);
+                        this.messages.push(cancelledMsg);
+                        this._messageSeqs.push(await this._lastSeq());
+                    }
                     outcome = {
                         status: 'token_limit',
                         used_tokens: this._runTokensUsed(),

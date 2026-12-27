@@ -39,7 +39,9 @@ use agent_config::{
 pub(crate) use agent_config::{
     configure_pi_proxy_args, effective_default_model_for_agent, strip_proxy_env,
 };
-use provider::{normalize_custom_headers, strip_claude_model_context_suffix};
+use provider::{
+    base_url_has_api_version_suffix, normalize_custom_headers, strip_claude_model_context_suffix,
+};
 pub(crate) use provider::{
     LlmProtocol, LlmProviderConfig, LlmProviderDetailInfo, LlmProviderPublicInfo,
     LlmProviderTestResult, UpsertLlmProviderInput, default_providers_path, delete_provider_at,
@@ -441,6 +443,18 @@ fn apply_bridge_client_headers(
     headers: &[(String, String)],
     provider: &LlmProviderConfig,
 ) -> (reqwest::RequestBuilder, bool, bool) {
+    // Collect any dynamic hop-by-hop headers listed in `Connection: ...`.
+    let mut dynamic_hop_by_hop: Vec<String> = Vec::new();
+    for (key, value) in headers {
+        if key.eq_ignore_ascii_case("connection") {
+            for tok in value.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() && !dynamic_hop_by_hop.contains(&t) {
+                    dynamic_hop_by_hop.push(t);
+                }
+            }
+        }
+    }
     let mut has_opencode_session = provider.custom_headers.contains_key("x-opencode-session");
     let mut has_anthropic_version = provider.custom_headers.contains_key("anthropic-version");
     for (key, value) in headers {
@@ -454,6 +468,7 @@ fn apply_bridge_client_headers(
                 | "connection"
                 | "keep-alive"
                 | "proxy-connection"
+                | "proxy-authorization"
                 | "transfer-encoding"
                 | "te"
                 | "trailer"
@@ -465,7 +480,8 @@ fn apply_bridge_client_headers(
                 | "authorization"
                 | "x-api-key"
                 | "x-goog-api-key"
-        ) {
+        ) || dynamic_hop_by_hop.iter().any(|h| h == &name)
+        {
             continue;
         }
         has_opencode_session |= name == "x-opencode-session";
@@ -648,11 +664,13 @@ async fn handle_proxy_conn(
         ).await;
     }
 
-    // Compose upstream URL cleanly without double `/v1` when base_url already ends with `/v1`.
+    // Compose upstream URL cleanly without double version prefix when base_url
+    // already carries an explicit API version (e.g. `/v1`, `/v1beta/openai`, `/api/v3`).
     let base = provider.base_url.trim_end_matches('/');
-    let upstream_path = if base.ends_with("/v1") && raw_target.starts_with("/v1/") {
+    let base_versioned = base_url_has_api_version_suffix(base);
+    let upstream_path = if base_versioned && raw_target.starts_with("/v1/") {
         &raw_target[3..]
-    } else if base.ends_with("/v1") && raw_target == "/v1" {
+    } else if base_versioned && raw_target == "/v1" {
         ""
     } else {
         raw_target
@@ -673,7 +691,7 @@ async fn handle_proxy_conn(
                 return crate::responses_bridge::write_request_error(reader.get_mut(), &err).await;
             }
         };
-        let resp_url = if base.ends_with("/v1") {
+        let resp_url = if base_versioned {
             format!("{base}/responses")
         } else {
             format!("{base}/v1/responses")
@@ -703,20 +721,49 @@ async fn handle_proxy_conn(
                 )
                 .await;
             }
-            Ok(bridge_err) => {
+            Ok(mut bridge_err) => {
+                const MAX_BRIDGE_ERR_BYTES: usize = 256 * 1024;
                 let status = bridge_err.status();
                 let reason = status.canonical_reason().unwrap_or("");
-                let err_body = bridge_err.bytes().await.unwrap_or_default();
-                let head = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                let content_type = bridge_err
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.contains('\r') && !s.contains('\n'))
+                    .unwrap_or("application/json")
+                    .to_string();
+                let retry_after = bridge_err
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|s| !s.contains('\r') && !s.contains('\n'))
+                    .map(String::from);
+                let mut err_body = Vec::new();
+                while let Ok(Some(chunk)) = bridge_err.chunk().await {
+                    let remaining = MAX_BRIDGE_ERR_BYTES.saturating_sub(err_body.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    err_body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                }
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
                     status.as_u16(),
                     reason,
+                    content_type,
                     err_body.len()
                 );
+                if let Some(ra) = retry_after {
+                    head.push_str(&format!("Retry-After: {ra}\r\n"));
+                }
+                head.push_str("Connection: close\r\n\r\n");
                 let mut sock = reader.into_inner();
-                let _ = sock.write_all(head.as_bytes()).await;
-                let _ = sock.write_all(&err_body).await;
-                let _ = sock.flush().await;
+                let _ = tokio::time::timeout(RESP_WRITE_TIMEOUT, async {
+                    sock.write_all(head.as_bytes()).await?;
+                    sock.write_all(&err_body).await?;
+                    sock.flush().await
+                })
+                .await;
                 return Ok(());
             }
             Err(err) => {
@@ -823,7 +870,7 @@ async fn handle_proxy_conn(
                 };
             inspected.clear();
             drop(original);
-            let resp_url = if base.ends_with("/v1") {
+            let resp_url = if base_versioned {
                 format!("{base}/responses")
             } else {
                 format!("{base}/v1/responses")
@@ -869,7 +916,7 @@ async fn handle_proxy_conn(
             };
             inspected.clear();
             drop(original);
-            let msg_url = if base.ends_with("/v1") {
+            let msg_url = if base_versioned {
                 format!("{base}/messages")
             } else {
                 format!("{base}/v1/messages")
@@ -2265,5 +2312,50 @@ mod tests {
         assert!(text2.contains("\"content\":\"PiOK\""));
         proxy.revoke_token(&binding2.token);
         server_task2.await.unwrap();
+    }
+
+    #[test]
+    fn base_url_has_api_version_suffix_handles_versioned_presets() {
+        assert!(base_url_has_api_version_suffix("https://api.openai.com/v1"));
+        assert!(base_url_has_api_version_suffix("https://api.openai.com/v1/"));
+        assert!(base_url_has_api_version_suffix("https://generativelanguage.googleapis.com/v1beta/openai"));
+        assert!(base_url_has_api_version_suffix("https://open.bigmodel.cn/api/coding/paas/v4"));
+        assert!(base_url_has_api_version_suffix("https://ark.cn-beijing.volces.com/api/v3"));
+        assert!(base_url_has_api_version_suffix("https://api.groq.com/openai/v1"));
+        assert!(!base_url_has_api_version_suffix("https://api.openai.com"));
+        assert!(!base_url_has_api_version_suffix("https://openrouter.ai/api"));
+        assert!(!base_url_has_api_version_suffix("https://opencode.ai/inference/go/anthropic"));
+    }
+
+    #[test]
+    fn apply_bridge_client_headers_strips_proxy_auth_and_connection_listed_headers() {
+        let client = reqwest::Client::new();
+        let provider = LlmProviderConfig {
+            id: "p1".into(),
+            name: "p1".into(),
+            protocol: LlmProtocol::OpenaiResponses,
+            base_url: "https://api.example.com/v1".into(),
+            api_key: "k".into(),
+            default_model: None,
+            max_context_window: None,
+            models: Vec::new(),
+            agents: Vec::new(),
+            custom_headers: HashMap::new(),
+            extra_env: HashMap::new(),
+            extra_args: Vec::new(),
+            source: "local".into(),
+        };
+        let headers = vec![
+            ("Connection".into(), "keep-alive, X-Hop-Secret".into()),
+            ("Proxy-Authorization".into(), "Basic abc".into()),
+            ("X-Hop-Secret".into(), "should-not-forward".into()),
+            ("User-Agent".into(), "pi/1.12.0".into()),
+        ];
+        let (builder, _, _) =
+            apply_bridge_client_headers(client.post("https://api.example.com/v1/responses"), &headers, &provider);
+        let built = builder.build().unwrap();
+        assert!(built.headers().get("proxy-authorization").is_none());
+        assert!(built.headers().get("x-hop-secret").is_none());
+        assert_eq!(built.headers().get("user-agent").unwrap(), "pi/1.12.0");
     }
 }

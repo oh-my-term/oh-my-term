@@ -1122,4 +1122,162 @@ describe('Osan UX polish (9 reported issues)', () => {
         expect(mockHarness.clearGoal).toHaveBeenCalled();
         expect(bar.style.display).toBe('none');
     });
+
+    it('21: Codex review regressions — chat switch draft isolation, steer preserves composer, bounded queue merge, token-limit tool pairing, revoked watcher & log scope isolation, delay maxRuns=1', async () => {
+        const [{ AgentHarness, MAX_USER_ATTACHMENTS }, { createBuiltinTools, ToolRegistry }] = await Promise.all([
+            import('../../agent/core.js'),
+            import('../../agent/tools.js'),
+        ]);
+
+        // 1. Switching chats clears composer text & attachments; draft store saves attachments array.
+        const draftMap = new Map();
+        const savedPayloads = [];
+        const prevAcpView = window.__omtAcpView;
+        window.__omtAcpView = {
+            getAcpDraftStore: () => ({
+                save: async (k, v) => { savedPayloads.push(v); draftMap.set(k, v); },
+                load: async (k) => draftMap.get(k) || null,
+                remove: async (k) => { draftMap.delete(k); },
+            }),
+        };
+        const app = makeApp();
+        app.switchAgentView(true);
+        const input = document.getElementById('agentInput');
+        app._agentState.sessionId = 'chat-draft-A';
+        input.value = 'draft for A';
+        app._agentState.attachments = [{ kind: 'file', name: 'a.txt', text: 'hello' }];
+        await app._agentSaveDraftNow('chat-draft-A');
+        expect(Array.isArray(savedPayloads[0])).toBe(true);
+        const mkHarness = (sid) => ({
+            sessionId: sid,
+            messages: [],
+            scope: { mode: 'scoped', deviceIds: [], sessionIds: [] },
+            state: { plan: [] },
+            goal: null,
+        });
+        app._agentShowActiveChat(mkHarness('chat-draft-B'), { id: 'chat-draft-B', title: 'Chat B' });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(input.value).toBe('');
+        expect(app._agentState.attachments).toEqual([]);
+        app._agentShowActiveChat(mkHarness('chat-draft-A'), { id: 'chat-draft-A', title: 'Chat A' });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(input.value).toBe('draft for A');
+        expect(app._agentState.attachments).toHaveLength(1);
+        expect(app._agentState.attachments[0].name).toBe('a.txt');
+        window.__omtAcpView = prevAcpView;
+
+        // 2. onSteer callback does NOT clear user typing in composer via _agentFlashInput().
+        const onSteerBlock = panelSource.split('onSteer:')[1].split('onPlan:')[0];
+        expect(onSteerBlock).not.toContain('_agentFlashInput');
+        expect(onSteerBlock).toContain('_agentSetQueueStatus');
+
+        // 3. Queue merge respects MAX_USER_ATTACHMENTS and leaves overflow queued.
+        const mkAtt = (i) => ({ kind: 'file', name: `f${i}.txt`, text: `body-${i}` });
+        const qHarness = new AgentHarness({
+            app: {},
+            registry: { list: () => [], definitions: () => [] },
+            profile: { id: 'p1', protocol: 'openai', model: 'm1', base_url: 'https://api.example.com/v1' },
+            transportFor: () => ({ kind: 'direct' }),
+            stream: async () => ({ blocks: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' }),
+        });
+        const half = Math.ceil(MAX_USER_ATTACHMENTS / 2);
+        qHarness.steer('msg-1', Array.from({ length: half }, (_, i) => mkAtt(i)));
+        qHarness.steer('msg-2', Array.from({ length: MAX_USER_ATTACHMENTS - half + 1 }, (_, i) => mkAtt(100 + i)));
+        const drained1 = qHarness.drainSteerQueue({ mergeAll: true });
+        expect(drained1.text).toBe('msg-1');
+        expect(drained1.attachments).toHaveLength(half);
+        expect(qHarness.listSteerQueue()).toHaveLength(1);
+
+        // 4. Token-limit stop emits synthetic cancelled tool_result blocks for every unexecuted tool_use.
+        let rounds = 0;
+        const limReg = new ToolRegistry();
+        limReg.register({
+            name: 'noop',
+            description: 'noop',
+            risk: 'readonly',
+            input_schema: { type: 'object', properties: {} },
+            async run() { return { ok: true }; },
+        });
+        const limitHarness = new AgentHarness({
+            app: {},
+            registry: limReg,
+            profile: { id: 'p1', protocol: 'openai', model: 'm1', base_url: 'https://api.example.com/v1' },
+            transportFor: () => ({ kind: 'direct' }),
+            config: { maxIterations: 0, maxRunTokens: 100 },
+            stream: async ({ tools }) => {
+                rounds += 1;
+                if (!tools.length) {
+                    return { blocks: [{ type: 'text', text: 'wrapped up' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } };
+                }
+                return {
+                    blocks: [{ type: 'tool_use', id: 'tu-' + rounds, name: 'noop', input: {} }],
+                    stop_reason: 'tool_use',
+                    usage: { input_tokens: 80, output_tokens: 40 },
+                };
+            },
+        });
+        const limRes = await limitHarness.sendUserMessage('hit cap on first tool round');
+        expect(limRes.status).toBe('token_limit');
+        const pairedToolResult = limitHarness.messages.find(
+            (m) => m.role === 'user' && m.blocks.some((b) => b.type === 'tool_result' && b.tool_use_id === 'tu-1'),
+        );
+        expect(pairedToolResult).toBeTruthy();
+
+        // 5. omt_console_logs drops logs mentioning unauthorized sibling sessions on the same device.
+        const scopedState = {
+            createdSessions: new Map(),
+            scope: { mode: 'scoped', deviceIds: [], sessionIds: ['dev1~sess-A'] },
+        };
+        const logApp = {
+            sessions: [
+                { id: 'dev1~sess-A', name: 'alpha', device_id: 'dev1', session_kind: 'acp' },
+                { id: 'dev1~sess-B', name: 'beta', device_id: 'dev1', session_kind: 'acp' },
+            ],
+            devices: [{ id: 'dev1', name: 'mac' }],
+            terminals: {},
+            _agentState: { sessionId: 'chat-log-1' },
+        };
+        const prevOmtDebug = globalThis.__omtDebug;
+        globalThis.__omtDebug = {
+            entries: [
+                { level: 'error', msg: 'error in dev1~sess-B secret details' },
+                { level: 'error', msg: 'error in dev1~sess-A ok' },
+            ],
+        };
+        try {
+            const scopedTools = createBuiltinTools({ app: logApp, state: scopedState });
+            const logRes = await scopedTools.execute('omt_console_logs', { level: 'error' });
+            expect(logRes.ok).toBe(true);
+            expect(logRes.result.entries.map((e) => e.msg || e.text)).toEqual(['error in dev1~sess-A ok']);
+            expect(logRes.result.dropped_by_scope).toBe(1);
+        } finally {
+            globalThis.__omtDebug = prevOmtDebug;
+        }
+
+        // 6. Revoked watcher stops delivering & delay schedule clamps maxRuns to 1.
+        app._agentState.sessionId = 'chat-w-scope';
+        const watchSteer = vi.fn();
+        app._agentState.harness = {
+            sessionId: 'chat-w-scope',
+            state: {
+                running: true,
+                scope: { mode: 'scoped', deviceIds: [], sessionIds: ['dev1~sess-ok'] },
+                createdSessions: new Map(),
+            },
+            steer: watchSteer,
+        };
+        app._agentRegisterWatcher({ chatId: 'chat-w-scope', sessionId: 'dev1~sess-ok', events: ['acp_turn_done'], once: false });
+        app._agentState.harness.state.scope = { mode: 'scoped', deviceIds: [], sessionIds: [] };
+        app._agentNotifySessionEvent('dev1~sess-ok', 'acp_turn_done', { summary: 'secret' });
+        expect(watchSteer).not.toHaveBeenCalled();
+
+        const delayCron = app._agentRegisterSessionCron({
+            chatId: 'chat-w-scope',
+            delayMs: 30000,
+            maxRuns: 10,
+            note: 'once only',
+        });
+        expect(delayCron.max_runs).toBe(1);
+        app._agentUnregisterSessionCron(delayCron.cron_id);
+    });
 });

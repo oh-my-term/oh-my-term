@@ -18,24 +18,109 @@ fn extract_rpc_error_detail(err_val: &Value) -> Option<&str> {
     None
 }
 
+fn redact_rpc_error_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let is_token_byte = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'~')
+    };
+    while i < bytes.len() {
+        let rest_lower = &lower[i..];
+        let rest = &input[i..];
+        // 1. Authorization schemes: Bearer <tok> / Basic <tok>
+        if let Some(scheme_len) = if rest_lower.starts_with("bearer ") {
+            Some(7)
+        } else if rest_lower.starts_with("basic ") {
+            Some(6)
+        } else {
+            None
+        } {
+            out.push_str(&rest[..scheme_len]);
+            i += scheme_len;
+            while i < bytes.len() && bytes[i] == b' ' {
+                out.push(' ');
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && is_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+        // 2. Query parameters: key=, api_key=, token=, access_token=, secret=
+        let prev_delim = i == 0 || matches!(bytes[i - 1], b'?' | b'&' | b' ' | b';' | b'"' | b'\'');
+        if prev_delim {
+            let mut matched_param = None;
+            for p in ["api_key=", "access_token=", "token=", "secret=", "key="] {
+                if rest_lower.starts_with(p) {
+                    matched_param = Some(p.len());
+                    break;
+                }
+            }
+            if let Some(plen) = matched_param {
+                out.push_str(&rest[..plen]);
+                i += plen;
+                let start = i;
+                while i < bytes.len() && is_token_byte(bytes[i]) {
+                    i += 1;
+                }
+                if i > start {
+                    out.push_str("[REDACTED]");
+                }
+                continue;
+            }
+            // 3. Well-known API key prefixes (sk-..., AIza..., ghp_..., gho_..., xoxb-...)
+            let key_prefix = ["sk-ant-", "sk-proj-", "sk-", "AIza", "ghp_", "gho_", "xoxb-"]
+                .iter()
+                .any(|pref| rest.starts_with(pref));
+            if key_prefix {
+                let mut end = i;
+                while end < bytes.len() && is_token_byte(bytes[end]) {
+                    end += 1;
+                }
+                if end - i >= 12 {
+                    out.push_str("[REDACTED]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if let Some((_, ch)) = chars.find(|(idx, _)| *idx >= i) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub(in crate::acp) fn format_acp_rpc_error_message(err_val: &Value) -> String {
     let Some(raw_msg) = err_val.get("message").and_then(Value::as_str) else {
-        return truncate_str(&err_val.to_string(), 512);
+        return truncate_str(&redact_rpc_error_secrets(&err_val.to_string()), 512);
     };
-    let msg = raw_msg.trim();
+    let msg = redact_rpc_error_secrets(raw_msg.trim());
     if msg.is_empty() {
-        return truncate_str(&err_val.to_string(), 512);
+        return truncate_str(&redact_rpc_error_secrets(&err_val.to_string()), 512);
     }
     let Some(raw_detail) = extract_rpc_error_detail(err_val) else {
-        return msg.to_string();
+        return msg;
     };
-    let detail_compact = raw_detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let detail_compact = redact_rpc_error_secrets(
+        &raw_detail.split_whitespace().collect::<Vec<_>>().join(" "),
+    );
     if detail_compact.is_empty()
         || msg
             .to_ascii_lowercase()
             .contains(&detail_compact.to_ascii_lowercase())
     {
-        return msg.to_string();
+        return msg;
     }
     let detail_bounded = truncate_str(&detail_compact, 512);
     format!("{msg}: {detail_bounded}")
@@ -173,6 +258,31 @@ impl AcpSession {
                 },
             );
         }
+        struct PendingRpcCleanup<'a> {
+            session: &'a AcpSession,
+            id: u64,
+            expected_gen: u64,
+            armed: bool,
+        }
+        impl Drop for PendingRpcCleanup<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.session
+                        .pending_rpc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.id);
+                    self.session
+                        .invalidate_unanswered_setting(self.id, self.expected_gen);
+                }
+            }
+        }
+        let mut cleanup = PendingRpcCleanup {
+            session: self,
+            id,
+            expected_gen,
+            armed: true,
+        };
         let req = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -181,22 +291,12 @@ impl AcpSession {
         });
         if let Err(err) = write(&req).await
         {
-            self.pending_rpc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            self.invalidate_unanswered_setting(id, expected_gen);
             return Err(err);
         }
         let res = if let Some(dur) = timeout {
             match tokio::time::timeout(dur, rx).await {
                 Ok(r) => r,
                 Err(_) => {
-                    self.pending_rpc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id);
-                    self.invalidate_unanswered_setting(id, expected_gen);
                     return Err(format!("ACP request '{method}' timed out"));
                 }
             }
@@ -204,8 +304,12 @@ impl AcpSession {
             rx.await
         };
         match res {
-            Ok(Ok(val)) => Ok(val),
+            Ok(Ok(val)) => {
+                cleanup.armed = false;
+                Ok(val)
+            }
             Ok(Err(err_val)) => {
+                cleanup.armed = false;
                 if method == "session/load"
                     && err_val.pointer("/data/details").and_then(Value::as_str) == Some("Session not found")
                 {
@@ -215,7 +319,6 @@ impl AcpSession {
                 Err(format!("ACP '{method}' error: {msg}"))
             }
             Err(_) => {
-                self.invalidate_unanswered_setting(id, expected_gen);
                 Err(format!("ACP agent disconnected during '{method}'"))
             }
         }
@@ -388,5 +491,27 @@ impl AcpSession {
             ));
         }
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod rpc_tests {
+    use super::*;
+
+    #[test]
+    fn format_acp_rpc_error_message_redacts_secrets() {
+        let err = json!({
+            "message": "upstream auth failed",
+            "data": {
+                "details": "Authorization: Bearer sk-proj-secret1234567890 on https://api.example.com/v1?api_key=AIzaSySecretKey123456&token=tok_xyz123"
+            }
+        });
+        let formatted = format_acp_rpc_error_message(&err);
+        assert!(formatted.contains("Bearer [REDACTED]"), "got: {formatted}");
+        assert!(formatted.contains("api_key=[REDACTED]"), "got: {formatted}");
+        assert!(formatted.contains("token=[REDACTED]"), "got: {formatted}");
+        assert!(!formatted.contains("sk-proj-secret1234567890"), "leaked key: {formatted}");
+        assert!(!formatted.contains("AIzaSySecretKey123456"), "leaked api_key: {formatted}");
+        assert!(!formatted.contains("tok_xyz123"), "leaked token: {formatted}");
     }
 }

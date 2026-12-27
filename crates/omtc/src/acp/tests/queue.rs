@@ -298,6 +298,7 @@ for line in sys.stdin:
                 },
                 created_at_ms: now_ms(), provider_id: None,
                 provider_bound: true, client_req_id: Some("req-admission".into()),
+                merged_client_req_ids: Vec::new(),
             };
             session.commit_queue_mutation(false, |_, queue| {
                 queue.push_back(prompt.clone());

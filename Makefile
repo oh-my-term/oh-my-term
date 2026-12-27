@@ -290,7 +290,7 @@ assemble: proto-js
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/schedule.js; \
-		printf '\nwindow.__omtAgentSchedule = { SCHEDULES_KEY, SCHEDULE_LIMITS, normalizeSpec, normalizeSchedule, nextFireAfter, dueSlot, loadSchedules, saveSchedule, removeSchedule, claimSlot, recordRun };\n'; \
+		printf '\nwindow.__omtAgentSchedule = { SCHEDULES_KEY, SCHEDULE_LIMITS, normalizeSpec, normalizeSchedule, parseCronExpr, nextCronFireAfter, nextFireAfter, dueSlot, loadSchedules, saveSchedule, removeSchedule, claimSlot, recordRun };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
 	sed 's/^export //' $(JS_DIR)/agent/tools.js; \

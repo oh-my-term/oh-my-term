@@ -425,6 +425,43 @@ def test_brotli_companion_and_ci_size_budget_gate() -> None:
         )
         assert cp.returncode == 0, cp.stderr
 
+        # Mismatched .tar.br payload (even with matching sha256/size in manifest)
+        # must fail decompressed-tar parity validation.
+        import shutil as _shutil
+        import subprocess as _subprocess
+        fake_tar = b"not-the-same-tar-stream"
+        br_cli = _shutil.which("brotli")
+        if br_cli:
+            fake_br = _subprocess.run([br_cli, "-q", "1", "-c"], input=fake_tar, capture_output=True, check=True).stdout
+        else:
+            import brotli as _pybrotli  # type: ignore[import-not-found]
+            fake_br = _pybrotli.compress(fake_tar, quality=1)
+        orig_br_bytes = bundle_br.read_bytes()
+        orig_manifest_bytes = version_manifest.read_bytes()
+        try:
+            bundle_br.write_bytes(fake_br)
+            tampered = json.loads(orig_manifest_bytes)
+            tampered.pop("signature")
+            tampered["bundle"]["brotli"]["size"] = len(fake_br)
+            tampered["bundle"]["brotli"]["sha256"] = hashlib.sha256(fake_br).hexdigest()
+            version_manifest.write_text(json.dumps(tampered, separators=(",", ":"), sort_keys=True))
+            assert run(SIGN_SCRIPT, key_path, version_manifest).returncode == 0
+            (dist / "omta-update.json").write_bytes(version_manifest.read_bytes())
+            cp_bad = run(
+                sys.executable,
+                VALIDATOR_SCRIPT,
+                "--dist-dir",
+                dist,
+                "--pubkey-b64",
+                pubkey_b64,
+            )
+            assert cp_bad.returncode != 0
+            assert "differs from bundle.tar.gz" in cp_bad.stderr
+        finally:
+            bundle_br.write_bytes(orig_br_bytes)
+            version_manifest.write_bytes(orig_manifest_bytes)
+            (dist / "omta-update.json").write_bytes(orig_manifest_bytes)
+
         # CI size budget gate: a manifest declaring > 6 MiB must fail loudly
         # before publishing rather than failing on user install.
         oversize = json.loads(version_manifest.read_text())
