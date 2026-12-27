@@ -473,6 +473,8 @@ impl AcpSession {
                 st.pid = 0;
                 st.agent_state = "sleeping".into();
                 st.turn_active = false;
+                st.autonomous_turn_active = false;
+                st.codex_thread_active = false;
                 st.turn_cancelled = false;
                 st.active_turn_id = None;
                 st.emit_event(json!({"type": "agent_status", "state": "sleeping"}));
@@ -1475,7 +1477,38 @@ impl AcpSession {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.active_turn_id.clone().map(|turn_id| (st.child_gen, turn_id))
         });
-        let Some((expected_gen, turn_id)) = target else { return };
+        let Some((expected_gen, turn_id)) = target else {
+            // Allow Stop/Cancel to interrupt an autonomous Codex turn (e.g. native Goal runner)
+            // when no user-initiated prompt turn is active.
+            let autonomous = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.running && !st.sleeping && st.autonomous_turn_active {
+                    let pending = std::mem::take(&mut st.pending_permissions);
+                    Some((st.child_gen, st.acp_session_id.clone(), pending))
+                } else {
+                    None
+                }
+            };
+            if let Some((expected_gen, acp_sid, pending)) = autonomous {
+                for (_, perm) in pending {
+                    let _ = perm.tx.send(PermissionDecision::Cancelled);
+                }
+                if let Some(acp_sid) = acp_sid {
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": acp_sid },
+                    });
+                    let _ = self.send_json_line(&payload, Duration::from_millis(500), |st| {
+                        if !st.running || st.sleeping || st.child_gen != expected_gen || !st.autonomous_turn_active {
+                            return Err("autonomous turn already ended before cancel write".into());
+                        }
+                        Ok(())
+                    }, |_| {}).await;
+                }
+            }
+            return;
+        };
 
         let removal = self.commit_queue_mutation(false, |st, queue| {
             if st.child_gen != expected_gen || st.active_turn_id.as_deref() != Some(&turn_id) {

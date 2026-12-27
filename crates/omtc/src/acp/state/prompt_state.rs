@@ -172,6 +172,7 @@ impl SessionState {
             journaled,
         });
         self.running_tool_ids.clear();
+        self.autonomous_turn_active = false;
         self.turn_active = true;
         self.turn_cancelled = false;
         self.steer_waiters = Some(Vec::new());

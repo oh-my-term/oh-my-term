@@ -565,7 +565,7 @@ impl AcpSession {
                 "exited"
             } else if !st.pending_permissions.is_empty() {
                 "awaiting_permission"
-            } else if st.turn_active {
+            } else if st.turn_active || st.autonomous_turn_active {
                 "running_tool"
             } else {
                 "idle"

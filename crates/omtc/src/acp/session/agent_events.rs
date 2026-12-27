@@ -369,8 +369,11 @@ impl AcpSession {
         if kind == "session_info_update" {
             let goal_update = parse_air_goal_update(update);
             let title_update = extract_agent_session_title(update);
-            if goal_update.is_some() || title_update.is_some() {
-                let (goal_updated, synced_title) = {
+            let codex_status = (self.agent_id == "codex")
+                .then(|| parse_codex_thread_status(update))
+                .flatten();
+            if goal_update.is_some() || title_update.is_some() || codex_status.is_some() {
+                let (goal_updated, synced_title, status_notify, status_persist, status_drain) = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.child_gen == my_gen && st.running {
                         let g = if let Some(goal) = goal_update {
@@ -387,9 +390,60 @@ impl AcpSession {
                                 .filter(|t| st.synced_session_name.as_deref() != Some(*t))
                                 .and_then(|t| st.apply_agent_synced_name(t))
                         };
-                        (g, t)
+                        let mut notify = false;
+                        let mut persist = false;
+                        let mut drain = false;
+                        if let Some(status) = codex_status
+                            && !st.sleeping
+                            && !st.resuming
+                            && !st.replaying_history
+                            && !st.suppress_replay_updates
+                            && session_update_matches_locked(&params, &st)
+                        {
+                            match status {
+                                CodexThreadStatus::Active => {
+                                    st.codex_thread_active = true;
+                                    st.last_activity_ms = now_ms();
+                                    if !st.turn_active {
+                                        st.autonomous_turn_active = true;
+                                        if st.pending_permissions.is_empty() && st.agent_state == "idle" {
+                                            let next = if st.running_tool_ids.is_empty() {
+                                                "thinking"
+                                            } else {
+                                                "running_tool"
+                                            };
+                                            st.agent_state = next.into();
+                                            st.activity_completed_unread = false;
+                                            st.emit_event(json!({"type": "agent_status", "state": next}));
+                                            notify = true;
+                                        }
+                                    }
+                                }
+                                CodexThreadStatus::Idle | CodexThreadStatus::Other => {
+                                    st.codex_thread_active = false;
+                                    if st.autonomous_turn_active {
+                                        st.autonomous_turn_active = false;
+                                        st.running_tool_ids.clear();
+                                        st.flush_text();
+                                        if !st.turn_active
+                                            && st.pending_permissions.is_empty()
+                                            && matches!(st.agent_state.as_str(), "thinking" | "running_tool")
+                                        {
+                                            st.agent_state = "idle".into();
+                                            st.activity_completed_unread = true;
+                                            st.last_activity_ms = now_ms();
+                                            st.emit_event(json!({"type": "agent_status", "state": "idle"}));
+                                            notify = true;
+                                            persist = true;
+                                            drain = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (g, t, notify, persist, drain)
                     } else {
-                        (false, None)
+                        (false, None, false, false, false)
                     }
                 };
                 if let Some(ref title) = synced_title {
@@ -398,12 +452,17 @@ impl AcpSession {
                         "name": title,
                     }));
                     self.notify_catalog();
+                } else if status_notify {
+                    self.notify_catalog();
                 }
                 if goal_updated {
                     self.goal_changed.notify_waiters();
                 }
-                if goal_updated || synced_title.is_some() {
+                if goal_updated || synced_title.is_some() || status_persist {
                     let _ = self.persist_to_disk();
+                }
+                if status_drain {
+                    self.drain_next_queued_prompt();
                 }
                 return;
             }
@@ -461,11 +520,30 @@ impl AcpSession {
                 .collect();
             Value::Array(commands)
         });
-        let (turn_id, orphaned_perms) = {
+        let (turn_id, orphaned_perms, promoted_autonomous) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(turn_id) = st.record_session_update(my_gen, commands) else {
                 return;
             };
+            // If Codex started an autonomous turn (e.g. native Goal runner) right
+            // as the previous user turn completed, threadStatus=active may have
+            // arrived before complete_turn set turn_active=false. Promote back to
+            // active as soon as live autonomous turn events arrive.
+            let mut promoted = false;
+            if self.agent_id == "codex"
+                && !st.turn_active
+                && !st.autonomous_turn_active
+                && st.codex_thread_active
+                && st.pending_permissions.is_empty()
+                && st.agent_state == "idle"
+                && matches!(
+                    kind,
+                    "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+                )
+            {
+                st.autonomous_turn_active = true;
+                promoted = true;
+            }
             let orphaned_perms = if matches!(kind, "tool_call" | "tool_call_update")
                 && st.record_tool_lifecycle(my_gen, update)
             {
@@ -473,6 +551,16 @@ impl AcpSession {
             } else {
                 Vec::new()
             };
+            if promoted {
+                let next = if st.running_tool_ids.is_empty() {
+                    "thinking"
+                } else {
+                    "running_tool"
+                };
+                st.agent_state = next.into();
+                st.activity_completed_unread = false;
+                st.emit_event(json!({"type": "agent_status", "state": next}));
+            }
             match kind {
                 "agent_message_chunk" | "agent_thought_chunk" => {
                     if is_antigravity(&self.agent_id)
@@ -492,12 +580,19 @@ impl AcpSession {
                         "agent_thought_chunk"
                     };
                     st.queue_text(kind, turn_id, extract_content_text(update.get("content")));
+                    drop(st);
+                    if promoted {
+                        self.notify_catalog();
+                    }
                     return;
                 }
                 _ => st.flush_text(),
             }
-            (turn_id, orphaned_perms)
+            (turn_id, orphaned_perms, promoted)
         };
+        if promoted_autonomous {
+            self.notify_catalog();
+        }
         for perm in orphaned_perms {
             let _ = perm.tx.send(PermissionDecision::Cancelled);
         }
@@ -509,7 +604,10 @@ impl AcpSession {
                 self.emit_event(ev);
                 let changed = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.turn_active || st.child_gen != my_gen || !st.pending_permissions.is_empty() {
+                    if (!st.turn_active && !st.autonomous_turn_active)
+                        || st.child_gen != my_gen
+                        || !st.pending_permissions.is_empty()
+                    {
                         return;
                     }
                     // A tool finishing does not imply all parallel calls are done.

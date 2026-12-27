@@ -770,6 +770,8 @@ impl AcpSession {
                 return;
             }
             st.turn_active = false;
+            st.autonomous_turn_active = false;
+            st.codex_thread_active = false;
             st.turn_cancelled = false;
             st.active_turn_id = None;
             st.sleeping = true;

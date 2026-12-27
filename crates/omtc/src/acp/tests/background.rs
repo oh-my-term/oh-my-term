@@ -1448,3 +1448,183 @@ async fn claude_background_permission_prompts_in_ask_mode_and_cancels_when_task_
     assert!(sess.state.lock().unwrap().background_reap_eligible());
     sess.kill().await;
 }
+
+const MOCK_CODEX_AUTONOMOUS_GOAL_SCRIPT: &str = r#"
+import json, os, sys, threading, time
+
+sid = "codex-goal-thread-1"
+gate = os.environ["GOAL_GATE"]
+done_gate = os.environ["GOAL_DONE_GATE"]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def autonomous_goal_worker():
+    while not os.path.exists(gate):
+        time.sleep(0.02)
+    # Codex native Goal runner starts an autonomous turn without session/prompt.
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid,
+        "update": {
+            "sessionUpdate": "session_info_update",
+            "_meta": {"codex": {"threadStatus": {"type": "active", "activeFlags": []}}},
+        },
+    }})
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid,
+        "update": {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-goal-1",
+            "title": "Guardian Review",
+            "status": "in_progress",
+        },
+    }})
+    time.sleep(0.05)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid,
+        "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-goal-1",
+            "status": "completed",
+        },
+    }})
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid,
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "goal-turn-progress"},
+        },
+    }})
+    while not os.path.exists(done_gate):
+        time.sleep(0.02)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": sid,
+        "update": {
+            "sessionUpdate": "session_info_update",
+            "_meta": {"codex": {"threadStatus": {"type": "idle"}}},
+        },
+    }})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "MockCodexGoal", "version": "2.16.0"},
+            "agentCapabilities": {"loadSession": True},
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif m == "session/prompt":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        threading.Thread(target=autonomous_goal_worker, daemon=True).start()
+    elif m == "session/cancel":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": {"codex": {"threadStatus": {"type": "idle"}}},
+            },
+        }})
+"#;
+
+#[test]
+fn parse_codex_thread_status_handles_active_idle_and_other() {
+    assert_eq!(
+        parse_codex_thread_status(&json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {"codex": {"threadStatus": {"type": "active", "activeFlags": []}}}
+        })),
+        Some(CodexThreadStatus::Active)
+    );
+    assert_eq!(
+        parse_codex_thread_status(&json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {"codex": {"threadStatus": {"type": "idle"}}}
+        })),
+        Some(CodexThreadStatus::Idle)
+    );
+    assert_eq!(
+        parse_codex_thread_status(&json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {"codex": {"threadStatus": {"type": "systemError"}}}
+        })),
+        Some(CodexThreadStatus::Other)
+    );
+    assert_eq!(
+        parse_codex_thread_status(&json!({"sessionUpdate": "session_info_update"})),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_autonomous_goal_turn_tracks_running_state_and_persists_on_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let script = write_script(&dir, "codex_goal.py", MOCK_CODEX_AUTONOMOUS_GOAL_SCRIPT);
+    let gate = dir.path().join("go");
+    let done_gate = dir.path().join("done");
+    let mgr = Arc::new(AcpManager::new_with_store_dir(store_dir.clone()));
+    let mut desc = python_agent("codex", "Codex", &script);
+    desc.env.insert("GOAL_GATE".into(), gate.to_string_lossy().into_owned());
+    desc.env.insert("GOAL_DONE_GATE".into(), done_gate.to_string_lossy().into_owned());
+    let (sess, _tx, mut rx) = spawn_test_acp_ready(
+        &mgr,
+        "acp-codex-autonomous-goal",
+        &dir.path().to_string_lossy(),
+        desc,
+    )
+    .await;
+    wait_test_acp_idle(&sess).await;
+
+    sess.submit_prompt("start goal".into(), vec![], None, None).await;
+    while recv_event(&mut rx).await["event"]["type"] != "turn_done" {}
+    wait_test_acp_idle(&sess).await;
+
+    // Trigger autonomous Codex Goal turn after session/prompt already returned.
+    std::fs::write(&gate, "1").unwrap();
+    let mut states = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let ev = recv_event(&mut rx).await;
+        if ev["event"]["type"] == "agent_status"
+            && let Some(s) = ev["event"]["state"].as_str()
+        {
+            states.push(s.to_string());
+        }
+        if ev["event"]["type"] == "agent_message_chunk"
+            && ev["event"]["text"] == "goal-turn-progress"
+        {
+            break;
+        }
+    }
+    assert!(states.contains(&"thinking".to_string()), "expected thinking state, got {states:?}");
+    assert!(states.contains(&"running_tool".to_string()), "expected running_tool state, got {states:?}");
+    {
+        let st = sess.state.lock().unwrap();
+        assert!(st.autonomous_turn_active);
+        assert_eq!(st.agent_state, "thinking");
+        assert!(!st.background_reap_eligible());
+        assert!(!st.can_hibernate_for_upgrade());
+    }
+
+    // Complete autonomous turn via threadStatus=idle -> returns to idle and persists.
+    std::fs::write(&done_gate, "1").unwrap();
+    wait_test_acp_idle(&sess).await;
+    {
+        let st = sess.state.lock().unwrap();
+        assert!(!st.autonomous_turn_active);
+        assert_eq!(st.agent_state, "idle");
+        assert!(st.background_reap_eligible());
+    }
+    let persisted = std::fs::read_to_string(store_dir.join("acp-codex-autonomous-goal.json")).unwrap();
+    assert!(persisted.contains("goal-turn-progress"));
+    sess.kill().await;
+}

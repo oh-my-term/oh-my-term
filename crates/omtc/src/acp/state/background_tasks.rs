@@ -184,6 +184,8 @@ impl SessionState {
     pub(in crate::acp) fn clear_background_tasks(&mut self) {
         self.background_tasks.clear();
         self.active_background_turn_id = None;
+        self.autonomous_turn_active = false;
+        self.codex_thread_active = false;
         self.running_tool_ids.clear();
         self.subagents.clear();
         if !self.claude_tasks.is_empty() {
@@ -342,7 +344,7 @@ impl SessionState {
             .trim()
             .to_ascii_lowercase();
         self.sync_background_tasks_gen();
-        if self.turn_active {
+        if self.turn_active || self.autonomous_turn_active {
             match status.as_str() {
                 "completed" | "failed" | "cancelled" | "canceled" | "error" | "rejected" => {
                     self.running_tool_ids.remove(&tool_id);
@@ -378,6 +380,7 @@ impl SessionState {
     pub(in crate::acp) fn background_reap_eligible(&self) -> bool {
         !self.resuming
             && !self.turn_active
+            && !self.autonomous_turn_active
             && self.supports_load_session
             && self.acp_session_id.is_some()
             && self.queued_prompts.is_empty()

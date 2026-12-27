@@ -875,6 +875,8 @@ struct SessionState {
     deleted: bool,
     exit_code: Option<i32>,
     turn_active: bool,
+    codex_thread_active: bool,
+    autonomous_turn_active: bool,
     turn_cancelled: bool,
     active_turn_id: Option<String>,
     acp_session_id: Option<String>,
@@ -2014,6 +2016,26 @@ fn parse_goal_command(raw: &str) -> Option<GoalCommand> {
         "pause" => Some(GoalCommand::Pause),
         "resume" => Some(GoalCommand::Resume),
         _ => Some(GoalCommand::Set(body.to_string())),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexThreadStatus {
+    Active,
+    Idle,
+    Other,
+}
+
+fn parse_codex_thread_status(update: &Value) -> Option<CodexThreadStatus> {
+    let status_type = update
+        .pointer("/_meta/codex/threadStatus/type")
+        .and_then(Value::as_str)?
+        .trim();
+    match status_type {
+        "active" => Some(CodexThreadStatus::Active),
+        "idle" => Some(CodexThreadStatus::Idle),
+        "" => None,
+        _ => Some(CodexThreadStatus::Other),
     }
 }
 
