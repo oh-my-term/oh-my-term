@@ -1883,27 +1883,46 @@
         });
     }
 
+    _closePageCreateDialog() {
+        const active = this._pageCreateDialog;
+        if (!active) return;
+        this._pageCreateDialog = null;
+        try { active.cleanup?.(); } catch (_) { /* ignore */ }
+        try { active.root?.remove(); } catch (_) { /* ignore */ }
+        this._schedulePageBoundsSync();
+    }
+
     async openNewPageSessionDialog() {
+        if (this._pageCreateDialog?.root?.isConnected) {
+            this._pageCreateDialog.urlInput?.focus({ preventScroll: true });
+            return;
+        }
         const presets = this._pageSessionPresets();
-        const overlay = document.createElement('div');
-        overlay.className = 'modal-overlay show page-create-modal';
-        overlay.setAttribute('role', 'dialog');
-        overlay.setAttribute('aria-modal', 'true');
+        const view = this._splitView || null;
+        const floating = Boolean(view);
 
-        const box = document.createElement('div');
-        box.className = 'modal-box';
-        box.style.maxWidth = '460px';
-
+        const header = document.createElement('header');
+        header.className = 'page-create-header';
         const h3 = document.createElement('h3');
+        h3.id = 'pageCreateTitle';
         h3.textContent = this._pageT('page_new_title');
-        box.appendChild(h3);
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'split-inputbox-close page-create-close';
+        closeBtn.textContent = '×';
+        closeBtn.title = this._pageT('close');
+        closeBtn.setAttribute('aria-label', closeBtn.title);
+        header.append(h3, closeBtn);
+
+        const body = document.createElement('div');
+        body.className = 'page-create-body';
 
         const hint = document.createElement('p');
         hint.className = 'page-create-hint';
         hint.textContent = this._pageSessionsSupported()
             ? this._pageT('page_new_hint')
             : this._pageT('page_desktop_shell_required');
-        box.appendChild(hint);
+        body.appendChild(hint);
 
         const presetRow = document.createElement('div');
         presetRow.className = 'page-preset-row';
@@ -1911,13 +1930,11 @@
 
         const urlInput = document.createElement('input');
         urlInput.type = 'url';
-        urlInput.className = 'modal-input';
         urlInput.value = presets[0].url;
         urlInput.placeholder = 'https://gemini.google.com/app';
 
         const nameInput = document.createElement('input');
         nameInput.type = 'text';
-        nameInput.className = 'modal-input';
         nameInput.value = presets[0].name;
         nameInput.placeholder = this._pageT('page_name_placeholder');
 
@@ -1936,19 +1953,19 @@
             presetBtns.push(b);
             presetRow.appendChild(b);
         }
-        box.appendChild(presetRow);
+        body.appendChild(presetRow);
 
         const urlLabel = document.createElement('label');
-        urlLabel.className = 'page-field-label';
+        urlLabel.className = 'modal-field page-field-label';
         urlLabel.textContent = 'URL';
         urlLabel.appendChild(urlInput);
-        box.appendChild(urlLabel);
+        body.appendChild(urlLabel);
 
         const nameLabel = document.createElement('label');
-        nameLabel.className = 'page-field-label';
+        nameLabel.className = 'modal-field page-field-label';
         nameLabel.textContent = this._pageT('page_name_label');
         nameLabel.appendChild(nameInput);
-        box.appendChild(nameLabel);
+        body.appendChild(nameLabel);
 
         const yoloRow = document.createElement('label');
         yoloRow.className = 'page-yolo-checkbox';
@@ -1958,7 +1975,7 @@
         const yoloText = document.createElement('span');
         yoloText.textContent = this._pageT('page_yolo_enable_label');
         yoloRow.append(yoloInput, yoloText);
-        box.appendChild(yoloRow);
+        body.appendChild(yoloRow);
 
         const actions = document.createElement('div');
         actions.className = 'modal-actions';
@@ -1971,17 +1988,92 @@
         okBtn.className = 'modal-btn primary';
         okBtn.textContent = this._pageT('create');
         actions.append(cancelBtn, okBtn);
-        box.appendChild(actions);
-        overlay.appendChild(box);
-        document.body.appendChild(overlay);
+        body.appendChild(actions);
+
+        const events = typeof AbortController === 'function' ? new AbortController() : null;
+        const signalOpt = events ? { signal: events.signal } : undefined;
+        let root;
+        let container;
+
+        if (floating) {
+            const win = document.createElement('section');
+            win.className = 'page-create-window';
+            win.setAttribute('role', 'dialog');
+            win.setAttribute('aria-labelledby', h3.id);
+            win.append(header, body);
+            root = win;
+            container = win;
+            document.body.appendChild(win);
+
+            const viewport = window.visualViewport;
+            const place = (x, y) => {
+                const left = viewport?.offsetLeft || 0;
+                const top = viewport?.offsetTop || 0;
+                const width = viewport?.width || window.innerWidth || 1024;
+                const height = viewport?.height || window.innerHeight || 768;
+                win.style.maxWidth = Math.max(0, width - 24) + 'px';
+                win.style.maxHeight = Math.max(0, height - 24) + 'px';
+                const rect = win.getBoundingClientRect();
+                const w = rect.width || Math.min(440, Math.max(280, width - 24));
+                const h = rect.height || 340;
+                const clamp = (pos, origin, avail, size) =>
+                    Math.max(origin + 12, Math.min(pos, origin + avail - size - 12));
+                win.style.left = clamp(x ?? left + (width - w) / 2, left, width, w) + 'px';
+                win.style.top = clamp(y ?? top + (height - h) / 2, top, height, h) + 'px';
+            };
+            const reposition = () => place(view.pageCreatePosition?.x, view.pageCreatePosition?.y);
+            reposition();
+            if (typeof this._dragFloatingPanel === 'function') {
+                this._dragFloatingPanel(header, win, ({ x, y }) => {
+                    const bounds = win.parentElement?.getBoundingClientRect?.() || { left: 0, top: 0 };
+                    view.pageCreatePosition = { x: x + bounds.left, y: y + bounds.top };
+                    place(view.pageCreatePosition.x, view.pageCreatePosition.y);
+                    this._schedulePageBoundsSync();
+                }, () => {
+                    const { left: x, top: y } = win.getBoundingClientRect();
+                    view.pageCreatePosition = { x, y };
+                    this._schedulePageBoundsSync();
+                });
+            }
+            window.addEventListener('resize', reposition, signalOpt);
+            viewport?.addEventListener('resize', reposition, signalOpt);
+            viewport?.addEventListener('scroll', reposition, signalOpt);
+        } else {
+            const overlay = document.createElement('div');
+            overlay.className = 'modal-overlay show page-create-modal';
+            overlay.setAttribute('role', 'dialog');
+            overlay.setAttribute('aria-modal', 'true');
+            overlay.setAttribute('aria-labelledby', h3.id);
+
+            const card = document.createElement('div');
+            card.className = 'modal-content page-create-card';
+            card.append(header, body);
+            overlay.appendChild(card);
+            root = overlay;
+            container = card;
+            document.body.appendChild(overlay);
+            overlay.addEventListener('click', (ev) => {
+                if (ev.target === overlay) this._closePageCreateDialog();
+            });
+        }
+
+        this._pageCreateDialog = {
+            root,
+            urlInput,
+            cleanup: () => events?.abort(),
+        };
         this._schedulePageBoundsSync();
 
-        const close = () => {
-            overlay.remove();
-            this._schedulePageBoundsSync();
-        };
+        const close = () => this._closePageCreateDialog();
+        closeBtn.addEventListener('click', close);
         cancelBtn.addEventListener('click', close);
-        overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(); });
+        container.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape' && !ev.isComposing) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                close();
+            }
+        });
         const submit = async () => {
             const url = urlInput.value.trim();
             if (!url) return;
@@ -2001,9 +2093,13 @@
             }
         };
         okBtn.addEventListener('click', () => { void submit(); });
-        urlInput.addEventListener('keydown', (ev) => {
-            if (ev.key === 'Enter') { ev.preventDefault(); void submit(); }
-            if (ev.key === 'Escape') close();
-        });
+        const onInputEnter = (ev) => {
+            if (ev.key === 'Enter' && !ev.isComposing) {
+                ev.preventDefault();
+                void submit();
+            }
+        };
+        urlInput.addEventListener('keydown', onInputEnter);
+        nameInput.addEventListener('keydown', onInputEnter);
         urlInput.focus();
     }

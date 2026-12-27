@@ -23328,6 +23328,62 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
     background: color-mix(in srgb, var(--omt-accent) 18%, transparent);
     color: var(--omt-accent);
 }
+.page-create-window {
+    position: fixed;
+    z-index: 1100;
+    box-sizing: border-box;
+    width: min(440px, calc(100vw - 24px));
+    max-height: calc(100dvh - 24px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--omt-surface);
+    color: var(--omt-text);
+    border: 1px solid var(--omt-border);
+    border-radius: var(--omt-radius);
+    box-shadow: var(--omt-shadow);
+    animation: omt-modal-in 0.14s ease-out;
+}
+body.theme-light .page-create-window { background: var(--omt-surface); }
+.modal-content.page-create-card {
+    max-width: 460px;
+    padding: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+}
+.page-create-header {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px 8px 16px;
+    background: var(--omt-surface-raised);
+    border-bottom: 1px solid var(--omt-border);
+    color: var(--omt-text);
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+}
+.page-create-header:active { cursor: grabbing; }
+.page-create-card .page-create-header { cursor: default; }
+body.theme-light .page-create-header { background: var(--omt-surface-raised); }
+.page-create-header h3,
+.modal-content.page-create-card .page-create-header h3,
+body.theme-light .modal-content.page-create-card .page-create-header h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--omt-text);
+    text-shadow: none;
+}
+.page-create-body {
+    padding: 14px 16px 16px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+.page-create-body .modal-actions { margin-top: 12px; padding-top: 12px; }
 .page-create-hint { font-size: 12px; color: var(--omt-muted); margin: 0 0 10px; line-height: 1.5; }
 .page-preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .page-preset-btn {
@@ -23346,7 +23402,9 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
     font-weight: 600;
 }
 .page-field-label { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--omt-muted); }
-.page-yolo-checkbox { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0 12px; font-size: 12px; color: var(--omt-text); cursor: pointer; }
+.page-field-label input { width: 100%; box-sizing: border-box; }
+.page-yolo-checkbox { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0 12px; font-size: 12px; line-height: 1.5; color: var(--omt-text); cursor: pointer; }
+.page-yolo-checkbox input { margin-top: 2px; accent-color: var(--omt-accent); flex: none; }
 
 /* --- Inline Trust Context & One-Time Scope -------------------------------- */
 .tofu-action-context {

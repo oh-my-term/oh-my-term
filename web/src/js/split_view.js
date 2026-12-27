@@ -1138,6 +1138,7 @@
         this._hideTerminalSelectionOverlay?.();
         this.cancelKeyboardHolds?.();
         view.broadcast?.close();
+        this._closePageCreateDialog?.();
         view.titleTooltip?.remove();
         view.flights?.forEach(flight => flight.cancel());
         view.pulse?.cancel();
@@ -1367,6 +1368,7 @@
         view.resizeObserver?.disconnect();
         clearTimeout(view.resizeTimer);
         view.broadcast?.close();
+        this._closePageCreateDialog?.();
         for (const sid of Array.from(view.filePanels.keys())) this._closeSplitFilesPanel(sid);
         for (const sid of Array.from(view.subTermPanels?.keys() || [])) this._closeSplitSubTermPanel(sid);
         view.filesLayer.remove();

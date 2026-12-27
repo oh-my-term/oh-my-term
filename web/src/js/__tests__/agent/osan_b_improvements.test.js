@@ -1896,4 +1896,49 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
         acpApp._agentClearWatchersForChat('chat-acp-auto');
         localStorage.removeItem('omt_agent_recovery_v1');
     });
+
+    it('renders New Page Session as a floating window in Split View and a styled modal-content card outside Split View', async () => {
+        const PageMixin = loadMixinClass('page_sessions.js');
+        document.body.innerHTML = '';
+
+        // 1) Split View mode: floating window directly on document.body (no full-screen .modal-overlay)
+        const splitApp = new PageMixin();
+        splitApp._splitView = { panes: new Map() };
+        splitApp._pageSessionsSupported = () => true;
+        splitApp._schedulePageBoundsSync = vi.fn();
+        splitApp._dragFloatingPanel = vi.fn();
+        splitApp.t = (k) => k;
+
+        await splitApp.openNewPageSessionDialog();
+        const win = document.querySelector('.page-create-window');
+        expect(win).toBeTruthy();
+        expect(document.querySelector('.modal-overlay.page-create-modal')).toBeNull();
+        expect(win.querySelector('.page-create-header h3')).toBeTruthy();
+        expect(win.querySelector('.page-create-close')).toBeTruthy();
+        expect(win.querySelectorAll('.modal-field input').length).toBe(2);
+        expect(splitApp._dragFloatingPanel).toHaveBeenCalledTimes(1);
+
+        // Repeat open reuses the existing floating window instead of stacking duplicates
+        await splitApp.openNewPageSessionDialog();
+        expect(document.querySelectorAll('.page-create-window').length).toBe(1);
+
+        // Escape inside the window closes it cleanly
+        win.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        expect(document.querySelector('.page-create-window')).toBeNull();
+
+        // 2) Normal View mode: .modal-overlay wrapping styled .modal-content.page-create-card (never bare .modal-box)
+        const normalApp = new PageMixin();
+        normalApp._splitView = null;
+        normalApp._pageSessionsSupported = () => true;
+        normalApp._schedulePageBoundsSync = vi.fn();
+        normalApp.t = (k) => k;
+
+        await normalApp.openNewPageSessionDialog();
+        const overlay = document.querySelector('.modal-overlay.page-create-modal');
+        expect(overlay).toBeTruthy();
+        expect(overlay.querySelector('.modal-content.page-create-card')).toBeTruthy();
+        expect(overlay.querySelector('.modal-box')).toBeNull();
+        overlay.querySelector('.page-create-close').click();
+        expect(document.querySelector('.modal-overlay.page-create-modal')).toBeNull();
+    });
 });
