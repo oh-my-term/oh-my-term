@@ -56,6 +56,7 @@ function setupDom() {
         <div id="fileList"></div>
         <div id="fileEditor"></div>
         <div id="fileEditorToolbar">
+            <button id="fileEditorBackBtn" type="button" class="header-btn file-editor-back-btn" data-act="file-editor-back"><span>←</span> <span class="file-editor-back-label" data-i18n="files_back">Back</span></button>
             <button id="fileEditorToggleView"></button>
             <button id="fileCopyText"><span></span></button>
             <button id="fileCopyRich"></button>
@@ -382,5 +383,97 @@ describe('zoomed stage CSS keeps the zoomed image scrollable', () => {
         const stage = stylesSource.match(/\.file-media-stage\s*{[^}]*overflow:\s*auto;[^}]*}/);
         expect(stage).toBeTruthy();
         expect(stage[0]).toMatch(/overflow:\s*auto/);
+    });
+});
+
+describe('file viewer back navigation for uploaded attachments and session file links', () => {
+    beforeEach(() => {
+        vi.useRealTimers();
+        localStorage.clear();
+        setupDom();
+    });
+
+    it('shows Back to session and returns straight to terminal when opened from a session', () => {
+        const app = loadApp();
+        app._fileT = key => ({ files_back: '返回', files_back_to_session: '返回会话' }[key] || key);
+        app.switchView = vi.fn();
+        app.fileListDir = vi.fn();
+
+        app._fileState()._openedFromSession = true;
+        app.fileOpen('/tmp/omtc/user/upload.png');
+
+        const backBtn = document.getElementById('fileEditorBackBtn');
+        expect(backBtn.classList.contains('is-session-return')).toBe(true);
+        expect(backBtn.querySelector('.file-editor-back-label').textContent).toBe('返回会话');
+
+        app.fileEditorBack();
+        expect(app.switchView).toHaveBeenCalledWith('terminal');
+        expect(app.fileListDir).not.toHaveBeenCalled();
+        expect(app._fileState()._openedFromSession).toBe(false);
+        expect(backBtn.classList.contains('is-session-return')).toBe(false);
+        expect(backBtn.querySelector('.file-editor-back-label').textContent).toBe('返回');
+    });
+
+    it('returns to the parent directory list when opened normally from Files', () => {
+        const app = loadApp();
+        app._fileT = key => ({ files_back: '返回', files_back_to_session: '返回会话' }[key] || key);
+        app.switchView = vi.fn();
+        app.fileListDir = vi.fn();
+
+        app.fileOpen('/tmp/note.txt');
+        const backBtn = document.getElementById('fileEditorBackBtn');
+        expect(backBtn.classList.contains('is-session-return')).toBe(false);
+        expect(backBtn.querySelector('.file-editor-back-label').textContent).toBe('返回');
+
+        app.fileEditorBack();
+        expect(app.switchView).not.toHaveBeenCalled();
+        expect(app.fileListDir).toHaveBeenCalledWith('/tmp', 'note.txt');
+    });
+
+    it('wires ACP local attachment preview modal back button and popup-escape fallback for Android back', async () => {
+        const { AcpSessionView } = await import('../acp_view.js');
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        let escapeHandler = null;
+        const unregister = vi.fn();
+        const view = new AcpSessionView(host, {
+            sessionId: 's-1',
+            session: { id: 's-1', agent_id: 'codex' },
+            t: (k) => ({ files_back: '返回', close: '关闭' }[k] || k),
+            registerTaskPopup: (_el, onDismiss) => {
+                escapeHandler = onDismiss;
+                return unregister;
+            },
+        });
+
+        await view._openLocalAttachmentPreview({
+            name: 'homework.jpg',
+            kind: 'image',
+            mime_type: 'image/jpeg',
+            previewUrl: 'data:image/jpeg;base64,AA==',
+        });
+
+        const modal = host.querySelector('.acp-attach-modal');
+        expect(modal).toBeTruthy();
+        const backBtn = modal.querySelector('.acp-attach-modal-back');
+        expect(backBtn).toBeTruthy();
+        expect(backBtn.textContent).toContain('返回');
+        expect(escapeHandler).toBeTypeOf('function');
+
+        // System back / Escape closes the preview cleanly
+        escapeHandler();
+        expect(host.querySelector('.acp-attach-modal')).toBeNull();
+        expect(unregister).toHaveBeenCalledTimes(1);
+
+        // Re-open and close via the top-left Back button
+        await view._openLocalAttachmentPreview({
+            name: 'homework.jpg',
+            kind: 'image',
+            mime_type: 'image/jpeg',
+            previewUrl: 'data:image/jpeg;base64,AA==',
+        });
+        host.querySelector('.acp-attach-modal-back').click();
+        expect(host.querySelector('.acp-attach-modal')).toBeNull();
+        view.destroy();
     });
 });

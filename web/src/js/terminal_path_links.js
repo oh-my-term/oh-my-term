@@ -295,6 +295,8 @@ function openTerminalPath(app, path, sid, jumpOpts) {
         app._renderSplitChrome?.();
     } else {
         app.switchView('files');
+        const state = app._fileState?.();
+        if (state) state._openedFromSession = true;
     }
     return navigateFilesPath(app, path, jumpOpts);
 }

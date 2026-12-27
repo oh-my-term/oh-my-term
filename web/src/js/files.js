@@ -407,7 +407,10 @@
             this._syncMobileLandscapeHeader?.();
         } else {
             const files = this._getFilesInstance(this.currentSessionId);
-            if (files) files.activeView = 'terminal';
+            if (files) {
+                files.activeView = 'terminal';
+                files._openedFromSession = false;
+            }
             this._syncCurrentFilesInstance();
             termEl.style.display = '';
             // _showSession leaves the current session's per-session element
@@ -648,6 +651,7 @@
 
     fileListDir(path, revealName = null) {
         this._closeFilesPathEditor();
+        this._fileState()._openedFromSession = false;
         this._fileState()._filesPathNavSeq = (this._fileState()._filesPathNavSeq || 0) + 1;
         const sessionId = this._fileSurfaceSessionId();
         if (sessionId) {
@@ -2382,6 +2386,7 @@
         const fileToolbar = this._filesElement('fileToolbar');
         if (fileToolbar) fileToolbar.style.display = 'none';
         this._filesElement('fileEditor').style.display = 'flex';
+        this._syncFileEditorBackButton();
 
         // Toggle button always visible for text files
         const toggleBtn = this._filesElement('fileEditorToggleView');
@@ -3429,21 +3434,41 @@
         }
     }
 
+    _syncFileEditorBackButton() {
+        const btn = this._filesElement('fileEditorBackBtn');
+        if (!btn) return;
+        const returnToSession = !!(this._fileState()._openedFromSession && !this._filesPanelOpen && !this._splitView);
+        const key = returnToSession ? 'files_back_to_session' : 'files_back';
+        const label = this._fileT(key);
+        btn.classList.toggle('is-session-return', returnToSession);
+        btn.setAttribute('aria-label', label);
+        btn.title = label;
+        const span = btn.querySelector('.file-editor-back-label');
+        if (span) {
+            span.dataset.i18n = key;
+            span.textContent = label;
+        }
+    }
+
     fileEditorBack() {
-        const file = this._fileState().fileManagerEditing;
-        const dir = file ? this._fileParentPath(file) : this._fileState().fileManagerPath;
+        const state = this._fileState();
+        const returnToSession = !!(state._openedFromSession && !this._filesPanelOpen && !this._splitView);
+        state._openedFromSession = false;
+        const file = state.fileManagerEditing;
+        const dir = file ? this._fileParentPath(file) : state.fileManagerPath;
         const history = this._filesNavHistoryBySession?.[this._fileSurfaceSessionId()];
         if (history?.at(-1)?.dir === dir) history.pop();
-        this._fileState().fileManagerEditing = null;
-        this._fileState()._fileViewMode = 'view';
-        this._fileState()._fileRawContent = null;
+        state.fileManagerEditing = null;
+        state._fileViewMode = 'view';
+        state._fileRawContent = null;
         // Drop any in-flight preview fetch and reset viewer state.
-        this._fileState()._filePreviewSeq = (this._fileState()._filePreviewSeq || 0) + 1;
-        this._fileState()._filePreviewSize = null;
-        this._fileState()._fileViewerKind = null;
-        this._fileState()._fileViewerMime = '';
-        this._fileState()._fileImageZoom = 1;
-        this._fileState()._fileImageBaseW = null;
+        state._filePreviewSeq = (state._filePreviewSeq || 0) + 1;
+        state._filePreviewSize = null;
+        state._fileViewerKind = null;
+        state._fileViewerMime = '';
+        state._fileImageZoom = 1;
+        state._fileImageBaseW = null;
+        this._revokeFilePreviewUrl?.();
         const backMeta = this._filesElement('fileEditorMeta');
         if (backMeta) backMeta.style.display = 'none';
         this._filesElement('fileEditor').style.display = 'none';
@@ -3461,11 +3486,21 @@
             const el = this._filesElement(id);
             if (el) el.style.display = id === 'fileEditorToggleView' ? '' : 'none';
         }
-        this._fileState()._filesNavBackSuppress = true;
+        this._syncFileEditorBackButton();
+        if (returnToSession && typeof this.switchView === 'function') {
+            const fileList = this._filesElement('fileList');
+            if (fileList) fileList.style.display = '';
+            const fileToolbar = this._filesElement('fileToolbar');
+            if (fileToolbar) fileToolbar.style.display = 'flex';
+            this._updateFilesNavBack();
+            this.switchView('terminal');
+            return;
+        }
+        state._filesNavBackSuppress = true;
         try {
             this.fileListDir(dir, file ? this._fileBaseName(file) : null);
         } finally {
-            this._fileState()._filesNavBackSuppress = false;
+            state._filesNavBackSuppress = false;
         }
         this._updateFilesNavBack();
     }

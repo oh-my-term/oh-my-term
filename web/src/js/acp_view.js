@@ -2070,7 +2070,9 @@ export class AcpSessionView {
         this.onSendToSubTerm = typeof options.onSendToSubTerm === 'function' ? options.onSendToSubTerm : null;
         this.onAgentSelectionChange = typeof options.onAgentSelectionChange === 'function' ? options.onAgentSelectionChange : null;
         this.onSyncStalled = typeof options.onSyncStalled === 'function' ? options.onSyncStalled : null;
-        this.registerPopupEscape = typeof options.registerPopupEscape === 'function' ? options.registerPopupEscape : null;
+        this.registerPopupEscape = typeof options.registerPopupEscape === 'function'
+            ? options.registerPopupEscape
+            : (typeof options.registerTaskPopup === 'function' ? options.registerTaskPopup : null);
         this.copyText = options.copyText || null;
         this.isMobile = !!options.isMobile;
         this.t = options.t || ((key, varsOrFb) => (typeof varsOrFb === 'string' ? varsOrFb : key));
@@ -4129,6 +4131,9 @@ export class AcpSessionView {
         dialog.setAttribute('aria-label', att.name || 'Attachment preview');
 
         const header = this._node('div', 'acp-attach-modal-header');
+        const backBtn = this._node('button', 'acp-attach-modal-back', `← ${this._tr('files_back', 'Back')}`);
+        backBtn.setAttribute('aria-label', this._tr('files_back', 'Back'));
+        backBtn.addEventListener('click', () => this._closeLocalAttachmentPreview());
         const titleWrap = this._node('div', 'acp-attach-modal-title-wrap');
         const titleEl = this._node('div', 'acp-attach-modal-title', att.name || 'file');
         const metaParts = [];
@@ -4153,7 +4158,7 @@ export class AcpSessionView {
         closeBtn.setAttribute('aria-label', this._tr('close', 'Close'));
         closeBtn.addEventListener('click', () => this._closeLocalAttachmentPreview());
         actions.appendChild(closeBtn);
-        header.append(titleWrap, actions);
+        header.append(backBtn, titleWrap, actions);
 
         const body = this._node('div', 'acp-attach-modal-body');
         const mime = String(att.mime_type || '').toLowerCase();

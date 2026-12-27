@@ -1444,6 +1444,7 @@ export const OMT_I18N_DICTIONARIES = {
         files_hide_dotfiles: { en: 'Hide dotfiles', zh: '隐藏点文件' },
         files_show_dotfiles: { en: 'Show dotfiles', zh: '显示点文件' },
         files_back: { en: 'Back', zh: '返回' },
+        files_back_to_session: { en: 'Back to session', zh: '返回会话' },
         files_edit: { en: 'Edit', zh: '编辑' },
         files_save: { en: 'Save', zh: '保存' },
         files_open: { en: 'Open', zh: '打开' },

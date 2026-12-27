@@ -7433,6 +7433,10 @@
     }
 
     _agentCloseAttachmentPreview() {
+        if (this._agentAttachPreviewEscapeUnreg) {
+            try { this._agentAttachPreviewEscapeUnreg(); } catch (_) {}
+            this._agentAttachPreviewEscapeUnreg = null;
+        }
         if (this._agentAttachPreviewKeyHandler) {
             document.removeEventListener('keydown', this._agentAttachPreviewKeyHandler, true);
             this._agentAttachPreviewKeyHandler = null;
@@ -7463,6 +7467,12 @@
 
         const header = document.createElement('div');
         header.className = 'acp-attach-modal-header';
+        const backBtn = document.createElement('button');
+        backBtn.type = 'button';
+        backBtn.className = 'acp-attach-modal-back';
+        backBtn.textContent = `← ${this._agentT('files_back')}`;
+        backBtn.setAttribute('aria-label', this._agentT('files_back'));
+        backBtn.addEventListener('click', () => this._agentCloseAttachmentPreview());
         const titleWrap = document.createElement('div');
         titleWrap.className = 'acp-attach-modal-title-wrap';
         const titleEl = document.createElement('div');
@@ -7489,7 +7499,7 @@
         closeBtn.setAttribute('aria-label', this._agentT('close'));
         closeBtn.addEventListener('click', () => this._agentCloseAttachmentPreview());
         actions.appendChild(closeBtn);
-        header.append(titleWrap, actions);
+        header.append(backBtn, titleWrap, actions);
 
         const body = document.createElement('div');
         body.className = 'acp-attach-modal-body';
@@ -7537,14 +7547,18 @@
         const host = document.getElementById('agentView') || document.body;
         host.appendChild(backdrop);
         this._agentAttachPreviewModal = backdrop;
-        this._agentAttachPreviewKeyHandler = (ev) => {
-            if (ev.key === 'Escape' && this._agentAttachPreviewModal === backdrop) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                this._agentCloseAttachmentPreview();
-            }
-        };
-        document.addEventListener('keydown', this._agentAttachPreviewKeyHandler, true);
+        if (typeof this._registerPopupEscape === 'function') {
+            this._agentAttachPreviewEscapeUnreg = this._registerPopupEscape(backdrop, () => this._agentCloseAttachmentPreview());
+        } else {
+            this._agentAttachPreviewKeyHandler = (ev) => {
+                if (ev.key === 'Escape' && this._agentAttachPreviewModal === backdrop) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    this._agentCloseAttachmentPreview();
+                }
+            };
+            document.addEventListener('keydown', this._agentAttachPreviewKeyHandler, true);
+        }
         closeBtn.focus?.();
     }
 

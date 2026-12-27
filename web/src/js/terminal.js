@@ -6264,6 +6264,8 @@
         }
         if (typeof this.switchView === 'function') {
             this.switchView('files');
+            const state = this._fileState?.();
+            if (state) state._openedFromSession = true;
             if (typeof this.fileOpen === 'function') this.fileOpen(path, false, { line, endLine });
         }
     }
