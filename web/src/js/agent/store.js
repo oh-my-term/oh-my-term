@@ -602,7 +602,6 @@ export function formatExtraHeaders(headers) {
 // then defaults to the id and the limits to the profile/protocol level.
 export const DEFAULT_MAX_CONTEXT = 262144;
 export const DEFAULT_MAX_OUTPUT = 65536;
-export const DEFAULT_OSAN_SCOPE = Object.freeze({ mode: 'scoped', deviceIds: [], sessionIds: [] });
 
 export function normalizeModelEntry(entry) {
     if (entry == null) return null;

@@ -150,8 +150,21 @@ impl AcpSession {
             .unwrap_or(&self.agent_name)
             .to_string();
 
-        let claude_meta =
-            self.build_claude_session_meta(new_proxy_env.as_ref(), state_selected_model.as_deref());
+        let current_thought_level = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            config_option_value(
+                st.latest_config_options
+                    .as_ref()
+                    .or(st.resuming_config_options.as_ref()),
+                "thought_level",
+            )
+            .map(String::from)
+        };
+        let claude_meta = self.build_claude_session_meta(
+            new_proxy_env.as_ref(),
+            state_selected_model.as_deref(),
+            current_thought_level.as_deref(),
+        );
 
         let (active_sid, open_meta, replayed_events) = match mode {
             RespawnOpenMode::ExternalSession { session_id, fork } => {

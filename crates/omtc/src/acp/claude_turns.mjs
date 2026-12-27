@@ -1,7 +1,118 @@
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const DEFAULT_CLAUDE_EFFORT_LEVELS = ["low", "medium", "high", "max"];
+const EFFORT_LABELS = {
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "Extra high",
+    max: "Max",
+};
+
+function normalizeEffortLevel(raw) {
+    if (typeof raw !== "string") return "";
+    const v = raw.trim().toLowerCase();
+    return /^[a-z0-9_-]{1,24}$/.test(v) ? v : "";
+}
+
+function resolveEffortLevelsForModel(sdkModels, modelId) {
+    if (Array.isArray(sdkModels) && sdkModels.length) {
+        const target = typeof modelId === "string" ? modelId.trim().toLowerCase() : "";
+        const matched = (target && sdkModels.find(m =>
+            String(m?.value || "").trim().toLowerCase() === target
+            || String(m?.resolvedModel || "").trim().toLowerCase() === target
+        )) || sdkModels[0];
+        if (matched) {
+            if (matched.supportsEffort === false) return [];
+            if (Array.isArray(matched.supportedEffortLevels) && matched.supportedEffortLevels.length) {
+                const list = [];
+                for (const raw of matched.supportedEffortLevels) {
+                    const norm = normalizeEffortLevel(raw);
+                    if (norm && !list.includes(norm)) list.push(norm);
+                }
+                if (list.length) return list;
+            }
+        }
+    }
+    return DEFAULT_CLAUDE_EFFORT_LEVELS.slice();
+}
+
+function readUserClaudeSettingsEffort() {
+    try {
+        const cfgDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+        const parsed = JSON.parse(readFileSync(join(cfgDir, "settings.json"), "utf8"));
+        return normalizeEffortLevel(parsed?.effortLevel || parsed?.env?.CLAUDE_CODE_EFFORT_LEVEL);
+    } catch {
+        return "";
+    }
+}
+
+function resolveInitialEffort(levels, options) {
+    if (!levels.length) return "";
+    let settingsEffort = "";
+    const rawSettings = options?.extraArgs?.settings;
+    if (typeof rawSettings === "string" && rawSettings.trim()) {
+        try {
+            const parsed = JSON.parse(rawSettings);
+            settingsEffort = normalizeEffortLevel(parsed?.effortLevel || parsed?.env?.CLAUDE_CODE_EFFORT_LEVEL);
+        } catch { /* ignore malformed settings */ }
+    }
+    const candidates = [
+        normalizeEffortLevel(options?.effort),
+        settingsEffort,
+        normalizeEffortLevel(process.env.CLAUDE_CODE_EFFORT_LEVEL),
+        readUserClaudeSettingsEffort(),
+        "high",
+        "medium",
+        levels[0],
+    ];
+    for (const c of candidates) {
+        if (c && levels.includes(c)) return c;
+    }
+    return levels[0];
+}
+
+function buildThoughtConfigOptions(session) {
+    if (!session?.supportedEffortLevels?.length || !session.effortLevel) return [];
+    return [{
+        id: "thought_level",
+        name: "Thinking level",
+        category: "thought_level",
+        type: "select",
+        currentValue: session.effortLevel,
+        options: session.supportedEffortLevels.map(value => ({
+            value,
+            name: EFFORT_LABELS[value] || value,
+        })),
+    }];
+}
+
+function mergeConfigOptions(existing, additions) {
+    const base = Array.isArray(existing) ? existing.slice() : [];
+    for (const item of additions) {
+        if (!base.some(o => o && (o.id === item.id || (item.category && o.category === item.category)))) {
+            base.push(item);
+        }
+    }
+    return base;
+}
+
+async function applyEffortToQuery(query, level) {
+    if (typeof query?.applyFlagSettings === "function") {
+        await query.applyFlagSettings({ effortLevel: level });
+        return;
+    }
+    if (typeof query?.request === "function") {
+        await query.request({ subtype: "apply_flag_settings", settings: { effortLevel: level } });
+        return;
+    }
+    throw new Error("Claude SDK does not support live effort changes");
+}
 
 // claude-code-acp 0.16.2 reads the SDK iterator only inside prompt(). The
 // SDK can also run entire turns on its own when background tasks finish.
@@ -152,7 +263,7 @@ export function install(Agent, ask) {
             session.asking = false;
         }
     };
-    const { createSession, prompt, canUseTool } = Agent.prototype;
+    const { createSession, loadSession, prompt, canUseTool, setSessionConfigOption, unstable_setSessionModel } = Agent.prototype;
     if (typeof canUseTool === "function") {
         Agent.prototype.canUseTool = function (sessionId, ...rest) {
             const check = canUseTool.call(this, sessionId, ...rest);
@@ -163,6 +274,77 @@ export function install(Agent, ask) {
                 }
                 return await check(...args);
             };
+        };
+    }
+    if (typeof loadSession === "function") {
+        Agent.prototype.loadSession = async function (params, ...rest) {
+            const res = await loadSession.call(this, params, ...rest);
+            const session = this.sessions?.[params?.sessionId];
+            const extra = buildThoughtConfigOptions(session);
+            if (extra.length && res && typeof res === "object") {
+                return { ...res, configOptions: mergeConfigOptions(res.configOptions, extra) };
+            }
+            return res;
+        };
+    }
+    Agent.prototype.setSessionConfigOption = async function (params, ...rest) {
+        if (params?.configId === "thought_level") {
+            const session = this.sessions?.[params.sessionId];
+            if (!session) throw new Error("Session not found");
+            const levels = Array.isArray(session.supportedEffortLevels) ? session.supportedEffortLevels : [];
+            const val = normalizeEffortLevel(params.value);
+            if (!val || !levels.includes(val)) {
+                throw new Error(`Unsupported thinking level '${String(params.value ?? "")}'`);
+            }
+            await applyEffortToQuery(session.query, val);
+            session.effortLevel = val;
+            if (session.sideOptions) session.sideOptions.effort = val;
+            const configOptions = buildThoughtConfigOptions(session);
+            await this.client.sessionUpdate({
+                sessionId: params.sessionId,
+                update: { sessionUpdate: "config_option_update", configOptions },
+            });
+            return { configOptions };
+        }
+        if (typeof setSessionConfigOption === "function") {
+            return setSessionConfigOption.call(this, params, ...rest);
+        }
+        throw new Error(`Unsupported config option '${String(params?.configId ?? "")}'`);
+    };
+    if (typeof unstable_setSessionModel === "function") {
+        Agent.prototype.unstable_setSessionModel = async function (params, ...rest) {
+            const res = await unstable_setSessionModel.call(this, params, ...rest);
+            const session = this.sessions?.[params?.sessionId];
+            if (session?.supportsLiveEffort) {
+                session.currentModelId = params.modelId;
+                const nextLevels = resolveEffortLevelsForModel(session.sdkModels, params.modelId);
+                const prevLevels = session.supportedEffortLevels || [];
+                let nextEffort = session.effortLevel;
+                if (!nextLevels.length) {
+                    nextEffort = "";
+                } else if (!nextLevels.includes(nextEffort)) {
+                    nextEffort = nextLevels.includes("high")
+                        ? "high"
+                        : (nextLevels.includes("medium") ? "medium" : nextLevels[0]);
+                    try {
+                        await applyEffortToQuery(session.query, nextEffort);
+                    } catch { /* best-effort clamp */ }
+                }
+                const changed = nextEffort !== session.effortLevel
+                    || prevLevels.length !== nextLevels.length
+                    || prevLevels.some((v, i) => v !== nextLevels[i]);
+                session.supportedEffortLevels = nextLevels;
+                session.effortLevel = nextEffort;
+                if (session.sideOptions && nextEffort) session.sideOptions.effort = nextEffort;
+                if (changed) {
+                    const configOptions = buildThoughtConfigOptions(session);
+                    await this.client.sessionUpdate({
+                        sessionId: params.sessionId,
+                        update: { sessionUpdate: "config_option_update", configOptions },
+                    });
+                }
+            }
+            return res;
         };
     }
     Agent.prototype.createSession = async function (params, ...rest) {
@@ -179,11 +361,38 @@ export function install(Agent, ask) {
         const { sessionId } = response;
         const session = this.sessions[sessionId];
         const { input, query } = session;
+        // Expose Claude Code's native effort / thinking-depth control as a standard
+        // ACP `thought_level` config option whenever the SDK supports live
+        // `apply_flag_settings` (covering both default subscription & custom providers).
+        const supportsLiveEffort = typeof query?.request === "function"
+            || typeof query?.applyFlagSettings === "function";
+        if (supportsLiveEffort) {
+            let sdkModels = null;
+            try {
+                if (typeof query.supportedModels === "function") {
+                    sdkModels = await query.supportedModels();
+                } else if (typeof query.initializationResult === "function") {
+                    sdkModels = (await query.initializationResult())?.models ?? null;
+                }
+            } catch { /* fall back to default effort levels */ }
+            const currentModelId = response?.models?.currentModelId || "";
+            const levels = resolveEffortLevelsForModel(sdkModels, currentModelId);
+            session.supportsLiveEffort = true;
+            session.sdkModels = sdkModels;
+            session.currentModelId = currentModelId;
+            session.supportedEffortLevels = levels;
+            session.effortLevel = resolveInitialEffort(levels, options);
+            const extraConfig = buildThoughtConfigOptions(session);
+            if (extraConfig.length) {
+                response.configOptions = mergeConfigOptions(response.configOptions, extraConfig);
+            }
+        }
         if (ask) {
             const settings = options.extraArgs.settings;
             session.sideOptions = {
                 cwd: params.cwd,
                 ...(settings && { extraArgs: { settings } }),
+                ...(session.effortLevel && { effort: session.effortLevel }),
                 ...(process.env.CLAUDE_CODE_EXECUTABLE && { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE }),
             };
             const supported = query.supportedCommands.bind(query);

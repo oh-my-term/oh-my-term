@@ -9,59 +9,82 @@ impl AcpSession {
         &self,
         proxy_env: Option<&HashMap<String, String>>,
         selected_model: Option<&str>,
+        thought_level: Option<&str>,
     ) -> Option<Value> {
         if !self.is_claude_agent() {
             return None;
         }
-        let penv = proxy_env.filter(|m| !m.is_empty())?;
-        let mut settings_obj = serde_json::Map::new();
-        let mut env_map = serde_json::Map::new();
-        // Allowlist only loopback proxy routing + virtual credentials + vetted
-        // non-secret Claude Code tuning knobs so arbitrary extra_env never leaks
-        // into ACP session metadata.
-        const ALLOWED_CLAUDE_PROXY_KEYS: &[&str] = &[
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_MODEL",
-            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-        ];
-        for (k, v) in penv {
-            let upper = k.trim().to_ascii_uppercase();
-            if ALLOWED_CLAUDE_PROXY_KEYS.contains(&upper.as_str())
-                || crate::llm_proxy::is_safe_agent_env_passthrough(k)
-            {
-                env_map.insert(k.clone(), Value::String(v.clone()));
+        let mut claude_options = serde_json::Map::new();
+        let mut proxy_sets_effort = false;
+        if let Some(penv) = proxy_env.filter(|m| !m.is_empty()) {
+            let mut settings_obj = serde_json::Map::new();
+            let mut env_map = serde_json::Map::new();
+            // Allowlist only loopback proxy routing + virtual credentials + vetted
+            // non-secret Claude Code tuning knobs so arbitrary extra_env never leaks
+            // into ACP session metadata.
+            const ALLOWED_CLAUDE_PROXY_KEYS: &[&str] = &[
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_MODEL",
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            ];
+            for (k, v) in penv {
+                let upper = k.trim().to_ascii_uppercase();
+                if upper == "CLAUDE_CODE_EFFORT_LEVEL" && !v.trim().is_empty() {
+                    proxy_sets_effort = true;
+                }
+                if ALLOWED_CLAUDE_PROXY_KEYS.contains(&upper.as_str())
+                    || crate::llm_proxy::is_safe_agent_env_passthrough(k)
+                {
+                    env_map.insert(k.clone(), Value::String(v.clone()));
+                }
+            }
+            // Explicitly clear ANTHROPIC_CUSTOM_HEADERS in --settings so a user's
+            // ~/.claude/settings.json cannot re-inject another provider's real headers.
+            env_map.insert("ANTHROPIC_CUSTOM_HEADERS".into(), Value::String(String::new()));
+            settings_obj.insert("env".into(), Value::Object(env_map));
+            let model = selected_model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| penv.get("ANTHROPIC_MODEL").map(String::as_str).filter(|s| !s.is_empty()));
+            if let Some(m) = model {
+                settings_obj.insert("model".into(), Value::String(m.to_string()));
+            }
+            if let Ok(settings_json) = serde_json::to_string(&Value::Object(settings_obj)) {
+                claude_options.insert(
+                    "extraArgs".into(),
+                    json!({ "settings": settings_json }),
+                );
             }
         }
-        // Explicitly clear ANTHROPIC_CUSTOM_HEADERS in --settings so a user's
-        // ~/.claude/settings.json cannot re-inject another provider's real headers.
-        env_map.insert("ANTHROPIC_CUSTOM_HEADERS".into(), Value::String(String::new()));
-        settings_obj.insert("env".into(), Value::Object(env_map));
-        let model = selected_model
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| penv.get("ANTHROPIC_MODEL").map(String::as_str).filter(|s| !s.is_empty()));
-        if let Some(m) = model {
-            settings_obj.insert("model".into(), Value::String(m.to_string()));
+        if let Some(level) = thought_level.map(str::trim).filter(|s| !s.is_empty())
+            && !proxy_sets_effort
+        {
+            claude_options.insert("effort".into(), Value::String(level.to_string()));
         }
-        let settings_json = serde_json::to_string(&Value::Object(settings_obj)).ok()?;
+        if claude_options.is_empty() {
+            return None;
+        }
         Some(json!({
             "claudeCode": {
-                "options": {
-                    "extraArgs": {
-                        "settings": settings_json,
-                    }
-                }
+                "options": Value::Object(claude_options)
             }
         }))
     }
 
     pub(in crate::acp) fn build_claude_session_meta_from_state(&self) -> Option<Value> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let thought_level = config_option_value(
+            st.latest_config_options
+                .as_ref()
+                .or(st.resuming_config_options.as_ref()),
+            "thought_level",
+        );
         self.build_claude_session_meta(
             st.active_proxy_env.as_ref(),
             st.selected_model_id.as_deref(),
+            thought_level,
         )
     }
 

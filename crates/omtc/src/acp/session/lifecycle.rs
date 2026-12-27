@@ -202,16 +202,24 @@ impl AcpSession {
         let mut new_lease: Option<(Arc<crate::llm_proxy::LlmProxy>, String)> = None;
         let mut new_proxy_env: Option<HashMap<String, String>> = None;
         let mut routed_model = None;
-        let (state_provider_id, state_selected_model, confirmed_model) = {
+        let (state_provider_id, state_selected_model, confirmed_model, current_thought_level) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let confirmed = st.selected_model_id.as_deref().filter(|model| {
                 current_acp_model(st.latest_models.as_ref(), st.latest_config_options.as_ref())
                     == Some(*model)
             });
+            let thought = config_option_value(
+                st.latest_config_options
+                    .as_ref()
+                    .or(st.resuming_config_options.as_ref()),
+                "thought_level",
+            )
+            .map(String::from);
             (
                 st.provider_id.clone(),
                 st.pending_model_id.clone().or_else(|| st.startup_model_target.clone()).or_else(|| st.selected_model_id.clone()),
                 confirmed.map(String::from),
+                thought,
             )
         };
         let prev_provider_is_proxy = state_provider_id.is_some();
@@ -450,6 +458,7 @@ impl AcpSession {
             if let Some(meta) = self.build_claude_session_meta(
                 new_proxy_env.as_ref(),
                 current_selected_model.as_deref(),
+                current_thought_level.as_deref(),
             ) {
                 load_params["_meta"] = meta;
             }
@@ -548,6 +557,7 @@ impl AcpSession {
             if let Some(meta) = self.build_claude_session_meta(
                 new_proxy_env.as_ref(),
                 current_selected_model.as_deref(),
+                current_thought_level.as_deref(),
             ) {
                 new_params["_meta"] = meta;
             }

@@ -441,3 +441,72 @@ test("TaskStop and TaskOutput terminal tool results clear activeTasks and stopTa
     );
     assert.equal(agent.sessions.s.activeTasks.has("real-err"), true);
 });
+
+test("exposes Claude thinking depth (thought_level) across createSession, loadSession, live switch, and model change", async () => {
+    const requests = [];
+    class EffortAgent {
+        background = [];
+        client = { sessionUpdate: ({ update }) => this.background.push(update) };
+        sdk = new Stream();
+        async createSession(params) {
+            this.lastOptions = params._meta.claudeCode.options;
+            const query = Object.assign(this.sdk[Symbol.asyncIterator](), {
+                supportedModels: async () => [
+                    { value: "default", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },
+                    { value: "opus", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },
+                    { value: "legacy-haiku", supportsEffort: false },
+                ],
+                request: async (req) => {
+                    requests.push(req);
+                    return { subtype: "success" };
+                },
+            });
+            this.sessions = { s: { input: new Stream(), query } };
+            return {
+                sessionId: "s",
+                models: { currentModelId: "default", availableModels: [{ modelId: "default" }, { modelId: "legacy-haiku" }] },
+                modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
+            };
+        }
+        async loadSession(params) {
+            const r = await this.createSession({ _meta: params._meta });
+            return { modes: r.modes, models: r.models };
+        }
+        async unstable_setSessionModel() {}
+    }
+    install(EffortAgent);
+
+    const agent = new EffortAgent();
+    const created = await agent.createSession({ _meta: { claudeCode: { options: { effort: "xhigh" } } } });
+    assert.equal(created.configOptions.length, 1);
+    assert.equal(created.configOptions[0].id, "thought_level");
+    assert.equal(created.configOptions[0].category, "thought_level");
+    assert.equal(created.configOptions[0].currentValue, "xhigh");
+    assert.deepEqual(
+        created.configOptions[0].options.map(o => o.value),
+        ["low", "medium", "high", "xhigh", "max"],
+    );
+
+    // loadSession preserves configOptions even though claude-code-acp strips them.
+    const loaded = await agent.loadSession({ sessionId: "s", _meta: { claudeCode: { options: { effort: "medium" } } } });
+    assert.equal(loaded.configOptions[0].id, "thought_level");
+    assert.equal(loaded.configOptions[0].currentValue, "medium");
+
+    // setSessionConfigOption applies live via apply_flag_settings and emits config_option_update.
+    const reply = await agent.setSessionConfigOption({ sessionId: "s", configId: "thought_level", value: "max" });
+    assert.deepEqual(requests.at(-1), { subtype: "apply_flag_settings", settings: { effortLevel: "max" } });
+    assert.equal(reply.configOptions[0].currentValue, "max");
+    assert.equal(agent.background.at(-1).sessionUpdate, "config_option_update");
+    assert.equal(agent.background.at(-1).configOptions[0].currentValue, "max");
+
+    // Rejects unsupported thinking levels.
+    await assert.rejects(
+        agent.setSessionConfigOption({ sessionId: "s", configId: "thought_level", value: "ultra" }),
+        /Unsupported thinking level/,
+    );
+
+    // Switching to a model with supportsEffort=false clears thought_level via config_option_update.
+    await agent.unstable_setSessionModel({ sessionId: "s", modelId: "legacy-haiku" });
+    assert.equal(agent.background.at(-1).sessionUpdate, "config_option_update");
+    assert.deepEqual(agent.background.at(-1).configOptions, []);
+});

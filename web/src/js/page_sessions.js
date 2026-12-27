@@ -6,11 +6,6 @@
     // separate from OMT's own tokens, while participating natively in the
     // Sidebar, Split View (drag/resize/expand/minimize), and Osan orchestration.
 
-    _pageSessionsStorageKey() {
-        const pid = this._shellInfo?.profile?.id || 'default';
-        return pid === 'default' ? 'omt_page_sessions_v1' : `omt_page_sessions_v1:${pid}`;
-    }
-
     _pageHandoffKeys() {
         const pid = this._shellInfo?.profile?.id || 'default';
         const suffix = pid === 'default' ? '' : `:${pid}`;

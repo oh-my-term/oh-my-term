@@ -3504,27 +3504,6 @@
         } catch (e) { /* best-effort */ }
     }
 
-    _agentOnProviderChanged() {
-        const select = document.getElementById('agentProviderSelect');
-        if (!select || !this._agentState) return;
-        const requested = select.value;
-        const current = this._agentSettingsNewProfile ? '__new__' : this._agentState.activeProfileId;
-        if (document.getElementById('agentProfilePicker')
-            && this._agentSettingsHasUnsavedChanges() && requested !== current) {
-            void this._agentSettingsSelectProfile(requested, select).then((changed) => {
-                if (!changed) select.value = current || requested;
-            });
-            return;
-        }
-        this._agentSettingsNewProfile = false;
-        this._agentState.activeProfileId = requested;
-        this._agentPersistSelection();
-        this._agentRenderModels();
-        this._agentLoadProfileForm();
-        this._agentRefreshKeyState();
-        this._agentUpdateStatus();
-    }
-
     _agentSettingsUpdateProfileActions() {
         const profile = this._agentState ? this._agentActiveProfile() : null;
         const canUseProfile = !!profile && !this._agentSettingsNewProfile;
@@ -10905,14 +10884,6 @@
             chip.appendChild(remove);
             row.appendChild(chip);
         }
-    }
-
-    _agentAppendUserAttachmentsReplay(message, flushTools) {
-        const has = (message.blocks || []).some((b) => b && (b.type === 'image'
-            || (b.type === 'text' && this._agentAttachedFileName(b.text) !== null)));
-        if (!has) return false;
-        if (typeof flushTools === 'function') flushTools();
-        return this._agentAppendUserAttachments(message.blocks, message._ts);
     }
 
     // --- popover (permission menu, context details) -----------------------------
