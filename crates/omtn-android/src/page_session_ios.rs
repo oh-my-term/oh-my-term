@@ -13,7 +13,7 @@ use block2::Block;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{class, define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_foundation::{CGPoint, CGRect, CGSize, NSObject, NSString};
+use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString};
 use tokio::sync::oneshot;
 
 use crate::omtn_page_session_core::{validate_page_url, PageBounds};
@@ -161,12 +161,12 @@ unsafe fn apply_frame_and_visibility(
     child_wk: *mut AnyObject,
     bounds: &PageBounds,
 ) {
-    let main_frame: CGRect = msg_send![main_wk, frame];
+    let main_frame: NSRect = msg_send![main_wk, frame];
     let show_now = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
     if show_now {
-        let rect = CGRect::new(
-            CGPoint::new(main_frame.origin.x + bounds.x, main_frame.origin.y + bounds.y),
-            CGSize::new(bounds.width.max(1.0), bounds.height.max(1.0)),
+        let rect = NSRect::new(
+            NSPoint::new(main_frame.origin.x + bounds.x, main_frame.origin.y + bounds.y),
+            NSSize::new(bounds.width.max(1.0), bounds.height.max(1.0)),
         );
         let _: () = msg_send![child_wk, setFrame: rect];
         let _: () = msg_send![child_wk, setHidden: Bool::NO];
@@ -181,9 +181,9 @@ unsafe fn apply_frame_and_visibility(
     } else {
         // Keep non-zero frame off-screen + interaction disabled so background
         // JS timers & page_eval remain responsive without intercepting touches.
-        let offscreen = CGRect::new(
-            CGPoint::new(-10_000.0, -10_000.0),
-            CGSize::new(390.0, 700.0),
+        let offscreen = NSRect::new(
+            NSPoint::new(-10_000.0, -10_000.0),
+            NSSize::new(390.0, 700.0),
         );
         let _: () = msg_send![child_wk, setFrame: offscreen];
         let _: () = msg_send![child_wk, setUserInteractionEnabled: Bool::NO];
@@ -249,12 +249,14 @@ pub async fn open(
         // Inject bridge at WKUserScriptInjectionTimeAtDocumentStart (0) for main frame.
         let ns_init = NSString::from_str(&init_script);
         let script_alloc: *mut AnyObject = msg_send![class!(WKUserScript), alloc];
-        let user_script: Retained<AnyObject> = msg_send![
+        let user_script_raw: *mut AnyObject = msg_send![
             script_alloc,
             initWithSource: &*ns_init,
             injectionTime: 0isize,
             forMainFrameOnly: Bool::YES
         ];
+        let user_script = Retained::from_raw(user_script_raw)
+            .ok_or_else(|| "WKUserScript init returned null".to_string())?;
         let _: () = msg_send![&*ucc, addUserScript: &*user_script];
 
         let handler_this = OmtIosPageBridgeHandler::alloc(mtm)
@@ -267,13 +269,15 @@ pub async fn open(
             name: &*ns_handler_name
         ];
 
-        let initial_frame = CGRect::new(CGPoint::new(-10_000.0, -10_000.0), CGSize::new(390.0, 700.0));
+        let initial_frame = NSRect::new(NSPoint::new(-10_000.0, -10_000.0), NSSize::new(390.0, 700.0));
         let wk_alloc: *mut AnyObject = msg_send![class!(WKWebView), alloc];
-        let child_wk: Retained<AnyObject> = msg_send![
+        let child_wk_raw: *mut AnyObject = msg_send![
             wk_alloc,
             initWithFrame: initial_frame,
             configuration: &*config
         ];
+        let child_wk = Retained::from_raw(child_wk_raw)
+            .ok_or_else(|| "WKWebView init returned null".to_string())?;
         let ns_ua = NSString::from_str(IOS_SAFARI_USER_AGENT);
         let _: () = msg_send![&*child_wk, setCustomUserAgent: &*ns_ua];
         let _: () = msg_send![&*child_wk, setAllowsBackForwardNavigationGestures: Bool::YES];
