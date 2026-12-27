@@ -24,8 +24,8 @@ export function fileApp() {
             this.lastProgressHandle = handle;
             return handle;
         },
-        _sendDownloadStart(sid, xfer, path) {
-            this.sentFrames.push({ kind: 'start', sid, xfer, path });
+        _sendDownloadStart(sid, xfer, path, _ws, opts = {}) {
+            this.sentFrames.push({ kind: 'start', sid, xfer, path, opts });
         },
         _sendTransferCancel(sid, xfer, reason) {
             this.sentFrames.push({ kind: 'cancel', sid, xfer, reason });

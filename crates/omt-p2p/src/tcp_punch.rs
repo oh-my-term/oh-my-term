@@ -70,7 +70,10 @@ const TCP_PING_ACTIVE: Duration = Duration::from_secs(3);
 const TCP_PING_IDLE: Duration = Duration::from_secs(10);
 const TCP_IDLE_THRESHOLD: Duration = Duration::from_secs(15);
 const TCP_PING_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Routine probe timeout while bulk traffic (e.g. large file downloads) is
+/// actively flowing and may queue a ping behind megabytes of in-flight data.
+const TCP_PING_TIMEOUT_ACTIVE: Duration = Duration::from_secs(15);
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_CLOSE_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const TCP_RX_CAP: usize = 8 * 1024 * 1024;
 
@@ -761,23 +764,36 @@ pub(crate) async fn drive_established(
 ) {
     let (mut rd, mut wr) = est.stream.into_split();
 
-    // Reader task: bounded by `TCP_RX_CAP` byte permits + 32-entry channel.
+    // Reader task: bounded by `TCP_RX_CAP` byte permits + 32-entry data channel.
+    // Control records (PING/PONG/CLOSE/errors) travel on a separate channel so
+    // bulk download frames filling `rx_frame_rx` or `event_tx` never stall PONG
+    // replies and trigger false "tcp path probe timed out" relay fallbacks.
     let rx_budget = Arc::new(Semaphore::new(TCP_RX_CAP));
-    let (rx_ev_tx, mut rx_ev_rx) =
-        mpsc::channel::<Result<(u8, Vec<u8>, OwnedSemaphorePermit), String>>(32);
+    let (rx_frame_tx, mut rx_frame_rx) =
+        mpsc::channel::<(Vec<u8>, OwnedSemaphorePermit)>(32);
+    let (rx_ctrl_tx, mut rx_ctrl_rx) =
+        mpsc::channel::<Result<(u8, Vec<u8>), String>>(32);
     let rx_key = est.rx_key;
     let rx_budget_clone = rx_budget.clone();
     let read_task = tokio::spawn(async move {
         let mut rx_seq = 0u64;
         loop {
             match read_encrypted_record(&mut rd, &rx_key, &mut rx_seq, &rx_budget_clone).await {
-                Ok(rec) => {
-                    if rx_ev_tx.send(Ok(rec)).await.is_err() {
+                Ok((REC_FRAME, frame, rx_permit)) => {
+                    if rx_frame_tx.send((frame, rx_permit)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok((rec_type, payload, _rx_permit)) => {
+                    if rx_ctrl_tx.send(Ok((rec_type, payload))).await.is_err() {
+                        break;
+                    }
+                    if rec_type == REC_CLOSE {
                         break;
                     }
                 }
                 Err(e) => {
-                    let _ = rx_ev_tx.send(Err(e)).await;
+                    let _ = rx_ctrl_tx.send(Err(e)).await;
                     break;
                 }
             }
@@ -833,22 +849,9 @@ pub(crate) async fn drive_established(
             Ok(()) = handover_rx.changed() => {
                 probe.begin_handover(Instant::now());
             }
-            rx = rx_ev_rx.recv() => {
-                match rx {
-                    Some(Ok((REC_FRAME, frame, _rx_permit))) => {
-                        last_data_at = Instant::now();
-                        last_rx_at = last_data_at;
-                        // Race event delivery against shutdown so a full
-                        // event queue can never wedge Close.
-                        let sent = tokio::select! {
-                            res = event_tx.send(PathEvent::Frame(frame)) => res.is_ok(),
-                            _ = shutdown_rx.changed() => false,
-                        };
-                        if !sent {
-                            break Ok(());
-                        }
-                    }
-                    Some(Ok((REC_PING, payload, _rx_permit))) => {
+            ctrl = rx_ctrl_rx.recv() => {
+                match ctrl {
+                    Some(Ok((REC_PING, payload))) => {
                         last_rx_at = Instant::now();
                         if payload.len() == 8 {
                             if let Err(e) = write_encrypted_record(&mut wr, &tx_key, &mut tx_seq, REC_PONG, &payload).await {
@@ -856,7 +859,7 @@ pub(crate) async fn drive_established(
                             }
                         }
                     }
-                    Some(Ok((REC_PONG, payload, _rx_permit))) => {
+                    Some(Ok((REC_PONG, payload))) => {
                         last_rx_at = Instant::now();
                         if let Ok(bytes) = payload.try_into() {
                             if let Some((rtt, handover)) = probe.receive(u64::from_be_bytes(bytes), last_rx_at) {
@@ -864,13 +867,92 @@ pub(crate) async fn drive_established(
                             }
                         }
                     }
-                    Some(Ok((REC_CLOSE, _, _))) => {
+                    Some(Ok((REC_CLOSE, _))) => {
                         break Err("tcp channel closed by peer".into());
                     }
-                    Some(Ok((other, _, _))) => {
+                    Some(Ok((other, _))) => {
                         break Err(format!("tcp unknown record type {other}"));
                     }
                     Some(Err(e)) => break Err(e),
+                    None => break Err("tcp reader exited".into()),
+                }
+            }
+            rx = rx_frame_rx.recv() => {
+                match rx {
+                    Some((frame, _rx_permit)) => {
+                        last_data_at = Instant::now();
+                        last_rx_at = last_data_at;
+                        probe.note_inbound_frame();
+                        // Race event delivery against shutdown AND control
+                        // records so a backpressured consumer (e.g. browser
+                        // draining large file download chunks) never blocks
+                        // REC_PING/REC_PONG heartbeats or Close.
+                        let mut frame_opt = Some(frame);
+                        let mut delivery_err: Option<Result<(), String>> = None;
+                        while let Some(pending_frame) = frame_opt.take() {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        let _ = tokio::time::timeout(
+                                            TCP_CLOSE_WRITE_TIMEOUT,
+                                            write_encrypted_record(&mut wr, &tx_key, &mut tx_seq, REC_CLOSE, &[]),
+                                        )
+                                        .await;
+                                        delivery_err = Some(Ok(()));
+                                    } else {
+                                        frame_opt = Some(pending_frame);
+                                    }
+                                }
+                                ctrl = rx_ctrl_rx.recv() => {
+                                    match ctrl {
+                                        Some(Ok((REC_PING, payload))) => {
+                                            last_rx_at = Instant::now();
+                                            if payload.len() == 8 {
+                                                if let Err(e) = write_encrypted_record(&mut wr, &tx_key, &mut tx_seq, REC_PONG, &payload).await {
+                                                    delivery_err = Some(Err(e));
+                                                    break;
+                                                }
+                                            }
+                                            frame_opt = Some(pending_frame);
+                                        }
+                                        Some(Ok((REC_PONG, payload))) => {
+                                            last_rx_at = Instant::now();
+                                            if let Ok(bytes) = payload.try_into() {
+                                                let _ = probe.receive(u64::from_be_bytes(bytes), last_rx_at);
+                                            }
+                                            frame_opt = Some(pending_frame);
+                                        }
+                                        Some(Ok((REC_CLOSE, _))) => {
+                                            delivery_err = Some(Err("tcp channel closed by peer".into()));
+                                        }
+                                        Some(Ok((other, _))) => {
+                                            delivery_err = Some(Err(format!("tcp unknown record type {other}")));
+                                        }
+                                        Some(Err(e)) => {
+                                            delivery_err = Some(Err(e));
+                                        }
+                                        None => {
+                                            delivery_err = Some(Err("tcp reader exited".into()));
+                                        }
+                                    }
+                                }
+                                permit = event_tx.reserve() => {
+                                    match permit {
+                                        Ok(permit) => {
+                                            permit.send(PathEvent::Frame(pending_frame));
+                                        }
+                                        Err(_) => {
+                                            delivery_err = Some(Ok(()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(res) = delivery_err {
+                            break res;
+                        }
+                    }
                     None => break Err("tcp reader exited".into()),
                 }
             }
@@ -916,12 +998,13 @@ pub(crate) async fn drive_established(
                 if probe.idle() {
                     let idle = now.duration_since(last_data_at) >= TCP_IDLE_THRESHOLD;
                     let interval = if idle { TCP_PING_IDLE } else { TCP_PING_ACTIVE };
+                    let timeout = if idle { TCP_PING_TIMEOUT } else { TCP_PING_TIMEOUT_ACTIVE };
                     if now.duration_since(last_rx_at) >= interval {
                         let token = probe.next_token();
                         if let Err(e) = write_encrypted_record(&mut wr, &tx_key, &mut tx_seq, REC_PING, &token.to_be_bytes()).await {
                             break Err(e);
                         }
-                        probe.sent(token, Instant::now(), TCP_PING_TIMEOUT);
+                        probe.sent(token, Instant::now(), timeout);
                     }
                     next_ping_at = now + interval;
                 }
@@ -1134,5 +1217,83 @@ mod tests {
         assert!(res_c.is_some());
         assert!(res_a.is_some());
         stalled_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_ping_replied_promptly_while_event_channel_is_backpressured() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blob_c = test_blob("ctrl-ufrag", "ctrl-pwd-OK", "sha-256 AA", vec![]);
+        let blob_a = test_blob("answ-ufrag", "answ-pwd-OK", "sha-256 BB", vec![]);
+        let keys_c = Arc::new(derive_session_keys(Role::Controlling, &blob_c, &blob_a));
+        let keys_a = Arc::new(derive_session_keys(Role::Answering, &blob_a, &blob_c));
+        let dec_c = Arc::new(AtomicBool::new(false));
+        let dec_a = Arc::new(AtomicBool::new(false));
+        let (s_c, accept_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (s_a, _) = accept_res.unwrap();
+        let (est_c, est_a) = tokio::join!(
+            run_handshake(s_c.unwrap(), Role::Controlling, &keys_c, &dec_c),
+            run_handshake(s_a, Role::Answering, &keys_a, &dec_a),
+        );
+        let est_c = est_c.unwrap();
+        let est_a = est_a.unwrap();
+
+        // Tiny event_tx capacity=1 on receiver so the second inbound frame backpressures drive_established.
+        let (_cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_handover_tx, handover_rx) = watch::channel(());
+        let driver = tokio::spawn(drive_established(
+            est_c,
+            cmd_rx,
+            event_tx,
+            shutdown_rx,
+            handover_rx,
+            None,
+        ));
+
+        let (mut peer_rd, mut peer_wr) = est_a.stream.into_split();
+        let mut peer_tx_seq = 0u64;
+        let mut peer_rx_seq = 0u64;
+        let peer_budget = Arc::new(Semaphore::new(TCP_RX_CAP));
+
+        // Fill event_tx (cap=1) and leave a second frame blocked on event_tx.reserve().
+        write_encrypted_record(&mut peer_wr, &est_a.tx_key, &mut peer_tx_seq, REC_FRAME, b"chunk-1")
+            .await
+            .unwrap();
+        write_encrypted_record(&mut peer_wr, &est_a.tx_key, &mut peer_tx_seq, REC_FRAME, b"chunk-2")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Send REC_PING while event_tx is completely full: receiver MUST still reply with REC_PONG promptly!
+        let token = 0x1122_3344_5566_7788u64;
+        write_encrypted_record(
+            &mut peer_wr,
+            &est_a.tx_key,
+            &mut peer_tx_seq,
+            REC_PING,
+            &token.to_be_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let (rec_type, payload, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_encrypted_record(&mut peer_rd, &est_a.rx_key, &mut peer_rx_seq, &peer_budget),
+        )
+        .await
+        .expect("REC_PONG must arrive promptly even while event_tx is full")
+        .unwrap();
+        assert_eq!(rec_type, REC_PONG);
+        assert_eq!(payload, token.to_be_bytes());
+
+        // Drain frames cleanly and shut down.
+        let ev1 = event_rx.recv().await.unwrap();
+        let ev2 = event_rx.recv().await.unwrap();
+        assert!(matches!(ev1, PathEvent::Frame(f) if f == b"chunk-1"));
+        assert!(matches!(ev2, PathEvent::Frame(f) if f == b"chunk-2"));
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
     }
 }

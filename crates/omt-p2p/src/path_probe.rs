@@ -116,6 +116,15 @@ impl PathProbe {
         self.ping.is_none() && self.confirmation.is_none()
     }
 
+    /// An authenticated inbound data frame proves the path is alive for a
+    /// routine (non-handover) keepalive probe whose pong may be queued behind
+    /// bulk transfer traffic. Handover confirmations still require their pong.
+    pub(crate) fn note_inbound_frame(&mut self) {
+        if self.confirmation.is_none() {
+            self.ping = None;
+        }
+    }
+
     pub(crate) fn next_token(&self) -> u64 {
         self.last_token.wrapping_add(1).max(1)
     }

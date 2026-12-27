@@ -4421,9 +4421,11 @@
             return;
         }
         const nativeAvailable = this._agentCanUseNativeProvider();
+        const nativeHttpAvailable = !!(this._agentCaps().http && typeof this._hostInvoke === 'function' && this._agentListen());
         const profileId = this._agentSettingsNewProfile ? null : this._agentEditingId();
         const saved = !key && nativeAvailable && profileId
             ? this._agentProfiles().find(profile => profile.id === profileId) : null;
+        const useNativePublicProbe = !saved && nativeHttpAvailable;
         const tabKey = !saved && profileId
             ? this._agentDirectKeyFor({ id: profileId, base_url: normalizedBase }) : null;
         const protocol = protoInput?.value === 'anthropic' ? 'anthropic' : 'openai';
@@ -4431,12 +4433,17 @@
         const extra = document.getElementById('agentProfileExtraHeaders').value;
         let headers;
         try {
-            if (nativeAvailable && !saved) {
+            if (nativeAvailable && !saved && !useNativePublicProbe) {
                 store.parseExtraHeaders(extra, { protocol, secretScheme, transportKind: 'omtn' });
             }
             headers = provider.providerHeaders({
                 protocol, secret_scheme: secretScheme, extra_headers: extra,
-            }, { directApiKey: key || tabKey, sessionId: 'osan', transportKind: saved ? 'omtn' : 'direct' });
+            }, {
+                directApiKey: key || tabKey,
+                sessionId: 'osan',
+                transportKind: (saved || useNativePublicProbe) ? 'omtn' : 'direct',
+                includeDirectKey: useNativePublicProbe,
+            });
         } catch (error) {
             this._agentReportProfileError(error);
             this._agentTestResultActive = false;
@@ -4482,7 +4489,14 @@
             };
             arm();
             const modelEl = document.getElementById('agentProfileModel');
-            const transport = saved ? this._agentTransportFor(saved) : provider.createDirectTransport();
+            const transport = saved
+                ? this._agentTransportFor(saved)
+                : useNativePublicProbe
+                    ? provider.createOmtnTransport(this._hostInvoke, this._agentListen(), {
+                        canCancel: this._agentCaps().http_cancel === true,
+                        publicFetch: true,
+                    })
+                    : provider.createDirectTransport();
             await run({
                 url, headers, signal, saved, transport, directApiKey: key || tabKey,
                 draft: {

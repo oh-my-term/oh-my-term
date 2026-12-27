@@ -227,3 +227,57 @@ it('保存、探测和直连发送按 Fetch 规则校验，并实际发送 Latin
         .rejects.toThrow('请检查 API Key 和对应的请求头是否适用于浏览器连接。');
     expect(requests).toHaveLength(3);
 });
+
+it('原生桌面壳下测试未保存/新输入密钥的 OpenCode 配置走 agent_http_fetch (public_fetch) 避免 WebView CORS Load failed', async () => {
+    const invoked = [];
+    const listeners = new Map();
+    const app = new Settings();
+    app._shellInfo = { desktop_shell: true, agent: { http: true, secrets: true } };
+    app._hostInvoke = async (cmd, args) => {
+        invoked.push({ cmd, args });
+        if (cmd === 'agent_http_fetch') {
+            const rid = args.request_id;
+            queueMicrotask(() => {
+                if (args.method === 'POST') {
+                    const sse = 'event: content_block_delta\ndata: {"index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
+                        + 'event: message_delta\ndata: {"delta":{"stop_reason":"end_turn"}}\n\n';
+                    const b64 = Buffer.from(sse, 'utf8').toString('base64');
+                    listeners.get(`agent-http:${rid}:chunk`)?.({ payload: { data_b64: b64 } });
+                }
+                listeners.get(`agent-http:${rid}:done`)?.({ payload: { status: 200, headers: [] } });
+            });
+        }
+        return null;
+    };
+    app._agentListen = () => async (eventName, handler) => {
+        listeners.set(eventName, handler);
+        return () => listeners.delete(eventName);
+    };
+    app._agentRenderAgentSettingsInto(document.body);
+    field('Name').value = 'opencode';
+    field('BaseUrl').value = 'https://opencode.ai/inference/go/anthropic';
+    field('Protocol').value = 'anthropic';
+    field('Scheme').value = 'x-api-key';
+    field('ExtraHeaders').value = 'x-opencode-session: claude-env-mbp';
+    field('ApiKey').value = 'sk-opencode-test';
+    const modelInput = document.querySelector('#agentModelRows input');
+    modelInput.value = 'deepseek-v4.1-flash';
+    modelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (field('Model')) field('Model').value = 'deepseek-v4.1-flash';
+
+    await app._agentTestProfileConnection();
+
+    const fetches = invoked.filter(x => x.cmd === 'agent_http_fetch');
+    expect(fetches).toHaveLength(2);
+    expect(fetches[0].args.method).toBe('GET');
+    expect(fetches[0].args.url).toBe('https://opencode.ai/inference/go/anthropic/v1/models');
+    expect(fetches[0].args.public_fetch).toBe(true);
+    expect(fetches[0].args.secret_name).toBeNull();
+    expect(fetches[0].args.headers['x-api-key']).toBe('sk-opencode-test');
+    expect(fetches[0].args.headers['x-opencode-session']).toBe('claude-env-mbp');
+    expect(fetches[1].args.method).toBe('POST');
+    expect(fetches[1].args.url).toBe('https://opencode.ai/inference/go/anthropic/v1/messages');
+    expect(fetches[1].args.public_fetch).toBe(true);
+    expect(fetches[1].args.headers['x-api-key']).toBe('sk-opencode-test');
+    expect(fetches[1].args.headers['x-opencode-session']).toBe('claude-env-mbp');
+});

@@ -9970,6 +9970,76 @@ body.theme-light .modal-btn.primary:hover {
 .session-download.tone-error .session-download-value { color: var(--omt-danger); }
 .session-download.tone-muted .session-download-value { color: var(--omt-subtle); }
 
+.files-download-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    margin-bottom: 8px;
+    border: 1px solid var(--omt-border);
+    border-radius: 8px;
+    background: var(--omt-surface-raised);
+    flex-shrink: 0;
+}
+.files-download-bar[hidden] { display: none !important; }
+.files-download-bar.tone-error {
+    border-color: var(--omt-danger-border, var(--omt-danger));
+}
+.files-download-bar-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.files-download-bar-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--omt-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.files-download-bar-meta {
+    font-size: 11px;
+    color: var(--omt-muted);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.files-download-bar.tone-error .files-download-bar-meta {
+    color: var(--omt-danger);
+}
+.files-download-bar-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--omt-border-soft);
+    overflow: hidden;
+}
+.files-download-bar-fill {
+    height: 100%;
+    background: var(--omt-accent);
+    transition: width 120ms linear;
+}
+.files-download-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+.files-download-bar-btn {
+    padding: 3px 8px !important;
+    font-size: 11.5px !important;
+    min-height: 26px !important;
+}
+.files-download-bar-btn.primary {
+    border-color: var(--omt-accent);
+    color: var(--omt-accent);
+}
+
 /* Mobile Files toolbar: the name-filter input collapses behind the magnifier
    toggle (.files-filter-toggle) — the toolbar is width-constrained there. The
    toggle reuses the header-btn/file-icon-btn dialect (no new colors, nothing
@@ -14465,6 +14535,7 @@ body.theme-light #addClientModal .setup-target-tabs {
 .acp-view {
     container-type: size;
     --acp-column-width: clamp(860px, 88%, 1440px);
+    --acp-pad-x: 10px;
     position: relative;
     display: flex;
     flex-direction: column;
@@ -14933,14 +15004,16 @@ body.theme-light #addClientModal .setup-target-tabs {
 
 /* Active /goal block displayed above composer input */
 .acp-goal-bar {
-    margin: 0 12px 6px;
-    padding: 8px 10px;
+    box-sizing: border-box;
+    width: min(calc(100% - 2 * var(--acp-pad-x, 10px)), var(--acp-column-width));
+    margin: 0 auto 2px;
+    padding: 6px 10px;
     border-radius: 9px;
     border: 1px solid var(--omt-border);
     background: var(--omt-surface-raised);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     flex-shrink: 0;
 }
 .acp-goal-bar.is-undo {
@@ -14954,14 +15027,16 @@ body.theme-light #addClientModal .setup-target-tabs {
 }
 /* Attachment upload progress block displayed above composer input */
 .acp-upload-bar {
-    margin: 0 12px 6px;
-    padding: 8px 10px;
+    box-sizing: border-box;
+    width: min(calc(100% - 2 * var(--acp-pad-x, 10px)), var(--acp-column-width));
+    margin: 0 auto 2px;
+    padding: 6px 10px;
     border-radius: 9px;
     border: 1px solid var(--omt-border);
     background: var(--omt-surface-raised);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
     flex-shrink: 0;
 }
 .acp-upload-bar[hidden] {
@@ -15911,11 +15986,10 @@ body.theme-light #addClientModal .setup-target-tabs {
     flex: 1;
     min-height: 0;
     overflow-x: hidden;
-    overflow-y: scroll;
-    scrollbar-gutter: stable;
+    overflow-y: auto;
     overscroll-behavior: contain;
     overflow-anchor: none;
-    padding: 16px 14px 20px;
+    padding: 10px var(--acp-pad-x, 10px) 12px;
 }
 .acp-stream-wrap::-webkit-scrollbar-track {
     background: transparent;
@@ -15974,10 +16048,10 @@ body.theme-light #addClientModal .setup-target-tabs {
     min-width: 0;
     max-width: var(--acp-column-width);
     margin: 0 auto;
-    padding-bottom: 34px;
+    padding-bottom: 20px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 9px;
     overscroll-behavior: contain;
 }
 .acp-empty-state {
@@ -16674,7 +16748,7 @@ code.acp-dependency-hint { display: block; user-select: text; }
     left: 0;
     right: 0;
     bottom: 0;
-    height: 28px;
+    height: 18px;
     pointer-events: none;
     z-index: 2;
     background: linear-gradient(to bottom, transparent, var(--omt-bg));
@@ -16682,7 +16756,7 @@ code.acp-dependency-hint { display: block; user-select: text; }
 
 .acp-composer {
     position: relative;
-    padding: 4px 14px calc(10px + var(--omt-safe-bottom, 0px));
+    padding: 2px var(--acp-pad-x, 10px) calc(8px + var(--omt-safe-bottom, 0px));
     border-top: 0;
     background: transparent;
     min-height: 0;
@@ -16876,8 +16950,9 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     border: 1px solid var(--omt-border);
     border-radius: 11px;
     background: var(--omt-surface);
-    padding: 11px 14px;
+    padding: 9px 12px;
     width: 100%;
+    box-sizing: border-box;
 }
 .acp-assistant-card.is-background {
     border-color: var(--omt-border-soft);
@@ -19843,7 +19918,8 @@ select:not([hidden]) {
     .acp-agent-badge, .acp-agent-version, .acp-provider-badge {
         display: none;
     }
-    .acp-composer { padding: 7px 10px calc(8px + var(--omt-safe-bottom, 0px)); }
+    :is(.acp-stream-wrap, .acp-composer, .acp-goal-bar, .acp-upload-bar) { --acp-pad-x: 8px; }
+    .acp-composer { padding: 2px var(--acp-pad-x, 8px) calc(6px + var(--omt-safe-bottom, 0px)); }
 }
 @container (max-width: 520px) {
     .acp-history-btn-label, .acp-keep-alive-label, .acp-perm-mode-detail { display: none; }
@@ -19869,7 +19945,7 @@ select:not([hidden]) {
 @container (max-width: 380px) {
     .acp-model-ctx-thought { display: none; }
     .acp-header { gap: 3px; padding-inline: 4px; }
-    .acp-goal-bar { margin-inline: 6px; padding-inline: 6px; }
+    .acp-goal-bar { padding-inline: 8px; }
     .acp-goal-action-btn { padding-inline: 5px; }
     .acp-goal-bar:not(.is-minimized) .acp-goal-head { flex-wrap: wrap; }
     .acp-goal-actions { flex-wrap: wrap; max-width: 100%; }
@@ -19878,7 +19954,8 @@ select:not([hidden]) {
     .acp-header { flex-wrap: wrap; }
 }
 @container (max-width: 350px) {
-    .acp-view:not(.is-composer-fullscreen) .acp-composer { padding-inline: 5px; }
+    :is(.acp-stream-wrap, .acp-composer, .acp-goal-bar, .acp-upload-bar) { --acp-pad-x: 5px; }
+    .acp-view:not(.is-composer-fullscreen) .acp-composer { padding-inline: var(--acp-pad-x, 5px); }
     .acp-composer-footer { gap: 3px; }
     .acp-composer-actions { gap: 3px; }
     .acp-model-ctx-btn { gap: 3px; padding-inline: 4px; }

@@ -677,6 +677,7 @@ export function createOmtnTransport(invoke, listen, opts = {}) {
                 body_b64: body === undefined ? null : b64encode(JSON.stringify(body)),
                 secret_name: secretName || null, secret_scheme: secretScheme || null,
             };
+            if (opts.publicFetch && !secretName) invokeArgs.public_fetch = true;
             if (headersOnly) invokeArgs.headers_only = true;
             const invocation = Promise.resolve(fetchImpl('agent_http_fetch', invokeArgs)).then(() => {
                 if (cancelRequested) cancelNative();
@@ -698,6 +699,7 @@ export function createOmtnTransport(invoke, listen, opts = {}) {
     }
     return {
         kind: 'omtn',
+        publicFetch: opts.publicFetch === true,
         get(options) {
             return request({ ...options, method: 'GET', body: undefined });
         },
@@ -1017,6 +1019,7 @@ export async function streamCompletion({ profile, transport, system, messages, t
         url,
         headers: providerHeaders(profile, {
             directApiKey, sessionId, transportKind: transport.kind,
+            includeDirectKey: transport.publicFetch === true,
             headerErrorMessage: transport.headerErrorMessage,
         }),
         signal,

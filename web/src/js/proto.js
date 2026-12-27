@@ -410,12 +410,17 @@ _sendUploadChunk(sessionId, transferId, chunkIdx, isFinal, totalSize, name, path
  * @param {string} transferId
  * @param {string} path
  */
-_sendDownloadStart(sessionId, transferId, path, ws) {
+_sendDownloadStart(sessionId, transferId, path, ws, opts = {}) {
     const P = this._Proto;
-    const body = P.FileDownloadStartBody.encode(P.FileDownloadStartBody.create({
+    const payload = {
         transferId,
         path,
-    })).finish();
+    };
+    const offset = Number(opts.offset || 0);
+    const expectedSize = Number(opts.expectedSize || 0);
+    if (offset > 0) payload.offset = offset;
+    if (expectedSize > 0) payload.expectedSize = expectedSize;
+    const body = P.FileDownloadStartBody.encode(P.FileDownloadStartBody.create(payload)).finish();
     this._sendFrame(ws || this.ws, {
         sid: sessionId,
         type: P.MsgType.TYPE_FILE_DOWNLOAD_START,

@@ -579,14 +579,15 @@ export function normalizeExtraHeaders(input, options = {}) {
     return validateExtraHeaders(input, options).templates;
 }
 
-export function buildProviderHeaders(profile, { directApiKey, sessionId, transportKind } = {}) {
+export function buildProviderHeaders(profile, { directApiKey, sessionId, transportKind, includeDirectKey = false } = {}) {
     const { headers, authName, scheme } = validateExtraHeaders(profile.extra_headers, {
         protocol: profile.protocol, secretScheme: profile.secret_scheme, sessionId, transportKind,
     });
-    if (!directApiKey || transportKind === 'omtn') return headers;
+    if (!directApiKey || (transportKind === 'omtn' && !includeDirectKey)) return headers;
     const credential = scheme === 'bearer' ? 'Bearer ' + directApiKey : String(directApiKey);
-    if (INVALID_HEADER_VALUE.test(credential) || /[^\x00-\xff]/.test(credential)
-        || fetchForbidsHeader(authName, credential)) {
+    const native = transportKind === 'omtn';
+    if (INVALID_HEADER_VALUE.test(credential)
+        || (!native && (/[^\x00-\xff]/.test(credential) || fetchForbidsHeader(authName, credential)))) {
         headerFailure('api_key_value', 'Check the API key and its header scheme for browser requests.');
     }
     return { ...headers, [authName]: credential };

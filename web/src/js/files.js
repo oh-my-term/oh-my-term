@@ -240,6 +240,7 @@
         const pendingRead = files.pendingReadPath || null;
         files.pendingReadPath = null;
         this._syncFilesHideDotfilesControl();
+        this._paintFileWindowDownloadBar(this._fileSurfaceSessionId());
         // Whether this activation actually got its list request out. Only
         // an explicit false = the send never left (no E2E key yet) — the
         // work is retried on the next data-plane-ready hook instead of
@@ -3945,11 +3946,43 @@
         let name = this._fileBaseName(path);
         let startReceived = false;
 
+        // Compute contiguous prefix from an optional previous partial attempt
+        // so we can ask omtc to resume cleanly at a CHUNK_SIZE boundary.
+        const resumeSrc = opts.resume && Array.isArray(opts.resume.chunks) && opts.resume.chunks.length
+            ? opts.resume : null;
+        let resumePrefixChunks = [];
+        let resumePrefixBytes = 0;
+        if (resumeSrc && Number(resumeSrc.totalSize) > 0) {
+            for (let i = 0; i < resumeSrc.chunks.length; i++) {
+                const c = resumeSrc.chunks[i];
+                if (!c || !(c instanceof Uint8Array)) break;
+                resumePrefixChunks.push(c);
+                resumePrefixBytes += c.length;
+            }
+            if (resumePrefixBytes >= Number(resumeSrc.totalSize)) {
+                resumePrefixChunks = [];
+                resumePrefixBytes = 0;
+            }
+        }
+
         const chunks = [];
         let received = 0;
         let receivedBytes = 0;
         let stallTimer = null;
         const pendingChunks = [];
+
+        const buildPartial = () => {
+            if (!startReceived || !totalSize || receivedBytes <= 0 || receivedBytes >= totalSize) return null;
+            const prefix = [];
+            let bytes = 0;
+            for (let i = 0; i < totalChunks; i++) {
+                if (!(chunks[i] instanceof Uint8Array)) break;
+                prefix.push(chunks[i]);
+                bytes += chunks[i].length;
+            }
+            if (!prefix.length || bytes <= 0 || bytes >= totalSize) return null;
+            return { chunks: prefix, receivedCount: prefix.length, receivedBytes: bytes, totalSize, totalChunks, name };
+        };
 
         const result = await new Promise((resolve) => {
             // Single exit point: watchdog, both callbacks, the signal
@@ -3968,6 +4001,10 @@
                 if (signal) signal.removeEventListener('abort', onAbort);
                 pulls.delete(transferId);
                 if (!pulls.size) this._filePullsBySession.delete(sessionId);
+                if (value && value.error && !value.cancel && !value.noResume) {
+                    const partial = buildPartial();
+                    if (partial) value = { ...value, partial };
+                }
                 resolve(value);
                 if (sendCancel || (value && value.error)) {
                     this._sendTransferCancel(sessionId, transferId, 'cancelled', downloadWs);
@@ -4000,7 +4037,7 @@
                     // promise — `resolve({ok: true})` returns to the caller before any
                     // post-await code runs, so a check after `await` would be dead code.
                     if (receivedBytes !== totalSize) {
-                        finish({ error: this._fileT('files_size_mismatch', { got: receivedBytes, expected: totalSize }) });
+                        finish({ error: this._fileT('files_size_mismatch', { got: receivedBytes, expected: totalSize }), noResume: true });
                         return;
                     }
                     const bytes = new Uint8Array(receivedBytes);
@@ -4023,6 +4060,22 @@
                 totalSize = Number(resp.totalSize || 0);
                 totalChunks = resp.totalChunks || 1;
                 name = resp.name || name;
+                const honoredOffset = Number(resp.resumeOffset || 0);
+                if (resumePrefixBytes > 0
+                    && honoredOffset === resumePrefixBytes
+                    && totalSize === Number(resumeSrc.totalSize)
+                    && totalChunks === Number(resumeSrc.totalChunks)) {
+                    for (let i = 0; i < resumePrefixChunks.length; i++) {
+                        chunks[i] = resumePrefixChunks[i];
+                    }
+                    received = resumePrefixChunks.length;
+                    receivedBytes = resumePrefixBytes;
+                    if (typeof opts.onResumeConfirmed === 'function') opts.onResumeConfirmed(honoredOffset, totalSize);
+                    const percent = totalChunks ? (received / totalChunks) * 100 : 0;
+                    if (typeof opts.onProgress === 'function') opts.onProgress(percent, receivedBytes, totalSize);
+                } else if (resumePrefixBytes > 0 && typeof opts.onResumeConfirmed === 'function') {
+                    opts.onResumeConfirmed(0, totalSize);
+                }
                 resetWatchdog();
                 // Drain any chunks that arrived before start_resp.
                 while (pendingChunks.length) processChunk(pendingChunks.shift());
@@ -4035,7 +4088,10 @@
                 processChunk(chunk);
             };
             resetWatchdog();
-            this._sendDownloadStart(sessionId, transferId, path, downloadWs);
+            this._sendDownloadStart(sessionId, transferId, path, downloadWs, resumePrefixBytes > 0 ? {
+                offset: resumePrefixBytes,
+                expectedSize: Number(resumeSrc.totalSize),
+            } : undefined);
         });
 
         return result;
@@ -4114,6 +4170,7 @@
             return;
         }
         task.lastPaintAt = now;
+        this._paintFileWindowDownloadBar(sessionId);
         const row = document.querySelector(`.session-item[data-session-id="${(window.CSS && window.CSS.escape) ? window.CSS.escape(sessionId) : sessionId}"]`);
         if (!row) return; // filtered out / hidden sidebar — next rebuild renders it
         const btn = row.querySelector('.session-download');
@@ -4151,6 +4208,212 @@
         btn.setAttribute('aria-label', this._fileT('files_download_view_progress', { name: task.name, status: p.label }));
     }
 
+    _recordDownloadSpeedSample(task, receivedBytes, now = Date.now()) {
+        if (!task) return;
+        if (!task.attemptStartedAt) {
+            task.attemptStartedAt = now;
+            task.attemptStartBytes = receivedBytes;
+            task.speedSamples = [{ t: now, b: receivedBytes }];
+            task.instantBps = 0;
+            task.avgBps = 0;
+            return;
+        }
+        const samples = task.speedSamples || (task.speedSamples = []);
+        const last = samples[samples.length - 1];
+        if (!last || now - last.t >= 120 || receivedBytes !== last.b) {
+            samples.push({ t: now, b: receivedBytes });
+        }
+        const windowMs = 2500;
+        while (samples.length > 2 && now - samples[0].t > windowMs) {
+            samples.shift();
+        }
+        const elapsedSec = Math.max(0.05, (now - task.attemptStartedAt) / 1000);
+        const totalDelta = Math.max(0, receivedBytes - (task.attemptStartBytes || 0));
+        task.avgBps = totalDelta / elapsedSec;
+        const oldest = samples[0];
+        const winSec = oldest ? (now - oldest.t) / 1000 : 0;
+        if (winSec >= 0.15) {
+            task.instantBps = Math.max(0, receivedBytes - oldest.b) / winSec;
+        } else {
+            task.instantBps = task.avgBps;
+        }
+    }
+
+    _downloadSpeedText(task) {
+        if (!task || task.state !== 'pulling') return '';
+        const fmt = (bps) => (typeof this._formatSpeed === 'function'
+            ? this._formatSpeed(bps)
+            : ((bps / (1024 * 1024)).toFixed(2) + ' MB/s'));
+        if (!(task.avgBps > 0 || task.instantBps > 0)) return '';
+        return this._fileT('files_download_speed', {
+            instant: fmt(task.instantBps || 0),
+            avg: fmt(task.avgBps || 0),
+        });
+    }
+
+    _fileWindowDownloadBars(sessionId) {
+        const bars = [];
+        const addRoot = (root) => {
+            if (!root || !root.querySelector) return;
+            const bar = root.querySelector('#fileDownloadBar');
+            if (bar && !bars.includes(bar)) bars.push(bar);
+        };
+        const inst = this._getFilesInstance && this._getFilesInstance(sessionId);
+        if (inst && inst.root) addRoot(inst.root);
+        const splitPanel = this._splitFilePanel && this._splitFilePanel(sessionId);
+        if (splitPanel && splitPanel.files && splitPanel.files.root) addRoot(splitPanel.files.root);
+        if (this._activeFilesSessionId === sessionId) {
+            const host = this._filesActiveHost && this._filesActiveHost();
+            if (host) addRoot(host);
+        }
+        return bars;
+    }
+
+    _paintFileWindowDownloadBar(sessionId) {
+        if (!sessionId) return;
+        const bars = this._fileWindowDownloadBars(sessionId);
+        if (!bars.length) return;
+        const task = this._downloadTasks && this._downloadTasks.get(sessionId);
+        const show = !!task && (this._downloadTaskActive(task) || task.terminalState === 'error');
+        for (const bar of bars) {
+            if (!show) {
+                bar.hidden = true;
+                bar.replaceChildren();
+                continue;
+            }
+            const p = this._downloadTaskPresentation(task) || { value: '', percent: 0, tone: 'active' };
+            const isError = task.terminalState === 'error';
+            const canResume = isError && !!task.partial;
+            const speedText = this._downloadSpeedText(task);
+            const fmtBytes = (n) => (typeof this._formatBytes === 'function' ? this._formatBytes(n) : String(n) + ' B');
+            const detail = isError
+                ? (canResume
+                    ? this._fileT('files_download_resumable_status', {
+                        received: fmtBytes(task.partial.receivedBytes),
+                        total: fmtBytes(task.partial.totalSize),
+                    })
+                    : (task.error || this._fileT('files_download_row_error')))
+                : (speedText ? `${p.value} · ${speedText}` : p.value);
+            bar.hidden = false;
+            bar.className = 'files-download-bar tone-' + p.tone;
+            bar.replaceChildren();
+            const main = document.createElement('div');
+            main.className = 'files-download-bar-main';
+            const title = document.createElement('div');
+            title.className = 'files-download-bar-name';
+            title.textContent = task.name;
+            title.title = task.path || task.name;
+            const meta = document.createElement('div');
+            meta.className = 'files-download-bar-meta';
+            meta.textContent = detail;
+            main.append(title, meta);
+            if (!isError) {
+                const track = document.createElement('div');
+                track.className = 'files-download-bar-track';
+                const fill = document.createElement('div');
+                fill.className = 'files-download-bar-fill';
+                fill.style.width = Math.max(0, Math.min(100, p.percent)) + '%';
+                track.appendChild(fill);
+                main.appendChild(track);
+            }
+            const actions = document.createElement('div');
+            actions.className = 'files-download-bar-actions';
+            const addBtn = (label, cls, attr, onClick) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'header-btn files-download-bar-btn' + (cls ? ' ' + cls : '');
+                if (attr) btn.setAttribute(attr, '1');
+                btn.textContent = label;
+                btn.onclick = onClick;
+                actions.appendChild(btn);
+            };
+            if (isError) {
+                if (canResume) {
+                    addBtn(this._fileT('files_download_resume'), 'primary', 'data-file-dl-resume', () => this._resumeDownloadTask(task, false));
+                }
+                addBtn(this._fileT(canResume ? 'files_download_restart' : 'files_download_retry'), '', 'data-file-dl-restart', () => this._resumeDownloadTask(task, true));
+                addBtn(this._fileT('files_download_dismiss'), '', 'data-file-dl-dismiss', () => this._dismissDownloadTask(task));
+            } else {
+                addBtn(this._fileT('files_download_show_progress'), 'primary', 'data-file-dl-restore', () => this._showDownloadTaskModal(task));
+                if (task.savePhase !== 'committing') {
+                    addBtn(this._fileT('cancel'), '', 'data-file-dl-cancel', () => this._cancelDownloadTask(task));
+                }
+            }
+            bar.append(main, actions);
+        }
+    }
+
+    _dismissDownloadTask(task) {
+        if (!task || this._downloadTaskActive(task)) return;
+        if (task.clearTimer) { clearTimeout(task.clearTimer); task.clearTimer = null; }
+        task.partial = null;
+        if (task.modal) { task.modal.close(); task.modal = null; }
+        if (this._downloadTasks && this._downloadTasks.get(task.sessionId) === task) {
+            this._downloadTasks.delete(task.sessionId);
+        }
+        const row = document.querySelector(`.session-item[data-session-id="${(window.CSS && window.CSS.escape) ? window.CSS.escape(task.sessionId) : task.sessionId}"]`);
+        const btn = row && row.querySelector('.session-download');
+        if (btn) btn.remove();
+        this._paintFileWindowDownloadBar(task.sessionId);
+    }
+
+    _resumeDownloadTask(task, forceRestart = false) {
+        if (!task || this._downloadTaskActive(task)) return;
+        const sessionId = task.sessionId;
+        const entry = sessionId && this.terminals && this.terminals[sessionId];
+        const ws = (entry && entry.ws) || (sessionId === this._fileSurfaceSessionId() ? this._fileSurfaceWs() : null);
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            this._fileMessage(this._fileT('error_title'), this._fileT('files_not_connected'), 'error', sessionId);
+            return;
+        }
+        if (this._filePullsBySession && this._filePullsBySession.has(sessionId)) {
+            this._fileMessage(this._fileT('busy_title'), this._fileT('files_transfer_busy'), 'error', sessionId);
+            return;
+        }
+        if (this._pendingTransfer && this._pendingTransfer.sessionId === sessionId) {
+            this._fileMessage(this._fileT('busy_title'), this._fileT('files_transfer_busy'), 'error', sessionId);
+            return;
+        }
+        if (task.clearTimer) { clearTimeout(task.clearTimer); task.clearTimer = null; }
+        if (task.modal) { task.modal.close(); task.modal = null; }
+        const resumeState = !forceRestart && task.partial ? task.partial : null;
+        const bridgeInvoke = this._fileSaveBridgeInvoke();
+        const nextTask = {
+            sessionId,
+            path: task.path,
+            name: task.name,
+            ws,
+            state: 'connecting',
+            terminalState: null,
+            collapsed: false,
+            modal: null,
+            controller: new AbortController(),
+            cancelRequested: false,
+            transferId: null,
+            receivedBytes: resumeState ? resumeState.receivedBytes : 0,
+            totalBytes: resumeState ? resumeState.totalSize : null,
+            savedBytes: 0,
+            saveTotal: null,
+            savePhase: null,
+            error: null,
+            saved: null,
+            doneText: null,
+            partial: null,
+            resumeFrom: resumeState,
+            attemptStartedAt: 0,
+            attemptStartBytes: resumeState ? resumeState.receivedBytes : 0,
+            speedSamples: [],
+            instantBps: 0,
+            avgBps: 0,
+            paintTimer: null,
+            clearTimer: null,
+            lastPaintAt: 0,
+        };
+        task.partial = null;
+        this._downloadTasks.set(sessionId, nextTask);
+        this._runDownloadTask(nextTask, bridgeInvoke);
+    }
+
     _showDownloadTaskModal(task) {
         // A finished NATIVE save re-opens as its result modal (open/reveal
         // actions) — the generic progress view has no way to show them.
@@ -4185,6 +4448,7 @@
         if (task.savePhase === 'committing' && task.modal.disableCancel) task.modal.disableCancel();
         this._updateDownloadModal(task, true);
         this._paintSessionDownloadRow(task.sessionId, true);
+        this._paintFileWindowDownloadBar(task.sessionId);
     }
 
     _collapseDownloadTask(task) {
@@ -4196,6 +4460,7 @@
         task.collapsed = true;
         if (this._downloadModalSessionId === task.sessionId) this._downloadModalSessionId = null;
         this._paintSessionDownloadRow(task.sessionId, true);
+        this._paintFileWindowDownloadBar(task.sessionId);
     }
 
     _cancelDownloadTask(task) {
@@ -4216,7 +4481,27 @@
         const p = this._downloadTaskPresentation(task);
         if (!p) return;
         if (task.terminalState === 'error') {
-            task.modal.error(this._fileT('files_download_failed', { message: task.error || '' }));
+            const canResume = !!task.partial;
+            const actions = [];
+            if (canResume) {
+                actions.push({
+                    label: this._fileT('files_download_resume'),
+                    kind: 'primary',
+                    attr: 'data-progress-resume',
+                    onClick: () => this._resumeDownloadTask(task, false),
+                });
+            }
+            actions.push({
+                label: this._fileT(canResume ? 'files_download_restart' : 'files_download_retry'),
+                kind: canResume ? '' : 'primary',
+                attr: 'data-progress-restart',
+                onClick: () => this._resumeDownloadTask(task, true),
+            });
+            actions.push({
+                label: this._fileT('close'),
+                attr: 'data-progress-ok',
+            });
+            task.modal.error(this._fileT('files_download_failed', { message: task.error || '' }), { actions });
             return;
         }
         if (task.terminalState === 'cancelled') {
@@ -4248,7 +4533,8 @@
         } else {
             status = this._fileT('files_connecting');
         }
-        task.modal.update(p.percent, status, bytes);
+        const speedText = task.state === 'pulling' ? this._downloadSpeedText(task) : '';
+        task.modal.update(p.percent, status, bytes, speedText ? { speedText } : undefined);
     }
 
     _finishDownloadTask(task, terminalState, details = {}) {
@@ -4261,6 +4547,8 @@
         this._mobileParkAfterTransfer?.();
         task.error = details.error || null;
         task.doneText = details.doneText || null;
+        task.partial = terminalState === 'error' ? (details.partial || null) : null;
+        task.resumeFrom = null;
         if (details.saved) task.saved = details.saved;
         if (task.modal) {
             this._updateDownloadModal(task, true);
@@ -4270,18 +4558,22 @@
         }
         const lifetime = terminalState === 'done' ? 4000 : terminalState === 'error' ? 8000 : 2000;
         if (task.clearTimer) clearTimeout(task.clearTimer);
-        task.clearTimer = setTimeout(() => {
-            // Guard: a NEWER task for this session must not be reaped by an
-            // older task's timer.
-            if (this._downloadTasks.get(task.sessionId) === task) {
-                this._downloadTasks.delete(task.sessionId);
-                this._paintSessionDownloadRow(task.sessionId, true);
-                const row = document.querySelector(`.session-item[data-session-id="${(window.CSS && window.CSS.escape) ? window.CSS.escape(task.sessionId) : task.sessionId}"]`);
-                const btn = row && row.querySelector('.session-download');
-                if (btn) btn.remove();
-            }
-        }, lifetime);
+        if (!task.partial) {
+            task.clearTimer = setTimeout(() => {
+                // Guard: a NEWER task for this session must not be reaped by an
+                // older task's timer.
+                if (this._downloadTasks.get(task.sessionId) === task) {
+                    this._downloadTasks.delete(task.sessionId);
+                    this._paintSessionDownloadRow(task.sessionId, true);
+                    this._paintFileWindowDownloadBar(task.sessionId);
+                    const row = document.querySelector(`.session-item[data-session-id="${(window.CSS && window.CSS.escape) ? window.CSS.escape(task.sessionId) : task.sessionId}"]`);
+                    const btn = row && row.querySelector('.session-download');
+                    if (btn) btn.remove();
+                }
+            }, lifetime);
+        }
         this._paintSessionDownloadRow(task.sessionId, true);
+        this._paintFileWindowDownloadBar(task.sessionId);
         // Collapsed completion: non-blocking toast so a background finish is
         // still visible even when the row is filtered out.
         if (!task.modal && (terminalState === 'done' || terminalState === 'error')) {
@@ -4311,8 +4603,21 @@
         this._downloadTasks = this._downloadTasks || new Map();
         const existing = this._downloadTasks.get(sessionId);
         if (existing && this._downloadTaskActive(existing)) {
+            if (existing.collapsed) {
+                this._showDownloadTaskModal(existing);
+                return;
+            }
             this._fileMessage(this._fileT('busy_title'), this._fileT('files_transfer_busy'), 'error', sessionId);
             return;
+        }
+        if (existing && existing.terminalState === 'error' && existing.partial && existing.path === path) {
+            this._resumeDownloadTask(existing, false);
+            return;
+        }
+        if (existing && existing.clearTimer) {
+            clearTimeout(existing.clearTimer);
+            existing.clearTimer = null;
+            existing.partial = null;
         }
         // A media/pdf preview still PULLING on this session occupies the
         // same channel (codex round-1 P2: the per-session migration dropped
@@ -4357,6 +4662,13 @@
             error: null,
             saved: null,
             doneText: null,
+            partial: null,
+            resumeFrom: null,
+            attemptStartedAt: 0,
+            attemptStartBytes: 0,
+            speedSamples: [],
+            instantBps: 0,
+            avgBps: 0,
             paintTimer: null,
             clearTimer: null,
             lastPaintAt: 0,
@@ -4374,7 +4686,7 @@
             // for the preview doesn't re-pull from the device. The
             // staleness check (session + path + list size + mod_time) lives
             // in _getPreviewBytes.
-            const cachedBytes = this._getPreviewBytes(task.sessionId, task.path);
+            const cachedBytes = !task.resumeFrom ? this._getPreviewBytes(task.sessionId, task.path) : null;
             let result;
             if (cachedBytes) {
                 result = { bytes: cachedBytes, name: task.name, totalSize: cachedBytes.length };
@@ -4385,11 +4697,20 @@
                     sessionId: task.sessionId,
                     ws: task.ws,
                     signal: task.controller.signal,
+                    resume: task.resumeFrom || null,
+                    onResumeConfirmed: (offset) => {
+                        task.attemptStartedAt = Date.now();
+                        task.attemptStartBytes = offset;
+                        task.speedSamples = [{ t: task.attemptStartedAt, b: offset }];
+                        task.instantBps = 0;
+                        task.avgBps = 0;
+                    },
                     onTransfer: (transferId) => { task.transferId = transferId; },
                     onProgress: (percent, receivedBytes, totalSize) => {
                         task.state = 'pulling';
                         task.receivedBytes = receivedBytes;
                         task.totalBytes = totalSize;
+                        this._recordDownloadSpeedSample(task, receivedBytes);
                         this._updateDownloadModal(task);
                         this._paintSessionDownloadRow(task.sessionId);
                     },
@@ -4400,7 +4721,7 @@
                 return;
             }
             if (result.error) {
-                this._finishDownloadTask(task, 'error', { error: result.error });
+                this._finishDownloadTask(task, 'error', { error: result.error, partial: result.partial || null });
                 return;
             }
             // Phase 3: place the bytes. A shell advertising the `files_save`

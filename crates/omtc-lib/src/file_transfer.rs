@@ -6,7 +6,7 @@
 
 use crate::file_ops::resolve_user_path;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -840,6 +840,15 @@ pub fn handle_download_start(
     } else {
         total_size.div_ceil(CHUNK_SIZE as u64) as u32
     };
+    let resume_offset = if body.offset > 0
+        && body.offset < total_size
+        && body.offset.is_multiple_of(CHUNK_SIZE as u64)
+        && (body.expected_size == 0 || body.expected_size == total_size)
+    {
+        body.offset
+    } else {
+        0
+    };
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -890,8 +899,19 @@ pub fn handle_download_start(
                     return;
                 }
             };
-            let mut idx: u32 = 0;
-            let mut bytes_streamed: u64 = 0;
+            if resume_offset > 0 {
+                if let Err(e) = file.seek(SeekFrom::Start(resume_offset)) {
+                    tracing::warn!(
+                        "download {}: seek to {} failed: {}",
+                        xfer_cl,
+                        resume_offset,
+                        e
+                    );
+                    return;
+                }
+            }
+            let mut idx: u32 = (resume_offset / CHUNK_SIZE as u64) as u32;
+            let mut bytes_streamed: u64 = resume_offset;
             let mut buf = vec![0u8; CHUNK_SIZE];
             loop {
                 if cancel_cl.load(Ordering::SeqCst) {
@@ -979,6 +999,7 @@ pub fn handle_download_start(
         total_chunks,
         name,
         error: String::new(),
+        resume_offset,
     }
 }
 
@@ -1002,6 +1023,7 @@ fn start_err(transfer_id: &str, error: &str) -> FileDownloadStartRespBody {
         total_chunks: 0,
         name: String::new(),
         error: error.into(),
+        resume_offset: 0,
     }
 }
 
@@ -1404,6 +1426,7 @@ mod tests {
             FileDownloadStartBody {
                 transfer_id: "../etc/passwd".into(),
                 path: path.to_str().unwrap().into(),
+                ..Default::default()
             },
             tx,
         );
@@ -1619,6 +1642,7 @@ mod tests {
             FileDownloadStartBody {
                 transfer_id: "xfer-D1".into(),
                 path: "/nonexistent/file.bin".into(),
+                ..Default::default()
             },
             tx,
         );
@@ -1637,6 +1661,7 @@ mod tests {
             FileDownloadStartBody {
                 transfer_id: "xfer-D2".into(),
                 path: dir.path().to_str().unwrap().into(),
+                ..Default::default()
             },
             tx,
         );
@@ -1665,6 +1690,7 @@ mod tests {
                     FileDownloadStartBody {
                         transfer_id: "xfer-Dtilde".into(),
                         path: "~/note.txt".into(),
+                        ..Default::default()
                     },
                     tx,
                 )
@@ -1689,6 +1715,7 @@ mod tests {
             FileDownloadStartBody {
                 transfer_id: "xfer-D3".into(),
                 path: big.to_str().unwrap().into(),
+                ..Default::default()
             },
             tx,
         );
@@ -1717,6 +1744,7 @@ mod tests {
                 FileDownloadStartBody {
                     transfer_id: "xfer-DU".into(),
                     path: big.to_str().unwrap().into(),
+                    ..Default::default()
                 },
                 tx,
             )
@@ -1749,6 +1777,7 @@ mod tests {
                     FileDownloadStartBody {
                         transfer_id: "xfer-D4".into(),
                         path: path_str,
+                        ..Default::default()
                     },
                     tx,
                 );
@@ -1805,6 +1834,7 @@ mod tests {
                 FileDownloadStartBody {
                     transfer_id: "xfer-CX".into(),
                     path: path_str,
+                    ..Default::default()
                 },
                 tx,
             );
@@ -1859,6 +1889,7 @@ mod tests {
                 FileDownloadStartBody {
                     transfer_id: "xfer-TR".into(),
                     path: path_clone.to_str().unwrap().into(),
+                    ..Default::default()
                 },
                 tx,
             );
@@ -1947,7 +1978,7 @@ mod tests {
         let download_store = store.clone();
         store.enqueue_transfer(connection.token(), "s", "download", Box::new(move || {
             let result = handle_download_start(download_store, "s", FileDownloadStartBody {
-                transfer_id: "download".into(), path: path.to_string_lossy().into(),
+                transfer_id: "download".into(), path: path.to_string_lossy().into(), ..Default::default()
             }, tx);
             started.send(result).unwrap();
         })).unwrap();
@@ -2088,6 +2119,7 @@ mod tests {
                 FileDownloadStartBody {
                     transfer_id: format!("worker-{index}"),
                     path: path.to_string_lossy().into(),
+                    ..Default::default()
                 },
                 tx,
             );
@@ -2107,6 +2139,7 @@ mod tests {
             FileDownloadStartBody {
                 transfer_id: "worker-new".into(),
                 path: path.to_string_lossy().into(),
+                ..Default::default()
             },
             tx,
         );
@@ -2283,5 +2316,88 @@ mod tests {
         stop.send(()).ok();
         guard.join().unwrap();
         assert!(advanced, "idle filesystem lanes retained blocking workers");
+    }
+
+    #[test]
+    fn download_resumes_from_aligned_offset_and_resets_when_size_changes() {
+        let dir = TempDir::new().unwrap();
+        let store = store_arc();
+        let payload: Vec<u8> = (0..((CHUNK_SIZE * 2) + 500))
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
+        let path = dir.path().join("resumable.bin");
+        std::fs::write(&path, &payload).unwrap();
+
+        let runtime = rt();
+        // 1. Resume from CHUNK_SIZE with matching expected_size -> streams chunks 1 and 2 only.
+        let store_cl = store.clone();
+        let path_str = path.to_str().unwrap().to_string();
+        let expected_len = payload.len() as u64;
+        let (resp, frames) = runtime.block_on(async move {
+            let (tx, mut rx) = mpsc::channel::<DownloadFrame>(8);
+            let resp = handle_download_start(
+                store_cl,
+                "sess-1",
+                FileDownloadStartBody {
+                    transfer_id: "xfer-resume-ok".into(),
+                    path: path_str,
+                    offset: CHUNK_SIZE as u64,
+                    expected_size: expected_len,
+                },
+                tx,
+            );
+            let mut frames = Vec::new();
+            while let Some(frame) = rx.recv().await {
+                let done = frame.body.is_final;
+                frames.push(frame.body);
+                if done {
+                    break;
+                }
+            }
+            (resp, frames)
+        });
+        assert!(resp.error.is_empty());
+        assert_eq!(resp.total_size, payload.len() as u64);
+        assert_eq!(resp.total_chunks, 3);
+        assert_eq!(resp.resume_offset, CHUNK_SIZE as u64);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].chunk_idx, 1);
+        assert!(!frames[0].is_final);
+        assert_eq!(frames[1].chunk_idx, 2);
+        assert!(frames[1].is_final);
+        let mut assembled = payload[..CHUNK_SIZE].to_vec();
+        for f in &frames {
+            assembled.extend_from_slice(&f.data);
+        }
+        assert_eq!(assembled, payload);
+
+        // 2. If expected_size mismatches (file changed on disk), reset resume_offset to 0.
+        let store_cl2 = store.clone();
+        let path_str2 = path.to_str().unwrap().to_string();
+        let (resp2, first_idx) = runtime.block_on(async move {
+            let (tx, mut rx) = mpsc::channel::<DownloadFrame>(8);
+            let resp = handle_download_start(
+                store_cl2,
+                "sess-1",
+                FileDownloadStartBody {
+                    transfer_id: "xfer-resume-mismatch".into(),
+                    path: path_str2,
+                    offset: CHUNK_SIZE as u64,
+                    expected_size: expected_len + 1,
+                },
+                tx,
+            );
+            let first = rx.recv().await.unwrap();
+            let first_idx = first.body.chunk_idx;
+            while let Some(f) = rx.recv().await {
+                if f.body.is_final {
+                    break;
+                }
+            }
+            (resp, first_idx)
+        });
+        assert!(resp2.error.is_empty());
+        assert_eq!(resp2.resume_offset, 0);
+        assert_eq!(first_idx, 0);
     }
 }

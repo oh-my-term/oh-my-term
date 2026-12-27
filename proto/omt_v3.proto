@@ -393,15 +393,25 @@ message FileDownloadStartBody {
   // legacy file_download semantics in crates/omtc-lib/src/file_ops.rs
   // where msg.cwd carries the full file path.
   string path        = 2;
+  // Optional byte offset for resuming a previously failed download.
+  // Must be CHUNK_SIZE-aligned and < total_size; omtc echoes the actual
+  // honored byte offset in FileDownloadStartRespBody.resume_offset.
+  uint64 offset        = 3;
+  // Optional expected total file size from the prior attempt; if the file
+  // changed size on disk, omtc resets resume_offset to 0.
+  uint64 expected_size = 4;
 }
 
 message FileDownloadStartRespBody {
   // total_size, total_chunks, name: meaningful only when error is empty
-  string transfer_id  = 1;
-  uint64 total_size   = 2;
-  uint32 total_chunks = 3;
-  string name         = 4;
-  string error        = 5;   // empty = success
+  string transfer_id   = 1;
+  uint64 total_size    = 2;
+  uint32 total_chunks  = 3;
+  string name          = 4;
+  string error         = 5;   // empty = success
+  // Actual starting byte offset honored by omtc (0 when starting fresh or
+  // when an older omtc omits this field).
+  uint64 resume_offset = 6;
 }
 
 message FileDownloadChunkBody {

@@ -63,6 +63,7 @@ fn build_chunked_offline_reply(
                 total_chunks: 0,
                 name: String::new(),
                 error: err,
+                resume_offset: 0,
             };
             let encoded = resp.encode_to_vec();
             let reply = TerminalMessage {
@@ -127,6 +128,7 @@ fn build_chunked_policy_reply(
                 total_chunks: 0,
                 name: String::new(),
                 error: err.to_string(),
+                resume_offset: 0,
             };
             let encoded = resp.encode_to_vec();
             let reply = TerminalMessage {
@@ -1245,6 +1247,7 @@ mod tests {
         let body = FileDownloadStartBody {
             transfer_id: "dl-xyz".to_string(),
             path: "/tmp/foo".to_string(),
+            ..Default::default()
         };
         let header = Header {
             sid: "sess-2".to_string(),

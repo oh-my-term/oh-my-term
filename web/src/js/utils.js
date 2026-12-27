@@ -996,11 +996,12 @@
             <div style="background:var(--omt-surface-raised);border:1px solid var(--omt-border);height:8px;border-radius:4px;overflow:hidden;margin-bottom:8px">
                 <div data-progress-bar style="width:0%;height:100%;background:var(--omt-accent);transition:width 120ms linear"></div>
             </div>
-            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--omt-muted);margin-bottom:16px">
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--omt-muted);margin-bottom:6px">
                 <span data-progress-status>${this.tHtml('progress_starting')}</span>
                 <span data-progress-amount>${this._formatAmount(0, totalBytes)}</span>
             </div>
-            <div data-progress-actions style="display:flex;justify-content:flex-end;gap:8px">
+            <div data-progress-speed style="font-size:11.5px;color:var(--omt-subtle);margin:0 0 12px 0;min-height:14px" hidden></div>
+            <div data-progress-actions style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
                 ${onCollapse ? `<button class="modal-btn" data-progress-collapse>${this.tHtml('collapse')}</button>` : ''}
                 <button class="modal-btn" data-progress-cancel>${this.tHtml('cancel')}</button>
             </div>
@@ -1015,6 +1016,7 @@
         const bar = modal.querySelector('[data-progress-bar]');
         const statusEl = modal.querySelector('[data-progress-status]');
         const amountEl = modal.querySelector('[data-progress-amount]');
+        const speedEl = modal.querySelector('[data-progress-speed]');
         let lastTotal = totalBytes;
         const actionsEl = modal.querySelector('[data-progress-actions]');
         const cancelBtn = modal.querySelector('[data-progress-cancel]');
@@ -1065,7 +1067,7 @@
         };
 
         return {
-            update: (percent, statusText, bytes) => {
+            update: (percent, statusText, bytes, extra) => {
                 const p = Math.max(0, Math.min(100, Number(percent) || 0));
                 const label = (Math.round((p + Number.EPSILON) * 100) / 100).toFixed(2) + '%';
                 bar.style.width = label;
@@ -1074,12 +1076,18 @@
                     amountEl.textContent = this._formatAmount(bytes.transferred, bytes.total);
                 }
                 if (statusText !== undefined) statusEl.textContent = statusText;
+                if (speedEl) {
+                    const speedText = extra && typeof extra.speedText === 'string' ? extra.speedText : '';
+                    speedEl.textContent = speedText;
+                    speedEl.hidden = !speedText;
+                }
             },
             done: (text, doneOpts = {}) => {
                 finished = true;
                 bar.style.width = '100%';
                 amountEl.textContent = this._formatAmount(lastTotal, lastTotal);
                 statusEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(text == null ? this.tHtml('progress_done') : this.escHtml(text));
+                if (speedEl) { speedEl.textContent = ''; speedEl.hidden = true; }
                 if (stickyDone || doneOpts.sticky) {
                     actionsEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<button class="modal-btn primary" data-progress-ok>${this.tHtml('close')}</button>`);
                     actionsEl.querySelector('[data-progress-ok]').onclick = () => close();
@@ -1088,11 +1096,30 @@
                 actionsEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('');
                 setTimeout(() => close(), 600);
             },
-            error: (message) => {
+            error: (message, errorOpts = null) => {
                 finished = true;
                 // omta#1 B3: semantic tone class instead of an inline color write
                 statusEl.classList.add('omt-msg-error');
                 statusEl.textContent = message;
+                if (speedEl) { speedEl.textContent = ''; speedEl.hidden = true; }
+                const customActions = errorOpts && Array.isArray(errorOpts.actions) && errorOpts.actions.length
+                    ? errorOpts.actions : null;
+                if (customActions) {
+                    actionsEl.replaceChildren();
+                    for (const act of customActions) {
+                        const btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'modal-btn' + (act.kind ? ' ' + act.kind : '');
+                        if (act.attr) btn.setAttribute(act.attr, '1');
+                        btn.textContent = act.label;
+                        btn.onclick = () => {
+                            if (act.close !== false) close();
+                            if (typeof act.onClick === 'function') act.onClick();
+                        };
+                        actionsEl.appendChild(btn);
+                    }
+                    return;
+                }
                 actionsEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`<button class="modal-btn primary" data-progress-ok>${this.tHtml('ok')}</button>`);
                 actionsEl.querySelector('[data-progress-ok]').onclick = () => close();
             },
@@ -1113,6 +1140,12 @@
         if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + ' MB';
         if (n < 1024 * 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
         return (n / (1024 * 1024 * 1024 * 1024)).toFixed(2) + ' TB';
+    }
+
+    _formatSpeed(bps) {
+        const v = Math.max(0, Number(bps) || 0);
+        if (!Number.isFinite(v) || v <= 0) return '0 B/s';
+        return this._formatBytes(v) + '/s';
     }
 
     _formatAmount(transferred, total) {
