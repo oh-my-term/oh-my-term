@@ -38,10 +38,23 @@
 # command — omta then reports "in-app purchase unavailable" on release builds.
 -keep class com.ohmyterm.mobile.Billing { *; }
 
-# Rust dispatches this optional theme mechanism by its JNI method name.
+# Rust dispatches optional theme and embedded Page Session calls by JNI method name.
 -keepclassmembers class com.ohmyterm.mobile.MainActivity {
   public void applyOmtnTheme(boolean, int, int, int);
+  public void pageSessionOpen(java.lang.String, java.lang.String, java.lang.String, double, double, double, double, boolean, boolean, boolean);
+  public void pageSessionSetBounds(java.lang.String, double, double, double, double, boolean, boolean);
+  public void pageSessionNavigate(java.lang.String, java.lang.String);
+  public void pageSessionReload(java.lang.String);
+  public void pageSessionHistory(java.lang.String, java.lang.String);
+  public void pageSessionEval(java.lang.String, java.lang.String);
+  public void pageSessionSetPersistScripts(java.lang.String, java.lang.String);
+  public void pageSessionClose(java.lang.String);
+  public void pageSessionCloseAll();
 }
+
+# Embedded Page Session host class & JS bridge (reached via MainActivity JNI + WebView JS).
+-keep class com.ohmyterm.mobile.PageSessionHost { *; }
+-keep class com.ohmyterm.mobile.PageSessionHost$* { *; }
 
 # Peer transfer (gitea #19): reached only via JNI from libomtn_android.so —
 # copyToCache (picked file → app cache) and setMulticastEnabled (the Wi-Fi

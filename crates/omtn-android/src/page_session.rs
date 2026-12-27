@@ -1699,4 +1699,33 @@ mod tests {
         assert!(script.contains("__omtAndroidPageBridge"));
         assert!(script.contains("webkit.messageHandlers.omtPageBridge"));
     }
+
+    #[test]
+    fn proguard_keeps_page_session_host_and_all_jni_methods() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rules = std::fs::read_to_string(
+            manifest_dir.join("gen/android/app/proguard-rules.pro"),
+        )
+        .expect("read proguard-rules.pro");
+        assert!(
+            rules.contains("-keep class com.ohmyterm.mobile.PageSessionHost"),
+            "proguard-rules.pro must keep PageSessionHost for release APK JNI"
+        );
+        for method in [
+            "pageSessionOpen(",
+            "pageSessionSetBounds(",
+            "pageSessionNavigate(",
+            "pageSessionReload(",
+            "pageSessionHistory(",
+            "pageSessionEval(",
+            "pageSessionSetPersistScripts(",
+            "pageSessionClose(",
+            "pageSessionCloseAll(",
+        ] {
+            assert!(
+                rules.contains(method),
+                "proguard-rules.pro must keep MainActivity.{method} so R8 cannot strip JNI target"
+            );
+        }
+    }
 }

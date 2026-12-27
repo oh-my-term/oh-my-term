@@ -1571,7 +1571,7 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
     it('Reconnect polish: never stamps height:0px while hidden, restores textarea height & preserves/migrates/recovers ACP drafts', async () => {
         const css = readFileSync(join(JS_DIR, '..', 'styles.css'), 'utf-8');
         expect(css).not.toContain('clamp(36px, 100%, 46px)');
-        expect(css).toMatch(/\.acp-composer-input\s*\{[^}]*flex:\s*0 0 auto/s);
+        expect(css).toMatch(/\.acp-composer-input\s*\{[^}]*flex:\s*0 [01] auto/s);
 
         const { AcpSessionView } = await import('../../acp_view.js');
 

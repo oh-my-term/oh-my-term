@@ -235,7 +235,9 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
         // intersection never zeroes out vertical scrolling on `.acp-composer-input`.
         expect(composerBlock).toMatch(/touch-action:\s*pan-y/);
         expect(composerBlock).not.toMatch(/touch-action:\s*none/);
-        expect(editorBlock).toMatch(/touch-action:\s*pan-y/);
+        expect(editorBlock).toMatch(/overflow:\s*hidden/);
+        expect(editorBlock).not.toMatch(/overflow-y:\s*auto/);
+        expect(inputBlock).toMatch(/flex:\s*0 1 auto/);
         expect(inputBlock).toMatch(/touch-action:\s*pan-y/);
         expect(footerBlock).toMatch(/touch-action:\s*none/);
 

@@ -3457,16 +3457,19 @@ export class AcpSessionView {
         );
         this.root.append(this.header, content, this.composer);
         this.hostEl.appendChild(this.root);
-        if (typeof ResizeObserver === 'function' && this.composerBox) {
+        if (typeof ResizeObserver === 'function' && this.root) {
+            let lastRootH = 0;
             this._composerResizeObserver = new ResizeObserver((entries) => {
                 if (this._destroyed || !this.textarea) return;
                 const rect = entries && entries[0] && entries[0].contentRect;
                 if (!rect || rect.width <= 0 || rect.height <= 0) return;
-                if (this._pendingTextareaResize || this.textarea.style.height === '0px') {
+                const hChanged = Math.abs(rect.height - lastRootH) > 12;
+                lastRootH = rect.height;
+                if (this._pendingTextareaResize || this.textarea.style.height === '0px' || (hChanged && this.textarea.value)) {
                     this._autoResizeTextarea();
                 }
             });
-            try { this._composerResizeObserver.observe(this.composerBox); } catch (_) {}
+            try { this._composerResizeObserver.observe(this.root); } catch (_) {}
         }
         this._renderComposerFooter();
         this._syncActionButton();
@@ -3534,7 +3537,25 @@ export class AcpSessionView {
         input.style.height = 'auto';
         const sh = input.scrollHeight;
         if (sh > 0) {
-            input.style.height = sh + 'px';
+            const cs = typeof window !== 'undefined' && window.getComputedStyle ? window.getComputedStyle(input) : null;
+            const cssMax = cs ? parseFloat(cs.maxHeight) : NaN;
+            let targetH = Number.isFinite(cssMax) && cssMax > 0 ? Math.min(sh, cssMax) : sh;
+            // When attachments + short mobile IME viewport squeeze `.acp-composer-box`,
+            // cap textarea height cleanly to the box's available editor height so the
+            // textarea itself owns the single scrollbar and never clips under the footer.
+            if (this.composer && this.composerFooter && typeof this.composer.getBoundingClientRect === 'function') {
+                const viewH = this.root?.getBoundingClientRect?.().height || 0;
+                if (viewH > 120) {
+                    const maxComposerH = Math.floor(viewH * 0.56);
+                    const footerH = this.composerFooter.getBoundingClientRect().height || 40;
+                    const attachH = (this.attachPreview && !this.attachPreview.hidden)
+                        ? (this.attachPreview.getBoundingClientRect().height || 0)
+                        : 0;
+                    const availH = Math.max(40, maxComposerH - footerH - attachH - 28);
+                    targetH = Math.min(targetH, availH);
+                }
+            }
+            input.style.height = targetH + 'px';
             this._pendingTextareaResize = false;
         } else {
             input.style.height = '';
@@ -4005,6 +4026,7 @@ export class AcpSessionView {
         if (!this.pendingAttachments.length) {
             this.attachPreview.hidden = true;
             this.attachPreview.textContent = '';
+            this._autoResizeTextarea();
             return;
         }
         this.attachPreview.hidden = false;
@@ -4041,6 +4063,7 @@ export class AcpSessionView {
             chip.append(openBtn, rm);
             this.attachPreview.appendChild(chip);
         }
+        this._autoResizeTextarea();
     }
 
     _formatAttachSize(bytes) {

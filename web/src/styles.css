@@ -4869,9 +4869,26 @@ svg[stroke="currentColor"] {
             #desktopChordShortcuts {
                 display: none !important;
             }
+            #header > div:last-child {
+                gap: 2px !important;
+            }
+            #headerControls {
+                gap: 1px !important;
+            }
             .header-view-tab {
-                padding: 4px 8px !important;
+                width: 28px;
+                height: 28px;
+                padding: 0 !important;
                 min-width: 0;
+                justify-content: center;
+            }
+            #freezeBtn,
+            #desktopNavBtn,
+            #header .menu-btn {
+                width: 28px;
+                height: 28px;
+                padding: 0 !important;
+                justify-content: center;
             }
             .header-view-tab .view-tab-label {
                 display: none !important;
@@ -9837,10 +9854,11 @@ svg[stroke="currentColor"] {
             .agent-sidebar-backdrop.is-visible { display: block; position: absolute; inset: 0; z-index: 3; background: rgba(0, 0, 0, .54); }
             .agent-chat-header { min-height: 46px; padding: 9px 12px 5px; }
             .agent-chat-header h1 { font-size: 14px; }
-            .agent-transcript, .agent-activity, .agent-composer { width: calc(100% - 24px); }
-            .agent-transcript { padding: 10px 12px; }
-            .agent-composer { padding-bottom: max(12px, env(safe-area-inset-bottom)); gap: 6px; }
-            .agent-composer textarea { min-height: 56px; }
+            .agent-transcript, .agent-activity, .agent-composer { width: 100%; max-width: 100%; margin-inline: 0; box-sizing: border-box; }
+            .agent-transcript { padding: 10px 8px; }
+            .agent-composer { padding: 2px 8px max(10px, env(safe-area-inset-bottom)); gap: 6px; }
+            .agent-composer-box { padding: 6px 10px 4px; }
+            .agent-composer textarea { min-height: 48px; }
             .agent-composer-footer { flex-wrap: nowrap; gap: 6px; }
             .agent-input-hint { display: none; }
             .agent-composer-controls { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 5px; }
@@ -16779,10 +16797,14 @@ code.acp-dependency-hint { display: block; user-select: text; }
     padding: 2px var(--acp-pad-x, 10px) calc(8px + var(--omt-safe-bottom, 0px));
     border-top: 0;
     background: transparent;
+    flex: 0 1 auto;
     min-height: 0;
     display: flex;
     flex-direction: column;
     touch-action: pan-y;
+}
+.acp-view:not(.is-composer-fullscreen) .acp-composer {
+    max-height: 58cqh;
 }
 :root[data-omt-ime-visible="1"] .acp-composer {
     padding-bottom: 8px !important;
@@ -16841,7 +16863,9 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     padding-bottom: var(--omt-safe-bottom, 0px);
 }
 .acp-composer-box {
+    flex: 0 1 auto;
     min-height: 0;
+    max-height: 100%;
     width: 100%;
     max-width: var(--acp-column-width);
     margin: 0 auto;
@@ -16853,6 +16877,7 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     border-radius: 14px;
     border: 1px solid var(--omt-border);
     background: var(--omt-input-bg);
+    overflow: hidden;
     transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .acp-composer-box:focus-within {
@@ -16863,14 +16888,14 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     display: flex;
     flex-direction: column;
     gap: 4px;
+    flex: 0 1 auto;
     min-height: 0;
-    overflow-y: auto;
+    overflow: hidden;
     touch-action: pan-y;
-    overscroll-behavior: contain;
 }
 .acp-composer-input {
     width: 100%;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
     box-sizing: border-box;
     border: 0;
     outline: none;
@@ -16883,7 +16908,6 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     resize: none;
     min-height: 36px;
     max-height: calc(14.5em + 8px);
-    max-height: min(calc(14.5em + 8px), 48cqh);
     padding: 4px 2px;
     overflow-y: auto;
     touch-action: pan-y;
@@ -16897,6 +16921,7 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     }
 }
 .acp-composer-footer {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -19030,8 +19055,10 @@ select:not([hidden]) {
 }
 .acp-attach-preview {
     flex-wrap: nowrap;
-    flex-shrink: 0;
+    flex: 0 0 auto;
     overflow-x: auto;
+    overflow-y: hidden;
+    touch-action: pan-x;
 }
 .acp-attach-chip {
     flex-shrink: 0;
