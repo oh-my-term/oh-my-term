@@ -3026,14 +3026,7 @@ svg[stroke="currentColor"] {
             color: var(--omt-danger);
             margin: 0 0 4px 0;
         }
-        .omta-update-settings {
-            margin-top: 24px;
-            padding-top: 16px;
-            border-top: 1px solid var(--omt-border-soft);
-        }
-        .omta-update-settings h4 { color: var(--omt-muted); font-size: 13px; margin: 0 0 8px; }
-        .omta-update-help, .omta-update-hint, .omta-update-status { color: var(--omt-subtle); font-size: 11px; line-height: 1.5; }
-        .omta-update-help { margin: 0 0 12px; }
+        .omta-update-hint, .omta-update-status { color: var(--omt-subtle); font-size: 11px; line-height: 1.5; }
         /* Plan (方案) tab + paywall modal — Play Billing dual track (#229).
          * Token-driven so both themes inherit; theme-light tweaks below. */
         .plan-tier-block { margin-bottom: 20px; }
@@ -3061,7 +3054,6 @@ svg[stroke="currentColor"] {
         .omta-update-hint { margin-top: 4px; }
         .omta-update-toggle { display: flex; gap: 8px; align-items: flex-start; margin: 10px 0 12px; color: var(--omt-muted); font-size: 12px; }
         .omta-update-toggle input { accent-color: var(--omt-accent); }
-        .omta-update-http-warning { color: var(--omt-warm); }
         .omta-update-fingerprint { color: var(--omt-accent); font: 11px/1.5 'Fira Code', monospace; overflow-wrap: anywhere; margin-top: 4px; }
         .omta-update-actions { display: flex; flex-wrap: wrap; gap: 8px; }
         .omta-update-status { margin-top: 10px; white-space: pre-wrap; }
@@ -5707,13 +5699,9 @@ svg[stroke="currentColor"] {
         body.theme-light .modal-field input:focus,
         body.theme-light .modal-field select:focus { border-color: var(--omt-accent); box-shadow: 0 0 0 2px var(--omt-focus-color); }
         body.theme-light .modal-field select option { background: var(--omt-surface); color: var(--omt-text); }
-        body.theme-light .omta-update-settings { border-top-color: var(--omt-border-soft); }
-        body.theme-light .omta-update-settings h4,
         body.theme-light .omta-update-toggle { color: var(--omt-muted); }
-        body.theme-light .omta-update-help,
         body.theme-light .omta-update-hint,
         body.theme-light .omta-update-status { color: var(--omt-subtle); }
-        body.theme-light .omta-update-http-warning { color: var(--omt-warm); }
         body.theme-light .settings-proxy-warning { color: var(--omt-warm); }
         body.theme-light .omta-update-fingerprint { color: var(--omt-accent); }
         body.theme-light .omta-update-status.error { color: var(--omt-danger); }
@@ -8462,13 +8450,6 @@ svg[stroke="currentColor"] {
             margin-left: auto;
             flex-shrink: 0;
         }
-        .version-modal-footer {
-            margin-top: 12px;
-            padding-top: 10px;
-            border-top: 1px solid var(--omt-border-soft);
-            display: flex;
-            justify-content: flex-end;
-        }
         .version-source-bar {
             margin: 0 0 10px 0;
             padding: 8px 10px;
@@ -8482,26 +8463,6 @@ svg[stroke="currentColor"] {
         .version-source-bar[hidden] { display: none; }
         .version-source-bar.is-attention {
             border-color: var(--omt-warm, #d97706);
-        }
-        .version-source-head {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-        }
-        .version-source-label {
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--omt-muted);
-        }
-        .version-source-link {
-            border: 0;
-            background: transparent;
-            color: var(--omt-accent);
-            font-size: 12px;
-            font-weight: 500;
-            cursor: pointer;
-            padding: 0;
         }
         .version-source-controls {
             display: flex;
@@ -8668,10 +8629,6 @@ svg[stroke="currentColor"] {
            agent-harness.md). Colors use CSS variables with theme-light
            overrides so notices stay theme-aware. --- */
         #agentView { background: var(--omt-bg); }
-        .agent-toolbar {
-            display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-            flex-shrink: 0;
-        }
         .agent-select:not(.omt-dd-native) {
             background: var(--omt-surface-raised); color: var(--omt-text); border: 1px solid var(--omt-border);
             border-radius: 8px; padding: 4px 10px; font-family: var(--omt-ui-font);
@@ -8856,8 +8813,6 @@ svg[stroke="currentColor"] {
 }
         .agent-notice { font-size: 12px; color: var(--omt-muted); padding: 2px 4px; }
         .agent-empty { display: flex; gap: 6px; align-items: baseline; padding: 8px 4px; }
-        .agent-empty-prompt { color: var(--omt-accent); }
-        body.theme-light .agent-empty-prompt { color: var(--omt-accent); }
         /* tool cards: collapsed <details> matching ACP tool cards */
         .agent-tool {
             min-width: 0; max-width: 100%; box-sizing: border-box; flex-shrink: 0;
@@ -9199,7 +9154,7 @@ svg[stroke="currentColor"] {
         .agent-modal p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--omt-text); overflow-wrap: anywhere; }
         .agent-modal-row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-top: 2px; }
         .agent-modal-row .modal-btn { min-height: 36px; padding: 6px 14px; border-radius: 8px; font-family: var(--omt-ui-font); font-size: 12.5px; }
-        .agent-modal-label, .agent-perm-label { color: var(--omt-muted); font-size: 11px; line-height: 1.4; }
+        .agent-modal-label { color: var(--omt-muted); font-size: 11px; line-height: 1.4; }
         .agent-modal-status { margin: 0; color: var(--omt-muted); font-size: 11px; line-height: 1.45; }
         .agent-modal-status.warning { color: var(--omt-warm); }
         .agent-perm-args, .agent-perm-target {
@@ -9247,8 +9202,7 @@ svg[stroke="currentColor"] {
         body.theme-light .agent-inline-action { color: var(--omt-accent); border-color: var(--omt-border); }
         body.theme-light .agent-field-label,
         body.theme-light .agent-model-field-label,
-        body.theme-light .agent-modal-label,
-        body.theme-light .agent-perm-label { color: var(--omt-muted); }
+        body.theme-light .agent-modal-label { color: var(--omt-muted); }
         body.theme-light .agent-field-hint { color: var(--omt-subtle); }
         body.theme-light .agent-resource-card-name,
         body.theme-light .agent-model-card-title { color: var(--omt-text); }
@@ -9312,8 +9266,6 @@ svg[stroke="currentColor"] {
             .agent-msg-user .agent-msg-body,
             .agent-msg-user-card { max-width: 92%; }
             .agent-comp { max-width: 100%; }
-            .agent-toolbar { gap: 6px; }
-            .agent-toolbar .agent-select { max-width: 150px; }
             .agent-settings { padding-left: 0; padding-right: 0; }
             .agent-settings-section { padding: 12px; border-radius: 7px; }
             .agent-model-card-fields { grid-template-columns: 1fr; }
@@ -9508,7 +9460,6 @@ svg[stroke="currentColor"] {
         .agent-input-hint { color: var(--omt-subtle); font-size: 11px; line-height: 1.35; }
         .agent-composer-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
         .agent-composer-actions .modal-btn { min-height: 32px; padding: 5px 14px; white-space: nowrap; border-radius: 8px; font-family: var(--omt-ui-font); font-size: 12.5px; }
-        .agent-queue-status { max-width: 1048px; width: 100%; margin: 0 auto; color: var(--omt-muted); font-size: 11px; line-height: 1.4; }
         .agent-queue-bar {
             width: 100%;
             max-width: 1048px;
@@ -10515,16 +10466,6 @@ li.peers-row { background: var(--omt-surface); border: 1px solid var(--omt-borde
 .peers-sas-note { font-size: 11px; color: var(--omt-subtle); margin-top: 4px; }
 .peers-fp-block { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
 .peers-fingerprint { margin: 0; font-family: var(--omt-mono-font, monospace); font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: normal; color: var(--omt-text); background: var(--omt-bg-secondary, var(--omt-surface)); border: 1px solid var(--omt-border); border-radius: 6px; padding: 6px 8px; width: 100%; box-sizing: border-box; }
-
-/* ---- paywall ---- */
-.peers-card { border: 1px solid var(--omt-border); border-radius: 6px; padding: 8px; background: var(--omt-surface); display: flex; flex-direction: column; gap: 6px; }
-.peers-paywall { gap: 10px; padding: 12px; }
-.peers-paywall-head { display: flex; align-items: center; gap: 8px; }
-.peers-paywall-badge { background: var(--omt-accent); color: var(--omt-accent-ink, #fff); font-size: 10px; font-weight: 700; letter-spacing: .06em; border-radius: 4px; padding: 2px 6px; }
-.peers-paywall-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--omt-text); }
-.peers-paywall-body { font-size: 12px; color: var(--omt-text); line-height: 1.5; }
-.peers-paywall-features { margin: 0; padding-left: 18px; font-size: 12px; color: var(--omt-text); display: flex; flex-direction: column; gap: 4px; }
-.peers-paywall-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 /* Split View shares the normal terminal area and Files chrome. */
 .session-font-actions {
@@ -15661,7 +15602,6 @@ body.theme-light #addClientModal .setup-target-tabs {
     justify-content: flex-end;
     gap: 6px;
 }
-.acp-mode-picker,
 .acp-agent-wrap,
 .acp-perm-picker,
 .acp-model-ctx-wrap {
@@ -19795,42 +19735,6 @@ select:not([hidden]) {
     line-height: 1.5;
     flex-shrink: 0;
 }
-.acp-popover-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    padding: 3px;
-    border-radius: 8px;
-    background: var(--omt-bg);
-    border: 1px solid var(--omt-border-soft);
-}
-.acp-popover-chip {
-    flex: 1 1 auto;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 3px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--omt-muted);
-    border-radius: 6px;
-    padding: 5px 10px;
-    font-size: 12.5px;
-    font-weight: 500;
-    line-height: 1.3;
-    cursor: pointer;
-    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-.acp-popover-chip:hover {
-    background: var(--omt-surface-hover);
-    color: var(--omt-text);
-}
-.acp-popover-chip.active {
-    background: var(--omt-accent-soft);
-    border-color: var(--omt-accent);
-    color: var(--omt-accent);
-    font-weight: 600;
-}
 .acp-provider-badge {
     max-width: 140px;
     overflow: hidden;
@@ -19894,10 +19798,6 @@ select:not([hidden]) {
     flex-wrap: wrap;
     gap: 4px 6px;
 }
-.acp-provider-opt-main {
-    min-width: 0;
-    margin-right: auto;
-}
 .acp-provider-model-hint {
     font-size: 10.5px;
     font-family: var(--omt-mono-font);
@@ -19919,7 +19819,7 @@ select:not([hidden]) {
     .acp-composer-input { min-height: 36px; }
 }
 @supports not (container-type: size) {
-    .acp-view.is-mobile :is(.acp-agent-badge, .acp-agent-version, .acp-provider-badge, .acp-mode-picker) {
+    .acp-view.is-mobile :is(.acp-agent-badge, .acp-agent-version, .acp-provider-badge) {
         display: none;
     }
 }
@@ -19940,7 +19840,7 @@ select:not([hidden]) {
     .acp-agent-logo-btn { width: 28px; height: 28px; padding: 0; border-radius: 6px; }
     .acp-yolo-badge { min-height: 26px; padding: 2px 7px; font-size: 12px; }
     .acp-status-pill { padding: 2px 7px; font-size: 10.5px; flex-shrink: 0; }
-    .acp-agent-badge, .acp-agent-version, .acp-provider-badge, .acp-mode-picker {
+    .acp-agent-badge, .acp-agent-version, .acp-provider-badge {
         display: none;
     }
     .acp-composer { padding: 7px 10px calc(8px + var(--omt-safe-bottom, 0px)); }
@@ -19960,7 +19860,7 @@ select:not([hidden]) {
     .acp-composer-icon-btn { width: 34px; height: 32px; }
     .acp-model-ctx-btn, .acp-send-btn, .acp-stop-btn { min-height: 32px; padding-block: 3px; }
     .acp-mode-option,
-    .acp-custom-model-apply, .acp-custom-model-input, .acp-popover-chip { min-height: 38px; }
+    .acp-custom-model-apply, .acp-custom-model-input { min-height: 38px; }
     .acp-model-ctx-usage { display: none; }
     .acp-mode-option { font-size: 14px; }
     .acp-composer-input, .acp-custom-model-input, .acp-q-custom-input { font-size: 16px; }
@@ -20623,20 +20523,6 @@ select:not([hidden]) {
 }
 .acp-history-floor-note[hidden] {
     display: none;
-}
-.acp-history-reload-agent-btn {
-    border: 1px solid var(--omt-border);
-    background: var(--omt-surface-soft);
-    color: var(--omt-text);
-    border-radius: 999px;
-    padding: 2px 10px;
-    font-size: 11px;
-    line-height: 1.4;
-    cursor: pointer;
-}
-.acp-history-reload-agent-btn:hover {
-    border-color: var(--omt-accent);
-    color: var(--omt-accent);
 }
 
 /* ACP Model & Thinking Submenus */
@@ -22840,7 +22726,6 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
     font: 12px/1.45 var(--omt-ui-font); resize: vertical;
 }
 .agent-goal-confirm-text { font-size: 11px; color: var(--omt-danger); font-weight: 500; }
-.agent-goal-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-goal-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: wrap; }
 .agent-goal-btn {
     border: 1px solid var(--omt-border); border-radius: 6px;
@@ -22850,7 +22735,6 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
 .agent-goal-btn:hover { border-color: var(--omt-accent); color: var(--omt-accent); }
 .agent-goal-btn.is-primary { border-color: var(--omt-accent); color: var(--omt-accent); background: var(--omt-accent-soft); }
 .agent-goal-btn.is-danger:hover { border-color: var(--omt-danger); color: var(--omt-danger); }
-.agent-export-btn { margin-left: 0; }
 .agent-watch-btn[hidden] { display: none; }
 .agent-watch-btn { color: var(--omt-info); border-color: color-mix(in srgb, var(--omt-info) 45%, var(--omt-border)); }
 .agent-watch-item {

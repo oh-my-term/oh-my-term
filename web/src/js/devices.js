@@ -5120,14 +5120,6 @@
         return over === 'inherit' ? this.getGlobalAcpPermissionMode() : over;
     }
 
-    getDeviceAcpYoloDefault(deviceId) {
-        return this.getEffectiveDeviceAcpPermissionMode(deviceId) === 'yolo';
-    }
-
-    setDeviceAcpYoloDefault(deviceId, enabled) {
-        this.setDeviceAcpPermissionModeOverride(deviceId, enabled ? 'yolo' : 'inherit');
-    }
-
     _llmProviderTemplates() {
         const DEF_CTX = 262144;
         const DEF_OUT = 65536;

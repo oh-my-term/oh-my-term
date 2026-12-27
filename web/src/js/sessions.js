@@ -4028,10 +4028,6 @@
         return entry && entry.ws && entry.ws.readyState === WebSocket.OPEN;
     }
 
-    _hasBrowserTerminalEntry(sessionId) {
-        return !!this.terminals[sessionId];
-    }
-
     // Filter chain: attached-only (independent) × mark filter (done/pending,
     // mutually exclusive single-select — clicking the active one clears it).
     _filteredSessionsForRender() {
@@ -6267,20 +6263,6 @@
         if (focusUndo) this._focusSessionActionOrigin(sessionId, anchor);
         if (name === null || name.trim() === '') return;
         await this._moveSessionToGroup(sessionId, name.trim(), focusUndo, anchor);
-    }
-
-    async addNewGroup() {
-        const name = await this.showPrompt(this._sessionT('group_new_title'), this._sessionT('group_new_prompt'));
-        if (name === null || name.trim() === '') return;
-        // Create a group by moving the first ungrouped session into it,
-        // or just open the new session dialog with the group pre-filled
-        const ungrouped = this.sessions.find(s => !this._sessionWithMetadata(s).group_name);
-        if (ungrouped) {
-            this._moveSessionToGroup(ungrouped.id, name.trim());
-        } else {
-            // No ungrouped sessions — open new session dialog
-            await this.openNewSessionDialog('', { groupName: name.trim() });
-        }
     }
 
     showGroupContextMenu(groupName, x, y, anchorEl) {

@@ -13,12 +13,6 @@
         return 'https://github.com/oh-my-term/release-' + prefix + '/releases/latest/download';
     }
 
-    _downloadBaseUrl() {
-        const prefix = this._deducedPrefix ? this._deducedPrefix() : '';
-        const origin = window.location && window.location.origin ? window.location.origin : '';
-        return String(this._serverUrl || (origin + prefix || origin)).replace(/\/+$/, '');
-    }
-
     _downloadCatalogUrl() {
         // Sources rewrite: the retired self-hosted /dist install source no
         // longer feeds the download modal — official component channels only.

@@ -766,18 +766,6 @@
         });
     }
 
-    // State half of _renderFileList for the surface-closed path: index the
-    // wire items by full path (context menu / info lookups) without touching
-    // DOM. Display-side filtering (dotfiles) and sorting are re-done by
-    // _renderFileList on the next activation.
-    _setFileItemsFromWire(items, path) {
-        this._fileState()._currentFileItems = {};
-        (items || []).forEach(item => {
-            if (!item || typeof item.name !== 'string') return;
-            this._fileState()._currentFileItems[this._fileJoin(path, item.name)] = item;
-        });
-    }
-
     // Minimal device-side directory chooser for the paste-confirm dialog:
     // browse-only listing over the same file_list / file_list_drives ops the
     // Files tab uses, but modal-local — it never touches the Files panel

@@ -662,17 +662,6 @@
         return true;
     }
 
-    _scrollEntryToBottom(entry) {
-        if (!entry || !entry.term) return;
-        if (entry.scrollState && typeof entry.scrollState.scrollToBottom === 'function') {
-            entry.scrollState.scrollToBottom(entry.term);
-            return;
-        }
-        if (window.__omtScrollGuard) {
-            window.__omtScrollGuard.withProgrammaticScroll(this, () => entry.term.scrollToBottom());
-        }
-    }
-
     // Push current font settings to every live xterm instance and refit.
     applyFontSettings(onlySessionId, fitReason = 'font-settings') {
         const { fontFamily, fontSize } = this._readFontSettings();

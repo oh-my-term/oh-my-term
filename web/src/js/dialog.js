@@ -3457,18 +3457,6 @@
         if (badge) badge.hidden = !configured;
     }
 
-    _updateTailscaleAdvBadge() {
-        const badge = document.getElementById('setupDirectTailscaleAdvBadge');
-        if (!badge) return;
-        const urlVal = (document.getElementById('setupDirectDerpUrl')?.value || '').trim();
-        const hasCustomUrl = Boolean(urlVal && urlVal !== 'txt://stun.ohmyterm.com');
-        const hasAny = !!(
-            (document.getElementById('setupDirectDerpNodeKey')?.value || '').trim()
-            || hasCustomUrl
-        );
-        badge.hidden = !hasAny;
-    }
-
     _toggleDerpMapImport() {
         const panel = document.getElementById('setupDirectDerpMapPanel');
         if (!panel) return;
