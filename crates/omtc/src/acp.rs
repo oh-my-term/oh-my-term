@@ -1479,7 +1479,16 @@ fn classify_startup_auth_issue(
         || (lower.contains("session expired") && lower.contains("refresh"))
         || (lower.contains("token expired") && lower.contains("refresh"))
     );
-    let is_auth = provider_missing || native_oauth_expired || lower.contains("authentication required")
+    let qoder_auth = agent_id.eq_ignore_ascii_case("qoder") && (
+        lower.contains("qodercli login")
+        || lower.contains("token expired")
+        || lower.contains("login expired")
+        || lower.contains("invalid token")
+        || lower.contains("re-login")
+        || lower.contains("unauthenticated")
+        || lower.contains("unauthorized")
+    );
+    let is_auth = provider_missing || native_oauth_expired || qoder_auth || lower.contains("authentication required")
         || lower.contains("not authenticated")
         || lower.contains("login required")
         || lower.contains("not logged in")

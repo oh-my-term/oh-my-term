@@ -483,7 +483,7 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(view.loginPanel.querySelector('a').href).toBe('https://example.org/verify');
         expect(view.loginPanel.textContent).not.toContain('https://');
         expect(view.loginPanel.querySelector('.acp-copy-btn')).not.toBeNull();
-        expect(Boolean(view.loginPanel.querySelector('input'))).toBe(agent !== 'codex');
+        expect(Boolean(view.loginPanel.querySelector('input'))).toBe(!['codex', 'qoder'].includes(agent));
         emit(0, { type: 'agent_login', state: 'restarting' });
         emit(2, { type: 'session_ready', acp_session_id: 'ok' });
         expect(view.loginPanel.hidden).toBe(true);
@@ -683,6 +683,55 @@ describe('AcpSessionView interactive lifecycle', () => {
         emit(0, { type: 'agent_login', state: 'cancelled' });
         expect(panel.textContent).not.toContain('ABCD-EF123');
         expect(view._loginOutput).toBe('');
+    });
+
+    it('renders Qoder browser device auth card, supports retry, model menu sign-in, and quota switch-account action', () => {
+        view.session.agent_id = view.agentId = 'qoder';
+        view.acpSessionId = 'qoder-sess-1';
+        view.providerId = 'custom-provider';
+        view.sessionCapabilities = { load: true };
+        view.sendCommand = vi.fn(() => true);
+        view.openExternalUrl = vi.fn();
+
+        // Model menu exposes "Sign in / Switch account" for Qoder even with a custom provider.
+        view._openModelPicker();
+        view._renderModelMenu({ options: [] }, false);
+        expect(view._providerLogin.hidden).toBe(false);
+        expect(view._providerLogin.textContent).toContain('Switch account');
+
+        // Quota error banner offers one-click account switch without killing the session.
+        emit(1, {
+            type: 'turn_error',
+            message: "ACP 'session/prompt' error: You've reached your credit usage limit. Please upgrade your subscription plan.",
+        });
+        view.render();
+        const switchBtn = host.querySelector('.acp-qoder-switch-account-btn');
+        expect(switchBtn).not.toBeNull();
+        switchBtn.click();
+        expect(view.sendCommand).toHaveBeenCalledWith({ op: 'agent_login', action: 'start' });
+
+        // Qoder device-auth flow omits password input, promotes the Qoder device URL above folded CLI output, and handles chunked URLs.
+        const panel = view.loginPanel;
+        expect(panel.querySelector('input')).toBeNull();
+        emit(0, { type: 'agent_login', state: 'output', text: 'Starting browser login...\n\nPlease open:\n  https://qoder.com/device/selectAccounts?sourceType=CLI' });
+        const row = panel.querySelector('.acp-device-auth');
+        expect(row).not.toBeNull();
+        expect(panel.querySelector('details.acp-login-details')?.open).toBe(false);
+        emit(0, { type: 'agent_login', state: 'output', text: '&nonce=123\n\nWaiting for browser authorization...\n' });
+        expect(panel.querySelector('.acp-device-auth')).toBe(row);
+        const link = row.querySelector('a');
+        expect(link.href).toBe('https://qoder.com/device/selectAccounts?sourceType=CLI&nonce=123');
+        link.click();
+        expect(view.openExternalUrl).toHaveBeenCalledWith('https://qoder.com/device/selectAccounts?sourceType=CLI&nonce=123');
+
+        // Failure/timeout exposes Retry button for Qoder.
+        emit(0, { type: 'agent_login', state: 'timeout' });
+        const retryBtn = [...panel.querySelectorAll('button')].find(b => b.textContent === 'Retry');
+        expect(retryBtn).toBeTruthy();
+        retryBtn.click();
+        expect(view.sendCommand).toHaveBeenCalledTimes(2);
+        emit(0, { type: 'agent_login', state: 'cancelled' });
+        expect(panel.hidden).toBe(true);
     });
 
     it('blocks Pi sign-in during reconnect and enables the same card after recovery', () => {

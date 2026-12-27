@@ -417,6 +417,22 @@ fn classify_startup_auth_issue_distinguishes_qoder_and_other_agents() {
         Some("qoder_login")
     );
     assert_eq!(
+        classify_startup_auth_issue(
+            "qoder",
+            true,
+            "ACP 'session/prompt' error: Unauthorized: token expired, please use qodercli login"
+        ),
+        Some("qoder_login_with_provider")
+    );
+    assert_eq!(
+        classify_startup_auth_issue(
+            "qoder",
+            false,
+            "ACP 'session/prompt' error: You've reached your credit usage limit. Please upgrade your subscription plan."
+        ),
+        None
+    );
+    assert_eq!(
         classify_startup_auth_issue("claude", false, "ACP 'session/new' error: Not logged in"),
         Some("agent_login")
     );

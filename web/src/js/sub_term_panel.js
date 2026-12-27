@@ -236,16 +236,6 @@
             if (opts.theme?.background) {
                 termWrap.style.setProperty('--term-instance-background', opts.theme.background);
             }
-            const term = new TermCtor({
-                ...opts,
-                fontSize: fontSize || opts.fontSize || 13,
-                scrollback: Math.min(Number(opts.scrollback) || 2000, 3000),
-            });
-            let fitAddon = null;
-            if (FitCtor) {
-                fitAddon = new FitCtor();
-                term.loadAddon(fitAddon);
-            }
             const openExternal = (uri) => {
                 const sb = window.__omtShellBridge;
                 if (sb && typeof sb.openExternalUrl === 'function') {
@@ -254,6 +244,33 @@
                     window.open(uri, '_blank', 'noopener');
                 }
             };
+            const pathLinks = typeof window !== 'undefined' && window.__omtTerminalPathLinks;
+            const openTerminalFileLink = (uri) => {
+                const path = pathLinks?.terminalFileLinkPath?.(uri);
+                if (path) pathLinks.navigateTerminalPath(this, path, sessionId);
+            };
+            const term = new TermCtor({
+                ...opts,
+                fontSize: fontSize || opts.fontSize || 13,
+                scrollback: Math.min(Number(opts.scrollback) || 2000, 3000),
+                // Route OSC 8 hyperlinks through the same shell bridge / path handler
+                // as the main terminal; otherwise xterm's default window.open() is
+                // swallowed by omtn's navigation guard.
+                linkHandler: {
+                    allowNonHttpProtocols: true,
+                    activate: (event, uri) => {
+                        if (event && (event.ctrlKey || event.metaKey)) {
+                            if (/^https?:/i.test(uri)) openExternal(uri);
+                            else openTerminalFileLink(uri);
+                        }
+                    },
+                },
+            });
+            let fitAddon = null;
+            if (FitCtor) {
+                fitAddon = new FitCtor();
+                term.loadAddon(fitAddon);
+            }
             const urlRegex = window.__omtTerminalRuntime?.WEB_LINKS_URL_REGEX;
             const selectionText = typeof window !== 'undefined' && window.__omtTerminalSelectionText;
             if (selectionText && typeof term.registerLinkProvider === 'function') {
@@ -271,7 +288,6 @@
                     }, urlRegex ? { urlRegex } : undefined));
                 } catch (_) {}
             }
-            const pathLinks = typeof window !== 'undefined' && window.__omtTerminalPathLinks;
             if (pathLinks?.terminalPathLinkProvider && typeof term.registerLinkProvider === 'function') {
                 try {
                     const disp = term.registerLinkProvider(pathLinks.terminalPathLinkProvider(this, term, sessionId));

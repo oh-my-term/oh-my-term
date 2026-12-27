@@ -440,4 +440,55 @@ describe('ACP companion terminal panel and command linkages', () => {
 
         app._removeSubTermInstance('acp-1');
     });
+
+    it('routes Cmd/Ctrl+clicked OSC 8 hyperlinks through the shell bridge and path link handler', () => {
+        const openedExternal = [];
+        const navigatedPaths = [];
+        window.__omtShellBridge = {
+            openExternalUrl: (_win, _shellInfo, payload) => openedExternal.push(payload.url),
+        };
+        window.__omtTerminalPathLinks = {
+            terminalFileLinkPath: (uri) => uri.startsWith('file://') ? uri.slice('file://'.length) : null,
+            navigateTerminalPath: (_app, path, sid) => navigatedPaths.push([sid, path]),
+        };
+        const app = new SubTermPanelClass();
+        Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+        app.currentSessionId = 'acp-1';
+        app._isAcpSession = () => true;
+        app.terminals = {
+            'acp-1': {
+                ws: { readyState: 1 },
+                acpView: {
+                    cwd: '/tmp',
+                    _omtcCapabilitiesKnown: true,
+                    omtcCapabilities: { subTerm: true },
+                    sendCommand: () => true,
+                },
+            },
+        };
+
+        app.openSubTermPanel({ sessionId: 'acp-1' });
+        const { linkHandler } = app.terminals['acp-1']._subTerm.term.opts;
+        expect(linkHandler).toBeTruthy();
+        expect(linkHandler.allowNonHttpProtocols).toBe(true);
+
+        const authUrl = 'https://qoder.com/device/selectAccounts?sourceType=CLI&nonce=abc';
+        // Plain click without Cmd/Ctrl does nothing.
+        linkHandler.activate({ metaKey: false, ctrlKey: false }, authUrl);
+        expect(openedExternal).toEqual([]);
+
+        // Cmd+click (macOS) and Ctrl+click (Linux/Windows) both open in the external browser via shell bridge.
+        linkHandler.activate({ metaKey: true, ctrlKey: false }, authUrl);
+        linkHandler.activate({ metaKey: false, ctrlKey: true }, 'http://localhost:3000/callback');
+        expect(openedExternal).toEqual([authUrl, 'http://localhost:3000/callback']);
+
+        // Non-HTTP file:// OSC 8 hyperlink routes through pathLinks.
+        linkHandler.activate({ metaKey: true, ctrlKey: false }, 'file:///tmp/demo.txt');
+        expect(navigatedPaths).toEqual([['acp-1', '/tmp/demo.txt']]);
+
+        delete window.__omtShellBridge;
+        delete window.__omtTerminalPathLinks;
+        app._removeSubTermInstance('acp-1');
+    });
 });

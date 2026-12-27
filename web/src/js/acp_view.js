@@ -10204,8 +10204,18 @@ export class AcpSessionView {
 
     _renderModelMenu(model, busy) {
         if (!this.modelMenuList) return;
-        this._providerLogin.hidden = !['pi', 'opencode'].includes(this.agentId)
-            || !!this.providerId || !this.sessionCapabilities.load || !this.acpSessionId;
+        const isQoder = this.agentId === 'qoder';
+        const canManualLogin = isQoder
+            ? (!!this.sessionCapabilities.load && !!this.acpSessionId)
+            : (['pi', 'opencode'].includes(this.agentId)
+                && !this.providerId && !!this.sessionCapabilities.load && !!this.acpSessionId);
+        this._providerLogin.hidden = !canManualLogin;
+        const loginLabelEl = this._providerLogin.querySelector('.acp-menu-label');
+        if (loginLabelEl) {
+            loginLabelEl.textContent = isQoder
+                ? this._tr('acp_login_account_action', 'Sign in / Switch account')
+                : this._tr('acp_login_provider_action', 'Sign in to a provider');
+        }
         this._providerLogin.disabled = !!this.reconnectState || busy || this.isFrozen() || this._loginActive === true;
 
         // Update Model submenu in place without recreating customModelInput (preserves user focus/selection).
@@ -10897,7 +10907,11 @@ export class AcpSessionView {
         }
         const pi = this.session?.agent_id === 'pi' && item.level === 'error'
             && String(item.text).match(/\bPi (\d+\.\d+\.\d+) is incompatible with openma-pi-acp \(requires ([\d. <>=^~|]+)\)/);
-        const plainSystem = !pi && !item.authIssue && !item.dependencyIssue && !item.prevCwd && !item.inlineLogin;
+        const qoderQuota = this.session?.agent_id === 'qoder'
+            && item.level === 'error'
+            && !item.authIssue
+            && /(?:credit usage limit|usage limit|quota exceeded|upgrade your subscription)/i.test(String(item.text || ''));
+        const plainSystem = !pi && !qoderQuota && !item.authIssue && !item.dependencyIssue && !item.prevCwd && !item.inlineLogin;
         if (plainSystem) {
             const sig = `s|${item.level || ''}|${item.text || ''}|${item.completedAt || item.ts || 0}|${item.durationMs ?? ''}`;
             const cached = this._auxItemRows.get(item);
@@ -10917,6 +10931,14 @@ export class AcpSessionView {
             if (item.dependencyIssue) this._renderDependencyIssue(el, item);
         }
         if (item.authIssue) this._renderAuthIssue(el, item);
+        if (qoderQuota && !this.isFrozen()) {
+            const switchBtn = this._node('button', 'acp-restart-btn primary acp-qoder-switch-account-btn',
+                this._tr('acp_login_switch_account', 'Sign in / Switch account'));
+            switchBtn.type = 'button';
+            switchBtn.disabled = !!this.reconnectState;
+            switchBtn.addEventListener('click', () => this._beginLogin());
+            el.appendChild(switchBtn);
+        }
         if (item.prevCwd && item.prevCwd !== this.cwd) {
             const undoBtn = this._node('button', 'acp-banner-undo-btn', this._tr('acp_undo', 'Undo'));
             undoBtn.title = item.prevCwd;
@@ -11122,7 +11144,7 @@ export class AcpSessionView {
             btn.disabled = !!this.reconnectState;
             btn.addEventListener('click', () => this._beginLogin());
             if (!item.loginResolved && !this.isFrozen()) el.appendChild(btn);
-            if (!item.loginResolved && !this.isFrozen() && this.agentId === 'claude' && (this._loginResumable || !item.inlineLogin)) {
+            if (!item.loginResolved && !this.isFrozen() && ['claude', 'qoder'].includes(this.agentId) && (this._loginResumable || !item.inlineLogin)) {
                 const retry = this._node('button', 'acp-restart-btn', this._tr('acp_login_external', 'Already signed in on device · Retry'));
                 retry.type = 'button';
                 retry.disabled = !!this.reconnectState;
@@ -11363,6 +11385,41 @@ export class AcpSessionView {
         panel.scrollTop = 0;
     }
 
+    _showQoderDeviceLogin(output) {
+        const links = Array.from(output.querySelectorAll('a'));
+        const link = links.find(a => {
+            try {
+                const u = new URL(a.href);
+                return /(?:^|\.)qoder\.(?:com|cn)$/i.test(u.hostname) || u.pathname.includes('/device');
+            } catch {
+                return false;
+            }
+        }) || links[0];
+        if (!link || !isSafeExternalUrl(link.href)) return;
+        const panel = this.loginPanel;
+        const existing = panel.querySelector('.acp-device-auth');
+        if (existing) {
+            if (existing.dataset.loginUrl !== link.href) {
+                existing.dataset.loginUrl = link.href;
+                existing.replaceChildren(...this._loginLink(link.href));
+            }
+            return;
+        }
+        const row = this._node('div', 'acp-device-auth');
+        row.dataset.loginUrl = link.href;
+        row.append(...this._loginLink(link.href));
+        const hint = panel.querySelector('span');
+        if (hint) {
+            hint.textContent = this._tr('acp_login_qoder_hint', 'Open the Qoder sign-in page in your browser to authorize this device. This session will resume automatically.');
+        }
+        const details = this._node('details', 'acp-login-details');
+        details.appendChild(this._node('summary', '', this._tr('acp_login_details', 'Show CLI output')));
+        panel.prepend(row);
+        panel.appendChild(details);
+        details.appendChild(output);
+        panel.scrollTop = 0;
+    }
+
     _loginLink(url) {
         const link = this._node('a', 'acp-link', this._tr('acp_login_browser', 'Open sign-in page') + ' ↗');
         link.title = new URL(url).hostname;
@@ -11444,6 +11501,7 @@ export class AcpSessionView {
                 output.append(...this._loginLink(part));
             }
             if (this.agentId === 'codex') this._showCodexDeviceCode(output, text);
+            if (this.agentId === 'qoder') this._showQoderDeviceLogin(output);
             return;
         }
         panel.replaceChildren();
@@ -11479,7 +11537,9 @@ export class AcpSessionView {
                 unavailable: expired ? this._tr('acp_login_timeout', 'Sign-in timed out. Try again.') : this._tr('acp_auth_upgrade', 'Update omtc and start a new session to sign in here.'),
             }[state] || this._tr('acp_login_failed', 'Sign-in failed. Check the CLI and network, then retry.');
             panel.appendChild(this._node('span', '', reason || message));
-            if (agy && ['failed', 'timeout'].includes(state)) button(this._tr('retry', 'Retry'), () => this._beginLogin());
+            if (['antigravity', 'codex', 'qoder'].includes(this.agentId) && ['failed', 'timeout'].includes(state)) {
+                button(this._tr('retry', 'Retry'), () => this._beginLogin());
+            }
             if (['keychain_locked', 'keychain_failed'].includes(state)) button(this._tr('acp_login_relogin', 'Sign in again'), () => this._beginLogin());
             if (['keychain_locked', 'keychain_wrong_password', 'keychain_unlock_failed'].includes(state)) {
                 button(this._tr('acp_login_unlock_keychain', 'Unlock Keychain & retry'), () => this._openKeychainUnlockPrompt());
@@ -11505,7 +11565,7 @@ export class AcpSessionView {
                 : this._tr('acp_login_hint', 'Follow the sign-in link. This session will resume automatically.')));
             panel.appendChild(this._node('pre', 'acp-login-output'));
         }
-        if (this.agentId !== 'codex') {
+        if (!['codex', 'qoder'].includes(this.agentId)) {
             const input = this._node('input', '');
             input.type = 'password';
             input.autocomplete = 'off';

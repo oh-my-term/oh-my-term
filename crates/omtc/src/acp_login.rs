@@ -680,10 +680,10 @@ impl AcpSession {
                 if idle_ok {
                     match st.acp_session_id.clone() {
                         Some(id) if st.supports_load_session => {
-                            // Pi announces a session ID and a welcome message before
-                            // it has a session file. Only a complete, turn-free
-                            // history is safe to reopen with session/new.
-                            let fresh_pi = self.agent_id == "pi"
+                            // Pi and Qoder announce a session ID before any turn is
+                            // persisted. Only a complete, turn-free history is safe
+                            // to reopen with session/new.
+                            let fresh_turn_free = matches!(self.agent_id.as_str(), "pi" | "qoder")
                                 && st.history.front().is_some_and(|(ev, _)| ev.seq == 1)
                                 && !st.history.iter().any(|(ev, _)| {
                                     ev.event["type"] == "user_message"
@@ -692,7 +692,7 @@ impl AcpSession {
                                             .as_str()
                                             .is_some_and(|id| !id.is_empty())
                                 });
-                            Some((st.child_gen, (!fresh_pi).then_some((id, false))))
+                            Some((st.child_gen, (!fresh_turn_free).then_some((id, false))))
                         }
                         None => Some((st.child_gen, None)),
                         _ => None,
@@ -782,7 +782,7 @@ impl AcpSession {
         }
         // No login process until the user explicitly asks for it.
         while let Some(req) = rx.recv().await {
-            let external = self.agent_id == "claude" && req.action == "retry";
+            let external = matches!(self.agent_id.as_str(), "claude" | "qoder") && req.action == "retry";
             let clear_keychain = self.agent_id == "claude" && req.action == "clear_keychain";
             let unlock_keychain = self.agent_id == "claude" && req.action == "unlock_keychain";
             if !external && !clear_keychain && !unlock_keychain && req.action != "start" {
@@ -889,9 +889,12 @@ impl AcpSession {
                 }
                 crate::agent_proxy::apply(command.as_std_mut(), &self.agent_id);
                 configure_login_path(&mut command, bin, Path::new(&cwd), &crate::acp_registry::effective_agent_path());
+                // qodercli ignores BROWSER=false when deciding whether to auto-open a
+                // local browser on macOS, but respects BROWSER=www-browser.
+                let browser_env = if bin == "qodercli" { "www-browser" } else { "false" };
                 let child = command
                     .env("NO_COLOR", "1")
-                    .env("BROWSER", "false")
+                    .env("BROWSER", browser_env)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
