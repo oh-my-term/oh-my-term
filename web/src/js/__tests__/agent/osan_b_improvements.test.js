@@ -1055,24 +1055,26 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         expect(mainWin.showToast).toHaveBeenCalled();
         expect(agentWin.showToast).toHaveBeenCalled();
 
-        // 3) Unified Page Control Bar inside Split View exposes all required metadata & controls
+        // 3) Compact Page Control Bar: single browser row by default + collapsible info drawer
         const entry = mainWin.terminals[crHandoff.id];
         expect(entry).toBeTruthy();
         const bar = entry.pageView.bar;
-        expect(bar.querySelector('.page-bar-name').textContent).toBe('Gemini Handoff');
-        expect(bar.querySelector('.page-bar-group').textContent).toBe('Research');
-        expect(bar.querySelector('.page-bar-id-btn').textContent).toContain(crHandoff.id.slice(0, 10));
-        expect(bar.querySelector('.page-bar-preset').textContent).toBe('gemini');
-        expect(bar.querySelector('.page-bar-partition').textContent).toBe('work');
-        expect(bar.querySelector('.page-local-badge').textContent).toBe('page_local_label');
+        // No redundant group/preset/local clutter rows in the bar
+        expect(bar.querySelector('.page-bar-group')).toBeNull();
+        expect(bar.querySelector('.page-bar-preset')).toBeNull();
+        expect(bar.querySelector('.page-local-badge')).toBeNull();
         expect(bar.querySelector('.page-copy-url-btn')).toBeTruthy();
-        expect(bar.querySelector('.page-local-help-btn')).toBeTruthy();
-        expect(bar.querySelector('.page-yolo-btn').classList.contains('is-off')).toBe(true);
+        expect(bar.querySelector('.page-info-btn')).toBeTruthy();
+        expect(bar.querySelector('.page-info-drawer').hidden).toBe(true);
 
-        // Toggle ? help banner
-        expect(bar.querySelector('.page-local-hint-banner').hidden).toBe(true);
-        bar.querySelector('.page-local-help-btn').click();
-        expect(bar.querySelector('.page-local-hint-banner').hidden).toBe(false);
+        // Clicking Page Session icon expands the info drawer with session ID, name, partition, YOLO, and local hint
+        bar.querySelector('.page-info-btn').click();
+        expect(bar.querySelector('.page-info-drawer').hidden).toBe(false);
+        expect(bar.querySelector('.page-bar-name').textContent).toBe('Gemini Handoff');
+        expect(bar.querySelector('.page-bar-id-btn').textContent).toContain(crHandoff.id.slice(0, 10));
+        expect(bar.querySelector('.page-bar-partition').textContent).toBe('page_partition_custom');
+        expect(bar.querySelector('.page-local-hint-banner')).toBeTruthy();
+        expect(bar.querySelector('.page-drawer-yolo-btn').classList.contains('is-off')).toBe(true);
 
         // Toggle YOLO ON + verify auto-approved count badge renders distinctly
         await mainWin._pageSetYolo(crHandoff.id, true);
@@ -1081,10 +1083,11 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
             kind: 'yolo_approved',
             payload: { button_text: 'Allow', auto_approved_count: 3 },
         });
-        expect(bar.querySelector('.page-yolo-btn').classList.contains('is-active')).toBe(true);
-        expect(bar.querySelector('.page-yolo-count').textContent).toBe('3');
+        expect(bar.querySelector('.page-drawer-yolo-btn').classList.contains('is-active')).toBe(true);
+        expect(bar.querySelector('.page-drawer-yolo-btn .page-yolo-count').textContent).toBe('3');
+        expect(bar.querySelector('.page-bar-inline-yolo').classList.contains('is-active')).toBe(true);
 
-        // Inline double-click rename updates record & bar
+        // Inline double-click rename inside info drawer updates record & bar
         bar.querySelector('.page-bar-name').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
         const renameInput = bar.querySelector('.page-bar-name-input');
         expect(renameInput.hidden).toBe(false);

@@ -1246,17 +1246,95 @@
             return b;
         };
 
-        // ---- Row 1: Primary card header (identity, ID, preset/partition, state, YOLO, local badge) ----
-        const metaRow = document.createElement('div');
-        metaRow.className = 'page-bar-row page-bar-row-meta';
+        // ---- Single compact browser bar (Page Session icon + nav + URL + actions) ----
+        const navRow = document.createElement('div');
+        navRow.className = 'page-bar-row page-bar-row-nav';
 
-        const metaLeft = document.createElement('div');
-        metaLeft.className = 'page-bar-meta-left';
-        const presetIconEl = document.createElement('span');
-        presetIconEl.className = 'page-preset-icon';
-        presetIconEl.setAttribute('aria-hidden', 'true');
-        presetIconEl.textContent = this._pagePresetIcon(rec?.preset);
+        const infoBtn = document.createElement('button');
+        infoBtn.type = 'button';
+        infoBtn.className = 'page-bar-btn page-info-btn';
+        infoBtn.title = this._pageT('page_info_toggle');
+        infoBtn.setAttribute('aria-label', infoBtn.title);
+        infoBtn.setAttribute('aria-expanded', 'false');
+        infoBtn.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(
+            '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+            + '<circle cx="8" cy="8" r="6"/>'
+            + '<path d="M2.4 8h11.2M8 2a9.5 9.5 0 0 1 0 12M8 2a9.5 9.5 0 0 0 0 12"/>'
+            + '</svg>',
+        );
+        infoBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            infoDrawer.hidden = !infoDrawer.hidden;
+            const expanded = !infoDrawer.hidden;
+            infoBtn.setAttribute('aria-expanded', String(expanded));
+            infoBtn.classList.toggle('is-open', expanded);
+            this._schedulePageBoundsSync();
+        });
 
+        const backBtn = mkBtn('‹', this._pageT('page_nav_back'), 'page-nav-btn page-nav-back', () => {
+            void this._pageNavigateHistory(sessionId, 'back');
+        });
+        const fwdBtn = mkBtn('›', this._pageT('page_nav_forward'), 'page-nav-btn page-nav-forward', () => {
+            void this._pageNavigateHistory(sessionId, 'forward');
+        });
+        const reloadBtn = mkBtn('↻', this._pageT('page_nav_reload'), 'page-nav-btn page-nav-reload', () => {
+            void this._pageReload(sessionId);
+        });
+
+        const urlForm = document.createElement('form');
+        urlForm.className = 'page-url-form';
+        const urlInput = document.createElement('input');
+        urlInput.type = 'url';
+        urlInput.className = 'page-url-input';
+        urlInput.value = rec?.url || 'https://gemini.google.com/app';
+        urlInput.spellcheck = false;
+        urlInput.autocomplete = 'off';
+        urlInput.setAttribute('aria-label', 'URL');
+        urlForm.addEventListener('submit', (ev) => {
+            ev.preventDefault();
+            void this._pageNavigate(sessionId, urlInput.value);
+        });
+        urlForm.appendChild(urlInput);
+
+        // Compact YOLO toggle shown on the bar ONLY outside Split View (Split View's
+        // pane header already displays the YOLO toggle, avoiding duplication).
+        const inlineYoloBtn = document.createElement('button');
+        inlineYoloBtn.type = 'button';
+        inlineYoloBtn.className = 'page-yolo-btn page-bar-inline-yolo' + (rec?.yolo ? ' is-active' : ' is-off');
+        inlineYoloBtn.title = this._pageT('page_yolo_tooltip');
+        inlineYoloBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const cur = this._getPageSessionRec(sessionId);
+            void this._pageSetYolo(sessionId, !(cur?.yolo));
+        });
+
+        const copyUrlBtn = mkBtn('⧉', this._pageT('page_copy_url'), 'page-copy-url-btn', () => {
+            const cur = this._getPageSessionRec(sessionId);
+            const target = cur?.url || urlInput.value;
+            this._copyPageText(target, 'page_copy_url_toast');
+        });
+
+        const popoutBtn = mkBtn('❐', this._pageT('page_popout_window'), 'page-popout-btn', () => {
+            void this.showPageSession(sessionId, { forceStandalone: true, focus: true });
+        });
+        popoutBtn.hidden = !this._pageSessionsSupported();
+
+        const extBtn = mkBtn('↗', this._pageT('page_open_external'), 'page-ext-btn', () => {
+            const cur = this._getPageSessionRec(sessionId);
+            const target = cur?.url || urlInput.value;
+            if (typeof this.openExternalUrl === 'function') this.openExternalUrl(target);
+            else window.open(target, '_blank', 'noopener,noreferrer');
+        });
+
+        navRow.append(infoBtn, backBtn, fwdBtn, reloadBtn, urlForm, inlineYoloBtn, copyUrlBtn, popoutBtn, extBtn);
+
+        // ---- Collapsible Info Drawer (opened via Page Session icon) ----
+        const infoDrawer = document.createElement('div');
+        infoDrawer.className = 'page-info-drawer';
+        infoDrawer.hidden = true;
+
+        const drawerIdentity = document.createElement('div');
+        drawerIdentity.className = 'page-info-row';
         const nameEl = document.createElement('span');
         nameEl.className = 'page-bar-name';
         nameEl.textContent = rec?.name || 'Page Session';
@@ -1288,13 +1366,12 @@
         });
         nameInput.addEventListener('blur', () => finishRename(true));
 
-        const groupBadge = document.createElement('span');
-        groupBadge.className = 'page-bar-group';
-        groupBadge.textContent = rec?.group_name || 'Web Pages';
-        metaLeft.append(presetIconEl, nameEl, nameInput, groupBadge);
+        const statePill = document.createElement('span');
+        statePill.className = 'page-state-pill';
+        drawerIdentity.append(nameEl, nameInput, statePill);
 
-        const metaCenter = document.createElement('div');
-        metaCenter.className = 'page-bar-meta-center';
+        const drawerMeta = document.createElement('div');
+        drawerMeta.className = 'page-info-row';
         const idCopyBtn = document.createElement('button');
         idCopyBtn.type = 'button';
         idCopyBtn.className = 'page-bar-id-btn';
@@ -1305,100 +1382,25 @@
             ev.stopPropagation();
             this._copyPageText(sessionId, 'page_copy_id_toast');
         });
-        const presetBadge = document.createElement('span');
-        presetBadge.className = 'page-bar-preset';
-        presetBadge.textContent = String(rec?.preset || 'custom');
         const partitionBadge = document.createElement('span');
         partitionBadge.className = 'page-bar-partition';
-        partitionBadge.textContent = String(rec?.partition || 'default');
-        metaCenter.append(idCopyBtn, presetBadge, partitionBadge);
-
-        const metaRight = document.createElement('div');
-        metaRight.className = 'page-bar-meta-right';
-        const statePill = document.createElement('span');
-        statePill.className = 'page-state-pill';
-
         const yoloBtn = document.createElement('button');
         yoloBtn.type = 'button';
-        yoloBtn.className = 'page-yolo-btn' + (rec?.yolo ? ' is-active' : '');
+        yoloBtn.className = 'page-yolo-btn page-drawer-yolo-btn' + (rec?.yolo ? ' is-active' : ' is-off');
         yoloBtn.title = this._pageT('page_yolo_tooltip');
         yoloBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             const cur = this._getPageSessionRec(sessionId);
             void this._pageSetYolo(sessionId, !(cur?.yolo));
         });
+        drawerMeta.append(idCopyBtn, partitionBadge, yoloBtn);
 
-        const localBadge = document.createElement('span');
-        localBadge.className = 'page-local-badge';
-        localBadge.textContent = this._pageT('page_local_label');
-        localBadge.title = this._pageLocalBadgeTooltip();
-
-        const helpBtn = mkBtn('?', this._pageT('page_local_sync_hint'), 'page-local-help-btn', () => {
-            localHintBanner.hidden = !localHintBanner.hidden;
-            helpBtn.setAttribute('aria-expanded', String(!localHintBanner.hidden));
-            this._schedulePageBoundsSync();
-        });
-        helpBtn.setAttribute('aria-expanded', 'false');
-
-        metaRight.append(statePill, yoloBtn, localBadge, helpBtn);
-        metaRow.append(metaLeft, metaCenter, metaRight);
-
-        // ---- Row 2: Compact browser bar (nav + URL + Copy Link + Pop-out + External) ----
-        const navRow = document.createElement('div');
-        navRow.className = 'page-bar-row page-bar-row-nav';
-
-        const backBtn = mkBtn('‹', this._pageT('page_nav_back'), 'page-nav-btn', () => {
-            void this._pageNavigateHistory(sessionId, 'back');
-        });
-        const fwdBtn = mkBtn('›', this._pageT('page_nav_forward'), 'page-nav-btn', () => {
-            void this._pageNavigateHistory(sessionId, 'forward');
-        });
-        const reloadBtn = mkBtn('↻', this._pageT('page_nav_reload'), 'page-nav-btn', () => {
-            void this._pageReload(sessionId);
-        });
-
-        const urlForm = document.createElement('form');
-        urlForm.className = 'page-url-form';
-        const urlInput = document.createElement('input');
-        urlInput.type = 'url';
-        urlInput.className = 'page-url-input';
-        urlInput.value = rec?.url || 'https://gemini.google.com/app';
-        urlInput.spellcheck = false;
-        urlInput.autocomplete = 'off';
-        urlInput.setAttribute('aria-label', 'URL');
-        urlForm.addEventListener('submit', (ev) => {
-            ev.preventDefault();
-            void this._pageNavigate(sessionId, urlInput.value);
-        });
-        urlForm.appendChild(urlInput);
-
-        const copyUrlBtn = mkBtn('⧉', this._pageT('page_copy_url'), 'page-copy-url-btn', () => {
-            const cur = this._getPageSessionRec(sessionId);
-            const target = cur?.url || urlInput.value;
-            this._copyPageText(target, 'page_copy_url_toast');
-        });
-
-        const popoutBtn = mkBtn('❐', this._pageT('page_popout_window'), 'page-popout-btn', () => {
-            void this.showPageSession(sessionId, { forceStandalone: true, focus: true });
-        });
-        popoutBtn.hidden = !this._pageSessionsSupported();
-
-        const extBtn = mkBtn('↗', this._pageT('page_open_external'), 'page-ext-btn', () => {
-            const cur = this._getPageSessionRec(sessionId);
-            const target = cur?.url || urlInput.value;
-            if (typeof this.openExternalUrl === 'function') this.openExternalUrl(target);
-            else window.open(target, '_blank', 'noopener,noreferrer');
-        });
-
-        navRow.append(backBtn, fwdBtn, reloadBtn, urlForm, copyUrlBtn, popoutBtn, extBtn);
-
-        // ---- Optional expandable Row 3: Concise local-only sync explanation ----
         const localHintBanner = document.createElement('div');
         localHintBanner.className = 'page-local-hint-banner';
-        localHintBanner.hidden = true;
         localHintBanner.textContent = this._pageT('page_local_sync_hint');
 
-        bar.append(metaRow, navRow, localHintBanner);
+        infoDrawer.append(drawerIdentity, drawerMeta, localHintBanner);
+        bar.append(navRow, infoDrawer);
 
         const viewport = document.createElement('div');
         viewport.className = 'page-session-viewport';
@@ -1436,17 +1438,15 @@
             sessionId,
             el,
             bar,
-            presetIconEl,
+            infoBtn,
+            infoDrawer,
             nameEl,
             nameInput,
-            groupBadge,
             idCopyBtn,
-            presetBadge,
             partitionBadge,
-            localBadge,
-            helpBtn,
             localHintBanner,
             urlInput,
+            inlineYoloBtn,
             copyUrlBtn,
             popoutBtn,
             statePill,
@@ -1510,37 +1510,38 @@
         const rec = this._pageSessionsById?.get(sessionId);
         const pv = this.terminals?.[sessionId]?.pageView;
         if (!rec || !pv) return;
-        if (pv.presetIconEl) pv.presetIconEl.textContent = this._pagePresetIcon(rec.preset);
         if (pv.nameEl && pv.nameInput?.hidden !== false) pv.nameEl.textContent = rec.name || 'Page Session';
-        if (pv.groupBadge) {
-            const g = String(rec.group_name || '').trim();
-            pv.groupBadge.textContent = g;
-            pv.groupBadge.hidden = !g;
-        }
-        if (pv.presetBadge) pv.presetBadge.textContent = String(rec.preset || 'custom');
-        if (pv.partitionBadge) pv.partitionBadge.textContent = String(rec.partition || 'default');
-        if (pv.localBadge) {
-            pv.localBadge.textContent = this._pageT('page_local_label');
-            pv.localBadge.title = this._pageLocalBadgeTooltip();
+        if (pv.partitionBadge) {
+            const part = String(rec.partition || 'default');
+            pv.partitionBadge.textContent = part === 'default'
+                ? this._pageT('page_partition_default')
+                : part === 'ephemeral'
+                    ? this._pageT('page_partition_ephemeral')
+                    : this._pageT('page_partition_custom', { name: part });
         }
         if (document.activeElement !== pv.urlInput && pv.urlInput.value !== rec.url) {
             pv.urlInput.value = rec.url;
         }
-        pv.yoloBtn.classList.toggle('is-active', !!rec.yolo);
-        pv.yoloBtn.classList.toggle('is-off', !rec.yolo);
-        pv.yoloBtn.setAttribute('aria-pressed', String(!!rec.yolo));
         const count = Number(rec.auto_approved_count) || 0;
-        pv.yoloBtn.textContent = '';
-        const yoloLabel = document.createElement('span');
-        yoloLabel.className = 'page-yolo-label';
-        yoloLabel.textContent = rec.yolo ? this._pageT('page_yolo_on') : this._pageT('page_yolo_off');
-        pv.yoloBtn.appendChild(yoloLabel);
-        if (rec.yolo && count > 0) {
-            const badge = document.createElement('span');
-            badge.className = 'page-yolo-count';
-            badge.textContent = String(count);
-            pv.yoloBtn.appendChild(badge);
-        }
+        const paintYolo = (btn) => {
+            if (!btn) return;
+            btn.classList.toggle('is-active', !!rec.yolo);
+            btn.classList.toggle('is-off', !rec.yolo);
+            btn.setAttribute('aria-pressed', String(!!rec.yolo));
+            btn.textContent = '';
+            const yoloLabel = document.createElement('span');
+            yoloLabel.className = 'page-yolo-label';
+            yoloLabel.textContent = rec.yolo ? this._pageT('page_yolo_on') : this._pageT('page_yolo_off');
+            btn.appendChild(yoloLabel);
+            if (rec.yolo && count > 0) {
+                const badge = document.createElement('span');
+                badge.className = 'page-yolo-count';
+                badge.textContent = String(count);
+                btn.appendChild(badge);
+            }
+        };
+        paintYolo(pv.yoloBtn);
+        paintYolo(pv.inlineYoloBtn);
 
         const st = rec.page_state || 'idle';
         pv.statePill.hidden = false;
