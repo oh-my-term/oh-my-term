@@ -3,6 +3,7 @@ export { AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDr
 import { AcpHistoryReader, isContiguousPage } from './acp_history.js';
 import { AcpTranscript } from './acp_transcript.js';
 import { makeAgentLogoSvg, resolveBuiltinAcpAgent } from './acp_agents.js';
+import { renderLatexToMathNode, findNextInlineMath, matchDisplayMathBlock } from './math_render.js';
 
 const ACP_OLDER_VISIBLE_TARGET = 6;
 const ACP_OLDER_MAX_PAGES = 12;
@@ -768,7 +769,7 @@ export function renderSafeMarkdown(text, options = {}) {
     const frag = doc.createDocumentFragment();
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
 
-    const appendLinkNode = (parent, label, href, rawToken, depth = 0) => {
+    const appendLinkNode = (parent, label, href, rawToken, depth = 0, tokens = null) => {
         const fileInfo = parseSafeFileUrl(href, rawToken.startsWith('['));
         if (fileInfo) {
             const a = doc.createElement('a');
@@ -780,7 +781,7 @@ export function renderSafeMarkdown(text, options = {}) {
             a.title = fileInfo.line
                 ? (fileInfo.endLine ? `${fileInfo.path}:${fileInfo.line}-${fileInfo.endLine}` : `${fileInfo.path}:${fileInfo.line}`)
                 : fileInfo.path;
-            if (label && label !== href && depth < 4) appendInline(a, label, depth + 1);
+            if (label && label !== href && depth < 4) appendInline(a, label, depth + 1, tokens);
             else a.textContent = label || fileInfo.path;
             a.addEventListener('click', (ev) => {
                 ev.preventDefault();
@@ -795,7 +796,7 @@ export function renderSafeMarkdown(text, options = {}) {
             a.href = href;
             a.target = '_blank';
             a.rel = 'noopener noreferrer';
-            if (label && label !== href && depth < 4) appendInline(a, label, depth + 1);
+            if (label && label !== href && depth < 4) appendInline(a, label, depth + 1, tokens);
             else a.textContent = label || href;
             if (openExternalUrl) {
                 a.addEventListener('click', (ev) => {
@@ -806,42 +807,102 @@ export function renderSafeMarkdown(text, options = {}) {
             parent.appendChild(a);
             return;
         }
-        parent.appendChild(doc.createTextNode(rawToken));
+        if (tokens && rawToken.includes('\x00')) {
+            appendInline(parent, rawToken, depth + 1, tokens);
+        } else {
+            parent.appendChild(doc.createTextNode(rawToken));
+        }
     };
 
-    const appendInline = (parent, raw, depth = 0) => {
+    const appendInline = (parent, raw, depth = 0, tokens = null) => {
         if (depth > 4) {
             parent.appendChild(doc.createTextNode(raw));
             return;
         }
+        // Protect inline code spans first, then inline math ($...$ / \(...\)),
+        // so markdown emphasis/links never mangle LaTeX operators like `*` or `_`.
+        const activeTokens = tokens || { codes: [], maths: [] };
+        let source = String(raw || '');
+        if (!tokens) {
+            source = source.replace(/\x00/g, '').replace(/`([^`\n]+)`/g, (_, codeText) => {
+                const idx = activeTokens.codes.length;
+                activeTokens.codes.push(codeText);
+                return `\x00C${idx}\x00`;
+            });
+            if (source.includes('$') || source.includes('\\(') || source.includes('\\[')) {
+                let protectedStr = '';
+                let cursor = 0;
+                while (cursor < source.length) {
+                    const hit = findNextInlineMath(source, cursor);
+                    if (!hit) {
+                        protectedStr += source.slice(cursor);
+                        break;
+                    }
+                    protectedStr += source.slice(cursor, hit.start);
+                    const idx = activeTokens.maths.length;
+                    activeTokens.maths.push(hit);
+                    protectedStr += `\x00M${idx}\x00`;
+                    cursor = hit.end;
+                }
+                source = protectedStr;
+            }
+        }
+        const appendPlainWithTokens = (target, chunk) => {
+            if (!chunk.includes('\x00')) {
+                target.appendChild(doc.createTextNode(chunk));
+                return;
+            }
+            const tokRe = /\x00([CM])(\d+)\x00/g;
+            let pos = 0;
+            let tm;
+            while ((tm = tokRe.exec(chunk)) !== null) {
+                if (tm.index > pos) {
+                    target.appendChild(doc.createTextNode(chunk.slice(pos, tm.index)));
+                }
+                const idx = Number(tm[2]);
+                if (tm[1] === 'C') {
+                    const code = doc.createElement('code');
+                    code.className = 'acp-inline-code';
+                    code.textContent = activeTokens.codes[idx] ?? '';
+                    target.appendChild(code);
+                } else {
+                    const hit = activeTokens.maths[idx];
+                    if (hit) {
+                        target.appendChild(renderLatexToMathNode(hit.tex, {
+                            displayMode: !!hit.displayMode,
+                            doc,
+                        }));
+                    }
+                }
+                pos = tm.index + tm[0].length;
+            }
+            if (pos < chunk.length) {
+                target.appendChild(doc.createTextNode(chunk.slice(pos)));
+            }
+        };
+
         // Tokenize:
-        // 1: inline code
-        // 2: [label](href)  (3=label, 4=href)
-        // 5: (label)[href]  (6=label, 7=href) - reversed agent link syntax
-        // 8: bare https:// / http:// / file:/// / sandbox:/ URL
-        // 9: **bold** (10)
-        // 11: *italic* (12)
-        // 13: ~~del~~ (14)
-        const pattern = /(`[^`\n]+`)|(\[([^\]]+)\]\([^\S\r\n]*(<[^<>\r\n]+>|[^\s()<>]+)[^\S\r\n]*\))|(\(([^()\n]+)\)\[((?:https?:\/\/|file:\/\/|sandbox:\/)[^\]\s]+)\])|((?:https?:\/\/|file:\/\/\/|sandbox:\/)[^\s<>"'[\]{}`\u2000-\u206F\u3000-\u303F\uFF00-\uFFEF]+)|(\*\*((?:(?!\*\*|\n).)+)\*\*)|(\*(?!\s)([^*\n]+?)(?<!\s)\*)|(~~([^~\n]+)~~)/g;
+        // 1: [label](href)  (2=label, 3=href)
+        // 4: (label)[href]  (5=label, 6=href) - reversed agent link syntax
+        // 7: bare https:// / http:// / file:/// / sandbox:/ URL
+        // 8: **bold** (9)
+        // 10: *italic* (11)
+        // 12: ~~del~~ (13)
+        const pattern = /(\[([^\]]+)\]\([^\S\r\n]*(<[^<>\r\n]+>|[^\s()<>]+)[^\S\r\n]*\))|(\(([^()\n]+)\)\[((?:https?:\/\/|file:\/\/|sandbox:\/)[^\]\s]+)\])|((?:https?:\/\/|file:\/\/\/|sandbox:\/)[^\s<>"'[\]{}`\x00\u2000-\u206F\u3000-\u303F\uFF00-\uFFEF]+)|(\*\*((?:(?!\*\*|\n).)+)\*\*)|(\*(?!\s)([^*\n]+?)(?<!\s)\*)|(~~([^~\n]+)~~)/g;
         let last = 0;
         let match;
-        while ((match = pattern.exec(raw)) !== null) {
+        while ((match = pattern.exec(source)) !== null) {
             if (match.index > last) {
-                parent.appendChild(doc.createTextNode(raw.slice(last, match.index)));
+                appendPlainWithTokens(parent, source.slice(last, match.index));
             }
             if (match[1]) {
-                const code = doc.createElement('code');
-                code.className = 'acp-inline-code';
-                code.textContent = match[1].slice(1, -1);
-                parent.appendChild(code);
-            } else if (match[2]) {
-                const dest = match[4];
+                const dest = match[3];
                 const href = dest.startsWith('<') ? dest.slice(1, -1).trim() : dest;
-                appendLinkNode(parent, match[3], href, match[0], depth);
-            } else if (match[5]) {
-                appendLinkNode(parent, match[6], match[7], match[0], depth);
-            } else if (match[8]) {
-                let rawUrl = match[8];
+                appendLinkNode(parent, match[2], href, match[0], depth, activeTokens);
+            } else if (match[4]) {
+                appendLinkNode(parent, match[5], match[6], match[0], depth, activeTokens);
+            } else if (match[7]) {
+                let rawUrl = match[7];
                 let trailing = '';
                 while (rawUrl.length) {
                     const ch = rawUrl.slice(-1);
@@ -861,25 +922,25 @@ export function renderSafeMarkdown(text, options = {}) {
                     }
                     break;
                 }
-                appendLinkNode(parent, rawUrl, rawUrl, rawUrl, depth);
-                if (trailing) parent.appendChild(doc.createTextNode(trailing));
-            } else if (match[9]) {
+                appendLinkNode(parent, rawUrl, rawUrl, rawUrl, depth, activeTokens);
+                if (trailing) appendPlainWithTokens(parent, trailing);
+            } else if (match[8]) {
                 const strong = doc.createElement('strong');
-                appendInline(strong, match[10], depth + 1);
+                appendInline(strong, match[9], depth + 1, activeTokens);
                 parent.appendChild(strong);
-            } else if (match[11]) {
+            } else if (match[10]) {
                 const em = doc.createElement('em');
-                appendInline(em, match[12], depth + 1);
+                appendInline(em, match[11], depth + 1, activeTokens);
                 parent.appendChild(em);
-            } else if (match[13]) {
+            } else if (match[12]) {
                 const del = doc.createElement('del');
-                appendInline(del, match[14], depth + 1);
+                appendInline(del, match[13], depth + 1, activeTokens);
                 parent.appendChild(del);
             }
             last = match.index + match[0].length;
         }
-        if (last < raw.length) {
-            parent.appendChild(doc.createTextNode(raw.slice(last)));
+        if (last < source.length) {
+            appendPlainWithTokens(parent, source.slice(last));
         }
     };
 
@@ -978,6 +1039,13 @@ export function renderSafeMarkdown(text, options = {}) {
 
     let i = 0;
 
+    const buildMathBlock = (tex) => {
+        const wrap = doc.createElement('div');
+        wrap.className = 'omt-math-block';
+        wrap.appendChild(renderLatexToMathNode(tex, { displayMode: true, doc }));
+        return wrap;
+    };
+
     const consumeCodeBlock = (fenceInfo) => {
         const closeRe = new RegExp(`^${fenceInfo.marker[0]}{${fenceInfo.marker.length},}\\s*$`);
         const codeLines = [];
@@ -987,14 +1055,18 @@ export function renderSafeMarkdown(text, options = {}) {
             i++;
         }
         if (i < lines.length) i++;
+        if (String(fenceInfo.lang || '').toLowerCase() === 'math') {
+            return buildMathBlock(codeLines.join('\n').trim());
+        }
         return buildCodeBlock(fenceInfo.lang, codeLines.join('\n'));
     };
 
-    const isBlockBoundary = (line) => {
+    const isBlockBoundary = (line, idx = -1) => {
         const trimmed = line.trimStart();
         return Boolean(
             !trimmed
             || matchFenceOpen(line)
+            || (idx >= 0 && matchDisplayMathBlock(lines, idx))
             || /^#{1,6}\s+/.test(trimmed)
             || trimmed.startsWith('>')
             || isHorizontalRule(line)
@@ -1057,7 +1129,7 @@ export function renderSafeMarkdown(text, options = {}) {
                     continue;
                 }
 
-                if (isBlockBoundary(childLine)) break;
+                if (isBlockBoundary(childLine, cLook)) break;
 
                 if (cLook === i) {
                     li.appendChild(doc.createElement('br'));
@@ -1151,10 +1223,18 @@ export function renderSafeMarkdown(text, options = {}) {
     while (i < lines.length) {
         const line = lines[i];
 
-        // Fenced code block
+        // Fenced code block (and ```math blocks)
         const fence = matchFenceOpen(line);
         if (fence) {
             frag.appendChild(consumeCodeBlock(fence));
+            continue;
+        }
+
+        // Display math block ($$ ... $$ or \[ ... \])
+        const displayMath = matchDisplayMathBlock(lines, i);
+        if (displayMath) {
+            frag.appendChild(buildMathBlock(displayMath.tex));
+            i = displayMath.nextIndex;
             continue;
         }
 
@@ -1253,6 +1333,7 @@ export function renderSafeMarkdown(text, options = {}) {
             i < lines.length
             && lines[i].trim()
             && !matchFenceOpen(lines[i])
+            && !matchDisplayMathBlock(lines, i)
             && !lines[i].startsWith('>')
             && !/^#{1,6}\s+/.test(lines[i])
             && !parseListLine(lines[i])

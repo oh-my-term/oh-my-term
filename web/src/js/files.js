@@ -3178,7 +3178,10 @@
                 // (RETURN_TRUSTED_TYPE + its own `dompurify` policy,
                 // listed in the CSP); without Trusted Types the option is
                 // ignored and a plain string comes back, as before.
-                viewEl.innerHTML = DOMPurify.sanitize(marked.parse(content), {
+                const renderedMarkdown = globalThis.__omtMathRender?.renderMarkdownWithMath
+                    ? globalThis.__omtMathRender.renderMarkdownWithMath(content, (md) => marked.parse(md))
+                    : marked.parse(content);
+                viewEl.innerHTML = DOMPurify.sanitize(renderedMarkdown, {
                     FORBID_TAGS: ['form', 'input', 'button', 'select', 'option', 'textarea', 'style', 'dialog'],
                     FORBID_ATTR: ['style', 'id', 'name', 'class'],
                     ALLOW_DATA_ATTR: false,

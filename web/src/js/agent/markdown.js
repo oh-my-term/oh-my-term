@@ -14,6 +14,8 @@
 // lists (one level), blockquote, tables, hr, paragraphs, inline
 // bold/italic/code/links. Anything else degrades to plain paragraphs.
 
+import { renderLatexToMathML, findNextInlineMath, matchDisplayMathBlock } from '../math_render.js';
+
 function escapeHtml(s) {
     return String(s)
         .replace(/&/g, '&amp;')
@@ -49,18 +51,36 @@ function safeUrl(url) {
 // model output can never forge the placeholder markers.
 function renderInline(text) {
     const codes = [];
+    const maths = [];
+    const unescapeEntities = (s) => s
+        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"').replace(/&#39;/g, '\'');
     let s = text.replace(/\x00/g, '').replace(/`([^`\n]+)`/g, (m, code) => {
         codes.push('<code>' + code + '</code>');
-        return '\x00' + (codes.length - 1) + '\x00';
+        return '\x00C' + (codes.length - 1) + '\x00';
     });
+    if (s.includes('$') || s.includes('\\(') || s.includes('\\[')) {
+        let out = '';
+        let cursor = 0;
+        while (cursor < s.length) {
+            const hit = findNextInlineMath(s, cursor);
+            if (!hit) {
+                out += s.slice(cursor);
+                break;
+            }
+            out += s.slice(cursor, hit.start);
+            const rawTex = unescapeEntities(hit.tex);
+            maths.push(renderLatexToMathML(rawTex, { displayMode: !!hit.displayMode }));
+            out += '\x00M' + (maths.length - 1) + '\x00';
+            cursor = hit.end;
+        }
+        s = out;
+    }
     // images BEFORE links: `![alt](url)` contains `[alt](url)` and would
     // otherwise be half-consumed by the link rewrite. Captured URLs arrive
     // HTML-escaped (the source text was) — unescape once before the scheme
     // check and re-escape for the attribute, so `?a=1&b=2` survives instead
     // of becoming `&amp;amp;` (double-escape bug caught in review).
-    const unescapeEntities = (s) => s
-        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"').replace(/&#39;/g, '\'');
     s = s.replace(/!\[([^\]\n]*)\]\(([^)\s]+)\)/g, (m, alt, url) => {
         const shown = unescapeEntities(url);
         return '<span class="md-img-blocked">[' + (alt || 'image') + ': ' + escapeHtml(shown) + ']</span>';
@@ -72,7 +92,7 @@ function renderInline(text) {
     });
     s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
-    s = s.replace(/\x00(\d+)\x00/g, (m, i) => codes[Number(i)] || '');
+    s = s.replace(/\x00([CM])(\d+)\x00/g, (m, kind, i) => (kind === 'C' ? codes[Number(i)] : maths[Number(i)]) || '');
     return s;
 }
 
@@ -252,7 +272,19 @@ export function renderMarkdownToHtml(md) {
                 i += 1;
             }
             i += 1; // skip the closing fence if present
-            out.push('<pre><code>' + escapeHtml(body.join('\n')) + '</code></pre>');
+            if (String(fence[1] || '').toLowerCase() === 'math') {
+                const tex = body.join('\n').trim();
+                if (tex) out.push('<div class="omt-math-block">' + renderLatexToMathML(tex, { displayMode: true }) + '</div>');
+            } else {
+                out.push('<pre><code>' + escapeHtml(body.join('\n')) + '</code></pre>');
+            }
+            continue;
+        }
+
+        const displayMath = matchDisplayMathBlock(lines, i);
+        if (displayMath) {
+            out.push('<div class="omt-math-block">' + renderLatexToMathML(displayMath.tex, { displayMode: true }) + '</div>');
+            i = displayMath.nextIndex;
             continue;
         }
 
@@ -335,6 +367,7 @@ export function renderMarkdownToHtml(md) {
             const next = lines[i];
             if (/^\s*$/.test(next)
                 || /^```/.test(next)
+                || matchDisplayMathBlock(lines, i)
                 || /^(#{1,6})\s+/.test(next)
                 || /^\s*>/.test(next)
                 || /^\s*[-*]\s+/.test(next)

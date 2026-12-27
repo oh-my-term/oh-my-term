@@ -273,7 +273,12 @@ assemble: proto-js
 		printf '\nwindow.__omtAgentProvider = { streamCompletion, createDirectTransport, createOmtnTransport, estimateTokens, estimateMessageTokens, truncateMiddle, classifyProviderError, isRetriableProviderError, parseRetryAfterMs, imageRejection, listModels, parseModelList, messagesHaveImages, IMAGE_BLOCK_TOKENS, providerHeaders, joinEndpoint, blocksToOpenAIMessages, openaiToolDefs, openaiAggregateToolCalls, openaiAggToBlocks, anthropicRequestBody, createAnthropicAggregator, createSSEParser, b64encode, b64decode };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
-	sed 's/^export //' $(JS_DIR)/agent/markdown.js; \
+	sed 's/^export //' $(JS_DIR)/math_render.js; \
+		printf '\nwindow.__omtMathRender = { renderLatexToMathML, renderLatexToMathNode, findNextInlineMath, matchDisplayMathBlock, renderMarkdownWithMath };\n'; \
+		printf '})();\n</script>\n'; \
+	printf '\n<script>\n(function(){\n'; \
+	printf 'const { renderLatexToMathML, findNextInlineMath, matchDisplayMathBlock } = window.__omtMathRender;\n'; \
+	sed '/^import /d; s/^export //' $(JS_DIR)/agent/markdown.js; \
 		printf '\nwindow.__omtAgentMarkdown = { renderMarkdownToHtml };\n'; \
 		printf '})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
@@ -335,6 +340,7 @@ assemble: proto-js
 	sed 's/^export //' $(JS_DIR)/terminal_palette.js; \
 	printf '\nwindow.__omtTerminalPalette = { mountTerminalPalette };\n})();\n</script>\n'; \
 	printf '\n<script>\n(function(){\n'; \
+	printf 'const { renderLatexToMathNode, findNextInlineMath, matchDisplayMathBlock } = window.__omtMathRender;\n'; \
 	sed 's/^export //' $(JS_DIR)/acp_agents.js $(JS_DIR)/acp_history_cache.js $(JS_DIR)/acp_history.js $(JS_DIR)/acp_transcript.js; \
 	sed '/^import /d; /^export {/d; s/^export //' $(JS_DIR)/acp_view.js; \
 	printf '\nwindow.__omtAcpView = { AcpSessionView, AcpHistoryCache, AcpDraftAttachmentStore, getAcpDraftStore, removeAcpDraftAttachments, ACP_HISTORY_PAGE_SIZE, renderSafeMarkdown, computeUnifiedDiff, isSafeExternalUrl, parseSafeFileUrl, extractAcpSelectionContext, extractAcpPathsFromText, extractAcpPointContext, BUILTIN_ACP_AGENTS, resolveBuiltinAcpAgent, makeAgentLogoSvg, renderAgentLogoHtml };\n})();\n</script>\n'; \

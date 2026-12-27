@@ -23439,6 +23439,29 @@ body.theme-light .modal-content.page-create-card .page-create-header h3 {
     border-top: 1px solid var(--omt-border-soft);
 }
 
+/* --- Shared MathML formula styling (ACP, Osan, File Tab Markdown) --------- */
+math {
+    font-family: 'STIX Two Math', 'Cambria Math', 'Latin Modern Math', 'Apple Symbols', serif;
+    font-size: 1.04em;
+    line-height: 1.35;
+}
+math[display="block"] {
+    display: block;
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-width: 100%;
+    margin: 10px 0;
+    padding: 4px 2px;
+    text-align: center;
+}
+.omt-math-block {
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-width: 100%;
+    margin: 10px 0;
+}
+.omt-math-block > math[display="block"] { margin: 0; }
+
 /* --- Split View Stale Session Graceful Fallback --------------------------- */
 .split-cell-stale {
     flex-direction: column;
