@@ -31,7 +31,10 @@ web/src/js/__tests__/agent/agent_store.test.js
 web/src/js/__tests__/agent/agent_tools.test.js
 web/src/js/__tests__/agent/agent_transcript_render.test.js
 web/src/js/__tests__/agent/agent_workspace.test.js
+web/src/js/__tests__/agent/osan_b_improvements.test.js
+web/src/js/__tests__/agent/osan_capabilities_and_ux.test.js
 web/src/js/__tests__/agent/osan_memory.test.js
+web/src/js/__tests__/agent/osan_page_sessions.test.js
 web/src/js/__tests__/agent/osan_parallel_chats.test.js
 web/src/js/__tests__/agent/osan_placement.test.js
 web/src/js/__tests__/agent/osan_schedules.test.js
@@ -39,6 +42,7 @@ web/src/js/__tests__/agent/osan_super_agent.test.js
 web/src/js/__tests__/agent/osan_super_agent_panel.test.js
 web/src/js/__tests__/agent/osan_ux_polish.test.js
 web/src/js/__tests__/agent/osan_v560.test.js
+web/src/js/__tests__/agent/page_session_gemini_bridge.test.js
 web/src/js/__tests__/agent_create_nonce.test.js
 web/src/js/__tests__/agent_new_session_matrix.test.js
 web/src/js/__tests__/agent_resources.test.js
@@ -113,6 +117,7 @@ web/src/js/__tests__/logout_all_devices_settings.test.js
 web/src/js/__tests__/logout_local_data_choice.test.js
 web/src/js/__tests__/logout_result.test.js
 web/src/js/__tests__/lz4.test.js
+web/src/js/__tests__/math_render.test.js
 web/src/js/__tests__/minify_assembled_html.test.js
 web/src/js/__tests__/mobile_device_key_ops.test.js
 web/src/js/__tests__/mobile_shell_jwt_auth.test.js
