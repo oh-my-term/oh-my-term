@@ -9336,7 +9336,7 @@ svg[stroke="currentColor"] {
             border-radius: 6px; color: var(--omt-accent);
             font: 700 12px/1 'Fira Code', 'JetBrains Mono', monospace; letter-spacing: -2px;
         }
-        .agent-brand-mark svg { width: 16px; height: 16px; display: block; }
+        .agent-brand-mark svg { width: 16px; height: 16px; display: block; pointer-events: none; }
         /* Header tab context: shrink the accent box to a bare glyph so it
            reads as "agent chat", next to the Terminal/Files tab icons. */
         .header-view-tab .agent-brand-mark { width: 16px; height: 16px; border: 0; border-radius: 0; }
@@ -11018,6 +11018,13 @@ html.omt-mac-overlay body:is(.omt-toolbar-bottom, .omt-split-active) #settingsMo
 }
 html.omt-mac-overlay body:is(.omt-toolbar-bottom, .omt-split-active) #helpView {
     padding-top: 34px;
+}
+html.omt-mac-overlay body.agent-mode:not(.agent-docked) .agent-header {
+    padding-left: 82px;
+}
+html.omt-mac-overlay .agent-header[data-tauri-drag-region] {
+    user-select: none;
+    -webkit-user-select: none;
 }
 .split-toolbar[inert] { z-index: auto; }
 .split-expanded-layer > .split-pane {

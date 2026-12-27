@@ -1756,6 +1756,30 @@
         return selects;
     }
 
+    _splitEnsureSlotForPane(view = this._splitView) {
+        if (!view) return null;
+        const existing = this._splitFirstSlot?.(1, 1);
+        if (existing) return existing;
+        const geom = view.geometry || this._splitViewportGeometry?.();
+        if (!geom) return null;
+        const maxCols = Math.max(view.columns, Math.min(6, geom.columns || view.columns));
+        const maxRows = Math.max(view.rows, Math.min(6, geom.rows || view.rows));
+        if (view.columns < maxCols && (view.columns <= view.rows || view.rows >= maxRows)) {
+            this._splitSetTrackCount(view, 'columns', view.columns + 1);
+            if (view.selects?.columns) view.selects.columns.value = String(view.columns);
+            this._splitSyncGridSelects?.(view.selects, geom);
+            this._splitRenderGrid();
+        } else if (view.rows < maxRows) {
+            this._splitSetTrackCount(view, 'rows', view.rows + 1);
+            if (view.selects?.rows) view.selects.rows.value = String(view.rows);
+            this._splitSyncGridSelects?.(view.selects, geom);
+            this._splitRenderGrid();
+        } else {
+            return null;
+        }
+        return this._splitFirstSlot?.(1, 1) || null;
+    }
+
     _splitSetTrackCount(view, key, count) {
         const field = key === 'columns' ? 'columnWeights' : 'rowWeights';
         const retained = view[field].slice(0, count);
@@ -2983,6 +3007,7 @@
             }
         }
         this._splitSaveLayout();
+        this._schedulePageBoundsSync?.();
     }
 
     _splitDragDivider(event, view, axis, index) {
@@ -3016,7 +3041,9 @@
             delete view.grid.dataset.dividerDrag;
             view.cancelDividerDrag = null;
             if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+            this._schedulePageBoundsSync?.();
         };
+        this._schedulePageBoundsSync?.();
         const unregister = this._registerPopupEscape(line, cancel);
         const preview = pointer => {
             if (pointer.pointerId !== pointerId) return;
@@ -3070,7 +3097,9 @@
             pane.element.style.removeProperty('translate');
             view.cancelPaneDrag = null;
             if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+            this._schedulePageBoundsSync?.();
         };
+        let dragHiddenPages = false;
         const drag = move => {
             if (move.pointerId !== pointerId) return;
             const dx = move.clientX - startX;
@@ -3086,6 +3115,10 @@
                 ? closest(bottomEdges, row, view.rows - 1, bottomEdges[bottom] + dy)
                 : closest(rows, 0, view.rows - height, rows[row] + dy);
             if (!next && (resize ? x === right && y === bottom : Math.max(Math.abs(dx), Math.abs(dy)) < 4)) return;
+            if (!dragHiddenPages) {
+                dragHiddenPages = true;
+                this._schedulePageBoundsSync?.();
+            }
             next = resize
                 ? { sid, col, row, width: x - col + 1, height: y - row + 1 }
                 : { sid, col: x, row: y, width, height };
@@ -3145,6 +3178,7 @@
             view.cancelPaneDrag = null;
             handle.classList.remove('dragging');
             if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+            this._schedulePageBoundsSync?.();
         };
         const preview = pointer => {
             if (pointer.pointerId !== pointerId) return;
@@ -3173,6 +3207,7 @@
         };
         event.preventDefault();
         view.draggingMinimized = true;
+        this._schedulePageBoundsSync?.();
         handle.classList.add('dragging');
         handle.setPointerCapture(pointerId);
         handle.addEventListener('pointermove', preview, options);

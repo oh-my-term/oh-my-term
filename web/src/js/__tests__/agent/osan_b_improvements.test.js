@@ -1941,4 +1941,108 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
         overlay.querySelector('.page-create-close').click();
         expect(document.querySelector('.modal-overlay.page-create-modal')).toBeNull();
     });
+
+    it('auto-expands full Split View grid for multiple docked page sessions and hides native webviews during pane/divider drags', async () => {
+        const PageMixin = loadMixinClass('page_sessions.js');
+        const SplitMixin = loadMixinClass('split_view.js');
+        document.body.innerHTML = '<div id="terminal"></div>';
+
+        const app = new PageMixin();
+        app._splitSetTrackCount = SplitMixin.prototype._splitSetTrackCount;
+        app._splitEnsureSlotForPane = SplitMixin.prototype._splitEnsureSlotForPane;
+        app._splitSyncGridSelects = vi.fn();
+        app._splitRenderGrid = vi.fn();
+        app._splitSetSessionsOpen = vi.fn();
+        app.renderSessionList = vi.fn();
+        app._renderSplitChrome = vi.fn();
+        app._pageSessionsSupported = () => true;
+        app.t = (k) => k;
+        app.terminals = {};
+        app.sessions = [];
+        app._pageNativeOpen = new Set();
+        app._pageLastBounds = new Map();
+        app._pageInvoke = vi.fn(async () => ({ ok: true }));
+
+        const panes = new Map([['term-1', { sid: 'term-1', col: 0, row: 0, width: 1, height: 1, minimized: false }]]);
+        app._splitView = {
+            columns: 1,
+            rows: 1,
+            columnWeights: [1],
+            rowWeights: [1],
+            geometry: { columns: 3, rows: 2, cellWidth: 320, cellHeight: 240 },
+            selects: { columns: { value: '1' }, rows: { value: '1' } },
+            panes,
+        };
+        app._splitPane = (sid) => panes.get(sid) || null;
+        app._splitFirstSlot = () => {
+            for (let r = 0; r < app._splitView.rows; r++) {
+                for (let c = 0; c < app._splitView.columns; c++) {
+                    const taken = [...panes.values()].some((p) => !p.minimized && p.col === c && p.row === r);
+                    if (!taken) return { col: c, row: r, width: 1, height: 1 };
+                }
+            }
+            return null;
+        };
+        app._splitAddPane = vi.fn((sid, slot) => {
+            const vp = document.createElement('div');
+            vp.getBoundingClientRect = () => ({ left: 400, top: 60, width: 480, height: 500, right: 880, bottom: 560 });
+            document.body.appendChild(vp);
+            panes.set(sid, { sid, ...slot, minimized: false });
+            app.terminals[sid] = { isPage: true, el: vp, pageView: { viewport: vp } };
+            return true;
+        });
+
+        const row1 = await app.createPageSession({ url: 'https://gemini.google.com/app', name: 'Gemini 1', open: true, openInSplit: true });
+        expect(app._splitView.columns).toBe(2);
+        expect(row1.display_mode).toBe('split_pane');
+        expect(row1.attached).toBe(true);
+        expect(panes.has(row1.id)).toBe(true);
+
+        const row2 = await app.createPageSession({ url: 'https://chatgpt.com', name: 'ChatGPT 2', open: true, openInSplit: true });
+        expect(app._splitView.rows).toBe(2);
+        expect(row2.display_mode).toBe('split_pane');
+        expect(row2.attached).toBe(true);
+        expect(panes.has(row2.id)).toBe(true);
+
+        // During Split View pane drag or divider drag, docked page viewports are treated as occluded
+        // so native child windows park cleanly while the HTML drag ghost moves between cells.
+        const vp1 = app.terminals[row1.id].pageView.viewport;
+        expect(app._isPageViewportOccluded(vp1)).toBe(false);
+        app._splitView.cancelPaneDrag = () => {};
+        expect(app._isPageViewportOccluded(vp1)).toBe(true);
+        app._splitView.cancelPaneDrag = null;
+        app._splitView.cancelDividerDrag = () => {};
+        expect(app._isPageViewportOccluded(vp1)).toBe(true);
+        app._splitView.cancelDividerDrag = null;
+        expect(app._isPageViewportOccluded(vp1)).toBe(false);
+    });
+
+    it('marks Osan header bar as a Tauri window drag region on macOS overlay windows without hijacking buttons', () => {
+        const AgentPanelMixin = loadMixinClass('agent_panel.js');
+        document.documentElement.classList.add('omt-mac-overlay');
+        document.body.innerHTML = '<div id="agentView"></div>';
+        try {
+            const app = new AgentPanelMixin();
+            app._agentT = (k) => k;
+            app._agentEnabled = () => true;
+            app._agentState = { sessions: [], sessionId: null };
+            app._agentBuildDom();
+
+            const header = document.querySelector('#agentView .agent-header');
+            expect(header).toBeTruthy();
+            expect(header.hasAttribute('data-tauri-drag-region')).toBe(true);
+            expect(header.querySelector('.agent-header-start').hasAttribute('data-tauri-drag-region')).toBe(true);
+            expect(header.querySelector('.agent-brand').hasAttribute('data-tauri-drag-region')).toBe(true);
+            expect(header.querySelector('.agent-brand-mark').hasAttribute('data-tauri-drag-region')).toBe(true);
+            expect(header.querySelector('.agent-brand-copy').hasAttribute('data-tauri-drag-region')).toBe(true);
+            expect(header.querySelector('.agent-header-actions').hasAttribute('data-tauri-drag-region')).toBe(true);
+
+            // Interactive buttons must NOT carry data-tauri-drag-region so clicks remain responsive.
+            for (const btn of header.querySelectorAll('button')) {
+                expect(btn.hasAttribute('data-tauri-drag-region')).toBe(false);
+            }
+        } finally {
+            document.documentElement.classList.remove('omt-mac-overlay');
+        }
+    });
 });

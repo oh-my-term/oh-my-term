@@ -108,6 +108,7 @@ struct PageEntry {
     auto_approved_count: u64,
     visible: bool,
     standalone: bool,
+    last_bounds: PageBounds,
     scripts: HashMap<String, StoredScript>,
     script_audit: Vec<ScriptAuditEntry>,
     downloads: Vec<PageDownloadRecord>,
@@ -3100,6 +3101,79 @@ fn restore_page_window_foreground(child_win: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 fn restore_page_window_foreground(_child_win: &tauri::WebviewWindow) {}
 
+#[cfg(target_os = "macos")]
+fn detach_page_window_from_parent(child_win: &tauri::WebviewWindow) {
+    use objc2_app_kit::NSWindow;
+
+    let win_clone = child_win.clone();
+    let _ = child_win.with_webview(move |_| {
+        let Ok(raw_child) = win_clone.ns_window() else {
+            return;
+        };
+        let child_ptr = raw_child.cast::<NSWindow>();
+        if child_ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let child_ns: &NSWindow = &*child_ptr;
+            if let Some(parent_ns) = child_ns.parentWindow() {
+                parent_ns.removeChildWindow(child_ns);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detach_page_window_from_parent(_child_win: &tauri::WebviewWindow) {}
+
+#[cfg(target_os = "macos")]
+fn attach_page_window_to_parent(
+    app: &tauri::AppHandle,
+    parent_label: &str,
+    child_win: &tauri::WebviewWindow,
+) {
+    use objc2_app_kit::{NSWindow, NSWindowOrderingMode};
+
+    let Some(parent_win) = app.get_webview_window(parent_label) else {
+        return;
+    };
+    let child_clone = child_win.clone();
+    let _ = child_win.with_webview(move |_| {
+        let (Ok(raw_parent), Ok(raw_child)) = (parent_win.ns_window(), child_clone.ns_window())
+        else {
+            return;
+        };
+        let parent_ptr = raw_parent.cast::<NSWindow>();
+        let child_ptr = raw_child.cast::<NSWindow>();
+        if parent_ptr.is_null() || child_ptr.is_null() || std::ptr::eq(parent_ptr, child_ptr) {
+            return;
+        }
+        unsafe {
+            let parent_ns: &NSWindow = &*parent_ptr;
+            let child_ns: &NSWindow = &*child_ptr;
+            let already_attached = child_ns
+                .parentWindow()
+                .map(|cur| std::ptr::eq(&*cur as *const NSWindow, parent_ptr))
+                .unwrap_or(false);
+            if !already_attached {
+                if let Some(old_parent) = child_ns.parentWindow() {
+                    old_parent.removeChildWindow(child_ns);
+                }
+                parent_ns.addChildWindow_ordered(child_ns, NSWindowOrderingMode::Above);
+            }
+            child_ns.setHasShadow(false);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn attach_page_window_to_parent(
+    _app: &tauri::AppHandle,
+    _parent_label: &str,
+    _child_win: &tauri::WebviewWindow,
+) {
+}
+
 fn apply_bounds(
     app: &tauri::AppHandle,
     parent_label: &str,
@@ -3107,8 +3181,12 @@ fn apply_bounds(
     bounds: &PageBounds,
 ) -> Result<(), String> {
     if !bounds.visible || bounds.width < 4.0 || bounds.height < 4.0 {
+        detach_page_window_from_parent(child_win);
         park_page_window_background(child_win)?;
         return Ok(());
+    }
+    if bounds.standalone {
+        detach_page_window_from_parent(child_win);
     }
     restore_page_window_foreground(child_win);
     let _ = child_win.set_decorations(bounds.standalone);
@@ -3127,6 +3205,9 @@ fn apply_bounds(
         .map_err(|e| format!("set_size failed: {e}"))?;
     let _ = child_win.unminimize();
     child_win.show().map_err(|e| format!("show failed: {e}"))?;
+    if !bounds.standalone {
+        attach_page_window_to_parent(app, parent_label, child_win);
+    }
     if bounds.standalone || bounds.focus {
         let _ = child_win.set_focus();
     }
@@ -3264,6 +3345,7 @@ pub async fn page_session_open(
                     entry.rules = rules_val.clone();
                     entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
                     entry.standalone = bounds.standalone;
+                    entry.last_bounds = bounds.clone();
                     if needs_nav {
                         entry.url = parsed_url.to_string();
                     }
@@ -3520,10 +3602,13 @@ pub async fn page_session_open(
                     return;
                 }
                 api.prevent_close();
+                detach_page_window_from_parent(&close_win);
                 let _ = park_page_window_background(&close_win);
                 if let Some(entry) = close_state.entries.lock().unwrap().get_mut(&close_child_label) {
                     entry.visible = false;
                     entry.standalone = false;
+                    entry.last_bounds.visible = false;
+                    entry.last_bounds.standalone = false;
                 }
                 crate::emit_to_window(
                     close_win.app_handle(),
@@ -3540,9 +3625,15 @@ pub async fn page_session_open(
     }
 
     if !is_visible {
+        detach_page_window_from_parent(&child);
         let _ = park_page_window_background(&child);
-    } else if bounds.standalone || bounds.focus {
-        let _ = child.set_focus();
+    } else {
+        if !bounds.standalone {
+            attach_page_window_to_parent(window.app_handle(), &parent_label, &child);
+        }
+        if bounds.standalone || bounds.focus {
+            let _ = child.set_focus();
+        }
     }
 
     let summary = PageSessionSummary {
@@ -3578,6 +3669,7 @@ pub async fn page_session_open(
                 auto_approved_count: 0,
                 visible: is_visible,
                 standalone: bounds.standalone,
+                last_bounds: bounds,
                 scripts: HashMap::new(),
                 script_audit: Vec::new(),
                 downloads: Vec::new(),
@@ -3616,6 +3708,7 @@ pub async fn page_session_set_bounds(
     if let Some(entry) = state.entries.lock().unwrap().get_mut(&child_label) {
         entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
         entry.standalone = bounds.standalone;
+        entry.last_bounds = bounds;
     }
     Ok(())
 }
@@ -4676,6 +4769,7 @@ fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label:
         pending.retain(|(l, _), _| l != label);
     }
     if let Some(win) = app.get_webview_window(label) {
+        detach_page_window_from_parent(&win);
         let _ = win.destroy();
     } else if let Some(wv) = app.get_webview(label) {
         let _ = wv.close();
@@ -4688,6 +4782,33 @@ fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label:
     {
         let mut locks = state.open_locks.lock().unwrap();
         locks.retain(|k, v| k != label || Arc::strong_count(v) > 1);
+    }
+}
+
+pub fn sync_docked_children_for_parent(app: &tauri::AppHandle, parent_window: &str) {
+    let Some(state) = app.try_state::<Arc<PageSessionState>>() else {
+        return;
+    };
+    let docked: Vec<(String, PageBounds)> = {
+        let entries = state.entries.lock().unwrap();
+        entries
+            .values()
+            .filter(|e| {
+                e.parent_window == parent_window
+                    && e.visible
+                    && !e.standalone
+                    && e.last_bounds.visible
+                    && e.last_bounds.width >= 4.0
+                    && e.last_bounds.height >= 4.0
+            })
+            .map(|e| (e.webview_label.clone(), e.last_bounds.clone()))
+            .collect()
+    };
+    for (child_label, bounds) in docked {
+        if let Some(child_win) = app.get_webview_window(&child_label) {
+            let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_window, &bounds);
+            let _ = child_win.set_position(LogicalPosition::new(abs_x, abs_y));
+        }
     }
 }
 

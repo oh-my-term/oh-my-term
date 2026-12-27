@@ -377,6 +377,11 @@
         back.addEventListener('click', () => this.switchAgentView(false));
         headerActions.appendChild(back);
         header.appendChild(headerActions);
+        if (document.documentElement.classList.contains('omt-mac-overlay') || window.__OMT_MAC_OVERLAY__) {
+            for (const el of [header, headerStart, brand, brandMark, brandText, headerActions]) {
+                el.setAttribute('data-tauri-drag-region', '');
+            }
+        }
         root.appendChild(header);
 
         const layout = document.createElement('div');

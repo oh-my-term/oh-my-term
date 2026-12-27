@@ -10255,6 +10255,14 @@ fn main() {
             if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
                 mac_window_state::window_moved_or_resized(window);
             }
+            #[cfg(target_os = "macos")]
+            if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                page_session::sync_docked_children_for_parent(window.app_handle(), window.label());
+            }
+            #[cfg(not(target_os = "macos"))]
+            if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                page_session::sync_docked_children_for_parent(window.app_handle(), window.label());
+            }
             // Windows can be recreated with a reused label ("terminal-2"), so
             // the old binding must never outlive its window: clearing it here
             // is what makes the never-reused instance_id meaningful. But a

@@ -987,6 +987,8 @@
         // Always try Split View first whenever available (even in agent_window if
         // Split View is present in that window).
         if (this._splitView) {
+            this._closePageCreateDialog?.();
+            this._splitSetSessionsOpen?.(this._splitView, false);
             if (this._splitView.expandedPane && this._splitView.expandedPane.sid !== sessionId) {
                 this._splitTogglePaneExpansion?.(this._splitView.expandedPane);
             }
@@ -994,16 +996,19 @@
             if (existingPane) {
                 this._splitConnectSelection?.(sessionId);
             } else if (openInSplit) {
-                const slot = this._splitFirstSlot?.(1, 1);
+                const slot = this._splitEnsureSlotForPane?.(this._splitView) || this._splitFirstSlot?.(1, 1);
                 if (slot) this._splitAddPane?.(sessionId, slot);
                 else this._splitConnectSelection?.(sessionId);
             } else {
-                this._splitConnectSelection?.(sessionId);
+                const slot = this._splitEnsureSlotForPane?.(this._splitView);
+                if (slot) this._splitAddPane?.(sessionId, slot);
+                else this._splitConnectSelection?.(sessionId);
             }
             const pane = this._splitPane?.(sessionId);
             mountedInUi = !!(pane && !pane.minimized);
             displayMode = mountedInUi ? 'split_pane' : 'standalone_window';
         } else if (!this._isAgentOnlyWindow() && typeof this.connectTerminal === 'function') {
+            this._closePageCreateDialog?.();
             this.connectTerminal(sessionId);
             mountedInUi = !!(this.terminals?.[sessionId]?.isPage && this.currentSessionId === sessionId);
             displayMode = mountedInUi ? 'terminal_pane' : 'standalone_window';
@@ -1013,10 +1018,15 @@
             rec.display_mode = displayMode;
             if (this._pageSessionsSupported()) {
                 await this._syncPageSessionsBounds({ focusSessionId: focus ? sessionId : null });
-                // If viewport is still occluded/zero-sized (e.g. Split View hidden or narrow
-                // layout), fall back to a centered standalone native window so the user sees it.
-                const lastB = this._pageLastBounds?.get(sessionId);
-                if (!this._pageNativeOpen?.has(sessionId) || !lastB || !lastB.visible) {
+                // Schedule one post-layout sync so freshly mounted Split View cells settle
+                // into their exact bounds instead of ejecting to a standalone window when
+                // a transient overlay/animation hasn't finished tearing down yet.
+                this._schedulePageBoundsSync();
+                const entry = this.terminals?.[sessionId];
+                const vp = entry?.pageView?.viewport;
+                const vpRect = vp?.getBoundingClientRect?.();
+                const hasRealViewport = !!(vp && vp.isConnected && vpRect && vpRect.width >= 16 && vpRect.height >= 16);
+                if (!this._pageNativeOpen?.has(sessionId) && !hasRealViewport) {
                     return await this._openPageStandaloneWindow(sessionId, { focus });
                 }
             }
@@ -1030,6 +1040,9 @@
                 visible: true,
                 attached: true,
                 display_mode: displayMode,
+                ...(this._pageLastOpenError?.get(sessionId)
+                    ? { native_open_error: this._pageLastOpenError.get(sessionId) }
+                    : {}),
             };
         }
 
@@ -1554,6 +1567,9 @@
 
     _isPageViewportOccluded(viewport) {
         if (!viewport || !viewport.isConnected || document.hidden) return true;
+        if (this._splitView && (this._splitView.cancelPaneDrag || this._splitView.cancelDividerDrag)) {
+            return true;
+        }
         const style = window.getComputedStyle?.(viewport);
         if (style && (style.display === 'none' || style.visibility === 'hidden')) return true;
         const rect = viewport.getBoundingClientRect();
@@ -2077,18 +2093,26 @@
         const submit = async () => {
             const url = urlInput.value.trim();
             if (!url) return;
+            const normalizedUrl = (url.includes('://') || url === 'about:blank') ? url : `https://${url}`;
+            try { new URL(normalizedUrl); } catch (_) {
+                this.showToast?.(`Invalid URL: ${url}`);
+                return;
+            }
+            const name = nameInput.value.trim();
+            const yolo = yoloInput.checked;
+            const openInSplit = Boolean(this._splitView);
             okBtn.disabled = true;
+            close();
             try {
                 await this.createPageSession({
                     url,
-                    name: nameInput.value.trim(),
+                    name,
                     preset: selectedPreset,
-                    yolo: yoloInput.checked,
+                    yolo,
                     open: true,
+                    openInSplit,
                 });
-                close();
             } catch (e) {
-                okBtn.disabled = false;
                 this.showToast?.(String((e && e.message) || e));
             }
         };
