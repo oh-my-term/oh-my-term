@@ -2375,7 +2375,8 @@
             // primary rows so successful secondary snapshots can still prune.
             const retainedPrimary = () => {
                 const rows = devices ? this.devices : path === base ? this.sessions : this.clients;
-                const kept = (rows || []).filter(item => !item.profile_id);
+                const kept = (rows || []).filter(item =>
+                    !item.profile_id && !item.is_local_page && item.session_kind !== 'page');
                 const prior = this._retainedCatalogRows?.(kept, true) || kept;
                 return devices ? { devices: prior } : prior;
             };
@@ -2769,8 +2770,10 @@
 
     _retainedCatalogRows(rows, account = false) {
         if (!this._sessionSnapshotKeys) return rows;
-        return rows.map(row => ({ ...row, _cachedAt: row._cachedAt || this._lastCatalogSync || Date.now(),
-            _cachedAccount: account, connected: false }));
+        return rows.map(row => (row?.session_kind === 'page' || row?.is_local_page
+            ? row
+            : { ...row, _cachedAt: row._cachedAt || this._lastCatalogSync || Date.now(),
+                _cachedAccount: account, connected: false }));
     }
 
     async fetchSessions() {
@@ -2807,12 +2810,15 @@
             this._saveSessionSnapshot?.();
             this._resumeSnapshotViews?.();
             this._pruneSessionMetadataEdits?.();
-            this._noteSessionFirstSeen?.(sessions, { prune: true });
-            this._pruneClosedSessionTerminals(sessions);
+            this._noteSessionFirstSeen?.(this.sessions, { prune: true });
+            this._pruneClosedSessionTerminals(this.sessions);
             const sessionsById = new Map((this.sessions || []).map((session) => [session.id, session]));
             if (typeof this._persistDeadSessionState === 'function') {
                 for (const [sessionId, entry] of Object.entries(this.terminals || {})) {
                     const listed = sessionsById.get(sessionId) || null;
+                    if (entry?.isPage || listed?.session_kind === 'page' || listed?.is_local_page) {
+                        continue;
+                    }
                     if (listed?.session_kind === 'acp' && entry && !entry.isAcp
                         && this._reconcileAcpTerminalEntry?.(sessionId)) {
                         continue;
@@ -2882,13 +2888,20 @@
 
     _pruneClosedSessionTerminals(sessions, shouldPrune = () => true) {
         const liveIds = new Set((sessions || []).map((session) => session.id));
+        const listedById = new Map((this.sessions || []).filter((s) => s && s.id).map((s) => [s.id, s]));
+        const isLocalPage = (sid) => {
+            if (this.terminals?.[sid]?.isPage) return true;
+            const listed = listedById.get(sid);
+            if (listed?.session_kind === 'page' || listed?.is_local_page === true) return true;
+            return Boolean(this._isPageSession?.(sid));
+        };
         for (const view of this._splitMobileViews?.values() || [this._splitView]) {
             for (const sid of view?.panes.keys() || []) {
-                if (!liveIds.has(sid) && shouldPrune(sid)) this._splitRemovePane(sid);
+                if (!liveIds.has(sid) && !isLocalPage(sid) && shouldPrune(sid)) this._splitRemovePane(sid);
             }
         }
         for (const sessionId of Object.keys(this.terminals || {})) {
-            if (liveIds.has(sessionId) || !shouldPrune(sessionId)) continue;
+            if (liveIds.has(sessionId) || isLocalPage(sessionId) || !shouldPrune(sessionId)) continue;
             if (this.currentSessionId === sessionId) {
                 const offlineInput = document.getElementById('offlineInput');
                 const terminal = document.getElementById('terminal');

@@ -5467,10 +5467,10 @@
         if (entry.dispose) {
             entry.dispose();
         } else {
-            entry.disposables.forEach(d => d.dispose());
+            entry.disposables?.forEach(d => d.dispose());
             if (entry.resizeObserver) entry.resizeObserver.disconnect();
-            entry.term.dispose();
-            entry.el.remove();
+            entry.term?.dispose?.();
+            entry.el?.remove?.();
         }
         this._removeFilesInstance(sessionId);
         this._removeSubTermInstance?.(sessionId);

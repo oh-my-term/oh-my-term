@@ -1474,6 +1474,10 @@
                 proposeDimensions: () => ({ cols: 80, rows: 24 }),
             },
             scrollState: { autoFollow: true, dispose: () => {} },
+            dispose: () => {
+                pageView.destroy();
+                el.remove();
+            },
         };
         this.terminals[sessionId] = entry;
         if (rec && rec.background) {

@@ -122,6 +122,115 @@ describe('fetchSessions closed-session pruning', () => {
         expect(app.terminals.current).toBeDefined();
         expect(app.setConnected).not.toHaveBeenCalled();
     });
+
+    it('never prunes local page session terminals or split panes when remote sessions omit them', async () => {
+        const pageId = 'page_my5n5mrl_egrdw';
+        const pageRow = {
+            id: pageId,
+            name: 'Gemini',
+            session_kind: 'page',
+            is_local_page: true,
+            status: 'running',
+            device_id: 'local',
+        };
+        const panes = new Map([[pageId, {}], ['closed-remote', {}], ['alive-remote', {}]]);
+        const destroyCalls = [];
+        const removedPanes = [];
+        const notedLists = [];
+        const persistDeadCalls = [];
+        const app = {
+            sessions: [{ id: 'closed-remote' }, { id: 'alive-remote' }, pageRow],
+            terminals: {
+                [pageId]: { isPage: true, ws: null, ended: false },
+                'closed-remote': { ws: null },
+                'alive-remote': { ws: { readyState: 1 } },
+            },
+            currentSessionId: pageId,
+            _splitView: { panes },
+            _splitRemovePane(sid) {
+                removedPanes.push(sid);
+                panes.delete(sid);
+            },
+            _mergeLocalPageSessions() {
+                this.sessions = (this.sessions || []).concat([pageRow]);
+            },
+            _isPageSession: (sid) => sid === pageId,
+            _noteSessionFirstSeen(list) {
+                notedLists.push(list.map((s) => s.id));
+            },
+            _persistDeadSessionState(entry, listed) {
+                persistDeadCalls.push({ id: listed?.id || null, isPage: !!entry?.isPage });
+            },
+            api: vi.fn().mockResolvedValue([{ id: 'alive-remote', name: 'alive', status: 'running' }]),
+            _seedSessionSignedNames: vi.fn().mockResolvedValue(undefined),
+            renderSessionList: vi.fn(),
+            _pruneClosedSessionTerminals: sessionMethods._pruneClosedSessionTerminals,
+            _syncPrefsFromServer() {},
+            _destroyTerminal(sessionId) {
+                destroyCalls.push(sessionId);
+                delete this.terminals[sessionId];
+            },
+            setConnected: vi.fn(),
+            setSessionLabel: vi.fn(),
+        };
+
+        expect(await sessionMethods.fetchSessions.call(app)).toBe(true);
+
+        expect(destroyCalls).toEqual(['closed-remote']);
+        expect(removedPanes).toEqual(['closed-remote']);
+        expect(app.terminals[pageId]).toBeDefined();
+        expect(panes.has(pageId)).toBe(true);
+        expect(app.currentSessionId).toBe(pageId);
+        expect(notedLists).toEqual([['alive-remote', pageId]]);
+        expect(persistDeadCalls.some((c) => c.isPage)).toBe(false);
+
+        // Even an empty prune (e.g. primary profile sign-out / disconnectPrimaryProfileTerminals)
+        // or a page session known only via session_kind/is_local_page must never prune page entries.
+        app.terminals.page_only_in_sessions = { ws: null };
+        app.sessions.push({ id: 'page_only_in_sessions', session_kind: 'page', is_local_page: true });
+        panes.set('page_only_in_sessions', {});
+        app._pruneClosedSessionTerminals([], () => true);
+
+        expect(app.terminals[pageId]).toBeDefined();
+        expect(app.terminals.page_only_in_sessions).toBeDefined();
+        expect(panes.has(pageId)).toBe(true);
+        expect(panes.has('page_only_in_sessions')).toBe(true);
+        expect(app.terminals['alive-remote']).toBeUndefined();
+    });
+
+    it('keeps local page rows uncached when fetchSessions fails offline', async () => {
+        const pageRow = {
+            id: 'page_offline_1',
+            name: 'Local Page',
+            session_kind: 'page',
+            is_local_page: true,
+            status: 'running',
+            connected: true,
+        };
+        const remoteRow = { id: 'remote-1', name: 'Remote', status: 'running', connected: true };
+        const app = {
+            sessions: [remoteRow, pageRow],
+            _sessionSnapshotKeys: () => new Map([['', 'k']]),
+            _retainedCatalogRows: sessionMethods._retainedCatalogRows,
+            api: vi.fn().mockRejectedValue(new TypeError('offline')),
+            renderSessionList: vi.fn(),
+        };
+
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await sessionMethods.fetchSessions.call(app);
+        } finally {
+            errSpy.mockRestore();
+        }
+
+        const outRemote = app.sessions.find((s) => s.id === 'remote-1');
+        const outPage = app.sessions.find((s) => s.id === 'page_offline_1');
+        expect(outRemote._cachedAccount).toBe(true);
+        expect(outRemote.connected).toBe(false);
+        expect(outPage._cachedAt).toBeUndefined();
+        expect(outPage._cachedAccount).toBeUndefined();
+        expect(outPage.connected).toBe(true);
+    });
 });
 
 describe('workspace refresh during network loss', () => {
