@@ -4528,7 +4528,7 @@ export const OMT_I18N_DICTIONARIES = {
         page_nav_reload: { en: 'Reload', zh: '刷新' },
         page_open_external: { en: 'Open in browser', zh: '在浏览器打开' },
         page_loading_webview: { en: 'Loading embedded Page Session…', zh: '正在加载内嵌网页会话…' },
-        page_desktop_shell_required: { en: 'Embedded Page Sessions require the desktop native app (omtn-desktop) to bypass iframe/CORS restrictions and persist Google login.', zh: '内嵌网页会话需要桌面原生客户端（omtn-desktop）以绕过 iframe/CORS 限制并持久化 Google 登录态。' },
+        page_desktop_shell_required: { en: 'Embedded Page Sessions require the Oh My Term native app (desktop or mobile) to bypass iframe/CORS restrictions and persist login.', zh: '内嵌网页会话需要 Oh My Term 原生客户端（桌面端或移动端）以绕过 iframe/CORS 限制并持久化登录态。' },
         page_state_idle: { en: 'Idle', zh: '空闲' },
         page_state_approval: { en: 'Needs approval', zh: '等待确认' },
         page_state_thinking: { en: 'Working…', zh: '生成中…' },

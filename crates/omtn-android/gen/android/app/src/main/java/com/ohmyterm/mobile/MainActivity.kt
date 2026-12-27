@@ -9,6 +9,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -16,9 +17,13 @@ import android.os.Looper
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.JavascriptInterface
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -38,6 +43,9 @@ class MainActivity : TauriActivity() {
   }
 
   private var mainWebView: WebView? = null
+  private var pageSessionHost: PageSessionHost? = null
+  private var pendingPageFileCallback: ValueCallback<Array<Uri>>? = null
+  private var pageFileChooserLauncher: ActivityResultLauncher<Intent>? = null
   private var latestInsets: ShellInsets = ShellInsets()
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -83,6 +91,7 @@ class MainActivity : TauriActivity() {
     runOrShowFatalNativeError("MainActivity.onWebViewCreate") {
       mainWebView = webView
       webView.addJavascriptInterface(AndroidInsetsBridge(this), "__OMT_ANDROID_NATIVE_INSETS__")
+      pageSessionHost = PageSessionHost(this, webView, omtnTheme.background)
       super.onWebViewCreate(webView)
       dispatchInsetsToWebView(latestInsets)
     }
@@ -91,6 +100,16 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     runOrShowFatalNativeError("MainActivity.onCreate") {
       enableEdgeToEdge()
+      pageFileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+      ) { result ->
+        val cb = pendingPageFileCallback
+        pendingPageFileCallback = null
+        if (cb != null) {
+          val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+          cb.onReceiveValue(uris)
+        }
+      }
       super.onCreate(savedInstanceState)
       if (CrashGuard.showPendingCrashIfPresent(this)) {
         finish()
@@ -165,6 +184,7 @@ class MainActivity : TauriActivity() {
       window.navigationBarDividerColor = theme.background
     }
     mainWebView?.setBackgroundColor(theme.background)
+    pageSessionHost?.applyThemeBackground(theme.background)
 
     // Keep the existing immersive/normal bar visibility policy. Only the
     // icon appearance changes with the selected palette.
@@ -233,6 +253,9 @@ class MainActivity : TauriActivity() {
         }
         when {
           url.contains("terminal") && terminalLoaded -> {
+            if (pageSessionHost?.handleBackPressed() == true) {
+              return
+            }
             // The page gets first refusal: a popup (Settings, dialogs,
             // dropdowns) consumes the back gesture via window.__omtShellBack
             // (armed next to the popup-ESC router); only a page with nothing
@@ -768,6 +791,98 @@ html[data-omt-immersive-landscape="1"] body:not(.omt-split-active) #softKeyboard
     fun toJson(): String {
       return """{"safeTop":$safeTop,"safeLeft":$safeLeft,"safeRight":$safeRight,"safeBottom":$safeBottom,"imeBottom":$imeBottom,"imeVisible":$imeVisible,"terminalBottomGap":$terminalBottomGap,"isLandscape":$isLandscape,"immersiveLandscape":$immersiveLandscape}"""
     }
+  }
+
+  internal fun launchPageFileChooser(
+    filePathCallback: ValueCallback<Array<Uri>>,
+    fileChooserParams: WebChromeClient.FileChooserParams?,
+  ): Boolean {
+    pendingPageFileCallback?.onReceiveValue(null)
+    pendingPageFileCallback = filePathCallback
+    val launcher = pageFileChooserLauncher
+    if (launcher == null) {
+      pendingPageFileCallback = null
+      filePathCallback.onReceiveValue(null)
+      return false
+    }
+    return try {
+      val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "*/*"
+      }
+      launcher.launch(intent)
+      true
+    } catch (t: Throwable) {
+      Log.w(TAG, "launchPageFileChooser failed: ${t.message}")
+      pendingPageFileCallback = null
+      filePathCallback.onReceiveValue(null)
+      false
+    }
+  }
+
+  // ---- Page Session JNI entry points (called from Rust omtn-android::page_session) ----
+
+  fun pageSessionOpen(
+    pageId: String,
+    url: String,
+    initScript: String,
+    x: Double,
+    y: Double,
+    w: Double,
+    h: Double,
+    visible: Boolean,
+    focus: Boolean,
+    ephemeral: Boolean,
+  ) {
+    pageSessionHost?.open(pageId, url, initScript, x, y, w, h, visible, focus, ephemeral)
+  }
+
+  fun pageSessionSetBounds(
+    pageId: String,
+    x: Double,
+    y: Double,
+    w: Double,
+    h: Double,
+    visible: Boolean,
+    focus: Boolean,
+  ) {
+    pageSessionHost?.setBounds(pageId, x, y, w, h, visible, focus)
+  }
+
+  fun pageSessionNavigate(pageId: String, url: String) {
+    pageSessionHost?.navigate(pageId, url)
+  }
+
+  fun pageSessionReload(pageId: String) {
+    pageSessionHost?.reload(pageId)
+  }
+
+  fun pageSessionHistory(pageId: String, direction: String) {
+    pageSessionHost?.history(pageId, direction)
+  }
+
+  fun pageSessionEval(pageId: String, script: String) {
+    pageSessionHost?.evalJs(pageId, script)
+  }
+
+  fun pageSessionSetPersistScripts(pageId: String, scriptsJson: String) {
+    pageSessionHost?.setPersistScripts(pageId, scriptsJson)
+  }
+
+  fun pageSessionClose(pageId: String) {
+    pageSessionHost?.close(pageId)
+  }
+
+  fun pageSessionCloseAll() {
+    pageSessionHost?.closeAll()
+  }
+
+  override fun onDestroy() {
+    pendingPageFileCallback?.onReceiveValue(null)
+    pendingPageFileCallback = null
+    pageSessionHost?.closeAll()
+    pageSessionHost = null
+    super.onDestroy()
   }
 
   private class AndroidInsetsBridge(private val activity: MainActivity) {

@@ -72,6 +72,11 @@ mod omtn_workspace;
 #[path = "../../omtn_remote_debug.rs"]
 mod omtn_remote_debug;
 pub mod onboarding;
+#[path = "../../omtn_page_session_core.rs"]
+pub mod omtn_page_session_core;
+pub mod page_session;
+#[cfg(target_os = "ios")]
+pub mod page_session_ios;
 pub mod proxy_config;
 #[cfg(target_os = "android")]
 pub mod save_file;
@@ -634,7 +639,14 @@ pub fn run() {
             .build(),
     );
     let builder = builder
+        .manage(std::sync::Arc::new(crate::page_session::PageSessionState::new()))
         .setup(|_app| {
+            crate::page_session::init_global(
+                _app.handle().clone(),
+                _app.state::<std::sync::Arc<crate::page_session::PageSessionState>>()
+                    .inner()
+                    .clone(),
+            );
             #[cfg(target_os = "ios")]
             omtn_network_path::start(_app.handle());
             #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1017,6 +1029,22 @@ pub fn run() {
             crate::ephemeral_shell::ephemeral_shell_input,
             crate::ephemeral_shell::ephemeral_shell_resize,
             crate::ephemeral_shell::ephemeral_shell_close,
+            crate::page_session::page_session_open,
+            crate::page_session::page_session_set_bounds,
+            crate::page_session::page_session_navigate,
+            crate::page_session::page_session_reload,
+            crate::page_session::page_session_history,
+            crate::page_session::page_session_set_yolo,
+            crate::page_session::page_session_set_rules,
+            crate::page_session::page_session_inject_script,
+            crate::page_session::page_session_eject_script,
+            crate::page_session::page_session_list_scripts,
+            crate::page_session::page_session_action,
+            crate::page_session::page_session_close,
+            crate::page_session::page_session_list,
+            crate::page_session::page_session_downloads,
+            crate::page_session::page_session_read_download,
+            crate::page_session::page_session_upload_file,
             // Desktop-only experimental harness (feature `agent`): mobile
             // builds compile none of these commands; omta gates on the
             // ShellInfo agent bits, which read false without the feature.

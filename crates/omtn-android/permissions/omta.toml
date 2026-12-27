@@ -132,6 +132,22 @@ commands.allow = [
     "ephemeral_shell_input",
     "ephemeral_shell_resize",
     "ephemeral_shell_close",
+    "page_session_open",
+    "page_session_set_bounds",
+    "page_session_navigate",
+    "page_session_reload",
+    "page_session_history",
+    "page_session_set_yolo",
+    "page_session_set_rules",
+    "page_session_inject_script",
+    "page_session_eject_script",
+    "page_session_list_scripts",
+    "page_session_action",
+    "page_session_close",
+    "page_session_list",
+    "page_session_downloads",
+    "page_session_read_download",
+    "page_session_upload_file",
 ]
 
 [[permission]]

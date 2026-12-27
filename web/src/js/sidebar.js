@@ -1186,8 +1186,9 @@
 
     _updateFreezeUI() {
         const isAcp = !!this._isAcpSession?.(this.currentSessionId);
+        const isPage = !!(this.currentSessionId && (this.terminals?.[this.currentSessionId]?.isPage || this._isPageSession?.(this.currentSessionId)));
         const freezeBtn = document.getElementById('freezeBtn');
-        if (freezeBtn) freezeBtn.hidden = isAcp;
+        if (freezeBtn) freezeBtn.hidden = isAcp || isPage;
         this._syncFreezeButton(freezeBtn, this._frozen);
         this._syncNavDropdown();
         // Frozen badge — two independent meanings share one badge: the
@@ -1199,7 +1200,7 @@
         if (badge) {
             const cur = this.currentSessionId && this.terminals[this.currentSessionId];
             const cachedDone = !!(cur && cur.frozenView && cur.frozenView.state === 'done');
-            badge.style.display = (!isAcp && (this._frozen || cachedDone)) ? 'flex' : 'none';
+            badge.style.display = (!isAcp && !isPage && (this._frozen || cachedDone)) ? 'flex' : 'none';
         }
     }
 

@@ -5846,16 +5846,23 @@
             entry.el.style.display = 'flex';
             this.term = entry.term;
             this.fitAddon = entry.fitAddon;
+            if (this._subTermPanelOpen) this._hideSubTermPanelForSessionSwitch?.();
+            if (this._filesPanelOpen) this._closeFilesPanel?.();
             this._resetSessionLoading?.(sessionId);
             this.switchView?.('terminal');
             const session = this.sessions?.find(s => s && s.id === sessionId);
             this.setSessionLabel?.(session ? (session.name || session.url || sessionId) : sessionId);
             this.setConnected?.(true);
             this._updateInputboxVisibility?.();
+            this._updateFreezeUI?.();
             this._updateSoftKeyboardVisibility?.();
+            this._syncMobileLandscapeHeader?.();
             this._schedulePageBoundsSync?.();
             this.renderSessionList?.();
             return;
+        }
+        if (this._pageNativeOpen && this._pageNativeOpen.size > 0) {
+            this._schedulePageBoundsSync?.();
         }
         this._updateInputboxVisibility();
         this._updateFreezeUI?.();
@@ -14129,7 +14136,7 @@
     _inputboxAvailable(sessionId = this.currentSessionId) {
         if (!sessionId) return false;
         const entry = this.terminals[sessionId];
-        if (entry?.isAcp) return false;
+        if (entry?.isAcp || entry?.isPage) return false;
         return !!(entry && (entry.hasConnected || (this._splitView && (entry.e2eReady || entry.wsConfirmed))));
     }
 

@@ -931,7 +931,8 @@
         try { autoShow = localStorage.getItem('omt_soft_kb_auto') !== '0'; } catch (_) {}
         const ephemeralOpen = Boolean(this._ephemeralShell?.isOpen?.());
         const activeIsAcp = !ephemeralOpen && !this._splitView && !!(this.currentSessionId && this.terminals?.[this.currentSessionId]?.isAcp) && !this._subTermPanelOpen;
-        const show = this.isMobile && autoShow && softKeyboardCapable && (ephemeralOpen || (terminalVisible && !settingsOpen && !loginShown && !activeIsAcp));
+        const activeIsPage = !ephemeralOpen && !this._splitView && !!(this.currentSessionId && (this.terminals?.[this.currentSessionId]?.isPage || this._isPageSession?.(this.currentSessionId)));
+        const show = this.isMobile && autoShow && softKeyboardCapable && (ephemeralOpen || (terminalVisible && !settingsOpen && !loginShown && !activeIsAcp && !activeIsPage));
         const wasShown = softKb.style.display === 'block';
         softKb.style.display = show ? 'block' : 'none';
         // 整板隐藏(切 view/登录/设置)时按键 touch 流一并被吞 — 清掉 hold,
@@ -978,12 +979,16 @@
         }
         const freezeBtn = document.getElementById('freezeBtn');
         const isAcp = !!this._isAcpSession?.(this.currentSessionId);
+        const isPage = !!(this.currentSessionId && (this.terminals?.[this.currentSessionId]?.isPage || this._isPageSession?.(this.currentSessionId)));
         if (freezeBtn) {
-            freezeBtn.disabled = !hasSession;
-            freezeBtn.hidden = isAcp;
+            freezeBtn.disabled = !hasSession || isPage;
+            freezeBtn.hidden = isAcp || isPage;
         }
         const navBtn = document.getElementById('desktopNavBtn');
-        if (navBtn) navBtn.disabled = !hasSession;
+        if (navBtn) {
+            navBtn.disabled = !hasSession || isPage;
+            navBtn.hidden = isPage;
+        }
         const terminalTab = document.getElementById('viewTabTerminal');
         const subTermTab = document.getElementById('viewTabSubTerm');
         const filesTab = document.getElementById('viewTabFiles');
@@ -991,12 +996,12 @@
         const narrow = this.isNarrowViewport();
         if (subTermTab) {
             const subOpen = Boolean(this._subTermPanelOpen && this._activeSubTermSessionId === this.currentSessionId);
-            subTermTab.hidden = !isAcp || (narrow && pageFilesOpen);
+            subTermTab.hidden = !isAcp || isPage || (narrow && pageFilesOpen);
             subTermTab.setAttribute('aria-pressed', String(subOpen));
             subTermTab.classList.toggle('active', subOpen);
         }
         if (terminalTab) {
-            terminalTab.hidden = !pageFilesOpen && (narrow || !!this._filesPanelAvailable?.());
+            terminalTab.hidden = isPage || (!pageFilesOpen && (narrow || !!this._filesPanelAvailable?.()));
             const termIcon = terminalTab.querySelector('.view-tab-icon-term');
             const agentIcon = terminalTab.querySelector('.view-tab-icon-agent');
             const tabLabel = terminalTab.querySelector('.view-tab-label');
@@ -1008,7 +1013,7 @@
             terminalTab.title = labelText;
             terminalTab.setAttribute('aria-label', labelText);
         }
-        if (filesTab) filesTab.hidden = narrow && pageFilesOpen;
+        if (filesTab) filesTab.hidden = isPage || (narrow && pageFilesOpen);
         if (pageFilesOpen) this._updateFilesNavBack?.();
         this._clampSessionLabelMobile?.();
     }

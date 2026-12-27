@@ -191,7 +191,7 @@ async fn workspace_grant(app: &tauri::AppHandle) -> Result<omtn_agent::FsGrant, 
 /// Resolve the grant a root_id refers to. Mobile only ever has the built-in
 /// workspace grant — provisioning it first keeps a fresh install working
 /// with zero ceremony, and any other root_id is simply unknown.
-async fn grant_for_root(
+pub(crate) async fn grant_for_root(
     app: &tauri::AppHandle,
     root_id: &str,
 ) -> Result<omtn_agent::FsGrant, String> {

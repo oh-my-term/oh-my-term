@@ -3322,11 +3322,12 @@ export class AcpSessionView {
         });
         this.textarea.addEventListener('compositionend', () => {
             this._composerComposing = false;
+            this._autoResizeTextarea({ keepCaretVisible: true });
             this._updateComposerPopups();
             this._syncActionButton();
         });
         this.textarea.addEventListener('input', () => {
-            this._autoResizeTextarea();
+            this._autoResizeTextarea({ keepCaretVisible: true });
             this._slashSelectedIndex = 0;
             this._atSelectedIndex = 0;
             this._updateComposerPopups();
@@ -3506,12 +3507,13 @@ export class AcpSessionView {
         }
     }
 
-    _autoResizeTextarea() {
+    _autoResizeTextarea({ keepCaretVisible = false } = {}) {
         const input = this.textarea;
         if (!input) return;
         if (this.composerFullscreen) {
             input.style.height = '';
             this._pendingTextareaResize = false;
+            if (keepCaretVisible) this._scrollTextareaCaretIntoView(input);
             return;
         }
         // When hidden (e.g. .catalog-preview display:none or detached mount),
@@ -3538,8 +3540,18 @@ export class AcpSessionView {
             input.style.height = '';
             this._pendingTextareaResize = true;
         }
-        if (atBottom && caretAtEnd) {
+        if (caretAtEnd && (atBottom || keepCaretVisible)) {
             input.scrollTop = input.scrollHeight;
+            if (keepCaretVisible && typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => {
+                    if (this._destroyed || this.textarea !== input) return;
+                    if (typeof input.selectionEnd === 'number' && input.selectionEnd >= input.value.length) {
+                        input.scrollTop = input.scrollHeight;
+                    }
+                });
+            }
+        } else if (keepCaretVisible) {
+            this._scrollTextareaCaretIntoView(input);
         } else if (prevScrollTop > 0 && input.scrollTop !== prevScrollTop) {
             input.scrollTop = prevScrollTop;
         }

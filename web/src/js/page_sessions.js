@@ -584,8 +584,13 @@
         }
 
         if (typeof window !== 'undefined') {
-            window.addEventListener('resize', () => this._schedulePageBoundsSync());
-            document.addEventListener('visibilitychange', () => this._schedulePageBoundsSync());
+            const onViewportChange = () => this._schedulePageBoundsSync();
+            window.addEventListener('resize', onViewportChange);
+            window.addEventListener('orientationchange', onViewportChange);
+            window.addEventListener('omt:android-insets', onViewportChange);
+            window.visualViewport?.addEventListener?.('resize', onViewportChange);
+            window.visualViewport?.addEventListener?.('scroll', onViewportChange);
+            document.addEventListener('visibilitychange', onViewportChange);
             if (typeof MutationObserver !== 'undefined' && document.body) {
                 this._pageOcclusionObserver = new MutationObserver(() => {
                     if (this._pageNativeOpen && this._pageNativeOpen.size > 0) {
@@ -899,6 +904,10 @@
         return { x, y, width, height };
     }
 
+    _isMobilePageShell() {
+        return !!(this._shellInfo && this._shellInfo.mobile_shell === true && !this._shellInfo.desktop_shell);
+    }
+
     async _openPageStandaloneWindow(sessionId, { focus = true, reason = '' } = {}) {
         const rec = this._getPageSessionRec(sessionId);
         if (!rec) return { ok: false, attached: false, display_mode: 'background' };
@@ -962,7 +971,7 @@
         this._syncPageRowInSessions(rec);
         this.renderSessionList?.();
 
-        if (forceStandalone) {
+        if (forceStandalone && !this._isMobilePageShell()) {
             if (this._splitViewForSession?.(sessionId)) {
                 this._splitRemovePane?.(sessionId);
             }
@@ -970,12 +979,15 @@
         }
 
         // If the user is in fullscreen Agent mode inside a window that has Split View
-        // or terminal surface, dock Osan beside it so the page pane is immediately visible.
+        // or terminal surface, dock Osan beside it on desktop or close fullscreen Osan
+        // on mobile so the page pane is immediately visible.
         if (!this._isAgentOnlyWindow()
             && typeof document !== 'undefined'
             && document.body?.classList?.contains('agent-mode')) {
-            if (typeof this._agentSetPlacement === 'function') {
+            if (!this._isMobilePageShell() && typeof this._agentSetPlacement === 'function') {
                 this._agentSetPlacement('docked');
+            } else if (typeof this.switchAgentView === 'function') {
+                this.switchAgentView(false);
             } else if (typeof this.setView === 'function') {
                 this.setView('terminal');
             }
@@ -1026,7 +1038,7 @@
                 const vp = entry?.pageView?.viewport;
                 const vpRect = vp?.getBoundingClientRect?.();
                 const hasRealViewport = !!(vp && vp.isConnected && vpRect && vpRect.width >= 16 && vpRect.height >= 16);
-                if (!this._pageNativeOpen?.has(sessionId) && !hasRealViewport) {
+                if (!this._isMobilePageShell() && !this._pageNativeOpen?.has(sessionId) && !hasRealViewport) {
                     return await this._openPageStandaloneWindow(sessionId, { focus });
                 }
             }
@@ -1317,7 +1329,7 @@
         const popoutBtn = mkBtn('❐', this._pageT('page_popout_window'), 'page-popout-btn', () => {
             void this.showPageSession(sessionId, { forceStandalone: true, focus: true });
         });
-        popoutBtn.hidden = !this._pageSessionsSupported();
+        popoutBtn.hidden = !this._pageSessionsSupported() || this._isMobilePageShell();
 
         const extBtn = mkBtn('↗', this._pageT('page_open_external'), 'page-ext-btn', () => {
             const cur = this._getPageSessionRec(sessionId);
@@ -1419,7 +1431,9 @@
             openBtn.textContent = this._pageT('page_open_external');
             openBtn.addEventListener('click', () => {
                 const cur = this._getPageSessionRec(sessionId);
-                window.open(cur?.url || urlInput.value, '_blank', 'noopener,noreferrer');
+                const target = cur?.url || urlInput.value;
+                if (typeof this.openExternalUrl === 'function') this.openExternalUrl(target);
+                else window.open(target, '_blank', 'noopener,noreferrer');
             });
             fallback.appendChild(openBtn);
         }
@@ -1570,6 +1584,31 @@
         if (!viewport || !viewport.isConnected || document.hidden) return true;
         if (this._splitView && (this._splitView.cancelPaneDrag || this._splitView.cancelDividerDrag)) {
             return true;
+        }
+        // Explicit frame-0 occlusion checks for mobile drawers, views, and modal
+        // overlays so native child WebViews hide immediately before CSS transitions
+        // finish painting over the viewport.
+        const body = document.body;
+        if (body) {
+            if (body.classList?.contains('mobile-sidebar-open')) return true;
+            if (body.classList?.contains('agent-mode')) return true;
+        }
+        const blockingIds = ['settingsView', 'helpView', 'loginView', 'filesView'];
+        for (const id of blockingIds) {
+            const el = document.getElementById(id);
+            if (!el || el.hidden) continue;
+            const d = el.style?.display || window.getComputedStyle?.(el)?.display;
+            if (d && d !== 'none') return true;
+        }
+        if (typeof document.querySelectorAll === 'function') {
+            const overlays = document.querySelectorAll(
+                '.modal-overlay, .omt-confirm-overlay, .page-create-overlay, .acp-attach-preview-overlay'
+            );
+            for (const ov of overlays) {
+                if (!ov || ov.hidden) continue;
+                const d = ov.style?.display || window.getComputedStyle?.(ov)?.display;
+                if (d && d !== 'none') return true;
+            }
         }
         const style = window.getComputedStyle?.(viewport);
         if (style && (style.display === 'none' || style.visibility === 'hidden')) return true;

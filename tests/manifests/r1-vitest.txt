@@ -43,6 +43,7 @@ web/src/js/__tests__/agent/osan_super_agent_panel.test.js
 web/src/js/__tests__/agent/osan_ux_polish.test.js
 web/src/js/__tests__/agent/osan_v560.test.js
 web/src/js/__tests__/agent/page_session_gemini_bridge.test.js
+web/src/js/__tests__/agent/page_session_mobile.test.js
 web/src/js/__tests__/agent_create_nonce.test.js
 web/src/js/__tests__/agent_new_session_matrix.test.js
 web/src/js/__tests__/agent_resources.test.js

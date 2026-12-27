@@ -44,6 +44,9 @@ mod omtn_network_path;
 #[path = "../../omtn_theme.rs"]
 mod omtn_theme;
 
+#[path = "../../omtn_page_session_core.rs"]
+pub mod omtn_page_session_core;
+
 #[path = "../../omtn_store_update.rs"]
 mod omtn_store_update;
 

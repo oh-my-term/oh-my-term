@@ -1,0 +1,264 @@
+// @vitest-environment jsdom
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { readFileSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const JS_DIR = join(__dirname, '..', '..');
+
+function loadMixinClass(filename) {
+    const src = readFileSync(join(JS_DIR, filename), 'utf-8');
+    return new Function(`return class Mixin {\n${src}\n};`)();
+}
+
+function loadAppClass() {
+    const appSrc = readFileSync(join(JS_DIR, 'app.js'), 'utf-8');
+    // Extract only the prototype methods we need from TerminalApp cleanly via
+    // a lightweight class wrapper around the method bodies in app.js/sidebar.js/terminal.js.
+    const sidebarSrc = readFileSync(join(JS_DIR, 'sidebar.js'), 'utf-8');
+    const terminalSrc = readFileSync(join(JS_DIR, 'terminal.js'), 'utf-8');
+    const pageSrc = readFileSync(join(JS_DIR, 'page_sessions.js'), 'utf-8');
+    return {
+        appSrc,
+        SidebarMixin: new Function(`return class SidebarMixin {\n${sidebarSrc}\n};`)(),
+        TerminalMixin: new Function(`return class TerminalMixin {\n${terminalSrc}\n};`)(),
+        PageMixin: new Function(`return class PageMixin {\n${pageSrc}\n};`)(),
+    };
+}
+
+function extractMethod(src, methodName) {
+    const start = src.indexOf(`    ${methodName}(`);
+    if (start === -1) throw new Error(`method ${methodName} not found`);
+    let parenDepth = 0;
+    let bodyStart = -1;
+    for (let i = src.indexOf('(', start); i < src.length; i += 1) {
+        const ch = src[i];
+        if (ch === '(') parenDepth += 1;
+        else if (ch === ')') {
+            parenDepth -= 1;
+            if (parenDepth === 0) {
+                bodyStart = src.indexOf('{', i);
+                break;
+            }
+        }
+    }
+    if (bodyStart === -1) throw new Error(`method body for ${methodName} not found`);
+    let depth = 0;
+    for (let i = bodyStart; i < src.length; i += 1) {
+        const ch = src[i];
+        if (ch === '{') depth += 1;
+        else if (ch === '}') {
+            depth -= 1;
+            if (depth === 0) {
+                return src.slice(start, i + 1);
+            }
+        }
+    }
+    throw new Error(`unclosed method ${methodName}`);
+}
+
+describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
+    const { appSrc, SidebarMixin, TerminalMixin, PageMixin } = loadAppClass();
+    const AppMethods = new Function(
+        `return class AppMethods {\n${extractMethod(appSrc, '_updateSoftKeyboardVisibility')}\n${extractMethod(appSrc, '_syncMobileLandscapeHeader')}\n};`
+    )();
+
+    beforeEach(() => {
+        localStorage.clear();
+        sessionStorage.clear();
+        document.body.className = '';
+        document.body.innerHTML = `
+            <div id="header">
+                <span id="sessionLabel"></span>
+                <span id="sessionLabelMobile"></span>
+                <div id="headerControls">
+                    <div id="desktopChordShortcuts"></div>
+                    <button id="freezeBtn"></button>
+                    <button id="desktopNavBtn"></button>
+                    <button id="viewTabTerminal">
+                        <span class="view-tab-icon-term"></span>
+                        <span class="view-tab-icon-agent"></span>
+                        <span class="view-tab-label"></span>
+                    </button>
+                    <button id="viewTabSubTerm"></button>
+                    <button id="viewTabFiles"></button>
+                </div>
+            </div>
+            <div id="terminalView" style="display:flex">
+                <div id="terminalArea"><div id="terminal"></div></div>
+            </div>
+            <div id="settingsView" style="display:none"></div>
+            <div id="helpView" style="display:none"></div>
+            <div id="loginView" style="display:none"></div>
+            <div id="filesView" style="display:none"></div>
+            <div id="softKeyboard" style="display:block"></div>
+            <div id="frozenBadge" style="display:none"></div>
+        `;
+    });
+
+    it('hides terminal soft keyboard and terminal-only header buttons when a Page Session is active on mobile', () => {
+        const app = new AppMethods();
+        app.isMobile = true;
+        app._hasTauriHost = true;
+        app._shellInfo = { mobile_shell: true, desktop_shell: false, page_sessions: true, soft_keyboard_capable: true };
+        app.isNarrowViewport = () => true;
+        app._syncTerminalAreaGeometry = vi.fn();
+        app._syncNormalWorkspaceTabs = vi.fn();
+        app._clampSessionLabelMobile = vi.fn();
+        app._isAcpSession = () => false;
+        app._isPageSession = (sid) => sid === 'page_mobile_1';
+        app.terminals = {
+            page_mobile_1: { isPage: true, hasConnected: true },
+            pty_1: { isPage: false, isAcp: false, hasConnected: true },
+        };
+
+        window.__omtShellBridge = { softKeyboardCapable: () => true };
+
+        // Active Page Session -> soft keyboard & terminal-only buttons hidden.
+        app.currentSessionId = 'page_mobile_1';
+        app._updateSoftKeyboardVisibility();
+
+        expect(document.getElementById('softKeyboard').style.display).toBe('none');
+        expect(document.getElementById('freezeBtn').hidden).toBe(true);
+        expect(document.getElementById('desktopNavBtn').hidden).toBe(true);
+        expect(document.getElementById('viewTabFiles').hidden).toBe(true);
+        expect(document.getElementById('viewTabTerminal').hidden).toBe(true);
+
+        // Inputbox is also disabled for Page Sessions.
+        expect(TerminalMixin.prototype._inputboxAvailable.call(app, 'page_mobile_1')).toBe(false);
+        expect(TerminalMixin.prototype._inputboxAvailable.call(app, 'pty_1')).toBe(true);
+
+        // Sidebar _updateFreezeUI keeps freezeBtn and frozenBadge hidden on Page Sessions.
+        app._frozen = true;
+        app._syncFreezeButton = vi.fn();
+        app._syncNavDropdown = vi.fn();
+        SidebarMixin.prototype._updateFreezeUI.call(app);
+        expect(document.getElementById('freezeBtn').hidden).toBe(true);
+        expect(document.getElementById('frozenBadge').style.display).toBe('none');
+
+        // Switching to a PTY session restores soft keyboard & buttons.
+        app.currentSessionId = 'pty_1';
+        app._updateSoftKeyboardVisibility();
+        expect(document.getElementById('softKeyboard').style.display).toBe('block');
+        expect(document.getElementById('freezeBtn').hidden).toBe(false);
+        expect(document.getElementById('desktopNavBtn').hidden).toBe(false);
+        expect(document.getElementById('viewTabFiles').hidden).toBe(false);
+    });
+
+    it('treats mobile drawer, fullscreen Osan, settings, and modal overlays as immediate viewport occlusion', () => {
+        const app = new PageMixin();
+        app._shellInfo = { mobile_shell: true, desktop_shell: false, page_sessions: true };
+
+        const vp = document.createElement('div');
+        vp.getBoundingClientRect = () => ({ left: 0, top: 80, width: 390, height: 600, right: 390, bottom: 680 });
+        document.getElementById('terminal').appendChild(vp);
+        document.elementFromPoint = () => vp;
+
+        expect(app._isPageViewportOccluded(vp)).toBe(false);
+
+        document.body.classList.add('mobile-sidebar-open');
+        expect(app._isPageViewportOccluded(vp)).toBe(true);
+        document.body.classList.remove('mobile-sidebar-open');
+
+        document.body.classList.add('agent-mode');
+        expect(app._isPageViewportOccluded(vp)).toBe(true);
+        document.body.classList.remove('agent-mode');
+
+        document.getElementById('settingsView').style.display = 'flex';
+        expect(app._isPageViewportOccluded(vp)).toBe(true);
+        document.getElementById('settingsView').style.display = 'none';
+
+        const modal = document.createElement('div');
+        modal.className = 'modal-overlay';
+        modal.style.display = 'flex';
+        document.body.appendChild(modal);
+        expect(app._isPageViewportOccluded(vp)).toBe(true);
+        modal.remove();
+
+        expect(app._isPageViewportOccluded(vp)).toBe(false);
+    });
+
+    it('hides popout button and never falls back to standalone window on mobile_shell', async () => {
+        const app = new PageMixin();
+        app._shellInfo = { mobile_shell: true, desktop_shell: false, page_sessions: true };
+        app._pageT = (k) => k;
+        app.terminals = {};
+        app.sessions = [];
+        app._pageNativeOpen = new Set();
+        app._pageLastBounds = new Map();
+        app._pageSessionsById = new Map();
+        app.renderSessionList = vi.fn();
+        app._syncPageRowInSessions = vi.fn();
+        app._upsertLocalPageSession = vi.fn();
+        app._openPageStandaloneWindow = vi.fn(async () => ({ ok: true, display_mode: 'standalone_window' }));
+        app._syncPageSessionsBounds = vi.fn(async () => {});
+        app._schedulePageBoundsSync = vi.fn();
+        app.switchAgentView = vi.fn();
+        app.connectTerminal = vi.fn((sid) => {
+            app.currentSessionId = sid;
+            app._createPageTerminalEntry(sid);
+        });
+
+        const sid = 'page_mobile_gemini';
+        app._pageSessionsById.set(sid, {
+            id: sid,
+            name: 'Gemini',
+            url: 'https://gemini.google.com/app',
+            preset: 'gemini',
+            yolo: false,
+            state: 'idle',
+            background: false,
+        });
+
+        document.body.classList.add('agent-mode');
+        const res = await app.showPageSession(sid, { openInSplit: false, focus: true });
+
+        expect(app.switchAgentView).toHaveBeenCalledWith(false);
+        expect(app._openPageStandaloneWindow).not.toHaveBeenCalled();
+        expect(res.ok).toBe(true);
+        expect(res.display_mode).toBe('terminal_pane');
+
+        const entry = app.terminals[sid];
+        expect(entry).toBeTruthy();
+        expect(entry.pageView.popoutBtn.hidden).toBe(true);
+    });
+
+    it('keeps ACP composer touch-scrollable and scrolls caret into view after pasting long text + typing', () => {
+        const css = readFileSync(join(JS_DIR, '..', 'styles.css'), 'utf-8');
+        const composerBlock = css.match(/\n\.acp-composer\s*\{[^}]*\}/)?.[0] || '';
+        const editorBlock = css.match(/\n\.acp-composer-editor\s*\{[^}]*\}/)?.[0] || '';
+        const inputBlock = css.match(/\n\.acp-composer-input\s*\{[^}]*\}/)?.[0] || '';
+        const footerBlock = css.match(/\n\.acp-composer-footer\s*\{[^}]*\}/)?.[0] || '';
+
+        // Ancestor `.acp-composer` must allow `pan-y` so Chromium's touch-action
+        // intersection never zeroes out vertical scrolling on `.acp-composer-input`.
+        expect(composerBlock).toMatch(/touch-action:\s*pan-y/);
+        expect(composerBlock).not.toMatch(/touch-action:\s*none/);
+        expect(editorBlock).toMatch(/touch-action:\s*pan-y/);
+        expect(inputBlock).toMatch(/touch-action:\s*pan-y/);
+        expect(footerBlock).toMatch(/touch-action:\s*none/);
+
+        // Simulate pasting long text into an empty textarea (clientHeight=36,
+        // scrollHeight jumps to 480, prevScrollTop=0 -> atBottom was false)
+        // followed by a blank line + typing at the end.
+        const acpSrc = readFileSync(join(JS_DIR, 'acp_view.js'), 'utf-8');
+        const AutoResizeHarness = new Function(
+            `return class AutoResizeHarness {\n${extractMethod(acpSrc, '_autoResizeTextarea')}\n${extractMethod(acpSrc, '_scrollTextareaCaretIntoView')}\n};`
+        )();
+        const view = new AutoResizeHarness();
+        const ta = document.createElement('textarea');
+        document.body.appendChild(ta);
+        ta.value = 'line\n'.repeat(25) + '\ntyped after blank line';
+        ta.selectionStart = ta.selectionEnd = ta.value.length;
+        Object.defineProperty(ta, 'clientHeight', { configurable: true, value: 36 });
+        Object.defineProperty(ta, 'scrollHeight', { configurable: true, value: 480 });
+        ta.getBoundingClientRect = () => ({ width: 340, height: 36 });
+        ta.scrollTop = 0;
+        view.textarea = ta;
+        view.composerFullscreen = false;
+
+        view._autoResizeTextarea({ keepCaretVisible: true });
+        expect(ta.scrollTop).toBe(480);
+    });
+});

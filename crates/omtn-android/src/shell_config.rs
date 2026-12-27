@@ -403,7 +403,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         peer_transfer: true,
         peer_local: true,
         ephemeral_shell: true,
-        page_sessions: false,
+        page_sessions: cfg!(any(target_os = "android", target_os = "ios")),
         // The agent harness rides the default `agent` feature on mobile builds
         // (opt-in / off by default in omta Settings → Osan). MCP process
         // spawning stays desktop-only (`mcp: false`).

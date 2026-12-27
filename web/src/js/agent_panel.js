@@ -582,7 +582,7 @@
         input.placeholder = this._agentT('agent_input_placeholder');
         input.setAttribute('aria-label', this._agentT('agent_input_placeholder'));
         input.addEventListener('input', () => {
-            this._agentResizeInput(input);
+            this._agentResizeInput(input, { keepCaretVisible: true });
             this._agentUpdateSlashMenu();
             this._agentScheduleSaveDraft();
         });
@@ -1238,14 +1238,22 @@
     // Auto-grow between 2 rows (~56px) and 5 rows (~118px) at the current
     // 13px/1.45 typography — the composer owns the exact bounds so the
     // textarea never crowds out the transcript on short viewports.
-    _agentResizeInput(input) {
+    _agentResizeInput(input, { keepCaretVisible = false } = {}) {
         if (!input) return;
+        const prevScrollTop = input.scrollTop || 0;
+        const atBottom = (input.scrollHeight || 0) - (input.clientHeight || 0) - prevScrollTop <= 4;
+        const caretAtEnd = typeof input.selectionEnd === 'number' && input.selectionEnd >= input.value.length;
         input.style.height = 'auto';
         const min = 56;
         const max = 118;
         const measured = Math.max(input.scrollHeight || min, min);
         input.style.height = Math.min(measured, max) + 'px';
         input.style.overflowY = measured > max ? 'auto' : 'hidden';
+        if (caretAtEnd && (atBottom || keepCaretVisible)) {
+            input.scrollTop = input.scrollHeight;
+        } else if (prevScrollTop > 0 && input.scrollTop !== prevScrollTop) {
+            input.scrollTop = prevScrollTop;
+        }
     }
 
     _agentSetQueueStatus(count) {

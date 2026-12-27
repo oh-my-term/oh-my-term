@@ -8,7 +8,7 @@ import * as toolsMod from '../../agent/tools.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../../../..');
-const PAGE_SESSION_RS = path.join(REPO_ROOT, 'crates/omtn-desktop/src/page_session.rs');
+const PAGE_SESSION_RS = path.join(REPO_ROOT, 'crates/omtn_page_session_core.rs');
 
 // Extract the exact JS bridge template embedded in `build_bridge_init_script()`
 // from Rust so jsdom tests exercise the real production bridge script.
