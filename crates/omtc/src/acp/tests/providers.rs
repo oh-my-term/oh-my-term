@@ -834,14 +834,15 @@ for line in sys.stdin:
                     let input = json!({"op": "prompt", "text": "second"});
                     assert!(mgr.handle_input(&session.id, &input.to_string(), &tx).await);
                     std::fs::write(dir.path().join("release"), "").unwrap();
-                    for _ in 0..if case == "startup-first" { 3 } else { 2 } {
-                        wait_for_wake_event(&mut rx, case, "initial queue turn completion", |ev| ev["type"] == "turn_done").await;
-                    }
+                    // Consecutive waiting normal user prompts are auto-merged into
+                    // a single turn on drain while preserving order and excluding
+                    // the cancelled entry.
+                    wait_for_wake_event(&mut rx, case, "initial queue turn completion", |ev| ev["type"] == "turn_done").await;
                     let sent = std::fs::read_to_string(dir.path().join("prompts")).unwrap();
                     let expected = if case == "startup-first" {
-                        "first\nqueued during wake\nsecond\n"
+                        "first\n\nqueued during wake\n\nsecond\n"
                     } else {
-                        "queued during wake\nsecond\n"
+                        "queued during wake\n\nsecond\n"
                     };
                     assert_eq!(sent, expected, "{case}");
                     assert!(record().queued_prompts.is_empty());

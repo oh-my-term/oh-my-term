@@ -34,7 +34,7 @@ jobs:
       - name: Install web and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler python3-cryptography openssh-client
+          sudo apt-get install -y protobuf-compiler python3-cryptography openssh-client brotli pigz
           echo "$RUNNER_TOOL_CACHE/node/$(ls "$RUNNER_TOOL_CACHE/node" | grep '^24[.]' | sort -V | tail -1)/x64/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
