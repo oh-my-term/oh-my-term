@@ -1280,4 +1280,54 @@ describe('Osan UX polish (9 reported issues)', () => {
         expect(delayCron.max_runs).toBe(1);
         app._agentUnregisterSessionCron(delayCron.cron_id);
     });
+
+    it('renders compact narrow-screen labels inside header capsules while preserving full labels and container-query switch', () => {
+        const app = makeApp();
+        app.switchAgentView(true);
+        app._agentState.sessionId = 'chat-narrow-pills';
+        app._agentState.harness = {
+            sessionId: 'chat-narrow-pills',
+            yolo: true,
+            sessionYolo: false,
+            state: { running: false, scope: { mode: 'scoped', deviceIds: ['d1', 'd2'], sessionIds: ['s1', 's2'] } },
+        };
+
+        app._agentRenderPermPill();
+        const permBtn = document.getElementById('agentPermBtn');
+        expect(permBtn.querySelector('.osan-pill-full').textContent).toBe('agent_perm_mode_all');
+        expect(permBtn.querySelector('.osan-pill-compact').textContent).toBe('agent_perm_mode_all_short');
+        expect(permBtn.querySelector('.osan-pill-compact').getAttribute('aria-hidden')).toBe('true');
+        expect(permBtn.getAttribute('aria-label')).toBe('agent_perm_mode_title: agent_perm_mode_all');
+
+        app._agentRenderScopeBadge({ mode: 'scoped', deviceIds: ['d1', 'd2'], sessionIds: ['s1', 's2'] });
+        const scopeBtn = document.getElementById('agentScopeBtn');
+        expect(scopeBtn.querySelector('.osan-pill-full').textContent).toContain('osan_scope_pill_scoped');
+        expect(scopeBtn.querySelector('.osan-pill-compact').textContent).toBe('🔒 4');
+
+        app._agentRenderScopeBadge({ mode: 'all', deviceIds: [], sessionIds: [] });
+        expect(scopeBtn.querySelector('.osan-pill-compact').textContent).toContain('osan_scope_pill_all_short');
+
+        app._agentRegisterWatcher({
+            chatId: 'chat-narrow-pills',
+            sessionId: 'dev1~s1',
+            events: ['acp_turn_done'],
+            once: true,
+        });
+        const cron = app._agentRegisterSessionCron({
+            chatId: 'chat-narrow-pills',
+            delayMs: 60000,
+            note: 'check build',
+        });
+        const watchBtn = document.getElementById('agentWatchBtn');
+        expect(watchBtn.hidden).toBe(false);
+        expect(watchBtn.querySelector('.osan-pill-full').textContent).toContain('agent_watch_badge');
+        expect(watchBtn.querySelector('.osan-pill-full').textContent).toContain('agent_cron_badge');
+        expect(watchBtn.querySelector('.osan-pill-compact').textContent).toBe('👁 1 · ⏱ 1');
+        app._agentUnregisterSessionCron(cron.cron_id);
+
+        expect(stylesSource).toMatch(/container-name:\s*agent-chat-header/);
+        expect(stylesSource).toMatch(/@container\s+agent-chat-header\s*\(max-width:\s*600px\)/);
+        expect(stylesSource).toMatch(/\.osan-scope-btn\s+\.osan-pill-full\s*\{\s*display:\s*none;\s*\}/);
+        expect(stylesSource).toMatch(/\.osan-scope-btn\s+\.osan-pill-compact\s*\{\s*display:\s*inline;\s*\}/);
+    });
 });

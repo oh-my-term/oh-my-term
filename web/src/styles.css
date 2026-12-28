@@ -23176,8 +23176,34 @@ body.theme-light .menu-btn.has-ephemeral-active::before {
 }
 .agent-schedule-run-time { flex: 0 0 auto; color: var(--omt-subtle); font-family: var(--omt-mono-font); font-size: 10.5px; }
 .agent-schedule-run-preview { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agent-chat-header { gap: 6px; }
-body.agent-docked .agent-chat-header .osan-scope-btn { padding: 0 8px; font-size: 11px; }
+.agent-chat-header {
+    gap: 6px;
+    container-type: inline-size;
+    container-name: agent-chat-header;
+}
+.osan-scope-btn .osan-pill-compact { display: none; }
+.osan-scope-btn .osan-pill-full { display: inline; }
+body.agent-docked .agent-chat-header { gap: 4px; }
+@container agent-chat-header (max-width: 600px) {
+    .agent-chat-header .osan-scope-btn {
+        height: 25px;
+        padding: 0 7px;
+        font-size: 11px;
+        gap: 3px;
+    }
+    .agent-chat-header .osan-scope-btn .osan-pill-full { display: none; }
+    .agent-chat-header .osan-scope-btn .osan-pill-compact { display: inline; }
+}
+@container agent-chat-header (max-width: 360px) {
+    .agent-chat-header .osan-scope-btn {
+        height: 24px;
+        padding: 0 6px;
+        font-size: 10.5px;
+    }
+}
+@media (max-width: 600px) {
+    .agent-chat-header { gap: 4px; }
+}
 .osan-session-running {
     display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%;
     background: var(--omt-accent); vertical-align: middle;

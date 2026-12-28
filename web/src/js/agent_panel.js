@@ -8875,6 +8875,18 @@
         return card;
     }
 
+    _agentSetPillLabel(btn, fullText, compactText) {
+        btn.textContent = '';
+        const full = document.createElement('span');
+        full.className = 'osan-pill-full';
+        full.textContent = fullText;
+        const compact = document.createElement('span');
+        compact.className = 'osan-pill-compact';
+        compact.setAttribute('aria-hidden', 'true');
+        compact.textContent = compactText;
+        btn.append(full, compact);
+    }
+
     _agentRenderScopeBadge(scope) {
         const btn = document.getElementById('agentScopeBtn');
         if (!btn) return;
@@ -8886,16 +8898,21 @@
             const dc = norm.deviceIds.length;
             const sc = norm.sessionIds.length;
             const total = dc + sc;
-            btn.textContent = total === 0
+            const fullText = total === 0
                 ? '🔒 ' + this._agentT('osan_scope_pill_empty')
                 : '🔒 ' + this._agentT('osan_scope_pill_scoped', { n: total });
+            this._agentSetPillLabel(btn, fullText, '🔒 ' + total);
             const fullDetail = total === 0
                 ? this._agentT('osan_scope_empty')
                 : this._agentT('osan_scope_scoped', { devices: dc, sessions: sc });
             btn.title = fullDetail;
             btn.setAttribute('aria-label', fullDetail);
         } else {
-            btn.textContent = '🌐 ' + this._agentT('osan_scope_pill_all');
+            this._agentSetPillLabel(
+                btn,
+                '🌐 ' + this._agentT('osan_scope_pill_all'),
+                '🌐 ' + this._agentT('osan_scope_pill_all_short'),
+            );
             const fullDetail = this._agentT('osan_scope_all');
             btn.title = fullDetail;
             btn.setAttribute('aria-label', fullDetail);
@@ -11011,9 +11028,11 @@
         const btn = document.getElementById('agentPermBtn');
         if (!btn) return;
         const mode = this._agentPermMode();
-        btn.textContent = this._agentT('agent_perm_mode_' + mode);
+        const fullText = this._agentT('agent_perm_mode_' + mode);
+        const compactText = this._agentT('agent_perm_mode_' + mode + '_short');
+        this._agentSetPillLabel(btn, fullText, compactText);
         btn.title = this._agentT('agent_perm_mode_' + mode + '_desc');
-        btn.setAttribute('aria-label', this._agentT('agent_perm_mode_title') + ': ' + btn.textContent);
+        btn.setAttribute('aria-label', this._agentT('agent_perm_mode_title') + ': ' + fullText);
         btn.classList.toggle('is-auto', mode !== 'ask');
         btn.classList.toggle('is-auto-all', mode === 'all');
         btn.dataset.mode = mode;
@@ -13550,9 +13569,18 @@
         btn.hidden = !total;
         if (!total) return;
         const parts = [];
-        if (watches.length) parts.push('👁 ' + this._agentT('agent_watch_badge', { n: watches.length }));
-        if (crons.length) parts.push('⏱ ' + this._agentT('agent_cron_badge', { n: crons.length }));
-        btn.textContent = parts.join(' · ');
+        const compactParts = [];
+        if (watches.length) {
+            parts.push('👁 ' + this._agentT('agent_watch_badge', { n: watches.length }));
+            compactParts.push('👁 ' + watches.length);
+        }
+        if (crons.length) {
+            parts.push('⏱ ' + this._agentT('agent_cron_badge', { n: crons.length }));
+            compactParts.push('⏱ ' + crons.length);
+        }
+        const fullText = parts.join(' · ');
+        this._agentSetPillLabel(btn, fullText, compactParts.join(' · '));
+        btn.setAttribute('aria-label', fullText);
         const tipLines = [
             ...watches.map((w) => {
                 const extra = w.check_interval_ms
