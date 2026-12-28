@@ -2198,6 +2198,8 @@ export const OMT_I18N_DICTIONARIES = {
         acp_tool_show_full: { en: 'Show full content ({lines} lines · {size})', zh: '展开全部内容（共 {lines} 行 · {size}）' },
         acp_diff_show_full: { en: 'Show full diff ({remaining} more lines)', zh: '展开完整 Diff（剩余 {remaining} 行）' },
         acp_send: { en: 'Send', zh: '发送' },
+        acp_sending: { en: 'Sending…', zh: '发送中' },
+        acp_send_timeout: { en: 'No confirmation received yet; your message is still in the input box.', zh: '等待发送确认超时，消息仍保留在输入框中，请检查连接后重试。' },
         acp_send_prompt: { en: 'Send prompt', zh: '发送指令' },
         acp_stop: { en: 'Stop', zh: '停止' },
         acp_stop_turn: { en: 'Stop current turn', zh: '停止当前轮次' },

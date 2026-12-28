@@ -848,24 +848,39 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(sent).toHaveLength(1);
         const reqId = sent[0].client_req_id;
         expect(reqId).toBeTruthy();
-        expect(view.textarea.value).toBe('');
-        expect(view.pendingAttachments).toHaveLength(0);
+        // Before ACK: composer stays greyed/disabled with sending spinner and draft intact
+        expect(view.composerInner.classList.contains('is-sending')).toBe(true);
+        expect(view.textarea.disabled).toBe(true);
+        expect(view.actionBtn.classList.contains('is-sending')).toBe(true);
+        expect(view.actionBtn.querySelector('.acp-send-spinner')).toBeTruthy();
+        expect(view.actionBtn.disabled).toBe(true);
+        expect(view.textarea.value).toBe('Please refactor the parser');
+        expect(view.pendingAttachments).toHaveLength(1);
+        // Duplicate submit while waiting for ACK is ignored
+        expect(view._submitPrompt()).toBe(false);
+        expect(sent).toHaveLength(1);
 
-        // Server rejects prompt because provider switch is in progress -> restore to composer!
+        // Server rejects prompt because provider switch is in progress -> unlocks composer with draft intact!
         emit(2, {
             type: 'turn_error',
             client_req_id: reqId,
             message: 'LLM provider switch in progress; wait before sending prompts.',
         });
+        expect(view.composerInner.classList.contains('is-sending')).toBe(false);
+        expect(view.textarea.disabled).toBe(false);
         expect(view.textarea.value).toBe('Please refactor the parser');
         expect(view.pendingAttachments).toHaveLength(1);
         expect(view.pendingAttachments[0].path).toBe('/tmp/shot.png');
 
-        // Re-submit and accept via user_message -> later turn_error with same client_req_id must NOT re-insert!
+        // Re-submit and accept via user_message -> ACK clears draft and later turn_error must NOT re-insert!
         view._submitPrompt();
         const reqId2 = sent[1].client_req_id;
-        expect(view.textarea.value).toBe('');
+        expect(view.composerInner.classList.contains('is-sending')).toBe(true);
         emit(3, { type: 'user_message', client_req_id: reqId2, text: 'Please refactor the parser' });
+        expect(view.composerInner.classList.contains('is-sending')).toBe(false);
+        expect(view.textarea.disabled).toBe(false);
+        expect(view.textarea.value).toBe('');
+        expect(view.pendingAttachments).toHaveLength(0);
         emit(4, { type: 'turn_error', client_req_id: reqId2, message: 'Upstream 500 error' });
         expect(view.textarea.value).toBe('');
     });
@@ -2231,7 +2246,15 @@ describe('ACP local drafts and state', () => {
         expect(localStorage.getItem(key)).toBe('  第一行\n第二行 ');
         sent = true;
         await restored._submitPrompt();
+        // Draft stays preserved until ACK arrives
+        expect(localStorage.getItem(key)).toBe('  第一行\n第二行 ');
+        expect(restored.composerInner.classList.contains('is-sending')).toBe(true);
+        restored.handleWireEvent({
+            v: 1, seq: 1, ts: 1,
+            event: { type: 'user_message', client_req_id: restored._sendingPrompt.reqId, text: '第一行\n第二行' },
+        });
         expect(localStorage.getItem(key)).toBeNull();
+        expect(restored.composerInner.classList.contains('is-sending')).toBe(false);
         restored.destroy();
     });
 
@@ -2277,9 +2300,15 @@ describe('ACP local drafts and state', () => {
         expect(restored.pendingAttachments).toHaveLength(2);
         expect(await store.load(key)).toHaveLength(2);
 
-        // Successful send clears both UI and cached attachments.
+        // Successful send keeps attachments visible in sending state until ACK clears both UI and store.
         sent = true;
         await restored._submitPrompt();
+        expect(restored.composerInner.classList.contains('is-sending')).toBe(true);
+        expect(restored.pendingAttachments).toHaveLength(2);
+        restored.handleWireEvent({
+            v: 1, seq: 1, ts: 1,
+            event: { type: 'user_message', client_req_id: restored._sendingPrompt.reqId, text: '' },
+        });
         expect(restored.pendingAttachments).toHaveLength(0);
         await vi.waitFor(async () => expect(await store.load(key)).toHaveLength(0));
         restored.destroy();
@@ -2408,6 +2437,7 @@ describe('ACP local drafts and state', () => {
         ta.value = 'send on bare enter';
         ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
         expect(sent.filter(c => c.op === 'prompt').map(c => c.text)).toEqual(['send on bare enter']);
+        v.handleWireEvent({ v: 1, seq: 2, ts: 2, event: { type: 'user_message', client_req_id: sent.at(-1).client_req_id, text: 'send on bare enter' } });
 
         // Switch to 'newline' mode: bare hardware Enter inserts newline, Cmd/Option/Ctrl+Enter sends.
         v._enterMode = 'newline';
@@ -2417,10 +2447,12 @@ describe('ACP local drafts and state', () => {
 
         ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
         expect(sent.filter(c => c.op === 'prompt').map(c => c.text)).toEqual(['send on bare enter', 'stay draft']);
+        v.handleWireEvent({ v: 1, seq: 3, ts: 3, event: { type: 'user_message', client_req_id: sent.at(-1).client_req_id, text: 'stay draft' } });
 
         ta.value = 'opt send';
         ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', altKey: true, bubbles: true, cancelable: true }));
         expect(sent.filter(c => c.op === 'prompt').map(c => c.text)).toEqual(['send on bare enter', 'stay draft', 'opt send']);
+        v.handleWireEvent({ v: 1, seq: 4, ts: 4, event: { type: 'user_message', client_req_id: sent.at(-1).client_req_id, text: 'opt send' } });
 
         ta.value = 'ctrl send';
         ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'NumpadEnter', ctrlKey: true, bubbles: true, cancelable: true }));
@@ -2467,5 +2499,53 @@ describe('ACP local drafts and state', () => {
 
         v.destroy();
         host.remove();
+    });
+
+    it('clears sending state on queue_update ACK and unlocks on ACK timeout without losing draft', () => {
+        vi.useFakeTimers();
+        try {
+            const host = document.body.appendChild(document.createElement('div'));
+            const sent = [];
+            const toasts = [];
+            const v = new AcpSessionView(host, {
+                sessionId: 'd~sending-ack',
+                historyCache: null,
+                sendCommand: (cmd) => { sent.push(cmd); return true; },
+                showToast: (msg) => toasts.push(msg),
+            });
+            v.omtcCapabilities = { attachments: true, queue: true };
+            v.handleWireEvent({ v: 1, seq: 1, ts: 1, event: { type: 'agent_status', state: 'thinking' } });
+
+            // 1) Queued follow-up enters sending state until queue_update ACKs it
+            v.textarea.value = 'Queued follow-up';
+            v._submitPrompt();
+            expect(v.composerInner.classList.contains('is-sending')).toBe(true);
+            expect(v.textarea.disabled).toBe(true);
+            expect(v.stopBtn.disabled).toBe(false); // Stop button stays usable while sending queued prompt
+            const reqId1 = sent[0].client_req_id;
+            v.handleWireEvent({
+                v: 1, seq: 2, ts: 2,
+                event: { type: 'queue_update', items: [{ queue_id: 'q-1', client_req_id: reqId1, text: 'Queued follow-up' }] },
+            });
+            expect(v.composerInner.classList.contains('is-sending')).toBe(false);
+            expect(v.textarea.disabled).toBe(false);
+            expect(v.textarea.value).toBe('');
+
+            // 2) If ACK never arrives within 20s, sending state unlocks with draft preserved and toast shown
+            v.handleWireEvent({ v: 1, seq: 3, ts: 3, event: { type: 'agent_status', state: 'idle' } });
+            v.textarea.value = 'Slow network message';
+            v._submitPrompt();
+            expect(v.composerInner.classList.contains('is-sending')).toBe(true);
+            vi.advanceTimersByTime(20_000);
+            expect(v.composerInner.classList.contains('is-sending')).toBe(false);
+            expect(v.textarea.disabled).toBe(false);
+            expect(v.textarea.value).toBe('Slow network message');
+            expect(toasts.some(t => /confirmation|超时/i.test(t))).toBe(true);
+
+            v.destroy();
+            host.remove();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

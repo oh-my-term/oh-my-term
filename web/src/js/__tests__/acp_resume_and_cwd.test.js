@@ -326,6 +326,7 @@ describe('AcpSessionView resume, cwd switch, goal block, interleaved folding, an
         ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
         expect(sent.filter(c => c.op === 'prompt')).toHaveLength(1);
         expect(sent.find(c => c.op === 'prompt').text).toBe('Hello world');
+        emit(2, { type: 'user_message', client_req_id: sent.at(-1).client_req_id, text: 'Hello world' });
 
         // Switch live to Enter-for-newline mode
         setAcpEnterMode('newline');
@@ -340,6 +341,7 @@ describe('AcpSessionView resume, cwd switch, goal block, interleaved folding, an
         ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
         expect(sent.filter(c => c.op === 'prompt')).toHaveLength(2);
         expect(sent.filter(c => c.op === 'prompt')[1].text).toBe('Multiline draft');
+        emit(3, { type: 'user_message', client_req_id: sent.at(-1).client_req_id, text: 'Multiline draft' });
 
         // Meta+Enter sends in newline mode
         ta.value = 'Cmd send';

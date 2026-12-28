@@ -171,7 +171,9 @@ describe('ACP 输入框的命令和技能补全', () => {
         expect(input.selectionStart).toBe('/review-branch '.length);
         expect(receive()).toBeUndefined();
         press('Enter');
-        expect(receive()).toMatchObject({ op: 'prompt', text: '/review-branch main' });
+        const cmd1 = receive();
+        expect(cmd1).toMatchObject({ op: 'prompt', text: '/review-branch main' });
+        emit({ type: 'user_message', client_req_id: cmd1.client_req_id, text: cmd1.text });
 
         // Mid-prompt / shows skills only (excludes built-in commands) and auto-converts to $skill on send.
         type('请用 /rev 检查改动', '请用 /rev'.length);
@@ -181,12 +183,16 @@ describe('ACP 输入框的命令和技能补全', () => {
         press('Tab');
         expect(input.value).toBe('请用 /review-helper 检查改动');
         press('Enter');
-        expect(receive()).toMatchObject({ op: 'prompt', text: '请用 $review-helper 检查改动' });
+        const cmd2 = receive();
+        expect(cmd2).toMatchObject({ op: 'prompt', text: '请用 $review-helper 检查改动' });
+        emit({ type: 'user_message', client_req_id: cmd2.client_req_id, text: cmd2.text });
 
         // Start-of-prompt /skill also auto-converts to $skill when sent.
         type('/release v5.9.0');
         press('Enter');
-        expect(receive()).toMatchObject({ op: 'prompt', text: '$release v5.9.0' });
+        const cmd3 = receive();
+        expect(cmd3).toMatchObject({ op: 'prompt', text: '$release v5.9.0' });
+        emit({ type: 'user_message', client_req_id: cmd3.client_req_id, text: cmd3.text });
 
         // Regular file paths with multiple slashes still do not trigger the command popup.
         type('/usr/bin');

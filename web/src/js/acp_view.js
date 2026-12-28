@@ -2205,6 +2205,7 @@ export class AcpSessionView {
         this._sentInlinePreviews = new Map();
         this._queuedDrafts = new Map(); // client_req_id -> { text, attachments }
         this._inflightPromptDrafts = new Map(); // client_req_id -> { text, attachments, editingLast }
+        this._sendingPrompt = null; // { reqId, text, sentAttachmentIds, isQueue, prevQueueLen, timer }
         this.queuedPrompts = []; // [{ queue_id, text, full_text, attachments, attachments_count, created_at_ms }]
         this.restartPromptState = null; // { targetMode, reason }
         this.reconnectState = null; // { status, message, countdownSec, onRetry }
@@ -3624,6 +3625,8 @@ export class AcpSessionView {
         const starting = this.agentState === 'starting';
         const exited = this.agentState === 'exited';
         const uploadingAny = this._uploadingBatch || this.pendingAttachments.some(a => a.uploading || a.reading);
+        const sending = Boolean(this._sendingPrompt);
+        const sendingUi = sending || uploadingAny;
         const hasDraft = Boolean(this.textarea.value.trim() || this.pendingAttachments.length > 0);
         if (this.stopBtn) {
             this.stopBtn.hidden = !running;
@@ -3634,29 +3637,104 @@ export class AcpSessionView {
                 this._taskPanel.render();
             }
         }
+        if (this.composerInner) {
+            this.composerInner.classList.toggle('is-sending', sendingUi);
+        }
+        if (this.attachBtn) this.attachBtn.disabled = exited || sendingUi;
+        if (this.expandBtn) this.expandBtn.disabled = exited || sendingUi;
         const syncingPreview = this._syncingFromCachePreview && !this._historyAttached && !this._omtcCapabilitiesKnown;
         const queueBlocked = running && !syncingPreview && !this.omtcCapabilities?.queue;
-        this.actionBtn.className = 'acp-send-btn' + (running ? ' is-queue' : '');
-        this.actionBtn.textContent = this.editingLastMessage
-            ? this._tr('acp_edit_last_submit', 'Update & Send')
-            : (running
-                ? this._tr('acp_send_queue', 'Send')
-                : this._tr('acp_send', 'Send'));
-        if (this.agentState === 'resuming' && this.stateReason !== 'new_session') this.actionBtn.textContent = this._stateLabel('resuming');
-        this.actionBtn.disabled = Boolean(this._newSessionRequest) || exited || starting || this.agentState === 'resuming' || this._composerComposing || uploadingAny || queueBlocked || (running && syncingPreview) || !hasDraft;
+        this.actionBtn.className = 'acp-send-btn'
+            + (running ? ' is-queue' : '')
+            + (sendingUi ? ' is-sending' : '');
+        if (sendingUi) {
+            const spinner = this.doc.createElement('span');
+            spinner.className = 'acp-send-spinner';
+            spinner.setAttribute('aria-hidden', 'true');
+            const label = this.doc.createElement('span');
+            label.textContent = this._tr('acp_sending', 'Sending…');
+            this.actionBtn.replaceChildren(spinner, label);
+        } else {
+            this.actionBtn.textContent = this.editingLastMessage
+                ? this._tr('acp_edit_last_submit', 'Update & Send')
+                : (running
+                    ? this._tr('acp_send_queue', 'Send')
+                    : this._tr('acp_send', 'Send'));
+            if (this.agentState === 'resuming' && this.stateReason !== 'new_session') {
+                this.actionBtn.textContent = this._stateLabel('resuming');
+            }
+        }
+        this.actionBtn.disabled = Boolean(this._newSessionRequest) || exited || starting || this.agentState === 'resuming' || this._composerComposing || sendingUi || queueBlocked || (running && syncingPreview) || !hasDraft;
         const enterMode = this._enterMode || getAcpEnterMode();
-        this.actionBtn.title = starting
-            ? this._tr('acp_state_starting', 'Starting…')
-            : (running
-                ? (syncingPreview
-                    ? this._tr('acp_history_connecting', 'Connecting to device…')
-                    : (queueBlocked
-                        ? this._tr('acp_queue_unsupported_hint', 'Upgrade omtc on this device to queue messages while running')
-                        : this._tr('acp_send_while_running_hint', 'Send follow-up (queues for next turn)')))
-                : (enterMode === 'newline'
-                    ? this._tr('acp_send_shortcut_newline', 'Send (Ctrl/Cmd/Alt+Enter · Enter for newline)')
-                    : this._tr('acp_send_shortcut_send', 'Send (Enter · Alt/Ctrl/Cmd+Enter for newline)')));
-        this.textarea.disabled = exited;
+        this.actionBtn.title = sendingUi
+            ? this._tr('acp_sending', 'Sending…')
+            : (starting
+                ? this._tr('acp_state_starting', 'Starting…')
+                : (running
+                    ? (syncingPreview
+                        ? this._tr('acp_history_connecting', 'Connecting to device…')
+                        : (queueBlocked
+                            ? this._tr('acp_queue_unsupported_hint', 'Upgrade omtc on this device to queue messages while running')
+                            : this._tr('acp_send_while_running_hint', 'Send follow-up (queues for next turn)')))
+                    : (enterMode === 'newline'
+                        ? this._tr('acp_send_shortcut_newline', 'Send (Ctrl/Cmd/Alt+Enter · Enter for newline)')
+                        : this._tr('acp_send_shortcut_send', 'Send (Enter · Alt/Ctrl/Cmd+Enter for newline)'))));
+        this.textarea.disabled = exited || sendingUi;
+    }
+
+    _clearSendingPromptState() {
+        const cur = this._sendingPrompt;
+        if (cur?.timer) clearTimeout(cur.timer);
+        this._sendingPrompt = null;
+        this.composerInner?.classList.remove('is-sending');
+        return cur;
+    }
+
+    _ackSendingPrompt(reqId = null) {
+        const cur = this._sendingPrompt;
+        if (!cur) return false;
+        if (reqId && cur.reqId !== reqId) return false;
+        this._clearSendingPromptState();
+        this._inflightPromptDrafts.delete(cur.reqId);
+        if (this.textarea && this.textarea.value.trim() === cur.text) {
+            this.textarea.value = '';
+        }
+        if (cur.sentAttachmentIds && cur.sentAttachmentIds.size > 0) {
+            for (const att of this.pendingAttachments) {
+                if (cur.sentAttachmentIds.has(att.id)) this._rememberSentInlinePreview(att);
+            }
+            this.pendingAttachments = this.pendingAttachments.filter(a => !cur.sentAttachmentIds.has(a.id));
+        }
+        this._renderAttachmentPreview();
+        this._persistDraftAttachments();
+        this._slashMatchRange = null;
+        if (this.slashPopup) this.slashPopup.hidden = true;
+        this._hideAtPopup();
+        if (this.editingLastMessage) {
+            this.editingLastMessage = null;
+            this._renderEditLastBar();
+        }
+        if (this.composerFullscreen) this._setComposerFullscreen(false);
+        this._autoResizeTextarea();
+        this._syncActionButton();
+        this.autoFollow = true;
+        this._unreadNewCount = 0;
+        this._syncJumpBottomButton();
+        this._scrollToBottom(true);
+        return true;
+    }
+
+    _failSendingPrompt(reqId = null, { errorMsg = null, toastMsg = null } = {}) {
+        const cur = this._sendingPrompt;
+        if (!cur) return false;
+        if (reqId && cur.reqId !== reqId) return false;
+        this._clearSendingPromptState();
+        this._inflightPromptDrafts.delete(cur.reqId);
+        this._queuedDrafts.delete(cur.reqId);
+        this._syncActionButton();
+        if (errorMsg) this.showError(errorMsg);
+        if (toastMsg) this.showToast?.(toastMsg);
+        return true;
     }
 
     async _readFileAsDataUrl(file) {
@@ -4982,6 +5060,7 @@ export class AcpSessionView {
 
     _submitPrompt(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
+        if (overrideText === null && this._sendingPrompt) return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         if (overrideText === null && (this._uploadingBatch || this.pendingAttachments.some(a => a.uploading || a.reading))) {
             return false;
@@ -5033,6 +5112,7 @@ export class AcpSessionView {
 
     _submitPromptAfterUploads(overrideText = null, deliveryOverride = null, confirmFork = false) {
         if (this._newSessionRequest || this.agentState === 'resuming') return false;
+        if (overrideText === null && this._sendingPrompt) return false;
         const text = overrideText !== null ? String(overrideText).trim() : this.textarea.value.trim();
         const selectedAttachments = overrideText !== null
             ? []
@@ -5144,6 +5224,8 @@ export class AcpSessionView {
         // Enforce strict serialized payload budget well below the 2 MiB v3 WS frame limit.
         const serializedBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
         if (serializedBytes > 1_500_000) {
+            this._inflightPromptDrafts.delete(uiReqId);
+            this._queuedDrafts.delete(uiReqId);
             this.showError(this._tr(
                 'acp_payload_too_large',
                 'Message with inline attachments exceeds transport size limit; remove some attachments or retry upload.'
@@ -5151,61 +5233,60 @@ export class AcpSessionView {
             return false;
         }
 
+        if (overrideText === null) {
+            const prevQueueLen = (this.queuedPrompts || []).length;
+            const timer = setTimeout(() => {
+                if (this._destroyed || this._sendingPrompt?.reqId !== uiReqId) return;
+                this._failSendingPrompt(uiReqId, {
+                    toastMsg: this._tr('acp_send_timeout', 'No confirmation received yet; your message is still in the input box.'),
+                });
+            }, 20_000);
+            this._sendingPrompt = {
+                reqId: uiReqId,
+                text,
+                sentAttachmentIds,
+                isQueue: payload.delivery === 'queue',
+                prevQueueLen,
+                timer,
+            };
+            this._syncActionButton();
+        }
+
         const result = this.sendCommand(payload);
-        const clearDraft = () => {
-            if (overrideText === null) {
-                if (this.textarea.value.trim() === text) {
-                    this.textarea.value = '';
-                }
-                if (sentAttachmentIds.size > 0) {
-                    for (const att of this.pendingAttachments) {
-                        if (sentAttachmentIds.has(att.id)) this._rememberSentInlinePreview(att);
-                    }
-                    this.pendingAttachments = this.pendingAttachments.filter(a => !sentAttachmentIds.has(a.id));
-                }
-                this._renderAttachmentPreview();
-                this._persistDraftAttachments();
-                this._slashMatchRange = null;
-                this.slashPopup.hidden = true;
-                this._hideAtPopup();
-                if (this.editingLastMessage) {
-                    this.editingLastMessage = null;
-                    this._renderEditLastBar();
-                }
-                if (this.composerFullscreen) this._setComposerFullscreen(false);
-                this._autoResizeTextarea();
-                this._syncActionButton();
-            }
+        const onTransportSent = () => {
             this.autoFollow = true;
             this._unreadNewCount = 0;
             this._syncJumpBottomButton();
             this._scrollToBottom(true);
         };
-        const dropInflightDraft = () => {
-            this._inflightPromptDrafts.delete(uiReqId);
-            this._queuedDrafts.delete(uiReqId);
+        const onTransportFailed = () => {
+            const errMsg = this._tr('acp_send_failed', 'Failed to send message; connection may be offline.');
+            if (overrideText === null) {
+                this._failSendingPrompt(uiReqId, { errorMsg: errMsg });
+            } else {
+                this._inflightPromptDrafts.delete(uiReqId);
+                this._queuedDrafts.delete(uiReqId);
+                this.showError(errMsg);
+            }
         };
         if (result === false) {
-            dropInflightDraft();
-            this.showError(this._tr('acp_send_failed', 'Failed to send message; connection may be offline.'));
+            onTransportFailed();
             return false;
         }
         if (result && typeof result.then === 'function') {
             return result.then((ok) => {
                 if (ok === false) {
-                    dropInflightDraft();
-                    this.showError(this._tr('acp_send_failed', 'Failed to send message; connection may be offline.'));
+                    onTransportFailed();
                     return false;
                 }
-                clearDraft();
+                onTransportSent();
                 return true;
             }).catch(() => {
-                dropInflightDraft();
-                this.showError(this._tr('acp_send_failed', 'Failed to send message; connection may be offline.'));
+                onTransportFailed();
                 return false;
             });
         }
-        clearDraft();
+        onTransportSent();
         return true;
     }
 
@@ -6388,6 +6469,14 @@ export class AcpSessionView {
             this._clearAutoAgentReload();
             this._preserveHistoryAnchor = continued;
             if (!fromCache && this._loginResumable) this._resumeLogin();
+            if (!fromCache && this._sendingPrompt) {
+                // Still awaiting ACK after post-reconnect snapshot replay: the prompt
+                // was lost before reaching omtc. Unlock the composer (the text and
+                // attachments are still intact in place) instead of duplicating them.
+                this._failSendingPrompt(this._sendingPrompt.reqId, {
+                    toastMsg: this._tr('acp_prompt_restored_to_input', 'Message was not sent and has been restored to the input box.'),
+                });
+            }
             if (!fromCache && this._inflightPromptDrafts.size > 0) {
                 // Any prompt sent right before a disconnect that never showed up as
                 // user_message / queue_update in the post-reconnect snapshot was
@@ -6582,6 +6671,9 @@ export class AcpSessionView {
 
             case 'agent_status':
                 if (ev.state === 'exited' || ev.state === 'sleeping') this.backgroundTasks = [];
+                if (ev.state === 'exited' && this._sendingPrompt) {
+                    this._failSendingPrompt(this._sendingPrompt.reqId);
+                }
                 if (ev.state) {
                     this.agentState = ev.state;
                     if (['idle', 'error', 'exited', 'sleeping'].includes(ev.state)) this._clearInsertChoice();
@@ -6845,6 +6937,15 @@ export class AcpSessionView {
                 for (const q of this.queuedPrompts) {
                     if (q?.client_req_id) this._inflightPromptDrafts.delete(q.client_req_id);
                 }
+                if (this._sendingPrompt) {
+                    const matchedById = this.queuedPrompts.some(q => q?.client_req_id === this._sendingPrompt.reqId);
+                    const matchedLegacy = this._sendingPrompt.isQueue
+                        && !this.queuedPrompts.some(q => q?.client_req_id)
+                        && this.queuedPrompts.length > this._sendingPrompt.prevQueueLen;
+                    if (matchedById || matchedLegacy) {
+                        this._ackSendingPrompt(this._sendingPrompt.reqId);
+                    }
+                }
                 break;
 
             case 'config_update':
@@ -6858,12 +6959,17 @@ export class AcpSessionView {
                 if (typeof ev.client_req_id === 'string' && ev.client_req_id) {
                     this._inflightPromptDrafts.delete(ev.client_req_id);
                 }
+                if (this._sendingPrompt && (!ev.client_req_id || ev.client_req_id === this._sendingPrompt.reqId)) {
+                    this._ackSendingPrompt(this._sendingPrompt.reqId);
+                }
                 this._activeTurnGoalRev = Number.isSafeInteger(ev.goal_rev) ? ev.goal_rev : this._goalRev;
                 break;
             }
 
             case 'turn_error': {
-                if (!fromCache && typeof ev.client_req_id === 'string' && ev.client_req_id) {
+                if (!fromCache && this._sendingPrompt && (!ev.client_req_id || ev.client_req_id === this._sendingPrompt.reqId)) {
+                    this._failSendingPrompt(this._sendingPrompt.reqId);
+                } else if (!fromCache && typeof ev.client_req_id === 'string' && ev.client_req_id) {
                     const rejectedDraft = this._inflightPromptDrafts.get(ev.client_req_id);
                     if (rejectedDraft) {
                         this._inflightPromptDrafts.delete(ev.client_req_id);
@@ -12825,6 +12931,7 @@ export class AcpSessionView {
 
     destroy() {
         this.flushDraft();
+        this._clearSendingPromptState();
         this._composerResizeObserver?.disconnect();
         this._composerResizeObserver = null;
         this._closeSidePanel();
