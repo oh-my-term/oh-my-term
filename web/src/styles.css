@@ -16906,7 +16906,7 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     border-radius: 14px;
     border: 1px solid var(--omt-border);
     background: var(--omt-input-bg);
-    overflow: hidden;
+    /* Keep overflow visible so footer popovers (.acp-model-ctx-popover, .acp-attach-menu) are not clipped. */
     transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .acp-composer-box:focus-within {

@@ -227,6 +227,7 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
     it('keeps ACP composer touch-scrollable and scrolls caret into view after pasting long text + typing', () => {
         const css = readFileSync(join(JS_DIR, '..', 'styles.css'), 'utf-8');
         const composerBlock = css.match(/\n\.acp-composer\s*\{[^}]*\}/)?.[0] || '';
+        const composerBoxBlock = css.match(/\n\.acp-composer-box\s*\{[^}]*\}/)?.[0] || '';
         const editorBlock = css.match(/\n\.acp-composer-editor\s*\{[^}]*\}/)?.[0] || '';
         const inputBlock = css.match(/\n\.acp-composer-input\s*\{[^}]*\}/)?.[0] || '';
         const footerBlock = css.match(/\n\.acp-composer-footer\s*\{[^}]*\}/)?.[0] || '';
@@ -235,6 +236,9 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
         // intersection never zeroes out vertical scrolling on `.acp-composer-input`.
         expect(composerBlock).toMatch(/touch-action:\s*pan-y/);
         expect(composerBlock).not.toMatch(/touch-action:\s*none/);
+        // `.acp-composer-box` must NOT clip upward-opening footer popovers
+        // (`.acp-model-ctx-popover`, `.acp-attach-menu`, `.acp-mode-menu`).
+        expect(composerBoxBlock).not.toMatch(/overflow(?:-[xy])?:\s*(?:hidden|auto|scroll|clip)/);
         expect(editorBlock).toMatch(/overflow:\s*hidden/);
         expect(editorBlock).not.toMatch(/overflow-y:\s*auto/);
         expect(inputBlock).toMatch(/flex:\s*0 1 auto/);
