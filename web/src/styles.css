@@ -19655,6 +19655,15 @@ select:not([hidden]) {
     stroke-linecap: round;
     transition: stroke-dashoffset 180ms ease;
 }
+.acp-quota-ring.is-dual .acp-quota-ring-track,
+.acp-quota-ring.is-dual .acp-quota-ring-arc {
+    stroke-width: 2.1;
+}
+.acp-quota-ring-arc.acp-quota-ring-outer { stroke: var(--omt-accent); }
+.acp-quota-ring-arc.acp-quota-ring-inner { stroke: var(--omt-info); }
+.acp-quota-ring-arc.is-warn { stroke: var(--omt-warm); }
+.acp-quota-ring-arc.is-danger { stroke: var(--omt-danger); }
+.acp-quota-ring-arc.is-empty { opacity: 0; }
 .acp-quota-section {
     display: flex;
     flex-direction: column;
@@ -19784,6 +19793,7 @@ select:not([hidden]) {
     border-radius: 999px;
     transition: width 160ms ease;
 }
+.acp-quota-fill.is-secondary { background: var(--omt-info); }
 .acp-quota-fill.is-warn { background: var(--omt-warm); }
 .acp-quota-fill.is-danger { background: var(--omt-danger); }
 .acp-quota-banked {

@@ -296,13 +296,29 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
         });
         view._renderComposerFooter();
 
-        // Ring matches Gemini Models group and displays shortest window (5h = 95% remaining).
+        // Ring matches Gemini Models group and renders dual concentric rings:
+        // outer = 5h (95%, healthy), inner = weekly (13%, warn).
         const ring = root.querySelector('.acp-quota-ring');
         expect(ring.hidden).toBe(false);
+        expect(ring.classList.contains('is-dual')).toBe(true);
+        expect(ring.classList.contains('is-warn')).toBe(true);
         expect(ring.dataset.window).toBe('5h');
         expect(ring.dataset.remainingPct).toBe('95');
+        expect(ring.dataset.secondaryWindow).toBe('weekly');
+        expect(ring.dataset.secondaryRemainingPct).toBe('13');
+        const outerArc = ring.querySelector('.acp-quota-ring-arc.acp-quota-ring-outer');
+        const innerArc = ring.querySelector('.acp-quota-ring-arc.acp-quota-ring-inner');
+        expect(outerArc).not.toBeNull();
+        expect(innerArc).not.toBeNull();
+        expect(outerArc.dataset.window).toBe('5h');
+        expect(outerArc.dataset.remainingPct).toBe('95');
+        expect(outerArc.classList.contains('is-warn')).toBe(false);
+        expect(innerArc.dataset.window).toBe('weekly');
+        expect(innerArc.dataset.remainingPct).toBe('13');
+        expect(innerArc.classList.contains('is-warn')).toBe(true);
+        expect(Number(outerArc.getAttribute('r'))).toBeGreaterThan(Number(innerArc.getAttribute('r')));
 
-        // Weekly-only subscription displays weekly remaining %.
+        // Weekly-only subscription falls back to a single ring displaying weekly remaining %.
         emit(2, {
             type: 'subscription_quota',
             quota: {
@@ -313,8 +329,57 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             },
         });
         view._renderComposerFooter();
+        expect(ring.classList.contains('is-dual')).toBe(false);
         expect(ring.dataset.window).toBe('weekly');
         expect(ring.dataset.remainingPct).toBe('70');
+        expect(ring.dataset.secondaryWindow).toBeUndefined();
+        expect(ring.querySelectorAll('.acp-quota-ring-arc').length).toBe(1);
+
+        // Claude model-specific weekly group pairs with shared 5h group into dual concentric rings.
+        view.models = { currentModelId: 'claude-opus-4-6', availableModels: [{ modelId: 'claude-opus-4-6', name: 'Claude Opus' }] };
+        emit(3, {
+            type: 'subscription_quota',
+            quota: {
+                agent_id: 'claude',
+                plan: 'max',
+                updated_at_ms: Date.now(),
+                groups: [
+                    {
+                        name: 'Claude',
+                        windows: [
+                            { window: '5h', window_minutes: 300, remaining_pct: 0 },
+                            { window: 'weekly', window_minutes: 10080, remaining_pct: 64 },
+                        ],
+                    },
+                    {
+                        name: 'Claude Opus',
+                        models_hint: 'Opus',
+                        windows: [{ window: 'weekly', window_minutes: 10080, remaining_pct: 52 }],
+                    },
+                ],
+            },
+        });
+        view._renderComposerFooter();
+        expect(ring.classList.contains('is-dual')).toBe(true);
+        expect(ring.classList.contains('is-danger')).toBe(true);
+        expect(ring.dataset.window).toBe('5h');
+        expect(ring.dataset.remainingPct).toBe('0');
+        expect(ring.dataset.secondaryWindow).toBe('weekly');
+        expect(ring.dataset.secondaryRemainingPct).toBe('52');
+        expect(ring.querySelector('.acp-quota-ring-arc.acp-quota-ring-outer').classList.contains('is-empty')).toBe(true);
+        expect(ring.querySelector('.acp-quota-ring-arc.acp-quota-ring-inner').classList.contains('is-danger')).toBe(false);
+
+        // Restore weekly-only snapshot for popover check below.
+        emit(4, {
+            type: 'subscription_quota',
+            quota: {
+                agent_id: 'codex',
+                plan: 'pro',
+                updated_at_ms: Date.now(),
+                groups: [{ name: 'Codex', windows: [{ window: 'weekly', window_minutes: 10080, remaining_pct: 70 }] }],
+            },
+        });
+        view._renderComposerFooter();
 
         // Opening popover renders quota section and sends refresh_quota.
         view._openModelPicker();

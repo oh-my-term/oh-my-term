@@ -9775,8 +9775,11 @@ export class AcpSessionView {
         if (thoughtLabel) titleParts.push(`${thought.name}: ${thoughtLabel}`);
         if (activeSpeed) titleParts.push(`${activeSpeed.name}: ${this._tr('acp_speed_on', 'On')}`);
         if (quotaSummary?.primaryWindow) {
-            const winText = quotaSummary.activeGroup.windows
-                .map((w) => `${this._quotaWindowLabel(w.window)} ${w.remaining_pct}%`)
+            const winList = quotaSummary.secondaryWindow
+                ? [quotaSummary.primaryWindow, quotaSummary.secondaryWindow]
+                : (quotaSummary.activeGroup?.windows || [quotaSummary.primaryWindow]);
+            const winText = winList
+                .map((w) => `${this._quotaWindowLabel(w.window)} ${Math.max(0, Math.min(100, Math.round(w.remaining_pct)))}%`)
                 .join(' · ');
             titleParts.push(`${this._tr('acp_quota_title', 'Subscription quota')}: ${winText}`);
         }
@@ -9896,27 +9899,50 @@ export class AcpSessionView {
         const modelText = `${model?.id || ''} ${model?.name || ''}`.toLowerCase();
         let activeGroup = validGroups[0] || null;
         if (validGroups.length > 1 && modelText.trim()) {
-            const matched = validGroups.find((g) => {
+            const scoreGroup = (g) => {
                 const hay = `${g.name || ''} ${g.models_hint || ''}`.toLowerCase();
-                if (model?.name && hay.includes(String(model.name).toLowerCase())) return true;
-                if (model?.id && hay.includes(String(model.id).toLowerCase())) return true;
-                if (/gemini|neon|carbon|hydrogen|argon/.test(modelText) && /gemini/.test(hay)) return true;
-                if (/opus/.test(modelText) && /opus/.test(hay)) return true;
-                if (/sonnet/.test(modelText) && /sonnet/.test(hay)) return true;
-                if (/claude|gpt/.test(modelText) && /claude|gpt/.test(hay)) return true;
-                return false;
-            });
-            if (matched) activeGroup = matched;
+                if (model?.name && hay.includes(String(model.name).toLowerCase())) return 3;
+                if (model?.id && hay.includes(String(model.id).toLowerCase())) return 3;
+                if (/gemini|neon|carbon|hydrogen|argon/.test(modelText) && /gemini/.test(hay)) return 2;
+                if (/opus/.test(modelText) && /opus/.test(hay)) return 2;
+                if (/sonnet/.test(modelText) && /sonnet/.test(hay)) return 2;
+                if (/claude|gpt/.test(modelText) && /claude|gpt/.test(hay)) return 1;
+                return 0;
+            };
+            let bestScore = 0;
+            for (const g of validGroups) {
+                const score = scoreGroup(g);
+                if (score > bestScore) {
+                    bestScore = score;
+                    activeGroup = g;
+                }
+            }
         }
         const orderedGroups = activeGroup
             ? [activeGroup, ...validGroups.filter((g) => g !== activeGroup)]
             : [];
+        const activeWindows = activeGroup?.windows || [];
+        let primaryWindow = activeWindows[0] || null;
+        let secondaryWindow = activeWindows.length >= 2
+            ? (activeWindows.find((w, idx) => idx > 0 && String(w.window || '').toLowerCase() === 'weekly') || activeWindows[1])
+            : null;
+        if (activeGroup && !secondaryWindow && primaryWindow && activeGroup.models_hint) {
+            const sharedGroup = validGroups.find((g) => g !== activeGroup && !g.models_hint);
+            const sharedShort = sharedGroup?.windows?.find(
+                (w) => (w.window_minutes || 10080) < (primaryWindow.window_minutes || 10080),
+            );
+            if (sharedShort) {
+                secondaryWindow = primaryWindow;
+                primaryWindow = sharedShort;
+            }
+        }
         return {
             agentId: String(q.agent_id || this.agentId || '').toLowerCase(),
             plan: q.plan || '',
             updatedAtMs: typeof q.updated_at_ms === 'number' && Number.isFinite(q.updated_at_ms) ? q.updated_at_ms : 0,
             activeGroup,
-            primaryWindow: activeGroup?.windows?.[0] || null,
+            primaryWindow,
+            secondaryWindow,
             groups: orderedGroups,
             bankedResets,
         };
@@ -9944,45 +9970,82 @@ export class AcpSessionView {
             : '';
     }
 
+    _quotaPctLevelClass(pct) {
+        return pct <= 10 ? ' is-danger' : pct <= 25 ? ' is-warn' : '';
+    }
+
     _renderQuotaRing(summary) {
         const host = this.modelQuotaRingEl;
         if (!host) return;
         const primary = summary?.primaryWindow;
         if (!primary) {
             host.hidden = true;
+            delete host.dataset.window;
+            delete host.dataset.remainingPct;
+            delete host.dataset.secondaryWindow;
+            delete host.dataset.secondaryRemainingPct;
             host.replaceChildren();
             return;
         }
-        const pct = Math.max(0, Math.min(100, Math.round(primary.remaining_pct)));
-        const levelClass = pct <= 10 ? ' is-danger' : pct <= 25 ? ' is-warn' : '';
+        const secondary = summary?.secondaryWindow || null;
+        const clampPct = (v) => Math.max(0, Math.min(100, Math.round(v)));
+        const pct = clampPct(primary.remaining_pct);
+        const secPct = secondary ? clampPct(secondary.remaining_pct) : null;
+        const worstPct = secPct !== null ? Math.min(pct, secPct) : pct;
+        const levelClass = this._quotaPctLevelClass(worstPct);
         host.hidden = false;
-        host.className = 'acp-quota-ring' + levelClass;
+        host.className = 'acp-quota-ring' + (secondary ? ' is-dual' : '') + levelClass;
         host.dataset.remainingPct = String(pct);
         host.dataset.window = String(primary.window || '');
-        const label = `${this._quotaWindowLabel(primary.window)} ${pct}%`;
-        host.setAttribute('aria-label', label);
-        const r = 6;
-        const circ = +(2 * Math.PI * r).toFixed(2);
-        const offset = +(circ * (1 - pct / 100)).toFixed(2);
+        const labelParts = [`${this._quotaWindowLabel(primary.window)} ${pct}%`];
+        if (secondary) {
+            host.dataset.secondaryWindow = String(secondary.window || '');
+            host.dataset.secondaryRemainingPct = String(secPct);
+            labelParts.push(`${this._quotaWindowLabel(secondary.window)} ${secPct}%`);
+        } else {
+            delete host.dataset.secondaryWindow;
+            delete host.dataset.secondaryRemainingPct;
+        }
+        host.setAttribute('aria-label', labelParts.join(' · '));
+
         const svgNs = 'http://www.w3.org/2000/svg';
         const svg = this.doc.createElementNS(svgNs, 'svg');
-        svg.setAttribute('viewBox', '0 0 16 16');
-        svg.setAttribute('width', '15');
-        svg.setAttribute('height', '15');
-        svg.setAttribute('aria-hidden', 'true');
-        const track = this.doc.createElementNS(svgNs, 'circle');
-        track.setAttribute('class', 'acp-quota-ring-track');
-        track.setAttribute('cx', '8');
-        track.setAttribute('cy', '8');
-        track.setAttribute('r', String(r));
-        const arc = this.doc.createElementNS(svgNs, 'circle');
-        arc.setAttribute('class', 'acp-quota-ring-arc');
-        arc.setAttribute('cx', '8');
-        arc.setAttribute('cy', '8');
-        arc.setAttribute('r', String(r));
-        arc.setAttribute('stroke-dasharray', String(circ));
-        arc.setAttribute('stroke-dashoffset', String(offset));
-        svg.append(track, arc);
+        const appendRing = (cx, cy, r, ringPct, win, extraClass) => {
+            const circ = +(2 * Math.PI * r).toFixed(2);
+            const offset = +(circ * (1 - ringPct / 100)).toFixed(2);
+            const track = this.doc.createElementNS(svgNs, 'circle');
+            track.setAttribute('class', 'acp-quota-ring-track' + (extraClass ? ` ${extraClass}` : ''));
+            track.setAttribute('cx', String(cx));
+            track.setAttribute('cy', String(cy));
+            track.setAttribute('r', String(r));
+            const arc = this.doc.createElementNS(svgNs, 'circle');
+            const arcLevel = this._quotaPctLevelClass(ringPct);
+            const emptyClass = ringPct <= 0 ? ' is-empty' : '';
+            arc.setAttribute('class', 'acp-quota-ring-arc' + (extraClass ? ` ${extraClass}` : '') + arcLevel + emptyClass);
+            arc.setAttribute('cx', String(cx));
+            arc.setAttribute('cy', String(cy));
+            arc.setAttribute('r', String(r));
+            arc.setAttribute('stroke-dasharray', String(circ));
+            arc.setAttribute('stroke-dashoffset', String(offset));
+            arc.dataset.window = String(win || '');
+            arc.dataset.remainingPct = String(ringPct);
+            svg.append(track, arc);
+        };
+
+        if (secondary) {
+            svg.setAttribute('viewBox', '0 0 20 20');
+            svg.setAttribute('width', '18');
+            svg.setAttribute('height', '18');
+            svg.setAttribute('aria-hidden', 'true');
+            appendRing(10, 10, 8.1, pct, primary.window, 'acp-quota-ring-outer');
+            appendRing(10, 10, 4.4, secPct, secondary.window, 'acp-quota-ring-inner');
+        } else {
+            svg.setAttribute('viewBox', '0 0 16 16');
+            svg.setAttribute('width', '15');
+            svg.setAttribute('height', '15');
+            svg.setAttribute('aria-hidden', 'true');
+            appendRing(8, 8, 6, pct, primary.window, '');
+        }
         host.replaceChildren(svg);
     }
 
@@ -10057,7 +10120,8 @@ export class AcpSessionView {
                 right.appendChild(this._node('span', 'acp-quota-pct' + level, `${pct}%`));
                 meta.append(label, right);
                 const track = this._node('div', 'acp-quota-track');
-                const fill = this._node('div', 'acp-quota-fill' + level);
+                const isSecondaryBar = Boolean(summary.secondaryWindow) && win === summary.secondaryWindow;
+                const fill = this._node('div', 'acp-quota-fill' + (isSecondaryBar ? ' is-secondary' : '') + level);
                 fill.style.width = `${pct}%`;
                 track.appendChild(fill);
                 row.append(meta, track);
