@@ -1653,7 +1653,9 @@
             anchor.setAttribute('aria-expanded', 'false');
             view.controlPopupAnchor = null;
             view.closeControlPopup = null;
+            this._schedulePageBoundsSync?.();
         };
+        this._schedulePageBoundsSync?.();
         document.addEventListener('pointerdown', event => {
             const dropdown = event.target.closest('.omt-dd-menu');
             if (popup.contains(event.target) || anchor.contains(event.target)
@@ -2001,7 +2003,7 @@
             if (rec && typeof this._pageSetYolo === 'function') {
                 void this._pageSetYolo(sid, !rec.yolo);
             }
-        }, 'split-pane-page-yolo');
+        }, 'split-pane-page-yolo acp-perm-badge acp-yolo-badge');
         pane.pageYolo.hidden = true;
         pane.pageLocalBadge = this._splitElement('span', 'split-pane-page-local');
         pane.pageLocalBadge.hidden = true;
@@ -2276,12 +2278,13 @@
                     const on = !!pRec?.yolo;
                     const count = Number(pRec?.auto_approved_count) || 0;
                     pane.pageYolo.classList.toggle('is-active', on);
+                    pane.pageYolo.classList.toggle('is-yolo', on);
                     pane.pageYolo.classList.toggle('is-off', !on);
                     pane.pageYolo.setAttribute('aria-pressed', String(on));
                     pane.pageYolo.title = this.t('page_yolo_tooltip');
                     pane.pageYolo.textContent = on
-                        ? (count > 0 ? `${this.t('page_yolo_on')} · ${count}` : this.t('page_yolo_on'))
-                        : this.t('page_yolo_off');
+                        ? (count > 0 ? `YOLO · ${count}` : 'YOLO')
+                        : this.t('acp_perm_short_ask');
                 }
             }
             if (pane.pageLocalBadge) {
@@ -2293,8 +2296,8 @@
             }
             if (pane.files) pane.files.hidden = isPage;
             if (pane.nav) pane.nav.hidden = isPage;
-            if (pane.fontToggle) pane.fontToggle.hidden = isPage;
-            if (pane.font) pane.font.hidden = isPage;
+            if (pane.fontToggle) pane.fontToggle.hidden = false;
+            if (pane.font) pane.font.hidden = false;
             pane.freeze.hidden = isAcp;
             if (isPage) pane.freeze.hidden = true;
             pane.freeze.disabled = isAcp || isPage || preview || conflict || !entry;

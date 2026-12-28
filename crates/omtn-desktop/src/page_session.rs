@@ -37,6 +37,7 @@ struct PageEntry {
     auto_approved_count: u64,
     visible: bool,
     standalone: bool,
+    zoom: f64,
     last_bounds: PageBounds,
     scripts: HashMap<String, StoredScript>,
     script_audit: Vec<ScriptAuditEntry>,
@@ -454,6 +455,7 @@ fn apply_bounds(
     parent_label: &str,
     child_win: &tauri::WebviewWindow,
     bounds: &PageBounds,
+    prev_standalone: Option<bool>,
 ) -> Result<(), String> {
     if !bounds.visible || bounds.width < 4.0 || bounds.height < 4.0 {
         detach_page_window_from_parent(child_win);
@@ -464,10 +466,12 @@ fn apply_bounds(
         detach_page_window_from_parent(child_win);
     }
     restore_page_window_foreground(child_win);
-    let _ = child_win.set_decorations(bounds.standalone);
-    let _ = child_win.set_shadow(bounds.standalone);
-    let _ = child_win.set_resizable(bounds.standalone);
-    let _ = child_win.set_skip_taskbar(!bounds.standalone);
+    if prev_standalone != Some(bounds.standalone) {
+        let _ = child_win.set_decorations(bounds.standalone);
+        let _ = child_win.set_shadow(bounds.standalone);
+        let _ = child_win.set_resizable(bounds.standalone);
+        let _ = child_win.set_skip_taskbar(!bounds.standalone);
+    }
     let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
     child_win
         .set_position(LogicalPosition::new(abs_x, abs_y))
@@ -609,9 +613,9 @@ pub async fn page_session_open(
     let _open_guard = open_lock.lock().await;
 
     if let Some(existing_win) = window.app_handle().get_webview_window(&child_label) {
-        let has_entry = state.entries.lock().unwrap().contains_key(&child_label);
-        if has_entry {
-            apply_bounds(window.app_handle(), &parent_label, &existing_win, &bounds)?;
+        let prev_standalone = state.entries.lock().unwrap().get(&child_label).map(|e| e.standalone);
+        if prev_standalone.is_some() {
+            apply_bounds(window.app_handle(), &parent_label, &existing_win, &bounds, prev_standalone)?;
             let (nonce, needs_nav) = {
                 let mut entries = state.entries.lock().unwrap();
                 if let Some(entry) = entries.get_mut(&child_label) {
@@ -944,6 +948,7 @@ pub async fn page_session_open(
                 auto_approved_count: 0,
                 visible: is_visible,
                 standalone: bounds.standalone,
+                zoom: 1.0,
                 last_bounds: bounds,
                 scripts: HashMap::new(),
                 script_audit: Vec::new(),
@@ -979,13 +984,47 @@ pub async fn page_session_set_bounds(
         .get_webview_window(&child_label)
         .ok_or_else(|| "page session webview window not found".to_string())?;
 
-    apply_bounds(window.app_handle(), &parent_label, &child_win, &bounds)?;
+    let prev_standalone = state.entries.lock().unwrap().get(&child_label).map(|e| e.standalone);
+    apply_bounds(window.app_handle(), &parent_label, &child_win, &bounds, prev_standalone)?;
     if let Some(entry) = state.entries.lock().unwrap().get_mut(&child_label) {
         entry.visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
         entry.standalone = bounds.standalone;
         entry.last_bounds = bounds;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn page_session_set_zoom(
+    window: tauri::Webview,
+    state: tauri::State<'_, Arc<PageSessionState>>,
+    page_id: String,
+    zoom: f64,
+) -> Result<f64, String> {
+    require_business_window(&window)?;
+    let page_id = sanitize_page_id(&page_id)?;
+    if !zoom.is_finite() {
+        return Err("zoom must be a finite number".to_string());
+    }
+    let clamped = zoom.clamp(0.5, 2.5);
+    let child_label = {
+        let idx = state.by_owner_and_page.lock().unwrap();
+        idx.get(&(window.label().to_string(), page_id)).cloned()
+    }
+    .ok_or_else(|| "page session not open in this window".to_string())?;
+
+    let child = window
+        .app_handle()
+        .get_webview(&child_label)
+        .ok_or_else(|| "page session webview not found".to_string())?;
+
+    child
+        .set_zoom(clamped)
+        .map_err(|e| format!("set_zoom failed: {e}"))?;
+    if let Some(entry) = state.entries.lock().unwrap().get_mut(&child_label) {
+        entry.zoom = clamped;
+    }
+    Ok(clamped)
 }
 
 #[tauri::command]
@@ -1407,7 +1446,7 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
         return;
     };
     let loaded_origin = url_origin(loaded_url.as_str()).unwrap_or_default();
-    let (live_sync, to_run): ((String, bool, serde_json::Value), Vec<(String, InjectedScriptInfo, String)>) = {
+    let (live_sync, to_run): ((String, bool, serde_json::Value, f64), Vec<(String, InjectedScriptInfo, String)>) = {
         let mut entries = state.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
             return;
@@ -1419,6 +1458,7 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
         let nonce = entry.nonce.clone();
         let live_yolo = entry.yolo;
         let live_rules = entry.rules.clone();
+        let live_zoom = entry.zoom;
         let mut list = Vec::new();
         let mut audit_adds = Vec::new();
         for s in entry.scripts.values() {
@@ -1458,11 +1498,14 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
             let drain = entry.script_audit.len() - 100;
             entry.script_audit.drain(0..drain);
         }
-        ((nonce, live_yolo, live_rules), list)
+        ((nonce, live_yolo, live_rules, live_zoom), list)
     };
-    // Re-sync live YOLO flag and custom rules on every document load so changes
+    // Re-sync live YOLO flag, custom rules, and zoom on every document load so changes
     // made after `page_session_open` are never reverted to the baked init script values.
-    let (sync_nonce, live_yolo, live_rules) = live_sync;
+    let (sync_nonce, live_yolo, live_rules, live_zoom) = live_sync;
+    if (live_zoom - 1.0).abs() > f64::EPSILON {
+        let _ = webview.set_zoom(live_zoom);
+    }
     let _ = dispatch_eval_action(
         webview,
         &sync_nonce,

@@ -1055,46 +1055,58 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         expect(mainWin.showToast).toHaveBeenCalled();
         expect(agentWin.showToast).toHaveBeenCalled();
 
-        // 3) Compact Page Control Bar: single browser row by default + collapsible info drawer
+        // 3) Compact Page Control Bar: single browser row + floating info popup (never expands bar height, no duplicate YOLO)
         const entry = mainWin.terminals[crHandoff.id];
         expect(entry).toBeTruthy();
         const bar = entry.pageView.bar;
-        // No redundant group/preset/local clutter rows in the bar
+        const infoPopover = entry.pageView.infoPopover;
+        // No redundant group/preset/local clutter rows or inline drawer in the bar
         expect(bar.querySelector('.page-bar-group')).toBeNull();
         expect(bar.querySelector('.page-bar-preset')).toBeNull();
         expect(bar.querySelector('.page-local-badge')).toBeNull();
+        expect(bar.querySelector('.page-info-drawer')).toBeNull();
         expect(bar.querySelector('.page-copy-url-btn')).toBeTruthy();
         expect(bar.querySelector('.page-info-btn')).toBeTruthy();
-        expect(bar.querySelector('.page-info-drawer').hidden).toBe(true);
+        expect(bar.querySelector('.page-bar-font-btn')).toBeTruthy();
+        expect(infoPopover.hidden).toBe(true);
 
-        // Clicking Page Session icon expands the info drawer with session ID, name, partition, YOLO, and local hint
+        // Clicking Page Session icon opens the floating info popover (appended to body, NOT inside bar)
+        // with session ID, name, partition, and local hint — and NO duplicate YOLO toggle inside it.
         bar.querySelector('.page-info-btn').click();
-        expect(bar.querySelector('.page-info-drawer').hidden).toBe(false);
-        expect(bar.querySelector('.page-bar-name').textContent).toBe('Gemini Handoff');
-        expect(bar.querySelector('.page-bar-id-btn').textContent).toContain(crHandoff.id.slice(0, 10));
-        expect(bar.querySelector('.page-bar-partition').textContent).toBe('page_partition_custom');
-        expect(bar.querySelector('.page-local-hint-banner')).toBeTruthy();
-        expect(bar.querySelector('.page-drawer-yolo-btn').classList.contains('is-off')).toBe(true);
+        expect(infoPopover.hidden).toBe(false);
+        expect(bar.contains(infoPopover)).toBe(false);
+        expect(infoPopover.querySelector('.page-bar-name').textContent).toBe('Gemini Handoff');
+        expect(infoPopover.querySelector('.page-bar-id-btn').textContent).toContain(crHandoff.id.slice(0, 10));
+        expect(infoPopover.querySelector('.page-bar-partition').textContent).toBe('page_partition_custom');
+        expect(infoPopover.querySelector('.page-local-hint-banner')).toBeTruthy();
+        expect(infoPopover.querySelector('.page-drawer-yolo-btn')).toBeNull();
+        expect(infoPopover.querySelector('.page-yolo-btn')).toBeNull();
 
-        // Toggle YOLO ON + verify auto-approved count badge renders distinctly
+        // Toggle YOLO ON + verify single ACP-styled YOLO badge updates cleanly
+        expect(bar.querySelector('.page-bar-inline-yolo').classList.contains('acp-perm-badge')).toBe(true);
+        expect(bar.querySelector('.page-bar-inline-yolo').classList.contains('is-off')).toBe(true);
         await mainWin._pageSetYolo(crHandoff.id, true);
         mainWin._handleNativePageEvent({
             page_id: crHandoff.id,
             kind: 'yolo_approved',
             payload: { button_text: 'Allow', auto_approved_count: 3 },
         });
-        expect(bar.querySelector('.page-drawer-yolo-btn').classList.contains('is-active')).toBe(true);
-        expect(bar.querySelector('.page-drawer-yolo-btn .page-yolo-count').textContent).toBe('3');
         expect(bar.querySelector('.page-bar-inline-yolo').classList.contains('is-active')).toBe(true);
+        expect(bar.querySelector('.page-bar-inline-yolo').classList.contains('is-yolo')).toBe(true);
+        expect(bar.querySelector('.page-bar-inline-yolo .page-yolo-count').textContent).toBe('3');
 
-        // Inline double-click rename inside info drawer updates record & bar
-        bar.querySelector('.page-bar-name').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-        const renameInput = bar.querySelector('.page-bar-name-input');
+        // Inline double-click rename inside floating info popover updates record & popover
+        infoPopover.querySelector('.page-bar-name').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        const renameInput = infoPopover.querySelector('.page-bar-name-input');
         expect(renameInput.hidden).toBe(false);
         renameInput.value = 'Gemini Renamed';
         renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         expect(mainWin._getPageSessionRec(crHandoff.id).name).toBe('Gemini Renamed');
-        expect(bar.querySelector('.page-bar-name').textContent).toBe('Gemini Renamed');
+        expect(infoPopover.querySelector('.page-bar-name').textContent).toBe('Gemini Renamed');
+
+        // Clicking info button again closes the floating popover
+        bar.querySelector('.page-info-btn').click();
+        expect(infoPopover.hidden).toBe(true);
     });
 
     it('recovers a hibernated/recoverable page session via showPageSession without getting stuck', async () => {
@@ -1233,14 +1245,15 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         expect(pane.element.classList.contains('is-page-pane')).toBe(true);
         expect(pane.files.hidden).toBe(true);
         expect(pane.nav.hidden).toBe(true);
-        expect(pane.fontToggle.hidden).toBe(true);
-        expect(pane.font.hidden).toBe(true);
+        expect(pane.fontToggle.hidden).toBe(false);
+        expect(pane.font.hidden).toBe(false);
         expect(pane.freeze.hidden).toBe(true);
         expect(pane.pageStatusDot.hidden).toBe(false);
         expect(pane.pageStatusDot.className).toContain('state-awaiting_approval');
         expect(pane.pageYolo.hidden).toBe(false);
         expect(pane.pageYolo.classList.contains('is-active')).toBe(true);
-        expect(pane.pageYolo.textContent).toContain('2');
+        expect(pane.pageYolo.classList.contains('is-yolo')).toBe(true);
+        expect(pane.pageYolo.textContent).toBe('YOLO · 2');
         expect(pane.pageLocalBadge.hidden).toBe(false);
         expect(pane.pageLocalBadge.textContent).toBe('page_local_label');
         expect(pane.pageLocalBadge.title).toBe('Local · Test-MacBook');

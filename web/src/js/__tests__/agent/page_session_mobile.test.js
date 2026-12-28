@@ -267,4 +267,96 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
         view._autoResizeTextarea({ keepCaretVisible: true });
         expect(ta.scrollTop).toBe(480);
     });
+
+    it('ignores split-pane corner resize grip in occlusion check while hiding native webview for overlapping floating popovers', () => {
+        const app = new PageMixin();
+        app._shellInfo = { desktop_shell: true, mobile_shell: false, page_sessions: true };
+
+        const pane = document.createElement('div');
+        pane.className = 'split-pane';
+        const vp = document.createElement('div');
+        vp.className = 'page-session-viewport';
+        vp.getBoundingClientRect = () => ({ left: 20, top: 80, width: 600, height: 500, right: 620, bottom: 580 });
+        const resizeBtn = document.createElement('button');
+        resizeBtn.className = 'split-pane-resize';
+        const resizeMark = document.createElement('span');
+        resizeMark.className = 'split-pane-resize-mark';
+        resizeBtn.appendChild(resizeMark);
+        pane.append(vp, resizeBtn);
+        document.getElementById('terminal').appendChild(pane);
+
+        // Simulate bottom-right probe point landing on `.split-pane-resize-mark`
+        document.elementFromPoint = (x, y) => (x > 590 && y > 550 ? resizeMark : vp);
+        expect(app._isPageViewportOccluded(vp)).toBe(false);
+
+        // Floating page info popover overlapping viewport must hide native webview
+        const popover = document.createElement('div');
+        popover.className = 'page-info-popover';
+        popover.getBoundingClientRect = () => ({ left: 28, top: 90, width: 320, height: 180, right: 348, bottom: 270 });
+        document.body.appendChild(popover);
+        expect(app._isPageViewportOccluded(vp)).toBe(true);
+
+        popover.hidden = true;
+        expect(app._isPageViewportOccluded(vp)).toBe(false);
+        popover.remove();
+    });
+
+    it('opens standalone Page Session in dedicated desktop window with control bar and applies font zoom with CSS fallback', async () => {
+        const app = new PageMixin();
+        app._shellInfo = { desktop_shell: true, mobile_shell: false, page_sessions: true };
+        app._pageT = (k) => k;
+        app.terminals = {};
+        app.sessions = [];
+        app._pageNativeOpen = new Set(['page_pop_1']);
+        app._pageLastBounds = new Map();
+        app._pageSessionsById = new Map([['page_pop_1', {
+            id: 'page_pop_1',
+            name: 'Gemini',
+            url: 'https://gemini.google.com/app',
+            preset: 'gemini',
+            yolo: false,
+            state: 'idle',
+            background: false,
+        }]]);
+        app.renderSessionList = vi.fn();
+        app._renderSplitChrome = vi.fn();
+        app._syncPageRowInSessions = vi.fn();
+        app._upsertLocalPageSession = vi.fn();
+        app._splitViewForSession = vi.fn(() => true);
+        app._splitRemovePane = vi.fn();
+        const invoked = [];
+        app._pageInvoke = vi.fn(async (cmd, args) => {
+            invoked.push({ cmd, args });
+            if (cmd === 'page_session_set_zoom') throw new Error('unknown command');
+            return { ok: true };
+        });
+        app._pageRunAction = vi.fn(async (sid, action, payload) => {
+            invoked.push({ cmd: 'action:' + action, sid, payload });
+            return { ok: true };
+        });
+
+        const desktopInvoke = vi.fn(async (cmd, args) => {
+            invoked.push({ cmd, args });
+            return null;
+        });
+        const prevBridge = window.__omtShellBridge;
+        window.__omtShellBridge = { invokeCommand: () => desktopInvoke };
+        try {
+            const res = await app.showPageSession('page_pop_1', { forceStandalone: true, focus: true });
+            expect(res.ok).toBe(true);
+            expect(res.display_mode).toBe('standalone_window');
+            expect(app._splitRemovePane).toHaveBeenCalledWith('page_pop_1');
+            expect(invoked.some((c) => c.cmd === 'page_session_close' && c.args.pageId === 'page_pop_1')).toBe(true);
+            expect(invoked.some((c) => c.cmd === 'open_terminal_window' && c.args.sessionId === 'page_pop_1')).toBe(true);
+
+            // Font zoom tries native `page_session_set_zoom`, then falls back to CSS zoom eval on older shells.
+            app._pageNativeOpen.add('page_pop_1');
+            const zoom = await app._applyPageSessionFontSize('page_pop_1', 18);
+            expect(zoom).toBeCloseTo(18 / 14, 2);
+            expect(invoked.some((c) => c.cmd === 'page_session_set_zoom')).toBe(true);
+            expect(invoked.some((c) => c.cmd === 'action:eval' && c.payload?.code?.includes('style.zoom'))).toBe(true);
+        } finally {
+            window.__omtShellBridge = prevBridge;
+        }
+    });
 });

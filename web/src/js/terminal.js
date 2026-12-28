@@ -556,6 +556,9 @@
         if (this._isAcpSession?.(sessionId)) {
             return this._readAcpDefaultFontSize();
         }
+        if (this._isPageSession?.(sessionId)) {
+            return 14;
+        }
         return this._sessionUsesSplitFont(sessionId) ? this._splitDefaultFontSize : defaultSize;
     }
 
@@ -694,7 +697,9 @@
             const entry = this.terminals[sid];
             if (!entry) continue;
             const resolvedSize = this._readSessionFontSize?.(sid, fontSize) ?? fontSize;
-            if (entry.isAcp) {
+            if (entry.isPage) {
+                void this._applyPageSessionFontSize?.(sid, resolvedSize);
+            } else if (entry.isAcp) {
                 const resolvedScale = (resolvedSize / 14).toFixed(4);
                 try {
                     entry.el?.style?.setProperty('--acp-font-size', resolvedSize + 'px');

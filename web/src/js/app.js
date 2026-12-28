@@ -5952,7 +5952,13 @@
             this._pendingOfflineRecovery = null;
         }
         const linkedId = params.get('session');
-        if (!splitWindow && !agentWindow && linkedId && this.sessions?.some(s => s.id === linkedId && s._cachedAt)) {
+        const linkedIsPage = !splitWindow && !agentWindow && !!linkedId && !!this._isPageSession?.(linkedId);
+        if (linkedIsPage) {
+            this._pageStandaloneHostSessionId = linkedId;
+            this._mergeLocalPageSessions?.();
+            this._hideStartupLoading();
+            this.connectTerminal(linkedId);
+        } else if (!splitWindow && !agentWindow && linkedId && this.sessions?.some(s => s.id === linkedId && s._cachedAt)) {
             this._resumeWindowSession({ sid: linkedId, scope: this._splitLayoutKey() });
         }
         void this._splitRecoverArchives?.();
@@ -6034,7 +6040,9 @@
         // desktop side-by-side layout — leave their sidebar open unless the
         // user collapses it (omtn#1 bug 2).
         const narrowLayout = this.isNarrowViewport();
-        if (narrowLayout && !this.currentSessionId) {
+        if (this._pageStandaloneHostSessionId) {
+            this.sidebarCollapsed = true;
+        } else if (narrowLayout && !this.currentSessionId) {
             this.sidebarCollapsed = false;
         } else {
             this.sidebarCollapsed = narrowLayout;

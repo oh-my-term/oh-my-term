@@ -9973,6 +9973,7 @@ fn main() {
             agent::agent_mcp_list,
             page_session::page_session_open,
             page_session::page_session_set_bounds,
+            page_session::page_session_set_zoom,
             page_session::page_session_navigate,
             page_session::page_session_reload,
             page_session::page_session_history,

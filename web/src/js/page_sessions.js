@@ -608,7 +608,8 @@
                 if (!this._isAgentOnlyWindow()) {
                     void this._consumePendingPageHandoff();
                 }
-                if (this._pageNativeOpen && this._pageNativeOpen.size > 0) {
+                const hasPageEntry = Object.values(this.terminals || {}).some((e) => e && e.isPage);
+                if ((this._pageNativeOpen && this._pageNativeOpen.size > 0) || hasPageEntry) {
                     this._syncPageSessionsBounds();
                 }
             }, 350);
@@ -730,6 +731,12 @@
             changed = true;
         } else if (kind === 'page_error') {
             try { console.warn('[omt-page-error]', JSON.stringify({ page_id: pageId, ...payload })); } catch (_) {}
+        }
+        if (kind === 'navigation' || kind === 'page_loaded') {
+            const curSize = this._readSessionFontSize?.(pageId);
+            if (typeof curSize === 'number' && curSize !== 14) {
+                void this._applyPageSessionFontSize?.(pageId, curSize);
+            }
         }
 
         if (changed) {
@@ -972,8 +979,33 @@
         this.renderSessionList?.();
 
         if (forceStandalone && !this._isMobilePageShell()) {
+            const canOpenHostWindow = this._shellInfo?.desktop_shell === true
+                && typeof window !== 'undefined'
+                && typeof window.__omtShellBridge?.invokeCommand === 'function';
             if (this._splitViewForSession?.(sessionId)) {
                 this._splitRemovePane?.(sessionId);
+            }
+            if (canOpenHostWindow) {
+                try {
+                    await this._closeNativePageSession(sessionId);
+                    await window.__omtShellBridge.invokeCommand(window)('open_terminal_window', { sessionId });
+                    rec.background = false;
+                    rec.display_mode = 'standalone_window';
+                    rec.updated_at = new Date().toISOString();
+                    this._upsertLocalPageSession(rec);
+                    this._syncPageRowInSessions(rec);
+                    this.renderSessionList?.();
+                    this._renderSplitChrome?.();
+                    return {
+                        ok: true,
+                        session_id: sessionId,
+                        visible: true,
+                        attached: true,
+                        display_mode: 'standalone_window',
+                    };
+                } catch (_) {
+                    // Fall back to direct native standalone window if opening a dedicated host window fails.
+                }
             }
             return await this._openPageStandaloneWindow(sessionId, { focus });
         }
@@ -1165,6 +1197,7 @@
         this._pageNativeOpen?.delete(sessionId);
         this._pageStandaloneOpen?.delete(sessionId);
         this._pageLastBounds?.delete(sessionId);
+        this.terminals?.[sessionId]?.pageView?.viewport?.classList?.remove('is-native-open');
         if (!this._pageSessionsSupported()) return;
         try {
             await this._pageInvoke('page_session_close', { pageId: sessionId });
@@ -1193,6 +1226,7 @@
             this._pageLastOpenError.delete(sessionId);
             this._pageNativeOpen.add(sessionId);
             this._pageLastBounds.set(sessionId, safeBounds);
+            this.terminals?.[sessionId]?.pageView?.viewport?.classList?.add('is-native-open');
             rec.status = 'running';
             rec.recoverable = false;
             if (rec.page_state === 'hibernated' || rec.page_state === 'expired_after_restart') {
@@ -1200,6 +1234,10 @@
             }
             this._syncPageRowInSessions(rec);
             this.renderSessionList?.();
+            const curSize = this._readSessionFontSize?.(sessionId);
+            if (typeof curSize === 'number' && curSize !== 14) {
+                void this._applyPageSessionFontSize?.(sessionId, curSize);
+            }
             return true;
         }).catch((err) => {
             const errMsg = String((err && err.message) || err);
@@ -1258,6 +1296,81 @@
             return b;
         };
 
+        const placeFloatingPopover = (popover, anchor) => {
+            if (!popover || !anchor) return;
+            if (typeof window !== 'undefined' && window.__omtDropdowns?.placeMenu) {
+                try {
+                    window.__omtDropdowns.placeMenu(popover, anchor, { placement: 'below', alignEnd: false });
+                    return;
+                } catch (_) { /* fall through to manual placement */ }
+            }
+            const rect = anchor.getBoundingClientRect?.();
+            if (!rect) return;
+            const winW = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+            const winH = (typeof window !== 'undefined' && window.innerHeight) || 800;
+            const popW = Math.min(340, Math.max(240, popover.offsetWidth || 320));
+            const popH = popover.offsetHeight || 180;
+            const left = Math.max(8, Math.min(rect.left, winW - popW - 8));
+            const top = Math.max(8, Math.min(rect.bottom + 6, winH - popH - 8));
+            popover.style.left = `${Math.round(left)}px`;
+            popover.style.top = `${Math.round(top)}px`;
+        };
+
+        let closeActivePopover = null;
+        const bindFloatingPopover = (triggerBtn, popover) => {
+            const close = () => {
+                if (popover.hidden) return;
+                popover.hidden = true;
+                triggerBtn.setAttribute('aria-expanded', 'false');
+                triggerBtn.classList.remove('is-open');
+                if (popover._cleanup) {
+                    try { popover._cleanup(); } catch (_) {}
+                    popover._cleanup = null;
+                }
+                if (closeActivePopover === close) closeActivePopover = null;
+                this._schedulePageBoundsSync();
+            };
+            const open = () => {
+                if (closeActivePopover && closeActivePopover !== close) closeActivePopover();
+                if (!popover.isConnected && document.body) document.body.appendChild(popover);
+                popover.hidden = false;
+                triggerBtn.setAttribute('aria-expanded', 'true');
+                triggerBtn.classList.add('is-open');
+                placeFloatingPopover(popover, triggerBtn);
+                const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const sig = ac ? { signal: ac.signal } : undefined;
+                const onOutside = (ev) => {
+                    if (popover.contains(ev.target) || triggerBtn.contains(ev.target)) return;
+                    close();
+                };
+                const onKey = (ev) => {
+                    if (ev.key === 'Escape') close();
+                };
+                const onResize = () => close();
+                document.addEventListener('pointerdown', onOutside, sig ? { capture: true, signal: ac.signal } : true);
+                document.addEventListener('keydown', onKey, sig);
+                window.addEventListener('resize', onResize, sig);
+                const unregEsc = this._registerPopupEscape?.(popover, close);
+                popover._cleanup = () => {
+                    if (ac) ac.abort();
+                    else {
+                        document.removeEventListener('pointerdown', onOutside, true);
+                        document.removeEventListener('keydown', onKey);
+                        window.removeEventListener('resize', onResize);
+                    }
+                    try { unregEsc?.(); } catch (_) {}
+                };
+                closeActivePopover = close;
+                this._schedulePageBoundsSync();
+            };
+            triggerBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                if (popover.hidden) open();
+                else close();
+            });
+            return close;
+        };
+
         // ---- Single compact browser bar (Page Session icon + nav + URL + actions) ----
         const navRow = document.createElement('div');
         navRow.className = 'page-bar-row page-bar-row-nav';
@@ -1274,14 +1387,6 @@
             + '<path d="M2.4 8h11.2M8 2a9.5 9.5 0 0 1 0 12M8 2a9.5 9.5 0 0 0 0 12"/>'
             + '</svg>',
         );
-        infoBtn.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            infoDrawer.hidden = !infoDrawer.hidden;
-            const expanded = !infoDrawer.hidden;
-            infoBtn.setAttribute('aria-expanded', String(expanded));
-            infoBtn.classList.toggle('is-open', expanded);
-            this._schedulePageBoundsSync();
-        });
 
         const backBtn = mkBtn('‹', this._pageT('page_nav_back'), 'page-nav-btn page-nav-back', () => {
             void this._pageNavigateHistory(sessionId, 'back');
@@ -1312,13 +1417,50 @@
         // pane header already displays the YOLO toggle, avoiding duplication).
         const inlineYoloBtn = document.createElement('button');
         inlineYoloBtn.type = 'button';
-        inlineYoloBtn.className = 'page-yolo-btn page-bar-inline-yolo' + (rec?.yolo ? ' is-active' : ' is-off');
+        inlineYoloBtn.className = 'page-yolo-btn page-bar-inline-yolo acp-perm-badge acp-yolo-badge' + (rec?.yolo ? ' is-active is-yolo' : ' is-off');
         inlineYoloBtn.title = this._pageT('page_yolo_tooltip');
         inlineYoloBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             const cur = this._getPageSessionRec(sessionId);
             void this._pageSetYolo(sessionId, !(cur?.yolo));
         });
+
+        // Font size control shown on the bar ONLY outside Split View (Split View's
+        // pane header provides `pane.fontToggle` + `pane.font`).
+        const initialFontSize = this._readSessionFontSize?.(sessionId) ?? 14;
+        const fontBtn = document.createElement('button');
+        fontBtn.type = 'button';
+        fontBtn.className = 'page-bar-btn page-bar-font-btn';
+        fontBtn.textContent = `${initialFontSize}px`;
+        fontBtn.title = this._pageT('split_session_font');
+        fontBtn.setAttribute('aria-label', fontBtn.title);
+        fontBtn.setAttribute('aria-expanded', 'false');
+
+        const fontPopover = document.createElement('div');
+        fontPopover.className = 'page-font-popover';
+        fontPopover.setAttribute('role', 'dialog');
+        fontPopover.hidden = true;
+        const fontActions = document.createElement('div');
+        fontActions.className = 'session-font-actions';
+        const mkFontStep = (label, adjust, title) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.dataset.adjust = String(adjust);
+            b.textContent = label;
+            b.title = title;
+            b.setAttribute('aria-label', title);
+            b.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                this._changeSessionFont?.(sessionId, adjust);
+            });
+            return b;
+        };
+        const fontDecBtn = mkFontStep('−', -1, this._pageT('font_size_decrease'));
+        const fontResetBtn = mkFontStep(`${initialFontSize}px`, 0, this._pageT('split_session_font'));
+        const fontIncBtn = mkFontStep('+', 1, this._pageT('font_size_increase'));
+        fontActions.append(fontDecBtn, fontResetBtn, fontIncBtn);
+        fontPopover.appendChild(fontActions);
+        const closeFontPopover = bindFloatingPopover(fontBtn, fontPopover);
 
         const copyUrlBtn = mkBtn('⧉', this._pageT('page_copy_url'), 'page-copy-url-btn', () => {
             const cur = this._getPageSessionRec(sessionId);
@@ -1329,7 +1471,9 @@
         const popoutBtn = mkBtn('❐', this._pageT('page_popout_window'), 'page-popout-btn', () => {
             void this.showPageSession(sessionId, { forceStandalone: true, focus: true });
         });
-        popoutBtn.hidden = !this._pageSessionsSupported() || this._isMobilePageShell();
+        popoutBtn.hidden = !this._pageSessionsSupported()
+            || this._isMobilePageShell()
+            || this._pageStandaloneHostSessionId === sessionId;
 
         const extBtn = mkBtn('↗', this._pageT('page_open_external'), 'page-ext-btn', () => {
             const cur = this._getPageSessionRec(sessionId);
@@ -1338,15 +1482,17 @@
             else window.open(target, '_blank', 'noopener,noreferrer');
         });
 
-        navRow.append(infoBtn, backBtn, fwdBtn, reloadBtn, urlForm, inlineYoloBtn, copyUrlBtn, popoutBtn, extBtn);
+        navRow.append(infoBtn, backBtn, fwdBtn, reloadBtn, urlForm, inlineYoloBtn, fontBtn, copyUrlBtn, popoutBtn, extBtn);
 
-        // ---- Collapsible Info Drawer (opened via Page Session icon) ----
-        const infoDrawer = document.createElement('div');
-        infoDrawer.className = 'page-info-drawer';
-        infoDrawer.hidden = true;
+        // ---- Floating Info Popup (matches ACP .acp-agent-info-card, zero height stolen from page) ----
+        const infoPopover = document.createElement('div');
+        infoPopover.className = 'page-info-popover';
+        infoPopover.setAttribute('role', 'dialog');
+        infoPopover.dataset.pageSessionId = sessionId;
+        infoPopover.hidden = true;
 
-        const drawerIdentity = document.createElement('div');
-        drawerIdentity.className = 'page-info-row';
+        const popoverTitle = document.createElement('div');
+        popoverTitle.className = 'page-info-popover-title';
         const nameEl = document.createElement('span');
         nameEl.className = 'page-bar-name';
         nameEl.textContent = rec?.name || 'Page Session';
@@ -1380,10 +1526,21 @@
 
         const statePill = document.createElement('span');
         statePill.className = 'page-state-pill';
-        drawerIdentity.append(nameEl, nameInput, statePill);
+        popoverTitle.append(nameEl, nameInput, statePill);
 
-        const drawerMeta = document.createElement('div');
-        drawerMeta.className = 'page-info-row';
+        const popoverRows = document.createElement('div');
+        popoverRows.className = 'page-info-popover-rows';
+
+        const mkInfoRow = (labelText, valueNode) => {
+            const row = document.createElement('div');
+            row.className = 'page-info-kv';
+            const k = document.createElement('span');
+            k.className = 'page-info-k';
+            k.textContent = labelText;
+            row.append(k, valueNode);
+            return row;
+        };
+
         const idCopyBtn = document.createElement('button');
         idCopyBtn.type = 'button';
         idCopyBtn.className = 'page-bar-id-btn';
@@ -1396,23 +1553,23 @@
         });
         const partitionBadge = document.createElement('span');
         partitionBadge.className = 'page-bar-partition';
-        const yoloBtn = document.createElement('button');
-        yoloBtn.type = 'button';
-        yoloBtn.className = 'page-yolo-btn page-drawer-yolo-btn' + (rec?.yolo ? ' is-active' : ' is-off');
-        yoloBtn.title = this._pageT('page_yolo_tooltip');
-        yoloBtn.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            const cur = this._getPageSessionRec(sessionId);
-            void this._pageSetYolo(sessionId, !(cur?.yolo));
-        });
-        drawerMeta.append(idCopyBtn, partitionBadge, yoloBtn);
+        const localValue = document.createElement('span');
+        localValue.className = 'page-info-v';
+        localValue.textContent = this._pageLocalBadgeTooltip?.() || this._pageT('page_local_label');
+
+        popoverRows.append(
+            mkInfoRow('ID', idCopyBtn),
+            mkInfoRow(this._pageT('page_partition_label'), partitionBadge),
+            mkInfoRow(this._pageT('page_local_label'), localValue),
+        );
 
         const localHintBanner = document.createElement('div');
         localHintBanner.className = 'page-local-hint-banner';
         localHintBanner.textContent = this._pageT('page_local_sync_hint');
 
-        infoDrawer.append(drawerIdentity, drawerMeta, localHintBanner);
-        bar.append(navRow, infoDrawer);
+        infoPopover.append(popoverTitle, popoverRows, localHintBanner);
+        const closeInfoPopover = bindFloatingPopover(infoBtn, infoPopover);
+        bar.append(navRow);
 
         const viewport = document.createElement('div');
         viewport.className = 'page-session-viewport';
@@ -1453,7 +1610,10 @@
             el,
             bar,
             infoBtn,
-            infoDrawer,
+            infoPopover,
+            fontBtn,
+            fontPopover,
+            fontResetBtn,
             nameEl,
             nameInput,
             idCopyBtn,
@@ -1464,9 +1624,16 @@
             copyUrlBtn,
             popoutBtn,
             statePill,
-            yoloBtn,
             viewport,
+            closePopovers: () => {
+                closeInfoPopover();
+                closeFontPopover();
+            },
             destroy: () => {
+                closeInfoPopover();
+                closeFontPopover();
+                try { infoPopover.remove(); } catch (_) {}
+                try { fontPopover.remove(); } catch (_) {}
                 if (ro) { try { ro.disconnect(); } catch (_) {} ro = null; }
             },
         };
@@ -1537,15 +1704,18 @@
             pv.urlInput.value = rec.url;
         }
         const count = Number(rec.auto_approved_count) || 0;
-        const paintYolo = (btn) => {
-            if (!btn) return;
+        if (pv.inlineYoloBtn) {
+            const btn = pv.inlineYoloBtn;
             btn.classList.toggle('is-active', !!rec.yolo);
+            btn.classList.toggle('is-yolo', !!rec.yolo);
             btn.classList.toggle('is-off', !rec.yolo);
             btn.setAttribute('aria-pressed', String(!!rec.yolo));
             btn.textContent = '';
             const yoloLabel = document.createElement('span');
             yoloLabel.className = 'page-yolo-label';
-            yoloLabel.textContent = rec.yolo ? this._pageT('page_yolo_on') : this._pageT('page_yolo_off');
+            yoloLabel.textContent = rec.yolo
+                ? 'YOLO'
+                : (typeof this.t === 'function' ? this.t('acp_perm_short_ask') : 'Ask');
             btn.appendChild(yoloLabel);
             if (rec.yolo && count > 0) {
                 const badge = document.createElement('span');
@@ -1553,9 +1723,12 @@
                 badge.textContent = String(count);
                 btn.appendChild(badge);
             }
-        };
-        paintYolo(pv.yoloBtn);
-        paintYolo(pv.inlineYoloBtn);
+        }
+        if (pv.fontBtn) {
+            const curSize = this._readSessionFontSize?.(sessionId) ?? 14;
+            pv.fontBtn.textContent = `${curSize}px`;
+            if (pv.fontResetBtn) pv.fontResetBtn.textContent = `${curSize}px`;
+        }
 
         const st = rec.page_state || 'idle';
         pv.statePill.hidden = false;
@@ -1617,6 +1790,24 @@
         if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
             return true;
         }
+        // Any open floating popover/menu whose bounding box overlaps this viewport
+        // must temporarily hide the native child WebView so the HTML popup isn't covered.
+        if (typeof document.querySelectorAll === 'function') {
+            const popups = document.querySelectorAll(
+                '.page-info-popover:not([hidden]), .page-font-popover:not([hidden]), .split-control-popup, #navDropdown, .context-menu, .acp-mode-menu:not([hidden]), .acp-attach-menu:not([hidden]), .acp-model-ctx-popover:not([hidden])'
+            );
+            for (const pop of popups) {
+                if (!pop || pop.hidden) continue;
+                const ps = window.getComputedStyle?.(pop);
+                const d = pop.style?.display || ps?.display;
+                if (d === 'none' || ps?.visibility === 'hidden') continue;
+                const pr = pop.getBoundingClientRect?.();
+                if (!pr || pr.width < 2 || pr.height < 2) continue;
+                if (pr.right > rect.left && pr.left < rect.right && pr.bottom > rect.top && pr.top < rect.bottom) {
+                    return true;
+                }
+            }
+        }
         if (typeof document.elementFromPoint !== 'function') return false;
         const padX = Math.min(18, rect.width * 0.2);
         const padY = Math.min(18, rect.height * 0.2);
@@ -1631,6 +1822,9 @@
             if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) continue;
             const top = document.elementFromPoint(x, y);
             if (!top) continue;
+            // Ignore the pane's own corner resize grip so non-expanded Split View
+            // panes never falsely consider their viewport occluded.
+            if (top.closest?.('.split-pane-resize')) continue;
             if (top !== viewport && !viewport.contains(top)) {
                 return true;
             }
@@ -1725,6 +1919,27 @@
         if (!this._pageSessionsSupported()) return;
         await this._ensureNativePageOpen(sessionId);
         await this._pageInvoke('page_session_history', { pageId: sessionId, direction });
+    }
+
+    async _applyPageSessionFontSize(sessionId, size) {
+        const clamped = Math.max(10, Math.min(24, Math.round(Number(size) || 14)));
+        const pv = this.terminals?.[sessionId]?.pageView;
+        if (pv?.fontBtn) pv.fontBtn.textContent = `${clamped}px`;
+        if (pv?.fontResetBtn) pv.fontResetBtn.textContent = `${clamped}px`;
+        const zoom = Math.max(0.7, Math.min(1.8, Number((clamped / 14).toFixed(3))));
+        if (!this._pageSessionsSupported() || !this._pageNativeOpen?.has(sessionId)) return zoom;
+        try {
+            await this._pageInvoke('page_session_set_zoom', { pageId: sessionId, zoom });
+        } catch (_) {
+            // Older omtn builds without `page_session_set_zoom` (or mobile): fall back to CSS zoom.
+            try {
+                const zoomExpr = zoom === 1 ? "''" : JSON.stringify(String(zoom));
+                await this._pageRunAction(sessionId, 'eval', {
+                    code: `document.documentElement.style.zoom = ${zoomExpr}; return document.documentElement.style.zoom || '1';`,
+                }, 4000);
+            } catch (_) { /* ignore transient navigation */ }
+        }
+        return zoom;
     }
 
     async _pageSetYolo(sessionId, enabled) {
