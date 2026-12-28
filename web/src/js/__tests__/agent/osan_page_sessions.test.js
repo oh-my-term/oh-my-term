@@ -152,16 +152,18 @@ function makeMockApp() {
 }
 
 describe('Osan Page Session tools & event bus', () => {
-    it('registers the page_sessions tool group and all 17 tools', () => {
+    it('registers the compressed page_sessions tool group (6 unified page_* tools) and remote_files session_file_* group', () => {
         const group = TOOL_GROUPS.find((g) => g.id === 'page_sessions');
         expect(group).toBeTruthy();
         expect(group.tools).toEqual([
-            'page_session_create', 'page_session_close', 'page_session_read',
-            'page_dom_snapshot', 'page_wait_for',
-            'page_click', 'page_type', 'page_press', 'page_screenshot',
-            'page_eval', 'page_downloads', 'page_upload_file',
-            'page_inject_script', 'page_eject_script', 'page_list_scripts',
-            'page_session_prompt', 'page_session_control',
+            'page_create', 'page_read', 'page_prompt',
+            'page_act', 'page_control', 'page_script',
+        ]);
+        const remoteFiles = TOOL_GROUPS.find((g) => g.id === 'remote_files');
+        expect(remoteFiles).toBeTruthy();
+        expect(remoteFiles.tools).toEqual([
+            'session_file_list', 'session_file_read', 'session_file_view_image',
+            'session_file_upload', 'session_file_delete',
         ]);
     });
 
@@ -252,7 +254,7 @@ describe('Osan Page Session tools & event bus', () => {
         // screenshot transparently reports non-wired raster capture
         const shot = await runTool('page_screenshot', { session_id: 'page_test_1' });
         expect(shot.supported).toBe(false);
-        expect(shot.primary_channel).toBe('page_dom_snapshot');
+        expect(shot.primary_channel).toBe('page_read(view:"snapshot")');
 
         // inject / list / eject script
         const inj = await runTool('page_inject_script', {

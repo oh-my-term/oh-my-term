@@ -35,25 +35,24 @@ export const TOOL_GROUPS = [
         titleKey: 'agent_tool_group_page_sessions',
         descKey: 'agent_tool_group_page_sessions_desc',
         tools: [
-            'page_session_create', 'page_session_close', 'page_session_read',
-            'page_dom_snapshot', 'page_wait_for',
-            'page_click', 'page_type', 'page_press', 'page_screenshot',
-            'page_eval', 'page_downloads', 'page_upload_file',
-            'page_inject_script', 'page_eject_script', 'page_list_scripts',
-            'page_session_prompt', 'page_session_control',
+            'page_create', 'page_read', 'page_prompt',
+            'page_act', 'page_control', 'page_script',
         ],
     },
     {
         id: 'remote_files',
         titleKey: 'agent_tool_group_remote_files',
         descKey: 'agent_tool_group_remote_files_desc',
-        tools: ['session_file_list', 'session_file_read', 'file_view_image'],
+        tools: [
+            'session_file_list', 'session_file_read', 'session_file_view_image',
+            'session_file_upload', 'session_file_delete',
+        ],
     },
     {
         id: 'local_files',
         titleKey: 'agent_tool_group_local_files',
         descKey: 'agent_tool_group_local_files_desc',
-        tools: ['file_roots', 'file_read', 'file_write', 'file_list', 'file_glob', 'file_delete', 'skill_read'],
+        tools: ['file_roots', 'file_read', 'file_write', 'file_list', 'file_glob', 'file_delete'],
     },
     {
         id: 'network',
@@ -77,13 +76,82 @@ export const TOOL_GROUPS = [
         id: 'diagnostics',
         titleKey: 'agent_tool_group_diagnostics',
         descKey: 'agent_tool_group_diagnostics_desc',
-        tools: ['omt_diagnose', 'omt_console_logs', 'osan_status', 'osan_runbook', 'osan_switch_model', 'memory_save', 'memory_search', 'memory_delete'],
+        tools: ['omt_diagnose', 'omt_console_logs', 'osan_status', 'osan_runbook', 'osan_switch_model', 'tool_load', 'skill_read', 'memory_save', 'memory_search', 'memory_delete'],
     },
     {
         id: 'control',
         titleKey: 'agent_tool_group_control',
         descKey: 'agent_tool_group_control_desc',
         tools: ['plan_update', 'goal_complete', 'ask_user'],
+    },
+];
+
+// Minimal always-loaded core tool set for initial prompts (progressive disclosure).
+// All other tool packs are loaded on demand via `tool_load` when a task needs them.
+export const CORE_TOOL_NAMES = [
+    'tool_load',
+    'osan_runbook',
+    'ask_user',
+    'plan_update',
+    'goal_complete',
+    'device_list',
+    'session_list',
+    'scope_request',
+    'watch_subscribe',
+    'watch_list',
+    'watch_unsubscribe',
+    'terminal_exec',
+    'acp_session_read',
+    'acp_session_prompt',
+];
+
+// Compact on-demand tool pack catalog referenced in the initial system prompt
+// and loaded dynamically via `tool_load(groups | tools | query)`.
+export const ON_DEMAND_TOOL_PACKS = [
+    {
+        id: 'page_sessions',
+        summary: 'Local browser/web Page Sessions: create, read state/DOM/screenshot/downloads, prompt, click/type/press/wait/upload, stop/YOLO/mode/close, JS eval/probes (page_*)',
+        tools: ['page_create', 'page_read', 'page_prompt', 'page_act', 'page_control', 'page_script'],
+    },
+    {
+        id: 'terminal',
+        summary: 'Create/close terminal sessions and interactive PTY read/write/key/wait',
+        tools: ['session_create', 'session_close', 'terminal_read', 'terminal_write', 'terminal_key', 'terminal_wait'],
+    },
+    {
+        id: 'acp',
+        summary: 'Create coding-agent sessions and control model/provider/cancel/queue',
+        tools: ['acp_session_create', 'acp_session_control'],
+    },
+    {
+        id: 'remote_files',
+        summary: 'List, read, view images, upload, and delete files over authorized remote sessions (session_file_*)',
+        tools: ['session_file_list', 'session_file_read', 'session_file_view_image', 'session_file_upload', 'session_file_delete'],
+    },
+    {
+        id: 'local_files',
+        summary: 'Read, write, list, glob, and delete files inside granted local directories (file_*)',
+        tools: ['file_roots', 'file_read', 'file_write', 'file_list', 'file_glob', 'file_delete'],
+    },
+    {
+        id: 'diagnostics',
+        summary: 'OMT/Osan self-diagnostics, console logs, network probe, model switch, workspace skill reader',
+        tools: ['omt_diagnose', 'omt_console_logs', 'omt_network_probe', 'osan_status', 'osan_switch_model', 'skill_read'],
+    },
+    {
+        id: 'automation',
+        summary: 'In-session timers/crons and standalone recurring schedules (cron_*, schedule_*)',
+        tools: ['cron_create', 'cron_list', 'cron_delete', 'schedule_list', 'schedule_create', 'schedule_delete'],
+    },
+    {
+        id: 'memory',
+        summary: 'Save, search, and delete long-term cross-chat memory notes (memory_*)',
+        tools: ['memory_save', 'memory_search', 'memory_delete'],
+    },
+    {
+        id: 'local_utils',
+        summary: 'Local bash shell, HTTP fetch, clipboard, sandbox JS orchestration, and MCP servers',
+        tools: ['bash', 'http_fetch', 'clipboard_read', 'clipboard_write', 'js_run', 'mcp_list_tools', 'mcp_call'],
     },
 ];
 
@@ -621,6 +689,105 @@ async function remoteSessionFileList(app, sid, entry, remotePath, { timeoutMs = 
     });
 }
 
+async function remoteSessionFileWriteBytes(app, sid, entry, remotePath, bytes, { timeoutMs = 60000, signal } = {}) {
+    if (!bytes || !(bytes instanceof Uint8Array)) {
+        throw new Error('session_file_upload: bytes payload is required');
+    }
+    const maxBytes = 16 * 1024 * 1024;
+    if (bytes.length > maxBytes) {
+        throw new Error(`session_file_upload: file exceeds ${maxBytes} byte limit`);
+    }
+    // Stream large payloads via OMT's chunked uploader when available.
+    if (bytes.length > 64 * 1024 && typeof app._fileUploadOne === 'function' && typeof File === 'function') {
+        const idx = remotePath.lastIndexOf('/');
+        const destDir = idx > 0 ? remotePath.slice(0, idx) : (idx === 0 ? '/' : '.');
+        const baseName = idx >= 0 ? remotePath.slice(idx + 1) : remotePath;
+        if (baseName) {
+            const ok = await callWithSignal(() => app._fileUploadOne(new File([bytes], baseName), {
+                sessionId: sid,
+                ws: entry && entry.ws,
+                destDir,
+                refreshAfter: false,
+                writeInPlace: true,
+            }), signal);
+            if (!ok) throw new Error('session_file_upload: chunked upload failed');
+            return { bytes: bytes.length, method: 'chunked_upload' };
+        }
+    }
+    return await new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = null;
+        const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            if (err) reject(err);
+            else resolve(value);
+        };
+        const onAbort = () => finish(abortError());
+        if (signal) {
+            if (signal.aborted) { finish(abortError()); return; }
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => finish(new Error(`session_file_upload timed out after ${timeoutMs}ms`)), timeoutMs);
+        const sent = app._fileSend({
+            type: 'file_write',
+            session_id: sid,
+            cwd: remotePath,
+            data: base64FromBytes(bytes),
+            _notifyOnTimeout: true,
+        }, (msg) => {
+            if (settled) return;
+            if (!msg || msg.error || msg.status === 'error') {
+                finish(new Error(String((msg && msg.error) || 'remote file_write failed')));
+                return;
+            }
+            finish(null, { bytes: bytes.length, method: 'file_write' });
+        }, entry && entry.ws, { quiet: true });
+        if (sent === false) {
+            finish(new Error('remote file_write request could not be sent (session disconnected or E2E not ready)'));
+        }
+    });
+}
+
+async function remoteSessionFileDelete(app, sid, entry, remotePath, { timeoutMs = 20000, signal } = {}) {
+    return await new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = null;
+        const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+            if (err) reject(err);
+            else resolve(value);
+        };
+        const onAbort = () => finish(abortError());
+        if (signal) {
+            if (signal.aborted) { finish(abortError()); return; }
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(() => finish(new Error(`session_file_delete timed out after ${timeoutMs}ms`)), timeoutMs);
+        const sent = app._fileSend({
+            type: 'file_delete',
+            session_id: sid,
+            cwd: remotePath,
+            _notifyOnTimeout: true,
+        }, (msg) => {
+            if (settled) return;
+            if (!msg || msg.error || msg.status === 'error') {
+                finish(new Error(String((msg && msg.error) || 'remote file_delete failed')));
+                return;
+            }
+            finish(null, { deleted: true, path: remotePath });
+        }, entry && entry.ws, { quiet: true });
+        if (sent === false) {
+            finish(new Error('remote file_delete request could not be sent (session disconnected or E2E not ready)'));
+        }
+    });
+}
+
 const DEFAULT_INPUT_SCHEMA = { type: 'object', properties: {} };
 
 function abortError(message = 'operation cancelled') {
@@ -740,6 +907,7 @@ export function keySequenceFor(name) {
 export class ToolRegistry {
     constructor() {
         this.tools = new Map();
+        this.aliases = new Map();
     }
 
     register(tool) {
@@ -755,9 +923,36 @@ export class ToolRegistry {
         return this;
     }
 
+    // Register a hidden backward-compatibility alias that routes to a canonical
+    // tool without appearing in `defs()`, `names()`, or Settings UI.
+    registerAlias(aliasName, targetName, transform = null) {
+        if (!aliasName || typeof aliasName !== 'string' || !/^[a-z][a-z0-9_]*$/.test(aliasName)) {
+            throw new Error('invalid alias name: ' + aliasName);
+        }
+        if (!this.tools.has(targetName)) {
+            throw new Error('alias target not registered: ' + targetName);
+        }
+        this.aliases.set(aliasName, { target: targetName, transform });
+        return this;
+    }
+
+    resolve(name) {
+        if (this.tools.has(name)) {
+            return { name, tool: this.tools.get(name), transform: null };
+        }
+        const alias = this.aliases.get(name);
+        if (alias && this.tools.has(alias.target)) {
+            return { name: alias.target, tool: this.tools.get(alias.target), transform: alias.transform };
+        }
+        return null;
+    }
+
     has(name) { return this.tools.has(name); }
 
-    get(name) { return this.tools.get(name) || null; }
+    get(name) {
+        const hit = this.resolve(name);
+        return hit ? hit.tool : null;
+    }
 
     defs(allowedNames) {
         const out = [];
@@ -780,12 +975,13 @@ export class ToolRegistry {
     // null when the call may run. The harness runs it before any permission
     // is asked for or recorded (core.js _inputErrorFor).
     validate(name, args) {
-        if (!this.tools.has(name)) {
+        const hit = this.resolve(name);
+        if (!hit) {
             return 'unknown tool: ' + name;
         }
-        const tool = this.tools.get(name);
-        const input = args === undefined ? {} : args;
-        const inputError = validateToolInput(input, tool.input_schema || DEFAULT_INPUT_SCHEMA);
+        const rawInput = args === undefined ? {} : args;
+        const input = hit.transform ? hit.transform(rawInput) : rawInput;
+        const inputError = validateToolInput(input, hit.tool.input_schema || DEFAULT_INPUT_SCHEMA);
         return inputError ? 'invalid arguments for ' + name + ': ' + inputError : null;
     }
 
@@ -797,13 +993,14 @@ export class ToolRegistry {
     // approval must run the implementation it was given for — not whatever
     // is registered under the name by the time the call gets here.
     async execute(name, args, ctx, allowedNames, expected) {
-        if (!this.tools.has(name)) {
+        const hit = this.resolve(name);
+        if (!hit) {
             return { ok: false, error: 'unknown tool: ' + name };
         }
-        if (allowedNames && !allowedNames.includes(name)) {
+        if (allowedNames && !allowedNames.includes(hit.name) && !allowedNames.includes(name)) {
             return { ok: false, error: 'tool not available in this session: ' + name };
         }
-        const tool = this.tools.get(name);
+        const tool = hit.tool;
         if (expected !== undefined && expected !== null && tool !== expected) {
             return { ok: false, error: 'not run: the tool behind this call was replaced before it ran — call again to be asked anew' };
         }
@@ -811,10 +1008,11 @@ export class ToolRegistry {
         if (parentSignal && parentSignal.aborted) {
             return { ok: false, error: 'tool cancelled before execution: ' + name };
         }
-        const input = args === undefined ? {} : args;
-        const inputError = this.validate(name, args);
+        const rawInput = args === undefined ? {} : args;
+        const input = hit.transform ? hit.transform(rawInput) : rawInput;
+        const inputError = validateToolInput(input, tool.input_schema || DEFAULT_INPUT_SCHEMA);
         if (inputError) {
-            return { ok: false, error: inputError };
+            return { ok: false, error: 'invalid arguments for ' + name + ': ' + inputError };
         }
 
         const localController = new AbortController();
@@ -1963,9 +2161,10 @@ export function createBuiltinTools({ app, state }) {
                             'page_yolo_approved',
                             'page_turn_done',
                             'page_download',
+                            'page_stalled',
                         ],
                     },
-                    description: 'Events to listen for (ACP: acp_turn_done/acp_permission_needed/acp_error; PTY: pty_pattern/pty_idle/session_ended; Page: page_intervention/page_dom_idle/page_navigation/page_error/page_script_event/page_yolo_approved/page_turn_done/page_download).',
+                    description: 'Events to listen for (ACP: acp_turn_done/acp_permission_needed/acp_error; PTY: pty_pattern/pty_idle/session_ended; Page: page_intervention/page_dom_idle/page_navigation/page_error/page_script_event/page_yolo_approved/page_turn_done/page_download/page_stalled).',
                 },
                 pattern: { type: 'string', description: 'Regex or substring pattern for pty_pattern.' },
                 idle_ms: { type: 'number', description: 'Quiet window in ms before pty_idle triggers (default 5000, range 500..300000).' },
@@ -4181,8 +4380,8 @@ function registerRemoteFileTools(registry, { app, state }) {
     });
 
     registry.register({
-        name: 'file_view_image',
-        description: 'Read an image (PNG/JPEG/WebP/GIF) and attach it visually as an image content block in the tool result. Works for BOTH authorized remote sessions (pass session_id or device_id) AND granted local directories (omit session_id, optionally pass root_id). Automatically downscales large images to max_edge. Fails explicitly with image_not_supported_by_provider if the current model does not accept images.',
+        name: 'session_file_view_image',
+        description: 'Read an image (PNG/JPEG/WebP/GIF) and attach it visually as an image content block. Works for BOTH authorized remote sessions (pass session_id or device_id) AND granted local directories (omit session_id, optionally pass root_id). Automatically downscales large images to max_edge.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
@@ -4202,7 +4401,7 @@ function registerRemoteFileTools(registry, { app, state }) {
                 throw new Error('image_not_supported_by_provider: the active Osan model does not accept image input; switch to a vision-capable model (e.g. via osan_switch_model) first.');
             }
             const rawPath = String(args.path || '').trim();
-            if (!rawPath) throw new Error('file_view_image: path is required');
+            if (!rawPath) throw new Error('session_file_view_image: path is required');
             let bytes;
             let resolvedPath = rawPath;
             let sourceKind = 'local';
@@ -4235,7 +4434,7 @@ function registerRemoteFileTools(registry, { app, state }) {
             }
             const imgMime = detectImageMime(resolvedPath, bytes);
             if (!imgMime) {
-                throw new Error(`file_view_image: "${resolvedPath}" is not a supported PNG/JPEG/WebP/GIF image`);
+                throw new Error(`session_file_view_image: "${resolvedPath}" is not a supported PNG/JPEG/WebP/GIF image`);
             }
             const name = resolvedPath.split(/[\\/]/).pop() || 'image';
             const prepared = await prepareImageForModel(bytes, imgMime, name, {
@@ -4255,6 +4454,104 @@ function registerRemoteFileTools(registry, { app, state }) {
                 downscaled: prepared.downscaled,
                 note: 'Image attached visually to tool result.',
                 _tool_images: [{ media_type: prepared.media_type, data: prepared.data, name }],
+            };
+        },
+    });
+    registry.registerAlias('file_view_image', 'session_file_view_image');
+
+    registry.register({
+        name: 'session_file_upload',
+        description: 'Upload or write a file to the remote host of an authorized session (ACP or terminal) or authorized device using OMT\'s built-in file channel. Accepts UTF-8 `content`, binary `content_base64`, OR a local file `local_path` from a granted local directory (via file_roots).',
+        risk: 'mutating',
+        cancel_note: 'A remote file upload may still finish on the device after cancellation; verify with session_file_list.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'authorized session_id (preferred)' },
+                device_id: { type: 'string', description: 'optional authorized device_id if session_id is omitted' },
+                path: { type: 'string', description: 'destination file path on the remote host (absolute, ~, or relative to session cwd)' },
+                content: { type: 'string', description: 'UTF-8 text content to write (mutually exclusive with content_base64 and local_path)' },
+                content_base64: { type: 'string', description: 'base64-encoded binary content to upload' },
+                local_path: { type: 'string', description: 'local file path inside a granted directory (from file_roots) to upload directly' },
+                root_id: { type: 'string', description: 'optional local grant root_id when using local_path' },
+            },
+            required: ['path'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const rawRemote = String(args.path || '').trim();
+            if (!rawRemote) throw new Error('session_file_upload: path is required');
+            const { sid, entry, cwd } = await resolveSessionForFileOp(app, state, ctx, args, signal);
+            const targetPath = resolveRemoteSessionPath(rawRemote, cwd);
+
+            let bytes = null;
+            let source = 'content';
+            if (args.local_path) {
+                const wsMods = (typeof window !== 'undefined' && window.__omtAgentWorkspace) || null;
+                const invoke = (app && typeof app._hostInvoke === 'function' ? app._hostInvoke : null)
+                    || (typeof window !== 'undefined' && typeof window.__omtInvoke === 'function' ? window.__omtInvoke : null);
+                if (!wsMods || !invoke) {
+                    throw new Error('session_file_upload: local_path requires the desktop/mobile native shell with a granted folder (file_roots)');
+                }
+                const localTarget = await resolveLocalGrantTarget(
+                    wsMods, invoke, state, { root_id: args.root_id, path: String(args.local_path) }, signal, { write: false },
+                );
+                const raw = await callWithSignal(
+                    () => wsMods.fsReadRaw(invoke, localTarget.grant.root_id, localTarget.relPath, 16 * 1024 * 1024),
+                    signal,
+                );
+                throwIfAborted(signal);
+                bytes = bytesFromBase64(raw.data_b64);
+                source = 'local_file';
+            } else if (typeof args.content_base64 === 'string') {
+                bytes = bytesFromBase64(args.content_base64);
+                source = 'base64';
+            } else if (typeof args.content === 'string') {
+                bytes = new TextEncoder().encode(args.content);
+                source = 'text';
+            } else {
+                throw new Error('session_file_upload: provide one of content, content_base64, or local_path');
+            }
+
+            const res = await remoteSessionFileWriteBytes(app, sid, entry, targetPath, bytes, { signal });
+            return {
+                uploaded: true,
+                session_id: sid,
+                path: targetPath,
+                source,
+                bytes: res.bytes,
+                method: res.method,
+            };
+        },
+    });
+
+    registry.register({
+        name: 'session_file_delete',
+        description: 'Delete a file or directory on the remote host of an authorized session (ACP or terminal) or authorized device using OMT\'s built-in file channel. Irreversible.',
+        risk: 'dangerous',
+        cancel_note: 'The remote delete may still complete after cancellation; verify with session_file_list.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'authorized session_id (preferred)' },
+                device_id: { type: 'string', description: 'optional authorized device_id if session_id is omitted' },
+                path: { type: 'string', description: 'target file or directory path on the remote host to delete' },
+            },
+            required: ['path'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const rawRemote = String(args.path || '').trim();
+            if (!rawRemote) throw new Error('session_file_delete: path is required');
+            const { sid, entry, cwd } = await resolveSessionForFileOp(app, state, ctx, args, signal);
+            const targetPath = resolveRemoteSessionPath(rawRemote, cwd);
+            await remoteSessionFileDelete(app, sid, entry, targetPath, { signal });
+            return {
+                deleted: true,
+                session_id: sid,
+                path: targetPath,
             };
         },
     });
@@ -4546,24 +4843,102 @@ function registerSelfTools(registry, { app, state }) {
         },
     });
 
+    registry.register({
+        name: 'tool_load',
+        description: 'Load additional built-in tool packs or specific tools on demand into this session (e.g. page_sessions, remote_files, local_files, terminal, acp, diagnostics, automation, memory, local_utils). Call with `groups`, `tools`, or a keyword `query` before calling deferred tools.',
+        risk: 'readonly',
+        input_schema: {
+            type: 'object',
+            properties: {
+                groups: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Tool pack IDs to load (e.g. ["page_sessions"], ["remote_files", "diagnostics"]).',
+                },
+                tools: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Specific tool names to load (e.g. ["page_read", "session_file_upload"]).',
+                },
+                query: {
+                    type: 'string',
+                    description: 'Keyword search across unloaded tool names, packs, and descriptions (matches are loaded automatically).',
+                },
+            },
+        },
+        async run(args, ctx) {
+            throwIfAborted(ctx && ctx.signal);
+            const agent = ctx && ctx.agent;
+            if (agent && typeof agent.loadDeferredTools === 'function') {
+                return agent.loadDeferredTools({
+                    groups: Array.isArray(args && args.groups) ? args.groups : [],
+                    tools: Array.isArray(args && args.tools) ? args.tools : [],
+                    query: args && args.query ? String(args.query) : '',
+                });
+            }
+            return {
+                loaded: [],
+                already_loaded: registry.names(),
+                note: 'All enabled tools are already active in this harness.',
+            };
+        },
+    });
+
     if (!skills) return;
     if (state) state.builtinSkills = skills.listBuiltinSkills();
     registry.register({
         name: 'osan_runbook',
-        description: 'Open a built-in runbook by name (the names and one-line descriptions are in the system prompt). Runbooks ship with oh-my-term and describe how to combine its tools for a kind of task: fleet-exec, connectivity-triage, acp-delegation, self-check.',
+        description: 'Built-in knowledge & runbook loader. Open a runbook by `name` (e.g. fleet-exec, connectivity-triage, acp-delegation, page-session-automation, gemini-task-playbook, async-orchestration, self-check) OR search available built-in knowledge and workspace skills by `query`.',
         risk: 'readonly',
         input_schema: {
             type: 'object',
-            properties: { name: { type: 'string', description: 'runbook name' } },
-            required: ['name'],
+            properties: {
+                name: { type: 'string', description: 'Runbook name to open in full.' },
+                query: { type: 'string', description: 'Optional keyword query to search built-in runbooks (and workspace skills) when unsure which name to open.' },
+            },
         },
         async run(args) {
-            const doc = skills.readBuiltinSkill(args.name);
-            if (!doc) {
-                throw new Error('unknown runbook: ' + String(args.name).slice(0, 80)
-                    + ' — available: ' + skills.listBuiltinSkills().map((s) => s.name).join(', '));
+            const name = args && args.name ? String(args.name).trim() : '';
+            const query = args && args.query ? String(args.query).trim() : '';
+            if (name) {
+                const doc = skills.readBuiltinSkill(name);
+                if (!doc) {
+                    throw new Error('unknown runbook: ' + name.slice(0, 80)
+                        + ' — available: ' + skills.listBuiltinSkills().map((s) => s.name).join(', '));
+                }
+                return { name: doc.name, content: doc.body };
             }
-            return { name: doc.name, content: doc.body };
+            const allBuiltin = skills.listBuiltinSkills();
+            const wsSkills = (state && state.workspaceCtx && Array.isArray(state.workspaceCtx.skills))
+                ? state.workspaceCtx.skills : [];
+            if (!query) {
+                return {
+                    runbooks: allBuiltin,
+                    workspace_skills: wsSkills.map((s) => ({ name: s.name, description: s.description })),
+                };
+            }
+            const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+            const matches = [];
+            for (const item of allBuiltin) {
+                const full = skills.readBuiltinSkill(item.name);
+                const hay = (item.name + ' ' + item.description + ' ' + (full ? full.body : '')).toLowerCase();
+                if (tokens.some((tok) => hay.includes(tok))) {
+                    matches.push({ kind: 'runbook', name: item.name, description: item.description });
+                }
+            }
+            for (const ws of wsSkills) {
+                const hay = (ws.name + ' ' + (ws.description || '')).toLowerCase();
+                if (tokens.some((tok) => hay.includes(tok))) {
+                    matches.push({ kind: 'workspace_skill', name: ws.name, description: ws.description || '' });
+                }
+            }
+            return {
+                query,
+                matches,
+                hint: matches.length
+                    ? 'Call osan_runbook(name: ...) for kind="runbook" or skill_read(name: ...) for kind="workspace_skill".'
+                    : 'No matches; available runbooks: ' + allBuiltin.map((s) => s.name).join(', '),
+            };
         },
     });
 }
@@ -5310,20 +5685,20 @@ function registerPageSessionTools(registry, { app, state }) {
     }
 
     registry.register({
-        name: 'page_session_create',
-        description: 'Create and open a general-purpose embedded Page Session for ANY http(s) URL (web apps, SaaS, online tools, Gemini, ChatGPT, etc.) inside desktop omtn. Supports visible Split View cells OR background (`visible: false`) headless worker mode, custom viewport, group/tags, isolated cookie partitions (`"default"` shared per-profile, `"ephemeral"` clean per-session, or a named partition), auto-close timeout/policy, and optional YOLO auto-approve. Automatically added to this Osan conversation scope.',
+        name: 'page_create',
+        description: 'Create and open a local embedded Page Session for any http(s) URL (Gemini, ChatGPT, Claude, SaaS, web apps). Supports visible Split View cells or hidden background workers (`visible: false`), custom viewport, group/tags, cookie partition (`"default"`, `"ephemeral"`, or named), auto-close policy, and YOLO.',
         risk: 'mutating',
         input_schema: {
             type: 'object',
             properties: {
                 url: { type: 'string', description: 'Target http(s) URL (default "https://gemini.google.com/app").' },
-                name: { type: 'string', description: 'Optional display name (e.g. "report-scraper-1" or "Gemini Carbon").' },
+                name: { type: 'string', description: 'Optional display name.' },
                 group: { type: 'string', description: 'Optional sidebar group name (default "Web Pages").' },
-                tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags for organizing/filtering batch workers.' },
+                tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags.' },
                 preset: { type: 'string', enum: ['gemini', 'chatgpt', 'claude', 'custom'], description: 'Optional site adapter preset.' },
                 yolo: { type: 'boolean', description: 'Enable YOLO auto-approve for safe allowlisted Allow/Continue prompts (default false).' },
-                visible: { type: 'boolean', description: 'If false, run as a hidden background worker page at `viewport` size without taking a Split View cell (default true).' },
-                open_in_split: { type: 'boolean', description: 'When visible=true and Split View is open, place directly into an available Split View cell (default true).' },
+                visible: { type: 'boolean', description: 'If false, run as a hidden background worker at `viewport` size (default true).' },
+                open_in_split: { type: 'boolean', description: 'When visible=true and Split View is open, dock into a Split View cell (default true).' },
                 viewport: {
                     type: 'object',
                     properties: {
@@ -5331,15 +5706,15 @@ function registerPageSessionTools(registry, { app, state }) {
                         height: { type: 'number', description: 'Viewport height in CSS px (200..2160, default 800).' },
                     },
                 },
-                partition: { type: 'string', description: 'Cookie/storage partition: "default" (shared per OMT profile, persisted), "ephemeral" (clean temporary store deleted on close), or any custom ASCII name for multi-account isolation.' },
-                timeout_ms: { type: 'number', description: 'Optional hard lifetime in ms after which the page session auto-closes (5000..86400000).' },
+                partition: { type: 'string', description: 'Cookie partition: "default", "ephemeral", or custom ASCII name.' },
+                timeout_ms: { type: 'number', description: 'Optional hard lifetime in ms (5000..86400000).' },
                 close_policy: { type: 'string', enum: ['manual', 'auto_on_complete', 'auto_on_idle'], description: 'Lifecycle close policy (default "manual").' },
             },
         },
         async run(args, ctx) {
             throwIfAborted(ctx && ctx.signal);
             if (!app || typeof app.createPageSession !== 'function') {
-                throw new Error('page_session_create: Page Sessions are not available in this host');
+                throw new Error('page_create: Page Sessions are not available in this host');
             }
             const created = await callWithSignal(() => app.createPageSession({
                 url: args.url || 'https://gemini.google.com/app',
@@ -5384,439 +5759,107 @@ function registerPageSessionTools(registry, { app, state }) {
             };
         },
     });
+    registry.registerAlias('page_session_create', 'page_create');
 
     registry.register({
-        name: 'page_session_close',
-        description: 'Close and delete an authorized embedded Page Session (tears down its native child WebView and removes it from Sidebar/Split View).',
-        risk: 'mutating',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id to close.' },
-            },
-            required: ['session_id'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_session_close');
-            await callWithSignal(() => app.deletePageSession(sid), ctx && ctx.signal);
-            if (state && state.createdSessions) state.createdSessions.delete(sid);
-            return { closed: true, session_id: sid };
-        },
-    });
-
-    registry.register({
-        name: 'page_session_read',
-        description: 'Read high-level state of an authorized Page Session: URL, title, adapter, state (idle|thinking|awaiting_approval|awaiting_user_input|failed|login_required), outcome, failure_code, failure_reason, waiting_summary, page_mode (e.g. chat|task), available_modes, model_label, steps, YOLO flag, auto_approved_count, pending_approval, recent_audit_log, and recent conversation items.',
+        name: 'page_read',
+        description: 'Inspect an authorized Page Session (`view: "state"` default for status/outcome/quiet_ms/active_dialogs/transcript, `"snapshot"` for pruned interactive DOM + shadow DOM + diff via `since`, `"downloads"` to list or read downloaded files, `"screenshot"` for canvas capture).',
         risk: 'readonly',
         input_schema: {
             type: 'object',
             properties: {
                 session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                limit: { type: 'number', description: 'Max transcript items to return (1..60, default 20).' },
+                view: {
+                    type: 'string',
+                    enum: ['state', 'snapshot', 'downloads', 'screenshot'],
+                    description: 'What to read (default "state").',
+                },
+                limit: { type: 'number', description: 'For view="state": max transcript items (1..60, default 20).' },
+                selector: { type: 'string', description: 'For view="snapshot" or "screenshot": optional CSS selector.' },
+                full: { type: 'boolean', description: 'For view="snapshot": include non-interactive nodes (default false).' },
+                max_nodes: { type: 'number', description: 'For view="snapshot": max nodes (20..2500, default 1200).' },
+                max_chars: { type: 'number', description: 'For view="snapshot": max JSON chars (2000..96000, default 48000).' },
+                since: { type: 'string', description: 'For view="snapshot": previous snapshot_id for incremental diff.' },
+                download_id: { type: 'string', description: 'For view="downloads": optional download id or filename to read (omit to list all).' },
+                max_bytes: { type: 'number', description: 'For view="downloads": max bytes to read (1024..8388608, default 2097152).' },
             },
             required: ['session_id'],
         },
         async run(args, ctx) {
             throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_session_read');
+            const sid = assertPageTarget(ctx, args.session_id, 'page_read');
+            const view = String(args.view || 'state');
+            if (view === 'snapshot') {
+                return await callWithSignal(() => app._pageRunAction(sid, 'dom_snapshot', {
+                    selector: args.selector || '',
+                    full: args.full === true,
+                    max_nodes: args.max_nodes,
+                    max_chars: args.max_chars,
+                    since: args.since || '',
+                }, 20000), ctx && ctx.signal);
+            }
+            if (view === 'downloads') {
+                if (!args.download_id) {
+                    const downloads = await callWithSignal(() => app._pageListDownloads(sid), ctx && ctx.signal);
+                    return { ok: true, session_id: sid, count: (downloads || []).length, downloads: downloads || [] };
+                }
+                const res = await callWithSignal(() => app._pageReadDownload(sid, String(args.download_id), args.max_bytes), ctx && ctx.signal);
+                if (res && res.ok && res.encoding === 'base64' && String(res.mime_type || '').startsWith('image/')) {
+                    return {
+                        ok: true,
+                        session_id: sid,
+                        download: res.download,
+                        mime_type: res.mime_type,
+                        truncated: !!res.truncated,
+                        _tool_images: [{
+                            media_type: res.mime_type,
+                            data: res.content,
+                            name: (res.download && res.download.filename) || 'download.png',
+                        }],
+                    };
+                }
+                return res;
+            }
+            if (view === 'screenshot') {
+                if (args.selector) {
+                    const res = await callWithSignal(() => app._pageRunAction(sid, 'eval', {
+                        code: `const el = document.querySelector(${JSON.stringify(String(args.selector))});
+if (!el || el.tagName.toLowerCase() !== 'canvas') return { supported: false, reason: 'selector_not_canvas' };
+try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (e) { return { supported: false, reason: 'canvas_tainted', error: String(e) }; }`,
+                    }), ctx && ctx.signal);
+                    if (res && res.ok && res.result && res.result.supported && res.result.data_url) {
+                        const b64 = String(res.result.data_url).replace(/^data:image\/png;base64,/, '');
+                        return {
+                            ok: true,
+                            source: 'canvas',
+                            session_id: sid,
+                            selector: args.selector,
+                            mime_type: 'image/png',
+                            _tool_images: [{ media_type: 'image/png', data: b64, name: 'page-canvas.png' }],
+                        };
+                    }
+                }
+                return {
+                    supported: false,
+                    session_id: sid,
+                    reason: 'native_webview_raster_snapshot_not_yet_wired',
+                    primary_channel: 'page_read(view:"snapshot")',
+                    guidance: 'Use page_read(view: "snapshot") as the primary inspection channel. Native WKWebView/WebView2 raster screenshot capture is not wired in this build.',
+                };
+            }
             return await callWithSignal(() => app._pageRunAction(sid, 'read_state', {
                 limit: args.limit,
             }), ctx && ctx.signal);
         },
     });
+    registry.registerAlias('page_session_read', 'page_read', (a) => ({ ...a, view: 'state' }));
+    registry.registerAlias('page_dom_snapshot', 'page_read', (a) => ({ ...a, view: 'snapshot' }));
+    registry.registerAlias('page_downloads', 'page_read', (a) => ({ ...a, view: 'downloads' }));
+    registry.registerAlias('page_screenshot', 'page_read', (a) => ({ ...a, view: 'screenshot' }));
 
     registry.register({
-        name: 'page_dom_snapshot',
-        description: 'Read a structured DOM tree snapshot of an authorized Page Session (pierces open Shadow DOM, reports cross-origin iframes). Annotates interactive nodes, computes intervention_score (0..100) for human-intervention prompts, provides stable CSS selectors (data-testid > #id > aria-label > nth-of-type, with " >>> " across shadow roots), and supports incremental diff via `since: <snapshot_id>`.',
-        risk: 'readonly',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                selector: { type: 'string', description: 'Optional CSS selector (supports " >>> " shadow piercing) to scope the snapshot.' },
-                full: { type: 'boolean', description: 'If true, include non-interactive/hidden nodes; default false returns visible + interactive pruned tree.' },
-                max_nodes: { type: 'number', description: 'Max nodes to include (20..2500, default 1200).' },
-                max_chars: { type: 'number', description: 'Max JSON char budget (2000..96000, default 48000).' },
-                since: { type: 'string', description: 'Optional previous snapshot_id to return an incremental diff (added/removed/changed).' },
-            },
-            required: ['session_id'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_dom_snapshot');
-            return await callWithSignal(() => app._pageRunAction(sid, 'dom_snapshot', {
-                selector: args.selector || '',
-                full: args.full === true,
-                max_nodes: args.max_nodes,
-                max_chars: args.max_chars,
-                since: args.since || '',
-            }, 20000), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_wait_for',
-        description: 'Wait on an authorized Page Session until a condition is met (selector_appear, selector_disappear, text_appear, idle, network_idle, or intervention) without blind polling. Prefer watch_subscribe for long background waits.',
-        risk: 'readonly',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                condition: {
-                    type: 'string',
-                    enum: ['selector_appear', 'selector_disappear', 'text_appear', 'idle', 'network_idle', 'intervention'],
-                    description: 'Condition to wait for.',
-                },
-                selector: { type: 'string', description: 'CSS selector (for selector_appear / selector_disappear).' },
-                text: { type: 'string', description: 'Substring to wait for (for text_appear).' },
-                idle_ms: { type: 'number', description: 'Quiet window in ms for idle / network_idle condition (default 1500).' },
-                min_score: { type: 'number', description: 'Min intervention_score for intervention condition (default 45).' },
-                timeout_ms: { type: 'number', description: 'Max wait in ms (500..110000, default 30000).' },
-            },
-            required: ['session_id', 'condition'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_wait_for');
-            const waitMs = Math.max(1000, Math.min(Number(args.timeout_ms) || 30000, 110000));
-            return await callWithSignal(() => app._pageRunAction(sid, 'wait_for', {
-                condition: args.condition,
-                selector: args.selector || '',
-                text: args.text || '',
-                idle_ms: args.idle_ms,
-                min_score: args.min_score,
-                timeout_ms: waitMs,
-            }, waitMs + 5000), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_click',
-        description: 'Click an element on an authorized Page Session (CSS selector first — supports " >>> " shadow piercing; falls back to visible button text or viewport (x,y) coordinates). Returns whether DOM or URL changed after the click.',
-        risk: 'mutating',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                selector: { type: 'string', description: 'Preferred: stable CSS selector from page_dom_snapshot.' },
-                text: { type: 'string', description: 'Fallback: visible button/link text or aria-label.' },
-                x: { type: 'number', description: 'Fallback: viewport X coordinate in CSS pixels.' },
-                y: { type: 'number', description: 'Fallback: viewport Y coordinate in CSS pixels.' },
-            },
-            required: ['session_id'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_click');
-            return await callWithSignal(() => app._pageRunAction(sid, 'click', {
-                selector: args.selector || '',
-                text: args.text || '',
-                x: args.x,
-                y: args.y,
-            }), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_type',
-        description: 'Type text into an input, textarea, or contenteditable element on an authorized Page Session (selector-first, defaults to active element or detected composer). Returns whether DOM changed.',
-        risk: 'mutating',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                text: { type: 'string', description: 'Text to insert.' },
-                selector: { type: 'string', description: 'Optional CSS selector for target input.' },
-                clear: { type: 'boolean', description: 'Clear existing content before typing (default false).' },
-                submit: { type: 'boolean', description: 'Press Enter after typing (default false).' },
-            },
-            required: ['session_id', 'text'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_type');
-            return await callWithSignal(() => app._pageRunAction(sid, 'type', {
-                selector: args.selector || '',
-                text: String(args.text ?? ''),
-                clear: args.clear === true,
-                submit: args.submit === true,
-            }), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_press',
-        description: 'Dispatch a keyboard key press (Enter, Escape, Tab, ArrowDown, etc., with optional modifiers) on an authorized Page Session. Returns whether DOM or URL changed.',
-        risk: 'mutating',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                key: { type: 'string', description: 'Key name (e.g. "Enter", "Escape", "Tab", "Backspace", "ArrowDown").' },
-                selector: { type: 'string', description: 'Optional CSS selector to focus before pressing.' },
-                modifiers: {
-                    type: 'object',
-                    properties: {
-                        ctrl: { type: 'boolean' },
-                        meta: { type: 'boolean' },
-                        shift: { type: 'boolean' },
-                        alt: { type: 'boolean' },
-                    },
-                },
-            },
-            required: ['session_id', 'key'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_press');
-            return await callWithSignal(() => app._pageRunAction(sid, 'press', {
-                key: String(args.key || 'Enter'),
-                selector: args.selector || '',
-                modifiers: args.modifiers || {},
-            }), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_screenshot',
-        description: 'Supplementary visual capture for a Page Session (DOM snapshot is the primary channel). Attempts in-page <canvas> capture when selector points to a canvas, and transparently reports when native WebView raster capture is not wired on this host.',
-        risk: 'readonly',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                selector: { type: 'string', description: 'Optional CSS selector of a <canvas> element to capture.' },
-            },
-            required: ['session_id'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_screenshot');
-            if (args.selector) {
-                const res = await callWithSignal(() => app._pageRunAction(sid, 'eval', {
-                    code: `const el = document.querySelector(${JSON.stringify(String(args.selector))});
-if (!el || el.tagName.toLowerCase() !== 'canvas') return { supported: false, reason: 'selector_not_canvas' };
-try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (e) { return { supported: false, reason: 'canvas_tainted', error: String(e) }; }`,
-                }), ctx && ctx.signal);
-                if (res && res.ok && res.result && res.result.supported && res.result.data_url) {
-                    const b64 = String(res.result.data_url).replace(/^data:image\/png;base64,/, '');
-                    return {
-                        ok: true,
-                        source: 'canvas',
-                        session_id: sid,
-                        selector: args.selector,
-                        mime_type: 'image/png',
-                        _tool_images: [{ media_type: 'image/png', data: b64, name: 'page-canvas.png' }],
-                    };
-                }
-            }
-            return {
-                supported: false,
-                session_id: sid,
-                reason: 'native_webview_raster_snapshot_not_yet_wired',
-                primary_channel: 'page_dom_snapshot',
-                guidance: 'Use page_dom_snapshot (structured DOM + Shadow DOM + interactive rects + intervention_score) as the primary inspection channel. Native WKWebView/WebView2 raster screenshot capture is not wired in this build.',
-            };
-        },
-    });
-
-    registry.register({
-        name: 'page_eval',
-        description: 'Evaluate an async JavaScript snippet inside an authorized Page Session (REPL-style) and return its JSON-serializable result directly. Distinct from page_inject_script (which registers persistent probes). Use `return ...` in the snippet to return structured data.',
-        risk: 'dangerous',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                code: { type: 'string', description: 'Async JavaScript function body to evaluate (receives `omt`; use `return <json>` to return data).' },
-                timeout_ms: { type: 'number', description: 'Optional evaluation timeout in ms (1000..60000, default 15000).' },
-            },
-            required: ['session_id', 'code'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_eval');
-            const waitMs = Math.max(1000, Math.min(Number(args.timeout_ms) || 15000, 60000));
-            return await callWithSignal(() => app._pageRunAction(sid, 'eval', {
-                code: String(args.code || ''),
-            }, waitMs), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_downloads',
-        description: 'List files downloaded by an authorized Page Session (captured automatically via native on_download into a per-page directory), optionally read a downloaded file (UTF-8 text, base64, or multimodal image block for PNG/JPEG/WebP), and optionally save UTF-8 output into an authorized local workspace path.',
-        risk: 'readonly',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                download_id: { type: 'string', description: 'Optional download id or filename to read (omit to list all downloads).' },
-                read: { type: 'boolean', description: 'When download_id is given, read its contents (default true when download_id is set).' },
-                max_bytes: { type: 'number', description: 'Max bytes to read (1024..8388608, default 2097152).' },
-            },
-            required: ['session_id'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_downloads');
-            if (!args.download_id) {
-                const downloads = await callWithSignal(() => app._pageListDownloads(sid), ctx && ctx.signal);
-                return { ok: true, session_id: sid, count: (downloads || []).length, downloads: downloads || [] };
-            }
-            const res = await callWithSignal(() => app._pageReadDownload(sid, String(args.download_id), args.max_bytes), ctx && ctx.signal);
-            if (res && res.ok && res.encoding === 'base64' && String(res.mime_type || '').startsWith('image/')) {
-                return {
-                    ok: true,
-                    session_id: sid,
-                    download: res.download,
-                    mime_type: res.mime_type,
-                    truncated: !!res.truncated,
-                    _tool_images: [{
-                        media_type: res.mime_type,
-                        data: res.content,
-                        name: (res.download && res.download.filename) || 'download.png',
-                    }],
-                };
-            }
-            return res;
-        },
-    });
-
-    registry.register({
-        name: 'page_upload_file',
-        description: 'Upload a local file (from a granted Osan directory via path/root_id, or a previously captured page download via download_id) into a real <input type="file"> on an authorized Page Session. Automatically picks the best matching file input by `accept` attribute (or uses explicit `selector`), assigns `HTMLInputElement.files` via DataTransfer, dispatches input+change events, and verifies attachment chips.',
-        risk: 'mutating',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                path: { type: 'string', description: 'Local file path inside a granted directory (relative or absolute within a granted folder from file_roots). Mutually exclusive with download_id.' },
-                root_id: { type: 'string', description: 'Optional local grant root_id from file_roots.' },
-                download_id: { type: 'string', description: 'Optional download id or filename previously captured on this Page Session to re-upload.' },
-                selector: { type: 'string', description: 'Optional explicit CSS selector for the target <input type="file">.' },
-                filename: { type: 'string', description: 'Optional override filename presented to the page.' },
-                mime_type: { type: 'string', description: 'Optional override MIME type (inferred from filename if omitted).' },
-                timeout_ms: { type: 'number', description: 'Optional upload timeout in ms (default 15000).' },
-            },
-            required: ['session_id'],
-        },
-        async run(args, ctx) {
-            const signal = ctx && ctx.signal;
-            throwIfAborted(signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_upload_file');
-            if (!app || typeof app._pageUploadFile !== 'function') {
-                throw new Error('page_upload_file: not available in this host');
-            }
-            const downloadId = args.download_id ? String(args.download_id).trim() : '';
-            if (downloadId) {
-                return await callWithSignal(() => app._pageUploadFile(sid, {
-                    downloadId,
-                    selector: args.selector ? String(args.selector) : '',
-                    filename: args.filename ? String(args.filename) : '',
-                    mimeType: args.mime_type ? String(args.mime_type) : '',
-                    timeoutMs: Number(args.timeout_ms) || 15000,
-                }), signal);
-            }
-            const rawPath = args.path ? String(args.path).trim() : '';
-            if (!rawPath) {
-                throw new Error('page_upload_file: either `path` (from a granted local directory) or `download_id` is required');
-            }
-            const mods = typeof window !== 'undefined' ? window.__omtAgentWorkspace : null;
-            const invoke = (app && typeof app._hostInvoke === 'function' ? app._hostInvoke : null)
-                || (typeof window !== 'undefined' && typeof window.__omtInvoke === 'function' ? window.__omtInvoke : null);
-            if (!mods || !invoke) {
-                throw new Error('page_upload_file: local directory grants require the desktop native shell (omtn-desktop)');
-            }
-            const target = await resolveLocalGrantTarget(
-                mods,
-                invoke,
-                state,
-                { root_id: args.root_id, path: rawPath },
-                signal,
-                { write: false },
-            );
-            return await callWithSignal(() => app._pageUploadFile(sid, {
-                rootId: target.grant.root_id,
-                relPath: target.relPath,
-                selector: args.selector ? String(args.selector) : '',
-                filename: args.filename ? String(args.filename) : '',
-                mimeType: args.mime_type ? String(args.mime_type) : '',
-                timeoutMs: Number(args.timeout_ms) || 15000,
-            }), signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_inject_script',
-        description: 'Inject a JS probe or monkeypatch script into an authorized Page Session (bound to its origin, max 64 KiB, SHA-256 audited). Injected scripts can push custom events onto Osan\'s event bus via `window.__omt.emit(name, payload)` (received by watch_subscribe `page_script_event`) and may return a cleanup function invoked on eject. Set `persist: true` to auto-reinstall across page navigations/reloads on the same origin.',
-        risk: 'dangerous',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                code: { type: 'string', description: 'JavaScript function body to execute inside the page (receives `omt` and `injectionId`; may return a cleanup function).' },
-                name: { type: 'string', description: 'Short human-readable probe name (for listing and audit logs).' },
-                world: { type: 'string', enum: ['isolated', 'main'], description: 'Execution scope: "isolated" (default, lexical strict scope shadowing bridge internals) or "main" (explicitly allows monkeypatching window.fetch/XHR/etc.).' },
-                persist: { type: 'boolean', description: 'Automatically re-inject after future full-page navigations/reloads matching the bound origin (default false).' },
-                origin: { type: 'string', description: 'Optional explicit origin lock (defaults to current page origin; cross-origin injection is blocked).' },
-            },
-            required: ['session_id', 'code'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_inject_script');
-            return await callWithSignal(() => app._pageInjectScript(sid, {
-                code: String(args.code || ''),
-                name: args.name ? String(args.name) : '',
-                world: args.world || 'isolated',
-                persist: args.persist === true,
-                origin: args.origin ? String(args.origin) : '',
-            }), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_eject_script',
-        description: 'Remove an injected script from an authorized Page Session (stops persist re-injection, invokes its returned cleanup function if any, and writes an audit record).',
-        risk: 'mutating',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-                injection_id: { type: 'string', description: 'injection_id returned by page_inject_script.' },
-            },
-            required: ['session_id', 'injection_id'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_eject_script');
-            return await callWithSignal(() => app._pageEjectScript(sid, String(args.injection_id || '')), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_list_scripts',
-        description: 'List active injected scripts, script injection audit log, and built-in Human Intervention Probe metadata on an authorized Page Session.',
-        risk: 'readonly',
-        input_schema: {
-            type: 'object',
-            properties: {
-                session_id: { type: 'string', description: 'Authorized Page Session id.' },
-            },
-            required: ['session_id'],
-        },
-        async run(args, ctx) {
-            throwIfAborted(ctx && ctx.signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_list_scripts');
-            return await callWithSignal(() => app._pageListScripts(sid), ctx && ctx.signal);
-        },
-    });
-
-    registry.register({
-        name: 'page_session_prompt',
-        description: 'Send a text prompt into an authorized Page Session (Gemini Carbon, ChatGPT, Claude, etc.). Optionally wait for turn completion or intervention; for long turns prefer wait: false + watch_subscribe(["page_intervention", "page_dom_idle"]).',
+        name: 'page_prompt',
+        description: 'Send a text prompt into an authorized AI Page Session (Gemini, ChatGPT, Claude, etc.). Prefer wait=false + watch_subscribe(["page_turn_done", "page_stalled", "page_intervention"]) for long tasks.',
         risk: 'mutating',
         input_schema: {
             type: 'object',
@@ -5832,7 +5875,7 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
             throwIfAborted(signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_session_prompt');
+            const sid = assertPageTarget(ctx, args.session_id, 'page_prompt');
             const sent = await callWithSignal(() => app._pageRunAction(sid, 'send_prompt', {
                 text: String(args.text || ''),
                 selector: args.selector || '',
@@ -5842,10 +5885,11 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
             return { ...sent, waited_event: ev };
         },
     });
+    registry.registerAlias('page_session_prompt', 'page_prompt');
 
     registry.register({
-        name: 'page_session_control',
-        description: 'Control an authorized Page Session: show/focus a background or detached page in UI (show, focus), demote to background (hide), toggle YOLO mode (set_yolo), switch site mode such as Chat/Task idempotently (set_mode), hot-update site adapter/YOLO rules (set_rules), approve/deny a pending prompt, stop generation, navigate/reload/back/forward, or read the YOLO auto-click audit_log.',
+        name: 'page_act',
+        description: 'Interact with DOM elements on an authorized Page Session: `click` (selector/text/x,y), `type` (insert text), `press` (keyboard key), `wait_for` (short wait for selector/text/idle/network_idle/intervention), or `upload_file` (inject local granted file or page download into <input type="file">).',
         risk: 'mutating',
         input_schema: {
             type: 'object',
@@ -5853,16 +5897,140 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
                 session_id: { type: 'string', description: 'Authorized Page Session id.' },
                 action: {
                     type: 'string',
-                    enum: ['show', 'focus', 'hide', 'set_yolo', 'set_mode', 'set_rules', 'approve', 'deny', 'stop', 'navigate', 'reload', 'back', 'forward', 'audit_log'],
+                    enum: ['click', 'type', 'press', 'wait_for', 'upload_file'],
+                    description: 'Interaction to perform.',
                 },
-                open_in_split: { type: 'boolean', description: 'For show/focus: prefer placing in an available Split View cell when Split View is active (default true).' },
+                selector: { type: 'string', description: 'CSS selector (supports " >>> " shadow piercing).' },
+                text: { type: 'string', description: 'For click (button text), type (text to insert), or wait_for(text_appear).' },
+                x: { type: 'number', description: 'For click: fallback viewport X.' },
+                y: { type: 'number', description: 'For click: fallback viewport Y.' },
+                clear: { type: 'boolean', description: 'For type: clear existing content first (default false).' },
+                submit: { type: 'boolean', description: 'For type: press Enter after typing (default false).' },
+                key: { type: 'string', description: 'For press: key name (e.g. "Enter", "Escape", "Tab").' },
+                modifiers: {
+                    type: 'object',
+                    properties: { ctrl: { type: 'boolean' }, meta: { type: 'boolean' }, shift: { type: 'boolean' }, alt: { type: 'boolean' } },
+                },
+                condition: {
+                    type: 'string',
+                    enum: ['selector_appear', 'selector_disappear', 'text_appear', 'idle', 'network_idle', 'intervention'],
+                    description: 'For wait_for: condition to wait for.',
+                },
+                idle_ms: { type: 'number', description: 'For wait_for: quiet window in ms (default 1500).' },
+                min_score: { type: 'number', description: 'For wait_for(intervention): min intervention_score (default 45).' },
+                timeout_ms: { type: 'number', description: 'For wait_for/upload_file: timeout in ms.' },
+                path: { type: 'string', description: 'For upload_file: local file path inside a granted directory (from file_roots).' },
+                root_id: { type: 'string', description: 'For upload_file: optional local grant root_id.' },
+                download_id: { type: 'string', description: 'For upload_file: previously captured page download id/filename to re-upload.' },
+                filename: { type: 'string', description: 'For upload_file: optional override filename.' },
+                mime_type: { type: 'string', description: 'For upload_file: optional override MIME type.' },
+            },
+            required: ['session_id', 'action'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_act');
+            const act = String(args.action || '');
+            if (act === 'click') {
+                return await callWithSignal(() => app._pageRunAction(sid, 'click', {
+                    selector: args.selector || '',
+                    text: args.text || '',
+                    x: args.x,
+                    y: args.y,
+                }), signal);
+            }
+            if (act === 'type') {
+                return await callWithSignal(() => app._pageRunAction(sid, 'type', {
+                    selector: args.selector || '',
+                    text: String(args.text ?? ''),
+                    clear: args.clear === true,
+                    submit: args.submit === true,
+                }), signal);
+            }
+            if (act === 'press') {
+                return await callWithSignal(() => app._pageRunAction(sid, 'press', {
+                    key: String(args.key || 'Enter'),
+                    selector: args.selector || '',
+                    modifiers: args.modifiers || {},
+                }), signal);
+            }
+            if (act === 'wait_for') {
+                const waitMs = Math.max(1000, Math.min(Number(args.timeout_ms) || 30000, 110000));
+                return await callWithSignal(() => app._pageRunAction(sid, 'wait_for', {
+                    condition: args.condition || 'idle',
+                    selector: args.selector || '',
+                    text: args.text || '',
+                    idle_ms: args.idle_ms,
+                    min_score: args.min_score,
+                    timeout_ms: waitMs,
+                }, waitMs + 5000), signal);
+            }
+            if (act === 'upload_file') {
+                if (!app || typeof app._pageUploadFile !== 'function') {
+                    throw new Error('page_act(upload_file): not available in this host');
+                }
+                const downloadId = args.download_id ? String(args.download_id).trim() : '';
+                if (downloadId) {
+                    return await callWithSignal(() => app._pageUploadFile(sid, {
+                        downloadId,
+                        selector: args.selector ? String(args.selector) : '',
+                        filename: args.filename ? String(args.filename) : '',
+                        mimeType: args.mime_type ? String(args.mime_type) : '',
+                        timeoutMs: Number(args.timeout_ms) || 15000,
+                    }), signal);
+                }
+                const rawPath = args.path ? String(args.path).trim() : '';
+                if (!rawPath) {
+                    throw new Error('page_act(upload_file): either `path` (from a granted local directory) or `download_id` is required');
+                }
+                const mods = typeof window !== 'undefined' ? window.__omtAgentWorkspace : null;
+                const invoke = (app && typeof app._hostInvoke === 'function' ? app._hostInvoke : null)
+                    || (typeof window !== 'undefined' && typeof window.__omtInvoke === 'function' ? window.__omtInvoke : null);
+                if (!mods || !invoke) {
+                    throw new Error('page_act(upload_file): local directory grants require the desktop native shell (omtn-desktop)');
+                }
+                const target = await resolveLocalGrantTarget(
+                    mods, invoke, state, { root_id: args.root_id, path: rawPath }, signal, { write: false },
+                );
+                return await callWithSignal(() => app._pageUploadFile(sid, {
+                    rootId: target.grant.root_id,
+                    relPath: target.relPath,
+                    selector: args.selector ? String(args.selector) : '',
+                    filename: args.filename ? String(args.filename) : '',
+                    mimeType: args.mime_type ? String(args.mime_type) : '',
+                    timeoutMs: Number(args.timeout_ms) || 15000,
+                }), signal);
+            }
+            throw new Error('page_act: unsupported action: ' + act);
+        },
+    });
+    registry.registerAlias('page_click', 'page_act', (a) => ({ ...a, action: 'click' }));
+    registry.registerAlias('page_type', 'page_act', (a) => ({ ...a, action: 'type' }));
+    registry.registerAlias('page_press', 'page_act', (a) => ({ ...a, action: 'press' }));
+    registry.registerAlias('page_wait_for', 'page_act', (a) => ({ ...a, action: 'wait_for' }));
+    registry.registerAlias('page_upload_file', 'page_act', (a) => ({ ...a, action: 'upload_file' }));
+
+    registry.register({
+        name: 'page_control',
+        description: 'Control an authorized Page Session: show/focus/hide, set_yolo, set_mode (e.g. chat/task), set_rules, approve/deny pending prompt, stop generation (auto-confirms cancel dialog), navigate/reload/back/forward, read audit_log, or close/delete the page session.',
+        risk: 'mutating',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                action: {
+                    type: 'string',
+                    enum: ['show', 'focus', 'hide', 'set_yolo', 'set_mode', 'set_rules', 'approve', 'deny', 'stop', 'navigate', 'reload', 'back', 'forward', 'audit_log', 'close'],
+                },
+                open_in_split: { type: 'boolean', description: 'For show/focus: dock in Split View when available (default true).' },
                 value: { type: 'boolean', description: 'For set_yolo: true/false.' },
-                mode: { type: 'string', description: 'For set_mode: target mode id from customRules.mode_toggles (e.g. "task" or "chat"). Idempotent if already active.' },
-                selector: { type: 'string', description: 'For set_mode: optional CSS selector override for the mode toggle button.' },
+                mode: { type: 'string', description: 'For set_mode: target mode id (e.g. "task" or "chat").' },
+                selector: { type: 'string', description: 'For set_mode: optional CSS selector override.' },
                 url: { type: 'string', description: 'For navigate: target http(s) URL.' },
                 rules: {
                     type: 'object',
-                    description: 'For set_rules: custom adapter/YOLO rules ({ adapter?, approval_container_selectors?, approve_button_texts?, deny_button_texts?, keyword_patterns?, extra_deny_patterns?, allow_legal_accept?, allow_send_click?, allow_cookie_accept?, composer_selectors?, send_button_selectors?, stop_button_selectors?, busy_selectors?, waiting_user_selectors?, error_selectors?, mode_toggles?, mode_picker_selectors?, message_selectors?, idle_ms? }).',
+                    description: 'For set_rules: custom adapter/YOLO/stall rules.',
                 },
             },
             required: ['session_id', 'action'],
@@ -5870,11 +6038,16 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
         async run(args, ctx) {
             const signal = ctx && ctx.signal;
             throwIfAborted(signal);
-            const sid = assertPageTarget(ctx, args.session_id, 'page_session_control');
+            const sid = assertPageTarget(ctx, args.session_id, 'page_control');
             const act = String(args.action || '');
+            if (act === 'close') {
+                await callWithSignal(() => app.deletePageSession(sid), signal);
+                if (state && state.createdSessions) state.createdSessions.delete(sid);
+                return { closed: true, session_id: sid };
+            }
             if (act === 'show' || act === 'focus') {
                 if (typeof app.showPageSession !== 'function') {
-                    throw new Error('page_session_control: show/focus is not available in this host');
+                    throw new Error('page_control: show/focus is not available in this host');
                 }
                 return await callWithSignal(() => app.showPageSession(sid, {
                     openInSplit: args.open_in_split !== false,
@@ -5884,7 +6057,7 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
             }
             if (act === 'hide') {
                 if (typeof app.hidePageSession !== 'function') {
-                    throw new Error('page_session_control: hide is not available in this host');
+                    throw new Error('page_control: hide is not available in this host');
                 }
                 return await callWithSignal(() => app.hidePageSession(sid), signal);
             }
@@ -5917,4 +6090,63 @@ try { return { supported: true, data_url: el.toDataURL('image/png') }; } catch (
             return await callWithSignal(() => app._pageRunAction(sid, act, {}), signal);
         },
     });
+    registry.registerAlias('page_session_control', 'page_control');
+    registry.registerAlias('page_session_close', 'page_control', (a) => ({ ...a, action: 'close' }));
+
+    registry.register({
+        name: 'page_script',
+        description: 'Run or manage custom JavaScript inside an authorized Page Session: `eval` (one-shot async JS returning JSON), `inject` (origin-locked persistent probe emitting `window.__omt.emit`), `eject` (remove injected script), or `list` (list active probes and audit log).',
+        risk: 'dangerous',
+        input_schema: {
+            type: 'object',
+            properties: {
+                session_id: { type: 'string', description: 'Authorized Page Session id.' },
+                action: {
+                    type: 'string',
+                    enum: ['eval', 'inject', 'eject', 'list'],
+                    description: 'Script operation (default "eval").',
+                },
+                code: { type: 'string', description: 'For eval/inject: JS function body.' },
+                name: { type: 'string', description: 'For inject: short probe name.' },
+                world: { type: 'string', enum: ['isolated', 'main'], description: 'For inject: execution world (default "isolated").' },
+                persist: { type: 'boolean', description: 'For inject: auto-reinstall across navigations on same origin (default false).' },
+                origin: { type: 'string', description: 'For inject: optional explicit origin lock.' },
+                injection_id: { type: 'string', description: 'For eject: injection_id returned by inject.' },
+                timeout_ms: { type: 'number', description: 'For eval: timeout in ms (1000..60000, default 15000).' },
+            },
+            required: ['session_id', 'action'],
+        },
+        async run(args, ctx) {
+            const signal = ctx && ctx.signal;
+            throwIfAborted(signal);
+            const sid = assertPageTarget(ctx, args.session_id, 'page_script');
+            const act = String(args.action || 'eval');
+            if (act === 'eval') {
+                const waitMs = Math.max(1000, Math.min(Number(args.timeout_ms) || 15000, 60000));
+                return await callWithSignal(() => app._pageRunAction(sid, 'eval', {
+                    code: String(args.code || ''),
+                }, waitMs), signal);
+            }
+            if (act === 'inject') {
+                return await callWithSignal(() => app._pageInjectScript(sid, {
+                    code: String(args.code || ''),
+                    name: args.name ? String(args.name) : '',
+                    world: args.world || 'isolated',
+                    persist: args.persist === true,
+                    origin: args.origin ? String(args.origin) : '',
+                }), signal);
+            }
+            if (act === 'eject') {
+                return await callWithSignal(() => app._pageEjectScript(sid, String(args.injection_id || '')), signal);
+            }
+            if (act === 'list') {
+                return await callWithSignal(() => app._pageListScripts(sid), signal);
+            }
+            throw new Error('page_script: unsupported action: ' + act);
+        },
+    });
+    registry.registerAlias('page_eval', 'page_script', (a) => ({ ...a, action: 'eval' }));
+    registry.registerAlias('page_inject_script', 'page_script', (a) => ({ ...a, action: 'inject' }));
+    registry.registerAlias('page_eject_script', 'page_script', (a) => ({ ...a, action: 'eject' }));
+    registry.registerAlias('page_list_scripts', 'page_script', (a) => ({ ...a, action: 'list' }));
 }

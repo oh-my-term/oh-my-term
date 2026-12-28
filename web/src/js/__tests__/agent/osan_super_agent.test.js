@@ -700,9 +700,10 @@ describe('Osan about itself', () => {
         ]));
         for (const skill of skillsMod.BUILTIN_SKILLS) {
             const named = skill.body.match(/\b(?:session|terminal|acp_session|omt|osan|device|plan|goal|mcp|file|skill|js)_[a-z_]+\b/g) || [];
-            // Field names of tool arguments and results, not tools.
+            // Field names and event names, not tools.
             const fields = new Set(['session_id', 'device_id', 'agent_id', 'acp_agents', 'acp_state',
-                'acp_pending_perms', 'session_diagnostics', 'sessions_summary', 'devices_summary']);
+                'acp_pending_perms', 'session_diagnostics', 'sessions_summary', 'devices_summary',
+                'session_ended', 'session_interrupted_recovery']);
             for (const tool of named) {
                 if (/_\*$|_$/.test(tool) || fields.has(tool)) continue;
                 expect(known.has(tool), skill.name + ' names ' + tool).toBe(true);
@@ -814,5 +815,85 @@ describe('provider: model list and native errors', () => {
         const error = await transport.postStream({ url: 'https://x.test', headers: {}, body: {}, onText: () => {} }).catch((e) => e);
         expect(error.status).toBe(400);
         expect(imageRejection(error)).toBe('unsupported');
+    });
+
+    it('supports progressive on-demand tool loading (core tools initially, packs via tool_load), session_file upload/delete, and knowledge discovery via osan_runbook', async () => {
+        const state = { createdSessions: new Map(), plan: [] };
+        const app = {
+            _shellInfo: { platform: 'macos', desktop_shell: true, page_sessions: true, agent: { secrets: true, http: true, fs: true, mcp: false } },
+            _fileSend: vi.fn((msg, cb) => {
+                if (msg.type === 'file_write') cb({ status: 'ok' });
+                else if (msg.type === 'file_delete') cb({ status: 'ok' });
+                return true;
+            }),
+            terminals: { 'dev1~s1': { ws: { readyState: 1 }, e2eReady: true, isAcp: true, acpView: { cwd: '/work' } } },
+            sessions: [{ id: 'dev1~s1', device_id: 'dev1', session_kind: 'acp', cwd: '/work', status: 'running' }],
+        };
+        const registry = createBuiltinTools({ app, state });
+        const { harness } = makeHarness({
+            app,
+            registry,
+            config: {
+                state,
+                deferredTools: true,
+                scope: { mode: 'scoped', deviceIds: ['dev1'], sessionIds: ['dev1~s1'] },
+            },
+        });
+
+        // Initial model-visible tools are ONLY the core set (no page_* or remote_files bloat).
+        const initialDefs = registry.defs(harness._effectiveModelTools());
+        const initialNames = initialDefs.map((d) => d.name);
+        expect(initialNames).toContain('tool_load');
+        expect(initialNames).toContain('osan_runbook');
+        expect(initialNames).toContain('watch_subscribe');
+        expect(initialNames.some((n) => n.startsWith('page_'))).toBe(false);
+        expect(initialNames.some((n) => n.startsWith('session_file_'))).toBe(false);
+
+        // System prompt advertises on-demand packs & built-in runbooks (including page-session-automation & gemini-task-playbook).
+        const sys = harness._systemPrompt();
+        expect(sys).toContain('On-demand tool packs');
+        expect(sys).toContain('- page_sessions (6 tools):');
+        expect(sys).toContain('- page-session-automation:');
+        expect(sys).toContain('- gemini-task-playbook:');
+
+        // Loading page_sessions pack activates all 6 unified page_* tools.
+        const loadPage = await registry.execute('tool_load', { groups: ['page_sessions'] }, harness._toolContext());
+        expect(loadPage.ok).toBe(true);
+        expect(loadPage.result.loaded).toEqual(['page_act', 'page_control', 'page_create', 'page_prompt', 'page_read', 'page_script']);
+        const afterPage = registry.defs(harness._effectiveModelTools()).map((d) => d.name);
+        expect(afterPage).toContain('page_read');
+        expect(afterPage).toContain('page_control');
+
+        // Keyword query loads remote_files pack including upload & delete.
+        const loadFiles = await registry.execute('tool_load', { query: 'upload delete remote' }, harness._toolContext());
+        expect(loadFiles.ok).toBe(true);
+        expect(loadFiles.result.loaded).toContain('session_file_upload');
+        expect(loadFiles.result.loaded).toContain('session_file_delete');
+
+        // Run remote upload + delete on authorized session.
+        const up = await registry.execute('session_file_upload', {
+            session_id: 'dev1~s1',
+            path: 'hello.txt',
+            content: 'hello world',
+        }, harness._toolContext());
+        expect(up.ok).toBe(true);
+        expect(up.result.uploaded).toBe(true);
+        expect(up.result.path).toBe('/work/hello.txt');
+
+        const del = await registry.execute('session_file_delete', {
+            session_id: 'dev1~s1',
+            path: 'hello.txt',
+        }, harness._toolContext());
+        expect(del.ok).toBe(true);
+        expect(del.result.deleted).toBe(true);
+
+        // osan_runbook supports keyword discovery and opening gemini-task-playbook.
+        const searchRb = await registry.execute('osan_runbook', { query: 'gemini task' }, harness._toolContext());
+        expect(searchRb.ok).toBe(true);
+        expect(searchRb.result.matches.some((m) => m.name === 'gemini-task-playbook')).toBe(true);
+        const openRb = await registry.execute('osan_runbook', { name: 'gemini-task-playbook' }, harness._toolContext());
+        expect(openRb.ok).toBe(true);
+        expect(openRb.result.content).toContain('page_control');
+        expect(openRb.result.content).toContain('cancelled');
     });
 });

@@ -181,13 +181,13 @@ describe('B2: Osan settings tabbed layout, cross-tab search, danger emphasis & d
         expect(host.querySelector('#osan-settings-tab-diagnostics').hidden).toBe(false);
         expect(host.querySelector('#osan-settings-tab-basic').hidden).toBe(true);
 
-        // Cross-tab search finds `page_dom_snapshot` inside Tools tab even while on Diagnostics.
+        // Cross-tab search finds `page_read` inside Tools tab even while on Diagnostics.
         const search = host.querySelector('#agentSettingsSearch');
-        search.value = 'page_dom_snapshot';
+        search.value = 'page_read';
         search.dispatchEvent(new Event('input'));
         expect(host.querySelector('#osan-settings-tab-tools').hidden).toBe(false);
         expect(host.querySelector('#osan-settings-tab-diagnostics').hidden).toBe(true);
-        expect(host.querySelector('.agent-tool-item-row.is-search-hit')?.textContent).toContain('page_dom_snapshot');
+        expect(host.querySelector('.agent-tool-item-row.is-search-hit')?.textContent).toContain('page_read');
 
         // Clearing search returns to the remembered tab (`diagnostics`).
         search.value = '';

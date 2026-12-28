@@ -2495,7 +2495,10 @@ mod tests {
         assert!(script.contains("generation_error"));
         assert!(script.contains("awaiting_user_input_never_yolo"));
         assert!(script.contains("state !== 'awaiting_user_input'"));
-        assert!(script.contains("function deriveTurnOutcome(stObj)"));
+        assert!(script.contains("function deriveTurnOutcome(stObj, items)"));
+        assert!(script.contains("function detectActiveDialogs()"));
+        assert!(script.contains("function detectCancelledTurn(items)"));
+        assert!(script.contains("stopped_by_user"));
 
         // C: real input[type="file"] upload with accept scoring + chip check
         assert!(script.contains("function scoreFileInputForUpload(inputEl, filename, mimeType)"));

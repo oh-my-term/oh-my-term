@@ -389,6 +389,9 @@ pub fn build_bridge_init_script(
   let lastDomMutationAt = Date.now();
   let hadActivitySinceIdle = false;
   let domIdleEmittedForBurst = false;
+  let thinkingStartedAt = 0;
+  let stalledEmittedForBurst = false;
+  let lastReplyCharsObserved = 0;
   let activeNetworkRequests = 0;
   let lastNetworkActivityAt = Date.now();
   let snapshotSeq = 0;
@@ -1463,7 +1466,11 @@ pub fn build_bridge_init_script(
     if (custom.length) return custom;
     const adapter = detectAdapter();
     if (adapter === 'gemini') {{
-      return ['button[data-test-id="bard-mode-menu-button"]'];
+      return [
+        'button[data-test-id="bard-mode-menu-button"]',
+        'button[aria-label*="mode picker" i]',
+        'button[aria-label*="currently" i]',
+      ];
     }}
     return [];
   }}
@@ -1511,12 +1518,14 @@ pub fn build_bridge_init_script(
       }}
     }}
     if (!modelLabel) {{
-      const headerScope = document.querySelector('header, nav, [role="banner"]') || document.body;
+      const headerScope = document.querySelector('header, nav, [role="banner"]');
       const headerText = normText(headerScope ? headerScope.innerText : '').slice(0, 600);
       const mModel = headerText.match(/Gemini\s+[A-Za-z0-9.+-]+(?:\s+[A-Za-z0-9.+-]+)?/i)
         || headerText.match(/ChatGPT\s+[A-Za-z0-9.+-]+/i)
         || headerText.match(/Claude\s+[A-Za-z0-9.+-]+/i);
-      if (mModel) modelLabel = mModel[0].trim();
+      if (mModel && !/\b(?:you\s+said|said)\b/i.test(mModel[0])) {{
+        modelLabel = mModel[0].trim();
+      }}
     }}
     const bodyHead = normText(document.body ? document.body.innerText : '').slice(0, 2000);
     const mSteps = bodyHead.match(/\b(\d+\s*\/\s*\d+\s*steps?)\b/i);
@@ -1619,7 +1628,56 @@ pub fn build_bridge_init_script(
     return {{ state: 'idle', approval: null, blocker: null, waitingUser: null, failure: null, stopBtn: null }};
   }}
 
-  function deriveTurnOutcome(stObj) {{
+  function detectActiveDialogs() {{
+    const out = [];
+    const nodes = queryAllDeep(['[role="dialog"]', '[role="alertdialog"]', 'mat-dialog-container', 'dialog[open]'])
+      .filter(isVisible);
+    const seen = new Set();
+    for (const dlg of nodes) {{
+      if (seen.has(dlg)) continue;
+      seen.add(dlg);
+      const text = normText(dlg.innerText || dlg.textContent).slice(0, 300);
+      const btns = Array.from(dlg.querySelectorAll('button, [role="button"]'))
+        .filter(b => isVisible(b) && !isDisabled(b))
+        .slice(0, 8)
+        .map(b => ({{
+          text: normText(b.innerText || b.textContent).slice(0, 80),
+          aria_label: normText(b.getAttribute('aria-label')).slice(0, 80),
+          selector: cssPath(b),
+        }}));
+      if (!text && !btns.length) continue;
+      out.push({{ text, buttons: btns }});
+      if (out.length >= 4) break;
+    }}
+    return out;
+  }}
+
+  function detectCancelledTurn(items) {{
+    const list = Array.isArray(items) && items.length ? items : readTranscriptItems(3);
+    const last = list.length ? list[list.length - 1] : null;
+    const text = last ? String(last.text || '') : '';
+    if (!text) return null;
+    const tail = text.slice(-400);
+    const customPats = Array.isArray(customRules.cancelled_patterns) ? customRules.cancelled_patterns : [];
+    for (const p of customPats) {{
+      const s = String(p || '').trim();
+      if (s && tail.toLowerCase().includes(s.toLowerCase())) {{
+        return {{ failure_code: 'stopped_by_user', failure_reason: s }};
+      }}
+    }}
+    if (/\byou stopped this (?:task|response|generation)\b/i.test(tail)
+      || /\bresponse (?:stopped|cancelled|canceled)\b/i.test(tail)
+      || /(?:已停止(?:此任务|生成|回答)|你已停止)/.test(tail)
+      || /(?:^|\n)Stopped(?:\n|$)/.test(tail)) {{
+      return {{
+        failure_code: 'stopped_by_user',
+        failure_reason: 'Generation was stopped before completion',
+      }};
+    }}
+    return null;
+  }}
+
+  function deriveTurnOutcome(stObj, items) {{
     if (!stObj) return {{ outcome: 'success', failure_code: null, failure_reason: null, waiting_summary: null }};
     if (stObj.state === 'failed') {{
       return {{
@@ -1653,6 +1711,15 @@ pub fn build_bridge_init_script(
         waiting_summary: null,
       }};
     }}
+    const cancelled = detectCancelledTurn(items);
+    if (cancelled) {{
+      return {{
+        outcome: 'cancelled',
+        failure_code: cancelled.failure_code,
+        failure_reason: cancelled.failure_reason,
+        waiting_summary: null,
+      }};
+    }}
     return {{
       outcome: 'success',
       failure_code: null,
@@ -1667,7 +1734,13 @@ pub fn build_bridge_init_script(
     const {{ modelLabel, steps }} = detectModelAndSteps();
     const {{ page_mode, available_modes }} = detectPageMode();
     const composer = findComposer();
-    const outcomeInfo = deriveTurnOutcome(stObj);
+    const items = readTranscriptItems(limit);
+    const outcomeInfo = deriveTurnOutcome(stObj, items);
+    const now = Date.now();
+    const lastItemText = items.length ? String(items[items.length - 1].text || '') : '';
+    const lastReplyChars = lastItemText.length;
+    const lastReplyLines = lastItemText ? lastItemText.split(/\r?\n/).length : 0;
+    const activeDialogs = detectActiveDialogs();
     return {{
       page_id: PAGE_ID,
       url: location.href,
@@ -1676,9 +1749,14 @@ pub fn build_bridge_init_script(
       adapter: detectAdapter(),
       state,
       outcome: state === 'thinking' ? null : outcomeInfo.outcome,
-      failure_code: failure ? failure.failure_code : null,
-      failure_reason: failure ? failure.failure_reason : null,
+      failure_code: state === 'thinking' ? null : (failure ? failure.failure_code : outcomeInfo.failure_code),
+      failure_reason: state === 'thinking' ? null : (failure ? failure.failure_reason : outcomeInfo.failure_reason),
       waiting_summary: waitingUser ? waitingUser.summary : null,
+      quiet_ms: Math.max(0, now - lastDomMutationAt),
+      thinking_ms: state === 'thinking' && thinkingStartedAt > 0 ? Math.max(0, now - thinkingStartedAt) : 0,
+      last_reply_chars: lastReplyChars,
+      last_reply_lines: lastReplyLines,
+      active_dialogs: activeDialogs,
       page_mode,
       available_modes,
       intervention_phase: interventionPhase,
@@ -1710,7 +1788,7 @@ pub fn build_bridge_init_script(
         blocked_reason: 'awaiting_user_input_never_yolo',
       }} : null)),
       active_rules: customRules,
-      items: readTranscriptItems(limit),
+      items,
     }};
   }}
 
@@ -2543,9 +2621,82 @@ pub fn build_bridge_init_script(
       const btn = findStopButton();
       if (!btn) return {{ ok: false, error: 'no active stop button detected' }};
       const beforeFp = domFingerprint();
+      const usedSel = cssPath(btn);
       clickElement(btn);
-      await new Promise(r => setTimeout(r, 180));
-      return {{ ok: true, stopped: true, selector: cssPath(btn), dom_changed: domFingerprint() !== beforeFp }};
+
+      const findStopConfirmButton = () => {{
+        const customConfirm = Array.isArray(customRules.stop_confirm_selectors) ? customRules.stop_confirm_selectors : [];
+        for (const sel of customConfirm) {{
+          const el = querySelectorDeep(sel);
+          if (el && isVisible(el) && !isDisabled(el)) return el;
+        }}
+        const dialogs = queryAllDeep(['[role="dialog"]', '[role="alertdialog"]', 'mat-dialog-container', 'dialog[open]']).filter(isVisible);
+        for (const dlg of dialogs) {{
+          const dlgTxt = normText(dlg.innerText || dlg.textContent).toLowerCase();
+          if (!/(cancel|stop|abort|停止|取消)/.test(dlgTxt)) continue;
+          const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && !isDisabled(b));
+          const confirmBtn = btns.find(b => /^(?:yes,?\s*cancel|yes,?\s*stop|confirm|stop|cancel generation|确认停止|确定停止|确认取消|停止)$/i.test(normText(b.innerText || b.textContent)))
+            || btns.find(b => /yes,?\s*cancel|confirm\s+cancel|stop\s+task/i.test(normText(b.innerText || b.textContent) + ' ' + normText(b.getAttribute('aria-label'))));
+          if (confirmBtn) return confirmBtn;
+        }}
+        return null;
+      }};
+
+      const dismissExtraCancelDialogs = async () => {{
+        let dismissed = 0;
+        for (let pass = 0; pass < 3; pass += 1) {{
+          const dialogs = queryAllDeep(['[role="dialog"]', '[role="alertdialog"]', 'mat-dialog-container', 'dialog[open]']).filter(isVisible);
+          let clickedAny = false;
+          for (const dlg of dialogs) {{
+            const dlgTxt = normText(dlg.innerText || dlg.textContent).toLowerCase();
+            if (!/(cancel response|cancel generation|stop task|停止|取消)/.test(dlgTxt)) continue;
+            const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && !isDisabled(b));
+            const closeBtn = btns.find(b => /^(?:no|close|dismiss|cancel|取消|否|关闭)$/i.test(normText(b.innerText || b.textContent)));
+            if (closeBtn) {{
+              clickElement(closeBtn);
+              dismissed += 1;
+              clickedAny = true;
+              break;
+            }}
+          }}
+          if (!clickedAny) break;
+          await new Promise(r => setTimeout(r, 140));
+        }}
+        return dismissed;
+      }};
+
+      let confirmedDialog = false;
+      let stateAfter = computeState().state;
+      for (let i = 0; i < 6; i += 1) {{
+        await new Promise(r => setTimeout(r, 150));
+        stateAfter = computeState().state;
+        const confirmBtn = findStopConfirmButton();
+        if (confirmBtn) {{
+          clickElement(confirmBtn);
+          confirmedDialog = true;
+          break;
+        }}
+        if (stateAfter !== 'thinking') break;
+      }}
+      if (confirmedDialog) {{
+        for (let i = 0; i < 8; i += 1) {{
+          await new Promise(r => setTimeout(r, 150));
+          stateAfter = computeState().state;
+          if (stateAfter !== 'thinking') break;
+        }}
+      }}
+      const dismissedExtraDialogs = await dismissExtraCancelDialogs();
+      tickObserver();
+      stateAfter = computeState().state;
+      return {{
+        ok: true,
+        stopped: stateAfter !== 'thinking',
+        confirmed_dialog: confirmedDialog,
+        dismissed_extra_dialogs: dismissedExtraDialogs,
+        state_after: stateAfter,
+        selector: usedSel,
+        dom_changed: domFingerprint() !== beforeFp,
+      }};
     }}
     if (action === 'click') {{
       let target = null;
@@ -2778,16 +2929,44 @@ pub fn build_bridge_init_script(
         interventionPhase = 'resolved';
       }}
 
-      // Distinguish streaming generation (thinking) vs real turn completion / DOM idle.
+      // Distinguish streaming generation (thinking) vs real turn completion / DOM idle / stall.
       if (state === 'thinking') {{
         hadActivitySinceIdle = true;
         domIdleEmittedForBurst = false;
+        if (!thinkingStartedAt) thinkingStartedAt = now;
+        const latestItems = readTranscriptItems(2);
+        const curChars = latestItems.length ? String(latestItems[latestItems.length - 1].text || '').length : 0;
+        if (curChars !== lastReplyCharsObserved) {{
+          lastReplyCharsObserved = curChars;
+          lastDomMutationAt = now;
+          stalledEmittedForBurst = false;
+        }}
+        const stallThresholdMs = Math.max(30000, Math.min(Number(customRules.stall_ms) || 300000, 3600000));
+        const quietMs = Math.max(0, now - lastDomMutationAt);
+        if (!stalledEmittedForBurst && quietMs >= stallThresholdMs) {{
+          stalledEmittedForBurst = true;
+          const lastTxt = latestItems.length ? String(latestItems[latestItems.length - 1].text || '') : '';
+          report('stalled', null, {{
+            state: 'thinking',
+            quiet_ms: quietMs,
+            thinking_ms: Math.max(0, now - thinkingStartedAt),
+            last_reply_chars: lastTxt.length,
+            last_reply_lines: lastTxt ? lastTxt.split(/\r?\n/).length : 0,
+            active_dialogs: detectActiveDialogs(),
+            url: curUrl,
+            title: curTitle,
+            timestamp: new Date().toISOString(),
+          }});
+        }}
+      }} else {{
+        thinkingStartedAt = 0;
+        stalledEmittedForBurst = false;
       }}
       const idleThresholdMs = Math.max(1000, Math.min(Number(customRules.idle_ms) || 3000, 30000));
       if (lastState === 'thinking' && state !== 'thinking') {{
         const items = readTranscriptItems(4);
         const lastReply = items.length ? items[items.length - 1].text.slice(0, 1200) : '';
-        const outcomeInfo = deriveTurnOutcome(stObj);
+        const outcomeInfo = deriveTurnOutcome(stObj, items);
         const {{ modelLabel }} = detectModelAndSteps();
         const {{ page_mode }} = detectPageMode();
         domIdleEmittedForBurst = true;
@@ -2810,7 +2989,7 @@ pub fn build_bridge_init_script(
         domIdleEmittedForBurst = true;
         hadActivitySinceIdle = false;
         const items = readTranscriptItems(3);
-        const outcomeInfo = deriveTurnOutcome(stObj);
+        const outcomeInfo = deriveTurnOutcome(stObj, items);
         report('dom_idle', null, {{
           state,
           outcome: outcomeInfo.outcome,
@@ -2832,8 +3011,8 @@ pub fn build_bridge_init_script(
         report('state', null, {{
           state,
           outcome: state === 'thinking' ? null : outcomeInfo.outcome,
-          failure_code: failure ? failure.failure_code : null,
-          failure_reason: failure ? failure.failure_reason : null,
+          failure_code: state === 'thinking' ? null : (failure ? failure.failure_code : outcomeInfo.failure_code),
+          failure_reason: state === 'thinking' ? null : (failure ? failure.failure_reason : outcomeInfo.failure_reason),
           waiting_summary: waitingUser ? waitingUser.summary : null,
           page_mode,
           intervention_phase: interventionPhase,
@@ -2854,6 +3033,7 @@ pub fn build_bridge_init_script(
     lastDomMutationAt = Date.now();
     hadActivitySinceIdle = true;
     domIdleEmittedForBurst = false;
+    stalledEmittedForBurst = false;
     if (domIdleTimer) clearTimeout(domIdleTimer);
     const idleMs = Math.max(1000, Math.min(Number(customRules.idle_ms) || 3000, 30000));
     domIdleTimer = setTimeout(() => {{

@@ -5665,6 +5665,11 @@
                     .filter((name) => name !== 'ask_user' && !/^(?:schedule|cron)_/.test(name)) : null,
                 disabledTools: () => (mods.tools && typeof mods.tools.loadDisabledTools === 'function'
                     ? mods.tools.loadDisabledTools(localStorage) : new Set()),
+                deferredTools: true,
+                coreToolNames: mods.tools && Array.isArray(mods.tools.CORE_TOOL_NAMES)
+                    ? mods.tools.CORE_TOOL_NAMES : null,
+                toolPacks: mods.tools && Array.isArray(mods.tools.ON_DEMAND_TOOL_PACKS)
+                    ? mods.tools.ON_DEMAND_TOOL_PACKS : null,
                 maxIterations: options.maxIterations !== undefined
                     ? options.maxIterations : this._agentEffectiveRunLimits(meta).maxIterations,
                 maxDurationMs: options.maxDurationMs !== undefined
@@ -5684,6 +5689,16 @@
         harnessRef = harness;
         harness._agentPanelTurnWaiters = [];
         this._agentRestoreTranscript(harness, restored);
+        if (typeof harness.seedDeferredToolsFromTranscript === 'function') {
+            const extra = [];
+            const watchers = this._agentListWatchers ? this._agentListWatchers(id) : [];
+            if (watchers.some((w) => this._isPageSession && this._isPageSession(w.session_id))) {
+                const pagePack = mods.tools && Array.isArray(mods.tools.ON_DEMAND_TOOL_PACKS)
+                    ? mods.tools.ON_DEMAND_TOOL_PACKS.find((p) => p.id === 'page_sessions') : null;
+                if (pagePack) extra.push(...pagePack.tools);
+            }
+            harness.seedDeferredToolsFromTranscript(extra);
+        }
         if (restored.last_usage && restored.last_usage.input_tokens > 0
             && (!restored.last_usage.model || !profile || restored.last_usage.model === profile.model)) {
             harness._lastInputTokens = restored.last_usage.input_tokens;
@@ -12811,7 +12826,9 @@
         const sid = watcher.sessionId;
         const entry = this.terminals && this.terminals[sid];
         const sess = (Array.isArray(this.sessions) ? this.sessions : []).find((s) => s && s.id === sid);
-        const currentState = (entry && entry.acpView && entry.acpView.agentState)
+        const pageRec = this._pageSessionsById && this._pageSessionsById.get(sid);
+        const currentState = (pageRec && pageRec.page_state)
+            || (entry && entry.acpView && entry.acpView.agentState)
             || (sess && sess.agent_state)
             || (entry && entry.ended ? 'exited' : (sess && sess.status) || watcher.lastState || 'unknown');
         const acpView = entry && entry.acpView;
@@ -12819,6 +12836,14 @@
             ? acpView.transcript.items.slice().reverse().find((it) => it && it.kind === 'assistant' && it.text)
             : null;
         const snap = { current_state: currentState };
+        if (pageRec) {
+            if (pageRec.url) snap.url = pageRec.url;
+            if (pageRec.last_title) snap.last_title = pageRec.last_title;
+            if (typeof pageRec.last_quiet_ms === 'number' && pageRec.last_quiet_ms > 0) {
+                snap.quiet_ms = pageRec.last_quiet_ms;
+            }
+            if (pageRec.last_reply) snap.last_reply_snippet = String(pageRec.last_reply).slice(-1200);
+        }
         if (lastAssistant) snap.last_reply_snippet = String(lastAssistant.text).slice(-1200);
         if (watcher.recentTail) snap.tail = watcher.recentTail.slice(-1200);
         return snap;
@@ -12859,7 +12884,7 @@
     }
 
     _agentRegisterWatcher({
-        chatId, sessionId, events, pattern = '', idleMs, timeoutMs, checkIntervalMs = 0, once = true, note = '',
+        chatId, sessionId, events, pattern = '', idleMs, timeoutMs, checkIntervalMs, once = true, note = '',
     } = {}) {
         const sid = String(sessionId || '').trim();
         const cid = String(chatId || (this._agentState && this._agentState.sessionId) || '').trim();
@@ -12869,7 +12894,7 @@
             'acp_turn_done', 'acp_permission_needed', 'acp_error',
             'pty_pattern', 'pty_idle', 'session_ended',
             'page_intervention', 'page_dom_idle', 'page_navigation',
-            'page_error', 'page_script_event', 'page_yolo_approved', 'page_turn_done', 'page_download',
+            'page_error', 'page_script_event', 'page_yolo_approved', 'page_turn_done', 'page_download', 'page_stalled',
         ]);
         const evList = Array.from(new Set((Array.isArray(events) ? events : []).filter((e) => allowedEvents.has(e))));
         if (!evList.length) throw new Error('watch_subscribe: no valid events requested');
@@ -12887,13 +12912,23 @@
         }
         const safeIdleMs = Math.max(500, Math.min(300000, Number(idleMs) || 5000));
         const safeTimeoutMs = Math.max(5000, Math.min(86400000, Number(timeoutMs) || 1800000));
-        const rawCheckMs = Number(checkIntervalMs);
-        const safeCheckIntervalMs = Number.isFinite(rawCheckMs) && rawCheckMs > 0
-            ? Math.max(30000, Math.min(86400000, Math.floor(rawCheckMs)))
-            : 0;
         const entry = this.terminals && this.terminals[sid];
         const sess = (Array.isArray(this.sessions) ? this.sessions : []).find((s) => s && s.id === sid);
-        const currentState = (entry && entry.acpView && entry.acpView.agentState)
+        const isPage = !!((sess && sess.session_kind === 'page') || (this._isPageSession && this._isPageSession(sid)));
+        const hasExplicitCheck = checkIntervalMs !== undefined && checkIntervalMs !== null && checkIntervalMs !== '';
+        const rawCheckMs = hasExplicitCheck ? Number(checkIntervalMs) : NaN;
+        let safeCheckIntervalMs = Number.isFinite(rawCheckMs) && rawCheckMs > 0
+            ? Math.max(30000, Math.min(86400000, Math.floor(rawCheckMs)))
+            : 0;
+        // For long-running Page Session watches (>=10m) where the caller omitted
+        // check_interval_ms (e.g. after a reload recovery), enable a sensible
+        // watchdog check-in so stalled cloud tasks don't silently burn the whole timeout.
+        if (!hasExplicitCheck && isPage && safeTimeoutMs >= 600000) {
+            safeCheckIntervalMs = Math.max(60000, Math.min(600000, Math.floor(safeTimeoutMs / 3)));
+        }
+        const pageRec = this._pageSessionsById && this._pageSessionsById.get(sid);
+        const currentState = (pageRec && pageRec.page_state)
+            || (entry && entry.acpView && entry.acpView.agentState)
             || (sess && sess.agent_state)
             || (entry && entry.ended ? 'exited' : (sess && sess.status) || 'unknown');
         const id = 'watch-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -13135,6 +13170,11 @@
                 });
             } else if (kind === 'download_finished' && w.events.has('page_download')) {
                 this._agentTriggerWatcher(w, 'page_download', {
+                    ...payload,
+                    timestamp: ts,
+                });
+            } else if (kind === 'stalled' && w.events.has('page_stalled')) {
+                this._agentTriggerWatcher(w, 'page_stalled', {
                     ...payload,
                     timestamp: ts,
                 });
@@ -14650,7 +14690,7 @@
             lines.push(JSON.stringify(payload, null, 2));
             lines.push('</tool_output>');
             lines.push(
-                'In-memory watches and session crons do not survive a reload. Please inspect the current status of the relevant sessions (acp_session_read / terminal_read), re-register any watch_subscribe or cron_create entries that are still needed, and continue your active goal / interrupted task without repeating completed side effects.'
+                'In-memory watches and session crons do not survive a reload. Please inspect the current status of the relevant sessions (acp_session_read / terminal_read / page_session_read), re-register any watch_subscribe (preserving events, timeout_ms, and check_interval_ms) or cron_create entries that are still needed, and continue your active goal / interrupted task without repeating completed side effects.'
             );
             const promptText = lines.join('\n');
             if (this._agentState && this._agentState.sessionId === rec.chat_id && this._agentState.harness) {

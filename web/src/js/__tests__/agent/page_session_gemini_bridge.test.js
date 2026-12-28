@@ -686,4 +686,81 @@ describe('Page Session Gemini bridge state machine, mode API, 6-state outcomes, 
             globalThis.BroadcastChannel = prevBC;
         }
     });
+
+    it('stop auto-confirms Gemini Task cancel dialog, cleans extra dialogs, reports outcome:cancelled, and fixes model_label/quiet_ms/active_dialogs', async () => {
+        const env = createBridgeEnv({ url: 'https://gemini.google.com/app/83fad6c96bb14d5d' });
+        const { doc, dispatch } = env;
+        try {
+            mockRect(doc.body, { width: 1280, height: 800 });
+
+            // Body contains transcript text "Gemini\nYou said" which previously fooled model_label fallback.
+            const picker = doc.createElement('button');
+            picker.setAttribute('aria-label', 'Open mode picker, currently Gemini Carbon');
+            mockRect(picker, { x: 20, y: 12, width: 160, height: 32 });
+            doc.body.appendChild(picker);
+
+            const fakeBodyReply = doc.createElement('model-response');
+            fakeBodyReply.textContent = 'Gemini\nYou said\nWorking on step 1\nWorking on step 2';
+            mockRect(fakeBodyReply, { x: 40, y: 100, width: 600, height: 60 });
+            doc.body.appendChild(fakeBodyReply);
+
+            const stopBtn = doc.createElement('button');
+            stopBtn.setAttribute('aria-label', 'Stop response');
+            mockRect(stopBtn, { x: 660, y: 680, width: 40, height: 40 });
+            doc.body.appendChild(stopBtn);
+
+            // Clicking Stop opens TWO stacked Gemini Task "Cancel response generation?" dialogs.
+            stopBtn.addEventListener('click', () => {
+                const mkDlg = (isPrimary) => {
+                    const dlg = doc.createElement('div');
+                    dlg.setAttribute('role', 'dialog');
+                    mockRect(dlg, { x: 300, y: 240, width: 420, height: 180 });
+                    const p = doc.createElement('p');
+                    p.textContent = 'Cancel response generation? To ask a new question, wait or cancel.';
+                    const noBtn = doc.createElement('button');
+                    noBtn.textContent = 'No';
+                    mockRect(noBtn, { x: 480, y: 360, width: 60, height: 32 });
+                    noBtn.addEventListener('click', () => dlg.remove());
+                    const yesBtn = doc.createElement('button');
+                    yesBtn.textContent = 'Yes, cancel';
+                    mockRect(yesBtn, { x: 560, y: 360, width: 100, height: 32 });
+                    yesBtn.addEventListener('click', () => {
+                        dlg.remove();
+                        if (isPrimary) {
+                            stopBtn.remove();
+                            fakeBodyReply.textContent = 'Stopped\nGemini said\nYou stopped this task';
+                        }
+                    });
+                    dlg.append(p, noBtn, yesBtn);
+                    doc.body.appendChild(dlg);
+                };
+                mkDlg(true);
+                mkDlg(false);
+            });
+
+            const before = await dispatch('read_state', { limit: 5 });
+            expect(before.model_label).toBe('Gemini Carbon');
+            expect(before.state).toBe('thinking');
+            expect(typeof before.quiet_ms).toBe('number');
+            expect(before.last_reply_chars).toBeGreaterThan(20);
+            expect(before.last_reply_lines).toBeGreaterThanOrEqual(3);
+
+            // Stop auto-confirms "Yes, cancel" AND dismisses the leftover stacked dialog.
+            const stopRes = await dispatch('stop', {});
+            expect(stopRes.ok).toBe(true);
+            expect(stopRes.stopped).toBe(true);
+            expect(stopRes.confirmed_dialog).toBe(true);
+            expect(stopRes.dismissed_extra_dialogs).toBe(1);
+            expect(stopRes.state_after).toBe('idle');
+
+            // After cancellation, outcome MUST be `cancelled` (not `success`) and dialogs empty.
+            const after = await dispatch('read_state', { limit: 5 });
+            expect(after.state).toBe('idle');
+            expect(after.outcome).toBe('cancelled');
+            expect(after.failure_code).toBe('stopped_by_user');
+            expect(after.active_dialogs).toEqual([]);
+        } finally {
+            env.cleanup();
+        }
+    });
 });

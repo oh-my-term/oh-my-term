@@ -754,7 +754,13 @@
             changed = true;
         } else if (kind === 'page_error') {
             try { console.warn('[omt-page-error]', JSON.stringify({ page_id: pageId, ...payload })); } catch (_) {}
+        } else if (kind === 'stalled') {
+            if (typeof payload.quiet_ms === 'number') rec.last_quiet_ms = payload.quiet_ms;
         }
+        if (kind === 'turn_done' || kind === 'dom_idle' || (typeof payload.state === 'string' && payload.state !== 'thinking')) {
+            rec.last_quiet_ms = 0;
+        }
+        rec.last_event_at = Date.now();
         if (kind === 'navigation' || kind === 'navigated' || kind === 'page_loaded') {
             const curSize = this._readSessionFontSize?.(pageId);
             if (typeof curSize === 'number' && curSize !== 14) {
