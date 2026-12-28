@@ -1816,27 +1816,43 @@
         if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) {
             return true;
         }
-        // Any open floating popover/menu whose bounding box overlaps this viewport
-        // must temporarily hide the native child WebView (after capturing a live
-        // snapshot backdrop) so the HTML popup/menu is never covered by the page.
+        // Any visible floating window, dialog, popover, or menu whose bounding box
+        // overlaps this viewport must temporarily hide the native child WebView
+        // (after capturing a live snapshot backdrop) so the HTML UI is never sliced
+        // or covered by the child NSWindow.
+        const overlapsViewport = (el) => {
+            if (!el || el.nodeType !== 1 || el.hidden) return false;
+            if (el === viewport || el.contains(viewport) || viewport.contains(el)) return false;
+            if (el.matches?.('script, style, template, link, #toast, #toastContainer, .toast, [role="status"], .split-pane-resize')) {
+                return false;
+            }
+            const ps = window.getComputedStyle?.(el);
+            const d = el.style?.display || ps?.display;
+            if (d === 'none' || ps?.visibility === 'hidden' || ps?.pointerEvents === 'none') return false;
+            const pr = el.getBoundingClientRect?.();
+            if (!pr || pr.width < 2 || pr.height < 2) return false;
+            return pr.right > rect.left && pr.left < rect.right && pr.bottom > rect.top && pr.top < rect.bottom;
+        };
+        if (document.body && document.body.children) {
+            for (const child of document.body.children) {
+                const cs = window.getComputedStyle?.(child);
+                const pos = child.style?.position || cs?.position;
+                if (pos !== 'fixed' && pos !== 'absolute') continue;
+                if (overlapsViewport(child)) return true;
+            }
+        }
         if (typeof document.querySelectorAll === 'function') {
             const popups = document.querySelectorAll(
-                '#contextMenu, #groupContextMenu, #moveGroupMenu, #groupMoveMenu, '
+                '.page-create-window, .split-sessions-window, .split-inputbox-window, '
+                + '.split-control-popup, .split-minimized-menu, .page-info-popover:not([hidden]), .page-font-popover:not([hidden]), '
+                + '#contextMenu, #groupContextMenu, #moveGroupMenu, #groupMoveMenu, '
                 + '#deviceContextMenu, #deviceGroupContextMenu, #deviceMoveGroupMenu, #deviceGroupMoveMenu, '
-                + '.ctx-submenu, .omt-dd-menu, .split-control-popup, .split-minimized-menu, #navDropdown, '
-                + '.page-info-popover:not([hidden]), .page-font-popover:not([hidden]), '
-                + '.acp-mode-menu:not([hidden]), .acp-attach-menu:not([hidden]), .acp-model-ctx-popover:not([hidden])'
+                + '#menuDropdown, #navDropdown, #sessionColorMenu, #ctxAgentSubmenu, '
+                + '.ctx-submenu, .omt-dd-menu, .acp-mode-menu:not([hidden]), .acp-attach-menu:not([hidden]), .acp-model-ctx-popover:not([hidden]), '
+                + '[role="dialog"]:not([hidden]), [role="alertdialog"]:not([hidden]), [role="menu"]:not([hidden])'
             );
             for (const pop of popups) {
-                if (!pop || pop.hidden) continue;
-                const ps = window.getComputedStyle?.(pop);
-                const d = pop.style?.display || ps?.display;
-                if (d === 'none' || ps?.visibility === 'hidden') continue;
-                const pr = pop.getBoundingClientRect?.();
-                if (!pr || pr.width < 2 || pr.height < 2) continue;
-                if (pr.right > rect.left && pr.left < rect.right && pr.bottom > rect.top && pr.top < rect.bottom) {
-                    return true;
-                }
+                if (overlapsViewport(pop)) return true;
             }
         }
         if (typeof document.elementFromPoint !== 'function') return false;

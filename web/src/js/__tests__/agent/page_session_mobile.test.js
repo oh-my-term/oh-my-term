@@ -310,6 +310,17 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
         ctxMenu.style.display = 'none';
         expect(app._isPageViewportOccluded(vp)).toBe(false);
         ctxMenu.remove();
+
+        // Floating New Page Session window (.page-create-window) overlapping viewport must occlude
+        const createWin = document.createElement('section');
+        createWin.className = 'page-create-window';
+        createWin.getBoundingClientRect = () => ({ left: 400, top: 120, width: 420, height: 360, right: 820, bottom: 480 });
+        document.body.appendChild(createWin);
+        expect(app._isPageViewportOccluded(vp)).toBe(true);
+        // Moving the floating window completely outside viewport restores live webview
+        createWin.getBoundingClientRect = () => ({ left: 700, top: 120, width: 420, height: 360, right: 1120, bottom: 480 });
+        expect(app._isPageViewportOccluded(vp)).toBe(false);
+        createWin.remove();
     });
 
     it('captures and shows live backdrop image before hiding native webview behind a popup, then clears on restore', async () => {

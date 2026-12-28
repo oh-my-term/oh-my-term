@@ -1426,6 +1426,7 @@
             this.hideContextMenu();
             this.hideDeviceContextMenu();
             this._peerClosePopup?.();
+            this._schedulePageBoundsSync?.();
             return;
         }
         if (wasHidden && !slot && this._activeTab === 'peers') this.openPeersTab?.();
@@ -1433,6 +1434,7 @@
         this.cancelKeyboardHolds?.();
         this.closeMenu();
         this._splitPositionSessions(view);
+        this._schedulePageBoundsSync?.();
         view.sessionsEscape = this._registerPopupEscape(view.sessionsWindow, () => {
             if (this._activeTab === 'peers' && this._peerMode === 'workspace' && this._peerView === 'session') {
                 this.peerBackToRoster();
