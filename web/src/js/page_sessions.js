@@ -1382,7 +1382,7 @@
         infoBtn.setAttribute('aria-label', infoBtn.title);
         infoBtn.setAttribute('aria-expanded', 'false');
         infoBtn.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(
-            '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+            '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
             + '<circle cx="8" cy="8" r="6"/>'
             + '<path d="M2.4 8h11.2M8 2a9.5 9.5 0 0 1 0 12M8 2a9.5 9.5 0 0 0 0 12"/>'
             + '</svg>',
