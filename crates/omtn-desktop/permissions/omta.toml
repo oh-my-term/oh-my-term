@@ -298,6 +298,7 @@ description = "Embedded page session management commands for business windows (m
 commands.allow = [
     "page_session_open",
     "page_session_set_bounds",
+    "page_session_capture_backdrop",
     "page_session_set_zoom",
     "page_session_navigate",
     "page_session_reload",

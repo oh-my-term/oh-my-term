@@ -299,6 +299,66 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
         popover.hidden = true;
         expect(app._isPageViewportOccluded(vp)).toBe(false);
         popover.remove();
+
+        // Session context menu (#contextMenu) overlapping viewport must also occlude
+        const ctxMenu = document.createElement('div');
+        ctxMenu.id = 'contextMenu';
+        ctxMenu.style.display = 'block';
+        ctxMenu.getBoundingClientRect = () => ({ left: 160, top: 60, width: 180, height: 140, right: 340, bottom: 200 });
+        document.body.appendChild(ctxMenu);
+        expect(app._isPageViewportOccluded(vp)).toBe(true);
+        ctxMenu.style.display = 'none';
+        expect(app._isPageViewportOccluded(vp)).toBe(false);
+        ctxMenu.remove();
+    });
+
+    it('captures and shows live backdrop image before hiding native webview behind a popup, then clears on restore', async () => {
+        const app = new PageMixin();
+        app._shellInfo = { desktop_shell: true, mobile_shell: false, page_sessions: true };
+        app._pageSessionsSupported = () => true;
+        app._schedulePageBoundsSync = () => {};
+        app._pageT = (k) => k;
+        app.terminals = {};
+        app.sessions = [];
+        app._pageNativeOpen = new Set(['page_snap_1']);
+        app._pageLastBounds = new Map([['page_snap_1', { x: 20, y: 80, width: 600, height: 500, visible: true, standalone: false, focus: false }]]);
+        app._pageSessionsById = new Map([['page_snap_1', {
+            id: 'page_snap_1',
+            name: 'Gemini',
+            url: 'https://gemini.google.com/app',
+            preset: 'gemini',
+            yolo: false,
+            state: 'idle',
+            background: false,
+        }]]);
+
+        const entry = app._createPageTerminalEntry('page_snap_1');
+        const vp = entry.pageView.viewport;
+        vp.getBoundingClientRect = () => ({ left: 20, top: 80, width: 600, height: 500, right: 620, bottom: 580 });
+        document.elementFromPoint = () => vp;
+
+        const order = [];
+        app._pageInvoke = vi.fn(async (cmd, args) => {
+            order.push(cmd === 'page_session_set_bounds' ? `bounds:${args.bounds.visible}` : cmd);
+            if (cmd === 'page_session_capture_backdrop') return 'data:image/jpeg;base64,AAAA';
+            return { ok: true };
+        });
+
+        // Open floating info popover over viewport -> captures backdrop BEFORE hiding native webview
+        const popover = entry.pageView.infoPopover;
+        popover.getBoundingClientRect = () => ({ left: 24, top: 88, width: 320, height: 180, right: 344, bottom: 268 });
+        entry.pageView.infoBtn.click();
+        await app._syncPageSessionsBounds();
+
+        expect(order).toEqual(['page_session_capture_backdrop', 'bounds:false']);
+        expect(entry.pageView.backdropImg.hidden).toBe(false);
+        expect(entry.pageView.backdropImg.src).toContain('data:image/jpeg;base64,AAAA');
+
+        // Close popover -> restores live native webview and hides backdrop
+        entry.pageView.infoBtn.click();
+        await app._syncPageSessionsBounds();
+        expect(order).toEqual(['page_session_capture_backdrop', 'bounds:false', 'bounds:true']);
+        expect(entry.pageView.backdropImg.hidden).toBe(true);
     });
 
     it('opens standalone Page Session in dedicated desktop window with control bar and applies font zoom with CSS fallback', async () => {

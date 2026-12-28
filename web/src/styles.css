@@ -23584,7 +23584,20 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
     flex: 1 1 auto;
     min-height: 0;
     background: var(--omt-bg);
+    overflow: hidden;
 }
+.page-session-backdrop {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: left top;
+    pointer-events: none;
+    user-select: none;
+    display: block;
+}
+.page-session-backdrop[hidden] { display: none; }
 .page-session-viewport.is-native-open .page-session-fallback {
     display: none;
 }

@@ -4545,6 +4545,7 @@ export const OMT_I18N_DICTIONARIES = {
         page_copy_id: { en: 'Copy session ID', zh: '复制会话 ID' },
         page_copy_id_toast: { en: 'Session ID copied', zh: '会话 ID 已复制' },
         page_info_toggle: { en: 'Page Session info (ID, status, notes)', zh: '网页会话详情（ID、状态、说明）' },
+        page_partition_label: { en: 'Session storage', zh: '登录态' },
         page_partition_default: { en: 'Persistent login', zh: '持久登录态' },
         page_partition_ephemeral: { en: 'Incognito (ephemeral)', zh: '临时无痕' },
         page_partition_custom: { en: 'Profile: {name}', zh: '独立登录态：{name}' },

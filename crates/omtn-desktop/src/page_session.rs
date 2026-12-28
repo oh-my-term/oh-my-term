@@ -994,6 +994,111 @@ pub async fn page_session_set_bounds(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+async fn capture_macos_webview_snapshot(child_win: &tauri::WebviewWindow) -> Result<String, String> {
+    use base64::Engine;
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    let (tx, rx) = oneshot::channel::<Result<Vec<u8>, String>>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let tx_for_block = Arc::clone(&tx_cell);
+
+    child_win
+        .with_webview(move |platform_wv| unsafe {
+            let wv_ptr = platform_wv.inner().cast::<AnyObject>();
+            if wv_ptr.is_null() {
+                if let Some(tx) = tx_for_block.lock().unwrap().take() {
+                    let _ = tx.send(Err("webview pointer is null".to_string()));
+                }
+                return;
+            }
+            let wv: &AnyObject = &*wv_ptr;
+            let block_tx = Arc::clone(&tx_for_block);
+            let completion = RcBlock::new(move |image: *mut AnyObject, err: *mut AnyObject| {
+                let result = if !err.is_null() || image.is_null() {
+                    Err("takeSnapshot returned no image".to_string())
+                } else {
+                    let tiff: *mut AnyObject = msg_send![&*image, TIFFRepresentation];
+                    if tiff.is_null() {
+                        Err("TIFFRepresentation failed".to_string())
+                    } else {
+                        let rep: *mut AnyObject =
+                            msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+                        if rep.is_null() {
+                            Err("NSBitmapImageRep init failed".to_string())
+                        } else {
+                            let props: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+                            // NSBitmapImageFileTypeJPEG = 3
+                            let jpeg: *mut AnyObject = msg_send![
+                                &*rep,
+                                representationUsingType: 3usize,
+                                properties: props
+                            ];
+                            if jpeg.is_null() {
+                                Err("JPEG encode failed".to_string())
+                            } else {
+                                let len: usize = msg_send![&*jpeg, length];
+                                let bytes_ptr: *const u8 = msg_send![&*jpeg, bytes];
+                                if len == 0 || bytes_ptr.is_null() {
+                                    Err("empty JPEG buffer".to_string())
+                                } else {
+                                    Ok(std::slice::from_raw_parts(bytes_ptr, len).to_vec())
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some(tx) = block_tx.lock().unwrap().take() {
+                    let _ = tx.send(result);
+                }
+            });
+            let _: () = msg_send![
+                wv,
+                takeSnapshotWithConfiguration: std::ptr::null::<AnyObject>(),
+                completionHandler: &*completion
+            ];
+        })
+        .map_err(|e| format!("with_webview failed: {e}"))?;
+
+    let bytes = tokio::time::timeout(Duration::from_millis(600), rx)
+        .await
+        .map_err(|_| "snapshot timeout".to_string())?
+        .map_err(|_| "snapshot cancelled".to_string())??;
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn capture_macos_webview_snapshot(_child_win: &tauri::WebviewWindow) -> Result<String, String> {
+    Err("backdrop snapshot is only implemented on macOS".to_string())
+}
+
+#[tauri::command]
+pub async fn page_session_capture_backdrop(
+    window: tauri::Webview,
+    state: tauri::State<'_, Arc<PageSessionState>>,
+    page_id: String,
+) -> Result<String, String> {
+    require_business_window(&window)?;
+    let page_id = sanitize_page_id(&page_id)?;
+    let child_label = {
+        let idx = state.by_owner_and_page.lock().unwrap();
+        idx.get(&(window.label().to_string(), page_id)).cloned()
+    }
+    .ok_or_else(|| "page session not open in this window".to_string())?;
+
+    let child_win = window
+        .app_handle()
+        .get_webview_window(&child_label)
+        .ok_or_else(|| "page session webview window not found".to_string())?;
+
+    capture_macos_webview_snapshot(&child_win).await
+}
+
 #[tauri::command]
 pub async fn page_session_set_zoom(
     window: tauri::Webview,

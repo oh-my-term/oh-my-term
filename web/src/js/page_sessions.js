@@ -1573,6 +1573,12 @@
 
         const viewport = document.createElement('div');
         viewport.className = 'page-session-viewport';
+        const backdropImg = document.createElement('img');
+        backdropImg.className = 'page-session-backdrop';
+        backdropImg.alt = '';
+        backdropImg.decoding = 'sync';
+        backdropImg.hidden = true;
+        viewport.appendChild(backdropImg);
         const fallback = document.createElement('div');
         fallback.className = 'page-session-fallback';
         const msg = document.createElement('div');
@@ -1625,6 +1631,7 @@
             popoutBtn,
             statePill,
             viewport,
+            backdropImg,
             closePopovers: () => {
                 closeInfoPopover();
                 closeFontPopover();
@@ -1791,10 +1798,15 @@
             return true;
         }
         // Any open floating popover/menu whose bounding box overlaps this viewport
-        // must temporarily hide the native child WebView so the HTML popup isn't covered.
+        // must temporarily hide the native child WebView (after capturing a live
+        // snapshot backdrop) so the HTML popup/menu is never covered by the page.
         if (typeof document.querySelectorAll === 'function') {
             const popups = document.querySelectorAll(
-                '.page-info-popover:not([hidden]), .page-font-popover:not([hidden]), .split-control-popup, #navDropdown, .context-menu, .acp-mode-menu:not([hidden]), .acp-attach-menu:not([hidden]), .acp-model-ctx-popover:not([hidden])'
+                '#contextMenu, #groupContextMenu, #moveGroupMenu, #groupMoveMenu, '
+                + '#deviceContextMenu, #deviceGroupContextMenu, #deviceMoveGroupMenu, #deviceGroupMoveMenu, '
+                + '.ctx-submenu, .omt-dd-menu, .split-control-popup, .split-minimized-menu, #navDropdown, '
+                + '.page-info-popover:not([hidden]), .page-font-popover:not([hidden]), '
+                + '.acp-mode-menu:not([hidden]), .acp-attach-menu:not([hidden]), .acp-model-ctx-popover:not([hidden])'
             );
             for (const pop of popups) {
                 if (!pop || pop.hidden) continue;
@@ -1843,8 +1855,35 @@
         });
     }
 
+    async _capturePageBackdrop(sessionId, entry) {
+        const img = entry?.pageView?.backdropImg;
+        if (!img || !this._pageSessionsSupported() || !this._pageNativeOpen?.has(sessionId)) return false;
+        try {
+            const capture = this._pageInvoke('page_session_capture_backdrop', { pageId: sessionId });
+            const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 350));
+            const dataUrl = await Promise.race([capture, timeout]);
+            if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+                img.src = dataUrl;
+                img.hidden = false;
+                if (typeof img.decode === 'function') {
+                    await Promise.race([
+                        img.decode().catch(() => {}),
+                        new Promise((resolve) => setTimeout(resolve, 80)),
+                    ]);
+                }
+                if (typeof requestAnimationFrame === 'function') {
+                    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+                }
+                return true;
+            }
+        } catch (_) { /* older shell or unsupported platform */ }
+        return false;
+    }
+
     async _syncPageSessionsBounds({ focusSessionId = null } = {}) {
         if (!this._pageSessionsSupported()) return;
+        this._pageBoundsSyncSeq = (this._pageBoundsSyncSeq || 0) + 1;
+        const mySeq = this._pageBoundsSyncSeq;
         const pageIds = new Set([
             ...Array.from(this._pageNativeOpen || []),
             ...Object.keys(this.terminals || {}).filter(sid => this.terminals[sid]?.isPage),
@@ -1884,10 +1923,24 @@
                 ))) {
                 continue;
             }
+            // Transitioning from live visible -> hidden because of an overlapping popup/menu:
+            // capture & paint a pixel-accurate backdrop snapshot FIRST so the webpage stays
+            // visibly in place behind the popup instead of disappearing into a blank panel.
+            if (prev?.visible && !bounds.visible && vp && entry?.el?.style?.display !== 'none') {
+                await this._capturePageBackdrop(sid, entry);
+                if (mySeq !== this._pageBoundsSyncSeq) return;
+                if (!this._isPageViewportOccluded(vp)) {
+                    if (entry?.pageView?.backdropImg) entry.pageView.backdropImg.hidden = true;
+                    continue;
+                }
+            }
             this._pageLastBounds.set(sid, bounds);
             try {
                 await this._pageInvoke('page_session_set_bounds', { pageId: sid, bounds });
             } catch (_) { /* ignore transient close races */ }
+            if (bounds.visible && entry?.pageView?.backdropImg) {
+                entry.pageView.backdropImg.hidden = true;
+            }
         }
     }
 
