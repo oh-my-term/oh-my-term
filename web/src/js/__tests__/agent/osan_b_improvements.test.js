@@ -1931,7 +1931,7 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
         expect(document.querySelector('.modal-overlay.page-create-modal')).toBeNull();
         expect(win.querySelector('.page-create-header h3')).toBeTruthy();
         expect(win.querySelector('.page-create-close')).toBeTruthy();
-        expect(win.querySelectorAll('.modal-field input').length).toBe(2);
+        expect(win.querySelectorAll('.modal-field input').length).toBe(3);
         expect(splitApp._dragFloatingPanel).toHaveBeenCalledTimes(1);
 
         // Repeat open reuses the existing floating window instead of stacking duplicates

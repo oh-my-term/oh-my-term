@@ -352,7 +352,7 @@
             preset: String(item.preset || 'custom'),
             yolo: item.yolo === true,
             rules: (item.rules && typeof item.rules === 'object') ? item.rules : {},
-            group_name: String(item.group_name || 'Web Pages'),
+            group_name: typeof item.group_name === 'string' ? item.group_name.trim() : '',
             tags: Array.isArray(item.tags) ? item.tags.map(String).slice(0, 12) : [],
             partition,
             viewport: (item.viewport && typeof item.viewport === 'object') ? item.viewport : { width: 1280, height: 800 },
@@ -389,7 +389,7 @@
             preset: p.preset,
             yolo: !!p.yolo,
             rules: p.rules || {},
-            group_name: p.group_name || 'Web Pages',
+            group_name: typeof p.group_name === 'string' ? p.group_name.trim() : '',
             tags: Array.isArray(p.tags) ? p.tags : [],
             partition: p.partition || 'default',
             viewport: p.viewport || { width: 1280, height: 800 },
@@ -428,7 +428,7 @@
                 existing.url = String(item.url || existing.url);
                 existing.yolo = item.yolo === true;
                 existing.rules = (item.rules && typeof item.rules === 'object') ? item.rules : existing.rules;
-                existing.group_name = String(item.group_name || existing.group_name);
+                if (typeof item.group_name === 'string') existing.group_name = item.group_name.trim();
                 existing.tags = Array.isArray(item.tags) ? item.tags.map(String).slice(0, 12) : existing.tags;
                 existing.updated_at = item.updated_at || existing.updated_at;
             }
@@ -494,7 +494,7 @@
             status: effectiveStatus,
             recoverable: !isNativeOpen && (rec.recoverable === true || effectiveStatus === 'expired' || effectiveStatus === 'hibernated'),
             device_id: '',
-            group_name: rec.group_name || 'Web Pages',
+            group_name: typeof rec.group_name === 'string' ? rec.group_name : '',
             tags: Array.isArray(rec.tags) ? rec.tags : [],
             partition: rec.partition || 'default',
             viewport: rec.viewport || { width: 1280, height: 800 },
@@ -564,10 +564,11 @@
                     void this._consumePendingPageHandoff();
                     return;
                 }
-                if (ev.key !== null && ev.key !== 'omt_page_sessions_v1') return;
+                if (ev.key !== null && ev.key !== 'omt_page_sessions_v1' && ev.key !== 'omt_page_groups_v1') return;
                 this._syncLocalPageSessionsFromStorage();
                 this._mergeLocalPageSessions();
                 this.renderSessionList?.();
+                this.renderPageList?.();
                 for (const sid of (this._pageSessionsById?.keys() || [])) {
                     this._updatePageViewChrome(sid);
                 }
@@ -779,7 +780,7 @@
         preset = '',
         yolo = false,
         rules = {},
-        group_name = 'Web Pages',
+        group_name = '',
         group = '',
         tags = [],
         partition = 'default',
@@ -823,7 +824,7 @@
             preset: detectedPreset,
             yolo: !!yolo,
             rules: (rules && typeof rules === 'object') ? rules : {},
-            group_name: String(group || group_name || 'Web Pages').trim() || 'Web Pages',
+            group_name: String(group || group_name || '').trim(),
             tags: Array.isArray(tags) ? tags.map(t => String(t).trim()).filter(Boolean).slice(0, 12) : [],
             partition: String(partition || 'default').trim() || 'default',
             viewport: vp,
@@ -839,8 +840,10 @@
             downloads_count: 0,
         };
         this._upsertLocalPageSession(rec);
+        if (rec.group_name) this._ensurePageGroupExists(rec.group_name);
         const row = this._syncPageRowInSessions(rec);
         this.renderSessionList?.();
+        this.renderPageList?.();
 
         if (Number(timeout_ms) > 0) {
             const ms = Math.max(5000, Math.min(Number(timeout_ms), 86400000));
@@ -2291,6 +2294,28 @@
         nameLabel.appendChild(nameInput);
         body.appendChild(nameLabel);
 
+        const groupInput = document.createElement('input');
+        groupInput.type = 'text';
+        groupInput.placeholder = this._pageT('page_group_placeholder');
+        const existingGroups = this._getPageGroupNames();
+        if (existingGroups.length > 0) {
+            const listId = 'omtPageGroupDatalist_' + Date.now().toString(36);
+            const datalist = document.createElement('datalist');
+            datalist.id = listId;
+            for (const g of existingGroups) {
+                const opt = document.createElement('option');
+                opt.value = g;
+                datalist.appendChild(opt);
+            }
+            groupInput.setAttribute('list', listId);
+            body.appendChild(datalist);
+        }
+        const groupLabel = document.createElement('label');
+        groupLabel.className = 'modal-field page-field-label';
+        groupLabel.textContent = this._pageT('page_group_label');
+        groupLabel.appendChild(groupInput);
+        body.appendChild(groupLabel);
+
         const yoloRow = document.createElement('label');
         yoloRow.className = 'page-yolo-checkbox';
         const yoloInput = document.createElement('input');
@@ -2407,6 +2432,7 @@
                 return;
             }
             const name = nameInput.value.trim();
+            const groupName = groupInput.value.trim();
             const yolo = yoloInput.checked;
             const openInSplit = Boolean(this._splitView);
             okBtn.disabled = true;
@@ -2415,6 +2441,7 @@
                 await this.createPageSession({
                     url,
                     name,
+                    group_name: groupName,
                     preset: selectedPreset,
                     yolo,
                     open: true,
@@ -2433,5 +2460,447 @@
         };
         urlInput.addEventListener('keydown', onInputEnter);
         nameInput.addEventListener('keydown', onInputEnter);
+        groupInput.addEventListener('keydown', onInputEnter);
         urlInput.focus();
+    }
+
+    // ---- Page Session Groups & Dedicated Sidebar Tab (#pagesPanel / #pageList) ----
+
+    _readPageGroupState() {
+        try {
+            const raw = localStorage.getItem('omt_page_groups_v1');
+            const parsed = raw ? JSON.parse(raw) : null;
+            const groups = Array.isArray(parsed?.groups)
+                ? parsed.groups.map(g => String(g || '').trim()).filter(Boolean)
+                : [];
+            const collapsed = Array.isArray(parsed?.collapsed)
+                ? parsed.collapsed.map(g => String(g || ''))
+                : [];
+            return {
+                groups: Array.from(new Set(groups)),
+                collapsed: Array.from(new Set(collapsed)),
+            };
+        } catch (_) {
+            return { groups: [], collapsed: [] };
+        }
+    }
+
+    _writePageGroupState(state) {
+        try {
+            const clean = {
+                groups: Array.from(new Set((state?.groups || []).map(g => String(g || '').trim()).filter(Boolean))),
+                collapsed: Array.from(new Set((state?.collapsed || []).map(g => String(g || '')))),
+            };
+            localStorage.setItem('omt_page_groups_v1', JSON.stringify(clean));
+        } catch (_) { /* ignore quota errors */ }
+    }
+
+    _ensurePageGroupExists(groupName) {
+        const clean = String(groupName || '').trim();
+        if (!clean) return;
+        const state = this._readPageGroupState();
+        if (!state.groups.includes(clean)) {
+            state.groups.push(clean);
+            this._writePageGroupState(state);
+        }
+    }
+
+    _getPageGroupNames() {
+        const state = this._readPageGroupState();
+        const names = [...state.groups];
+        const seen = new Set(names);
+        for (const rec of (this._pageSessionsById?.values() || [])) {
+            const g = String(rec?.group_name || '').trim();
+            if (g && !seen.has(g)) {
+                seen.add(g);
+                names.push(g);
+            }
+        }
+        return names;
+    }
+
+    _togglePageGroupCollapse(groupKey) {
+        const key = String(groupKey ?? '');
+        const state = this._readPageGroupState();
+        const set = new Set(state.collapsed);
+        if (set.has(key)) set.delete(key);
+        else set.add(key);
+        state.collapsed = Array.from(set);
+        this._writePageGroupState(state);
+        this.renderPageList();
+    }
+
+    async createPageGroup() {
+        const name = typeof this.showPrompt === 'function'
+            ? await this.showPrompt(this._pageT('page_new_group'), this._pageT('group_new_prompt'))
+            : null;
+        if (name === null) return null;
+        const clean = String(name).trim();
+        if (!clean) return null;
+        this._ensurePageGroupExists(clean);
+        this.renderPageList();
+        return clean;
+    }
+
+    _movePageSessionToGroup(sessionId, groupName) {
+        const rec = this._getPageSessionRec(sessionId);
+        if (!rec) return false;
+        const clean = String(groupName || '').trim();
+        rec.group_name = clean;
+        rec.updated_at = new Date().toISOString();
+        if (clean) this._ensurePageGroupExists(clean);
+        this._upsertLocalPageSession(rec);
+        this._syncPageRowInSessions(rec);
+        this.renderPageList();
+        this.renderSessionList?.();
+        return true;
+    }
+
+    _renamePageGroup(oldName, newName) {
+        const from = String(oldName || '').trim();
+        const to = String(newName || '').trim();
+        if (!from || !to || from === to) return false;
+        const state = this._readPageGroupState();
+        const idx = state.groups.indexOf(from);
+        if (idx >= 0) state.groups[idx] = to;
+        else state.groups.push(to);
+        state.collapsed = state.collapsed.map(c => (c === from ? to : c));
+        this._writePageGroupState(state);
+        for (const rec of (this._pageSessionsById?.values() || [])) {
+            if (String(rec.group_name || '').trim() === from) {
+                rec.group_name = to;
+                rec.updated_at = new Date().toISOString();
+                this._upsertLocalPageSession(rec);
+                this._syncPageRowInSessions(rec);
+            }
+        }
+        this.renderPageList();
+        this.renderSessionList?.();
+        return true;
+    }
+
+    _deletePageGroup(groupName) {
+        const target = String(groupName || '').trim();
+        if (!target) return false;
+        const state = this._readPageGroupState();
+        state.groups = state.groups.filter(g => g !== target);
+        state.collapsed = state.collapsed.filter(c => c !== target);
+        this._writePageGroupState(state);
+        for (const rec of (this._pageSessionsById?.values() || [])) {
+            if (String(rec.group_name || '').trim() === target) {
+                rec.group_name = '';
+                rec.updated_at = new Date().toISOString();
+                this._upsertLocalPageSession(rec);
+                this._syncPageRowInSessions(rec);
+            }
+        }
+        this.renderPageList();
+        this.renderSessionList?.();
+        return true;
+    }
+
+    showPageGroupContextMenu(groupName, x, y, anchorEl) {
+        const target = String(groupName || '').trim();
+        if (!target) return;
+        const menu = document.getElementById('groupContextMenu');
+        if (!menu) return;
+        this.hideContextMenu?.();
+        this._hideGroupContextMenu?.();
+        this._setMenuAnchor?.(anchorEl);
+        const esc = (s) => (typeof this.escHtml === 'function' ? this.escHtml(s) : String(s ?? ''));
+        menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
+            <div class="ctx-item" data-page-group-act="rename">${esc(this._pageT('session_context_rename_group'))}</div>
+            <div class="ctx-item danger" data-page-group-act="delete">${esc(this._pageT('session_context_delete_group'))}</div>
+        `);
+        menu.style.display = 'block';
+        menu.style.left = Math.round(x) + 'px';
+        menu.style.top = Math.round(y) + 'px';
+        const rect = menu.getBoundingClientRect();
+        if (rect.right > window.innerWidth) menu.style.left = Math.max(8, window.innerWidth - rect.width - 8) + 'px';
+        if (rect.bottom > window.innerHeight) menu.style.top = Math.max(8, window.innerHeight - rect.height - 8) + 'px';
+        this._schedulePageBoundsSync?.();
+
+        const cleanup = () => {
+            menu.style.display = 'none';
+            this._clearMenuAnchor?.();
+            window.removeEventListener('pointerdown', onOutside, true);
+            this._schedulePageBoundsSync?.();
+        };
+        const onOutside = (ev) => {
+            if (menu.contains(ev.target)) return;
+            cleanup();
+        };
+        setTimeout(() => window.addEventListener('pointerdown', onOutside, true), 0);
+
+        menu.querySelector('[data-page-group-act="rename"]')?.addEventListener('click', async () => {
+            cleanup();
+            const next = typeof this.showPrompt === 'function'
+                ? await this.showPrompt(this._pageT('session_context_rename_group'), this._pageT('page_group_rename_prompt'), target)
+                : null;
+            if (next && next.trim()) this._renamePageGroup(target, next.trim());
+        });
+        menu.querySelector('[data-page-group-act="delete"]')?.addEventListener('click', async () => {
+            cleanup();
+            const ok = typeof this.showConfirm === 'function'
+                ? await this.showConfirm(
+                    this._pageT('session_context_delete_group'),
+                    this._pageT('page_group_delete_confirm', { name: target }),
+                )
+                : true;
+            if (ok) this._deletePageGroup(target);
+        });
+    }
+
+    showPageContextMenu(sessionId, x, y, anchorEl) {
+        const rec = this._getPageSessionRec(sessionId);
+        const menu = document.getElementById('contextMenu');
+        if (!rec || !menu) return;
+        this.hideContextMenu?.();
+        this._hideGroupContextMenu?.();
+        this.contextSessionId = sessionId;
+        this._setMenuAnchor?.(anchorEl);
+        const esc = (s) => (typeof this.escHtml === 'function' ? this.escHtml(s) : String(s ?? ''));
+        const escA = (s) => (typeof this.escAttr === 'function' ? this.escAttr(s) : String(s ?? ''));
+        let html = '';
+        html += `<div class="ctx-item" data-page-act="rename">${esc(this._pageT('session_context_rename'))}</div>`;
+        if (this._canEnterSplitView?.()) {
+            html += `<div class="ctx-item" data-page-act="open-split">${esc(this._pageT('session_context_open_in_split_view'))}</div>`;
+        }
+        if (this._shellInfo?.desktop_shell === true) {
+            html += `<div class="ctx-item" data-page-act="open-standalone">${esc(this._pageT('page_popout_window'))}</div>`;
+        }
+        html += `<div class="ctx-item" data-page-act="toggle-yolo">${esc(rec.yolo ? this._pageT('page_yolo_off') : this._pageT('page_yolo_on'))}</div>`;
+        html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-page-act="move-group" aria-haspopup="menu" aria-expanded="false">${esc(this._pageT('session_context_move_to_group'))}<span aria-hidden="true">›</span></button>`;
+        if (this._agentEnabled?.()) {
+            html += `<div class="ctx-item" data-page-act="grant-osan">${esc(this._pageT('osan_grant_menu_entry'))}</div>`;
+        }
+        html += `<div class="ctx-item" data-page-act="copy-url">${esc(this._pageT('page_copy_url'))}</div>`;
+        html += `<div class="ctx-item danger" data-page-act="delete">${esc(this._pageT('session_context_close'))}</div>`;
+
+        menu.classList.remove('ctx-menu-closing');
+        menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        menu.style.display = 'block';
+        menu.style.left = Math.round(x) + 'px';
+        menu.style.top = Math.round(y) + 'px';
+        const rect = menu.getBoundingClientRect();
+        if (rect.right > window.innerWidth) menu.style.left = Math.max(8, window.innerWidth - rect.width - 8) + 'px';
+        if (rect.bottom > window.innerHeight) menu.style.top = Math.max(8, window.innerHeight - rect.height - 8) + 'px';
+        this._schedulePageBoundsSync?.();
+
+        const moveMenu = document.getElementById('moveGroupMenu');
+        const closeAll = () => {
+            menu.style.display = 'none';
+            if (moveMenu) moveMenu.style.display = 'none';
+            this._clearMenuAnchor?.();
+            window.removeEventListener('pointerdown', onOutside, true);
+            this._schedulePageBoundsSync?.();
+        };
+        const onOutside = (ev) => {
+            if (menu.contains(ev.target) || (moveMenu && moveMenu.contains(ev.target))) return;
+            closeAll();
+        };
+        setTimeout(() => window.addEventListener('pointerdown', onOutside, true), 0);
+
+        menu.querySelector('[data-page-act="rename"]')?.addEventListener('click', async () => {
+            closeAll();
+            const next = typeof this.showPrompt === 'function'
+                ? await this.showPrompt(this._pageT('session_context_rename'), this._pageT('page_name_label'), rec.name)
+                : null;
+            if (next && next.trim()) this._renamePageSession(sessionId, next.trim());
+        });
+        menu.querySelector('[data-page-act="open-split"]')?.addEventListener('click', () => {
+            closeAll();
+            void this.showPageSession(sessionId, { openInSplit: true, focus: true });
+        });
+        menu.querySelector('[data-page-act="open-standalone"]')?.addEventListener('click', () => {
+            closeAll();
+            void this.showPageSession(sessionId, { forceStandalone: true, focus: true });
+        });
+        menu.querySelector('[data-page-act="toggle-yolo"]')?.addEventListener('click', () => {
+            closeAll();
+            void this._pageSetYolo(sessionId, !rec.yolo);
+        });
+        menu.querySelector('[data-page-act="grant-osan"]')?.addEventListener('click', () => {
+            closeAll();
+            this._openOsanGrantPopup?.({ kind: 'session', id: sessionId, label: rec.name || sessionId });
+        });
+        menu.querySelector('[data-page-act="copy-url"]')?.addEventListener('click', () => {
+            closeAll();
+            this._copyPageText(rec.url, 'page_copy_url_toast');
+        });
+        menu.querySelector('[data-page-act="delete"]')?.addEventListener('click', () => {
+            closeAll();
+            void this.deletePageSession(sessionId);
+        });
+        const moveTrigger = menu.querySelector('[data-page-act="move-group"]');
+        if (moveTrigger && moveMenu) {
+            const openMoveSubmenu = () => {
+                const groups = this._getPageGroupNames();
+                const currentGroup = String(rec.group_name || '').trim();
+                let sub = `<div class="ctx-item${currentGroup === '' ? ' active' : ''}" data-page-move-target="">${esc(this._pageT('default_group'))}</div>`;
+                for (const g of groups) {
+                    sub += `<div class="ctx-item${currentGroup === g ? ' active' : ''}" data-page-move-target="${escA(g)}">${esc(g)}</div>`;
+                }
+                sub += `<div class="ctx-item" data-page-move-new="1">+ ${esc(this._pageT('page_new_group'))}</div>`;
+                moveMenu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(sub);
+                if (typeof this._positionSubmenu === 'function') {
+                    this._positionSubmenu(moveMenu, menu.getBoundingClientRect(), moveTrigger.getBoundingClientRect());
+                } else {
+                    const mr = menu.getBoundingClientRect();
+                    moveMenu.style.display = 'block';
+                    moveMenu.style.left = Math.round(mr.right + 4) + 'px';
+                    moveMenu.style.top = Math.round(mr.top) + 'px';
+                }
+                moveTrigger.setAttribute('aria-expanded', 'true');
+                for (const opt of moveMenu.querySelectorAll('[data-page-move-target]')) {
+                    opt.addEventListener('click', () => {
+                        const targetGroup = opt.getAttribute('data-page-move-target') || '';
+                        closeAll();
+                        this._movePageSessionToGroup(sessionId, targetGroup);
+                    });
+                }
+                moveMenu.querySelector('[data-page-move-new]')?.addEventListener('click', async () => {
+                    closeAll();
+                    const created = await this.createPageGroup();
+                    if (created) this._movePageSessionToGroup(sessionId, created);
+                });
+            };
+            moveTrigger.addEventListener('click', (ev) => { ev.stopPropagation(); openMoveSubmenu(); });
+            moveTrigger.addEventListener('mouseenter', openMoveSubmenu);
+        }
+    }
+
+    renderPageList() {
+        const list = document.getElementById('pageList');
+        if (!list) return;
+        if (!this._pageSessionsById) this._loadLocalPageSessions();
+        const searchInput = document.getElementById('pageSearchInput');
+        const searchText = searchInput?.value || '';
+        const clearBtn = document.getElementById('pageSearchClear');
+        if (clearBtn) clearBtn.hidden = !searchText;
+        const query = searchText.trim().toLowerCase();
+
+        const rows = Array.from(this._pageSessionsById.values()).map(r => this._pageSessionRow(r));
+        const groupState = this._readPageGroupState();
+        const collapsedSet = new Set(groupState.collapsed);
+        const namedGroups = this._getPageGroupNames();
+
+        if (rows.length === 0 && namedGroups.length === 0) {
+            const esc = (s) => (typeof this.escHtml === 'function' ? this.escHtml(s) : String(s ?? ''));
+            list.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(
+                `<div style="padding:12px;color:var(--omt-subtle);font-size:12px;text-align:center">${esc(this._pageT('page_list_empty'))}</div>`,
+            );
+            return;
+        }
+
+        const byGroup = new Map();
+        for (const g of namedGroups) byGroup.set(g, []);
+        const defaultRows = [];
+        for (const row of rows) {
+            const g = String(row.group_name || '').trim();
+            if (g) {
+                if (!byGroup.has(g)) byGroup.set(g, []);
+                byGroup.get(g).push(row);
+            } else {
+                defaultRows.push(row);
+            }
+        }
+        const orderedGroups = [];
+        for (const [g, items] of byGroup.entries()) orderedGroups.push([g, items]);
+        if (defaultRows.length > 0 || orderedGroups.length === 0) {
+            orderedGroups.push(['', defaultRows]);
+        }
+
+        const esc = (s) => (typeof this.escHtml === 'function' ? this.escHtml(s) : String(s ?? ''));
+        const escA = (s) => (typeof this.escAttr === 'function' ? this.escAttr(s) : String(s ?? ''));
+        const scrollTop = list.scrollTop;
+        let html = '';
+        for (const [groupKey, allItems] of orderedGroups) {
+            const displayName = groupKey || this._pageT('default_group');
+            const groupMatches = query && displayName.toLowerCase().includes(query);
+            const items = query && !groupMatches
+                ? allItems.filter(r => `${r.name} ${r.url} ${r.id} ${r.group_name}`.toLowerCase().includes(query))
+                : allItems;
+            if (query && items.length === 0 && !groupMatches) continue;
+            const collapsed = !query && collapsedSet.has(groupKey);
+            const chevron = collapsed ? '\u25b8' : '\u25be';
+            html += `<div class="group-header page-group-header" role="button" tabindex="0" aria-expanded="${!collapsed}" data-page-group="${escA(groupKey)}">`
+                + `<span class="group-chevron">${chevron}</span>`
+                + `<span class="group-name">${esc(displayName)}</span>`
+                + `<span class="group-count">(${items.length})</span>`
+                + `</div>`;
+            if (!collapsed) {
+                for (const row of items) {
+                    if (typeof this._renderSessionItem === 'function') {
+                        html += this._renderSessionItem(row);
+                    } else {
+                        const activeCls = this.currentSessionId === row.id ? ' active' : '';
+                        html += `<div class="session-item is-page-session${activeCls}" data-session-id="${escA(row.id)}" data-arg-id="${escA(row.id)}" data-page-group="${escA(groupKey)}">`
+                            + `<span class="session-name">${esc(row.name)}</span>`
+                            + `</div>`;
+                    }
+                }
+            }
+        }
+        if (!html) {
+            html = `<div style="padding:12px;color:var(--omt-subtle);font-size:12px;text-align:center">${esc(this._pageT('page_list_empty'))}</div>`;
+        }
+        list.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        list.scrollTop = scrollTop;
+
+        for (const hdr of list.querySelectorAll('.page-group-header')) {
+            const gk = hdr.getAttribute('data-page-group') ?? '';
+            hdr.addEventListener('click', () => this._togglePageGroupCollapse(gk));
+            hdr.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                    ev.preventDefault();
+                    this._togglePageGroupCollapse(gk);
+                }
+            });
+            if (gk) {
+                hdr.addEventListener('contextmenu', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    this.showPageGroupContextMenu(gk, ev.clientX, ev.clientY, hdr);
+                });
+            }
+            hdr.addEventListener('dragover', (ev) => {
+                ev.preventDefault();
+                hdr.classList.add('is-drop-target');
+            });
+            hdr.addEventListener('dragleave', () => hdr.classList.remove('is-drop-target'));
+            hdr.addEventListener('drop', (ev) => {
+                ev.preventDefault();
+                hdr.classList.remove('is-drop-target');
+                const draggedSid = ev.dataTransfer?.getData('text/plain') || this._draggingPageSessionId;
+                this._draggingPageSessionId = null;
+                if (draggedSid && this._isPageSession?.(draggedSid)) {
+                    this._movePageSessionToGroup(draggedSid, gk);
+                }
+            });
+        }
+
+        for (const item of list.querySelectorAll('.session-item')) {
+            const sid = item.dataset.sessionId || item.getAttribute('data-arg-id');
+            if (!sid) continue;
+            item.setAttribute('draggable', 'true');
+            item.addEventListener('dragstart', (ev) => {
+                this._draggingPageSessionId = sid;
+                try { ev.dataTransfer?.setData('text/plain', sid); } catch (_) {}
+            });
+            item.addEventListener('dragend', () => {
+                this._draggingPageSessionId = null;
+                list.querySelectorAll('.page-group-header.is-drop-target').forEach(el => el.classList.remove('is-drop-target'));
+            });
+            item.addEventListener('click', (ev) => {
+                if (ev.target.closest?.('button')) return;
+                ev.stopPropagation();
+                void this.showPageSession(sid, { openInSplit: !!this._splitView, focus: true });
+            });
+            item.addEventListener('contextmenu', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                this.showPageContextMenu(sid, ev.clientX, ev.clientY, item);
+            });
+        }
     }

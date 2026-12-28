@@ -3659,6 +3659,7 @@
     renderSessionList() {
         this._splitRestorePendingPanes?.();
         this._renderSplitChrome?.();
+        this.renderPageList?.();
         // Skip rebuilds while a pointer drag is in progress — innerHTML would
         // detach the dragged node, and finishDrop re-inserting that stale node
         // produces a duplicate session row. endDrag() re-renders on drop.
@@ -4048,7 +4049,7 @@
     }
 
     _filterSessionRows(attachedOnly, filter) {
-        let rows = this.sessions || [];
+        let rows = (this.sessions || []).filter(s => s && s.session_kind !== 'page' && !s.is_local_page);
         if (this._sessionMetadataEdits?.size) rows = rows.map(row => this._sessionWithMetadata(row));
         if (this._sessionDeviceFilterId) {
             rows = rows.filter(s => s.device_id === this._sessionDeviceFilterId);
@@ -5279,6 +5280,9 @@
     }
 
     showContextMenu(sessionId, x, y, anchorEl) {
+        if (this._isPageSession?.(sessionId) && typeof this.showPageContextMenu === 'function') {
+            return this.showPageContextMenu(sessionId, x, y, anchorEl);
+        }
         // A touch drag arms at 250ms, but Android fires contextmenu at ~500ms
         // and its touch slop (~20px) is wider than our arm-cancel threshold
         // (8px). A finger that drifts a few px mid-press translates the row, so
@@ -5876,6 +5880,9 @@
 
     // --- Group management ---
     _moveSessionToGroup(sessionId, groupName, focusUndo = false, anchor, restoreOrder) {
+        if (this._isPageSession?.(sessionId) && typeof this._movePageSessionToGroup === 'function') {
+            return this._movePageSessionToGroup(sessionId, groupName);
+        }
         return this._editSessionMetadata(sessionId, 'group_name', groupName, focusUndo, anchor, restoreOrder);
     }
 

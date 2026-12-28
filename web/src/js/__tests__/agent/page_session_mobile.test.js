@@ -419,4 +419,84 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
             window.__omtShellBridge = prevBridge;
         }
     });
+
+    it('renders dedicated Pages tab with group create/rename/delete/collapse/move and filters page sessions out of Sessions tab', async () => {
+        document.body.innerHTML = `
+            <div id="sidebar">
+                <div id="sidebarHeader">
+                    <button id="tabSessions" class="header-btn tab-active"></button>
+                    <button id="tabPages" class="header-btn"></button>
+                    <button id="tabDevices" class="header-btn"></button>
+                    <button id="tabPeers" class="header-btn" style="display:none"></button>
+                </div>
+                <div id="sessionsPanel"><div id="sessionList"></div></div>
+                <div id="pagesPanel" style="display:none">
+                    <input id="pageSearchInput" value="">
+                    <button id="pageSearchClear" hidden></button>
+                    <div id="pageList"></div>
+                </div>
+                <div id="devicesPanel" style="display:none"><div id="deviceList"></div></div>
+                <div id="peersPanel" style="display:none"></div>
+            </div>
+            <div id="contextMenu"></div>
+            <div id="moveGroupMenu"></div>
+            <div id="groupContextMenu"></div>
+        `;
+        localStorage.removeItem('omt_page_sessions_v1');
+        localStorage.removeItem('omt_page_groups_v1');
+
+        const SidebarMixin = loadMixinClass('sidebar.js');
+        const SessionsMixin = loadMixinClass('sessions.js');
+        const app = new PageMixin();
+        app.switchTab = SidebarMixin.prototype.switchTab;
+        app._syncNormalWorkspaceTabs = () => {};
+        app._emitCdpEvent = () => {};
+        app.fetchAllDevices = () => {};
+        app.openPeersTab = () => {};
+        app._filterSessionRows = SessionsMixin.prototype._filterSessionRows;
+        app._pageT = (k) => k;
+        app._shellInfo = { desktop_shell: true, page_sessions: false };
+        app.terminals = {};
+        app.sessions = [{ id: 'dev1~term1', name: 'Shell', session_kind: 'terminal', device_id: 'dev1' }];
+        app._initPageSessions();
+
+        // Create page sessions across groups + an empty custom group
+        app._ensurePageGroupExists('Work');
+        const p1 = await app.createPageSession({ url: 'https://gemini.google.com/app', name: 'Gemini', group_name: 'Work', open: false });
+        const p2 = await app.createPageSession({ url: 'https://chatgpt.com', name: 'ChatGPT', group_name: '', open: false });
+
+        // Sessions tab filter must exclude local page sessions while keeping remote sessions
+        const sessionsTabRows = app._filterSessionRows(false, null);
+        expect(sessionsTabRows.map(s => s.id)).toEqual(['dev1~term1']);
+
+        // Switching to Pages tab displays #pagesPanel and renders both Work and Default groups
+        app.switchTab('pages');
+        expect(document.getElementById('pagesPanel').style.display).toBe('flex');
+        expect(document.getElementById('sessionsPanel').style.display).toBe('none');
+        expect(document.getElementById('tabPages').classList.contains('tab-active')).toBe(true);
+
+        const headers = Array.from(document.querySelectorAll('#pageList .page-group-header')).map(h => h.dataset.pageGroup);
+        expect(headers).toEqual(['Work', '']);
+        expect(document.querySelectorAll('#pageList .session-item').length).toBe(2);
+
+        // Move p2 into Work, rename Work -> AI, then delete AI -> both return to Default
+        expect(app._movePageSessionToGroup(p2.id, 'Work')).toBe(true);
+        expect(app._getPageSessionRec(p2.id).group_name).toBe('Work');
+
+        expect(app._renamePageGroup('Work', 'AI')).toBe(true);
+        expect(app._getPageSessionRec(p1.id).group_name).toBe('AI');
+        expect(app._getPageSessionRec(p2.id).group_name).toBe('AI');
+
+        // Collapse AI group hides its rows
+        app._togglePageGroupCollapse('AI');
+        expect(document.querySelectorAll('#pageList .session-item').length).toBe(0);
+        app._togglePageGroupCollapse('AI');
+        expect(document.querySelectorAll('#pageList .session-item').length).toBe(2);
+
+        // Delete AI group moves pages back to Default ('') without deleting pages
+        expect(app._deletePageGroup('AI')).toBe(true);
+        expect(app._getPageSessionRec(p1.id).group_name).toBe('');
+        expect(app._getPageSessionRec(p2.id).group_name).toBe('');
+        expect(document.querySelectorAll('#pageList .session-item').length).toBe(2);
+    });
 });

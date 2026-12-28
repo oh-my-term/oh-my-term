@@ -294,6 +294,12 @@
                 'add-local-direct-device': () => this.addLocalDirectDevice(),
                 'open-new-session-dialog': () => this.openNewSessionDialog(),
                 'open-new-page-session-dialog': () => this.openNewPageSessionDialog(),
+                'create-page-group': () => this.createPageGroup?.(),
+                'clear-page-search': () => {
+                    const el = document.getElementById('pageSearchInput');
+                    if (el) { el.value = ''; el.focus(); }
+                    this.renderPageList?.();
+                },
                 'toggle-attached-only': () => this.toggleAttachedOnlySessions(),
                 'toggle-recent-sessions': () => this.toggleRecentSessions(),
                 'toggle-done-only': () => this.toggleSessionListFilter('done'),
@@ -453,6 +459,7 @@
             input: {
                 'render-device-list': () => this.renderDeviceList(),
                 'render-session-list': () => this.renderSessionList(),
+                'render-page-list': () => this.renderPageList?.(),
                 'render-new-session-connections': () => this.renderNewSessionConnections(),
             },
         };

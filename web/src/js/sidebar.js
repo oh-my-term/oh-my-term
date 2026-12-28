@@ -1466,7 +1466,7 @@
             else if (!last && parent.firstElementChild !== node) parent.prepend(node);
         };
         place(sidebar, tabs, bottom);
-        for (const id of ['sessionsPanel', 'devicesPanel']) {
+        for (const id of ['sessionsPanel', 'pagesPanel', 'devicesPanel']) {
             const panel = document.getElementById(id);
             const controls = panel?.querySelector('.sidebar-panel-controls');
             place(panel, controls, bottom);
@@ -1480,6 +1480,7 @@
     _visibleSidebarTabs() {
         const order = [
             ['sessions', 'tabSessions'],
+            ['pages', 'tabPages'],
             ['devices', 'tabDevices'],
             ['peers', 'tabPeers'],
         ];
@@ -1589,14 +1590,16 @@
     }
 
     switchTab(tab) {
-        const panels = { sessions: 'sessionsPanel', devices: 'devicesPanel', peers: 'peersPanel' };
-        const tabs = { sessions: 'tabSessions', devices: 'tabDevices', peers: 'tabPeers' };
+        const panels = { sessions: 'sessionsPanel', pages: 'pagesPanel', devices: 'devicesPanel', peers: 'peersPanel' };
+        const tabs = { sessions: 'tabSessions', pages: 'tabPages', devices: 'tabDevices', peers: 'tabPeers' };
 
         for (const [key, id] of Object.entries(panels)) {
-            document.getElementById(id).style.display = key === tab ? 'flex' : 'none';
+            const el = document.getElementById(id);
+            if (el) el.style.display = key === tab ? 'flex' : 'none';
         }
         for (const [key, id] of Object.entries(tabs)) {
-            document.getElementById(id).classList.toggle('tab-active', key === tab);
+            const el = document.getElementById(id);
+            if (el) el.classList.toggle('tab-active', key === tab);
         }
 
         this._activeTab = tab;
@@ -1605,6 +1608,7 @@
         this._syncNormalWorkspaceTabs();
         this._syncSplitWorkspaceTabs?.();
         this._emitCdpEvent('tab_switched', { tab });
+        if (tab === 'pages') this.renderPageList?.();
         if (tab === 'devices') this.fetchAllDevices();
         if (tab === 'peers') this.openPeersTab();
         this._syncPeerUnreadBadges?.();

@@ -223,6 +223,7 @@
             omt_agent_draft_text_v1: 'device-local-ephemeral',
             omt_agent_recovery_v1: 'device-local-ephemeral',
             omt_page_sessions_v1: 'device-local-page-sessions',
+            omt_page_groups_v1: 'device-local-page-sessions',
             omt_page_main_window_v1: 'device-local-ephemeral',
             omt_page_handoff_req_v1: 'device-local-ephemeral',
             omt_page_handoff_ack_v1: 'device-local-ephemeral',
