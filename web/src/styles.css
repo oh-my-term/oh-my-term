@@ -23528,7 +23528,6 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
     font-family: var(--omt-mono, monospace);
 }
 .page-url-input:focus { outline: 1px solid var(--omt-accent); border-color: var(--omt-accent); }
-.split-pane.is-page-pane .page-bar-inline-yolo,
 .split-pane.is-page-pane .page-bar-font-btn { display: none; }
 @container split-pane (max-width: 360px) {
     .split-pane-page-local { display: none; }
@@ -23564,13 +23563,13 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
     align-items: center;
     gap: 4px;
     flex: 0 0 auto;
-    min-height: 20px;
-    padding: 2px 7px;
+    height: 28px;
+    padding: 2px 10px;
     border: 1px solid var(--omt-border);
     border-radius: 999px;
     background: var(--omt-surface-raised);
     color: var(--omt-muted);
-    font-size: 10.5px;
+    font-size: 11.5px;
     font-weight: 600;
     letter-spacing: 0.02em;
     line-height: 1.3;

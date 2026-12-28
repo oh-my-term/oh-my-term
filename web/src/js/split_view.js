@@ -2272,20 +2272,9 @@
                 }
             }
             if (pane.pageYolo) {
-                pane.pageYolo.hidden = !isPage;
-                if (isPage) {
-                    const pRec = this._getPageSessionRec?.(pane.sid) || session;
-                    const on = !!pRec?.yolo;
-                    const count = Number(pRec?.auto_approved_count) || 0;
-                    pane.pageYolo.classList.toggle('is-active', on);
-                    pane.pageYolo.classList.toggle('is-yolo', on);
-                    pane.pageYolo.classList.toggle('is-off', !on);
-                    pane.pageYolo.setAttribute('aria-pressed', String(on));
-                    pane.pageYolo.title = this.t('page_yolo_tooltip');
-                    pane.pageYolo.textContent = on
-                        ? (count > 0 ? `YOLO · ${count}` : 'YOLO')
-                        : this.t('acp_perm_short_ask');
-                }
+                // YOLO capsule now lives solely on `.page-session-bar` (aligned with
+                // ACP session's `.acp-header` row) so there is only one control.
+                pane.pageYolo.hidden = true;
             }
             if (pane.pageLocalBadge) {
                 pane.pageLocalBadge.hidden = !isPage;

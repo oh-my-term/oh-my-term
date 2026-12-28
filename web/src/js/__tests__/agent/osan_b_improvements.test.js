@@ -1250,10 +1250,7 @@ describe('P0 Page Session UI visibility, standalone fallback, and show/hide cont
         expect(pane.freeze.hidden).toBe(true);
         expect(pane.pageStatusDot.hidden).toBe(false);
         expect(pane.pageStatusDot.className).toContain('state-awaiting_approval');
-        expect(pane.pageYolo.hidden).toBe(false);
-        expect(pane.pageYolo.classList.contains('is-active')).toBe(true);
-        expect(pane.pageYolo.classList.contains('is-yolo')).toBe(true);
-        expect(pane.pageYolo.textContent).toBe('YOLO · 2');
+        expect(pane.pageYolo.hidden).toBe(true);
         expect(pane.pageLocalBadge.hidden).toBe(false);
         expect(pane.pageLocalBadge.textContent).toBe('page_local_label');
         expect(pane.pageLocalBadge.title).toBe('Local · Test-MacBook');
