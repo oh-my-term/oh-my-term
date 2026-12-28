@@ -551,8 +551,11 @@
             try {
                 this._pageHandoffChannel = new BroadcastChannel(handoffKeys.channel);
                 this._pageHandoffChannel.addEventListener('message', (ev) => {
-                    if (ev?.data?.kind === 'request') {
+                    const msg = ev?.data;
+                    if (msg?.kind === 'request') {
                         void this._consumePendingPageHandoff();
+                    } else if (msg?.kind === 'page_event' && msg.page_id && msg.event_kind) {
+                        this._handleRelayedPageEvent(msg);
                     }
                 });
             } catch (_) { /* ignore */ }
@@ -639,7 +642,11 @@
         const pageId = String(evt.page_id || '').trim();
         const kind = String(evt.kind || '').trim();
         const payload = (evt.payload && typeof evt.payload === 'object') ? evt.payload : {};
-        const rec = this._pageSessionsById?.get(pageId);
+        let rec = this._pageSessionsById?.get(pageId);
+        if (!rec && pageId) {
+            this._syncLocalPageSessionsFromStorage?.();
+            rec = this._pageSessionsById?.get(pageId);
+        }
         if (!rec) return;
 
         let changed = false;
@@ -765,12 +772,80 @@
             this._renderSplitChrome?.();
         }
 
+        const eventId = String(
+            evt.event_id || `pe_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+        );
+        if (!this._rememberRelayedPageEventId(eventId)) return;
+
         // Notify in-process waiters (e.g. page_session_prompt wait=true)
         for (const cb of Array.from(this._pageEventCallbacks || [])) {
             try { cb(pageId, kind, payload); } catch (_) {}
         }
 
-        // Forward to Osan event watchers (watch_subscribe)
+        // Forward to Osan event watchers (watch_subscribe) in this window
+        if (typeof this._agentNotifyPageEvent === 'function') {
+            this._agentNotifyPageEvent(pageId, kind, payload);
+        }
+
+        // Relay native page events to sibling windows (e.g. standalone Osan window
+        // watching a page docked in main window Split View) via BroadcastChannel.
+        if (this._pageHandoffChannel) {
+            try {
+                this._pageHandoffChannel.postMessage({
+                    kind: 'page_event',
+                    event_id: eventId,
+                    page_id: pageId,
+                    event_kind: kind,
+                    payload,
+                });
+            } catch (_) { /* ignore */ }
+        }
+    }
+
+    _rememberRelayedPageEventId(eventId) {
+        if (!eventId) return true;
+        this._pageRelayedEventIds ||= new Set();
+        if (this._pageRelayedEventIds.has(eventId)) return false;
+        this._pageRelayedEventIds.add(eventId);
+        if (this._pageRelayedEventIds.size > 200) {
+            const first = this._pageRelayedEventIds.values().next().value;
+            if (first !== undefined) this._pageRelayedEventIds.delete(first);
+        }
+        return true;
+    }
+
+    _handleRelayedPageEvent(msg) {
+        if (!msg || typeof msg !== 'object') return;
+        const eventId = String(msg.event_id || '').trim();
+        if (eventId && !this._rememberRelayedPageEventId(eventId)) return;
+        const pageId = String(msg.page_id || '').trim();
+        const kind = String(msg.event_kind || '').trim();
+        const payload = (msg.payload && typeof msg.payload === 'object') ? msg.payload : {};
+        if (!pageId || !kind) return;
+
+        // Keep local page record metadata aligned without re-saving or re-broadcasting.
+        const rec = this._pageSessionsById?.get(pageId);
+        if (rec) {
+            if (kind !== 'download_finished' && typeof payload.url === 'string' && payload.url.trim()
+                && payload.url !== 'about:blank') {
+                rec.url = String(payload.url).trim();
+            }
+            if (typeof payload.state === 'string' && payload.state) {
+                rec.page_state = payload.state;
+            }
+            if (kind === 'turn_done' || kind === 'dom_idle') {
+                rec.page_state = typeof payload.state === 'string' && payload.state ? payload.state : 'idle';
+                if (payload.last_reply) rec.last_reply = String(payload.last_reply);
+            }
+            this._syncPageRowInSessions?.(rec);
+            this._updatePageViewChrome?.(pageId);
+        }
+
+        for (const cb of Array.from(this._pageEventCallbacks || [])) {
+            try { cb(pageId, kind, payload); } catch (_) {}
+        }
+
+        // Forward to Osan watchers in this sibling window — NEVER re-broadcast.
         if (typeof this._agentNotifyPageEvent === 'function') {
             this._agentNotifyPageEvent(pageId, kind, payload);
         }

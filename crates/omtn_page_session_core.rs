@@ -2483,14 +2483,24 @@ pub fn build_bridge_init_script(
       }} else {{
         dispatchKey(composer, 'Enter');
       }}
+      // Sync state immediately after sending and again after the settle delay so
+      // ultra-fast turns (< 300ms) never miss the `thinking -> idle` turn_done edge.
+      tickObserver();
       await new Promise(r => setTimeout(r, 200));
+      const stateAfter = computeState().state;
+      tickObserver();
+      if (stateAfter === 'thinking' && lastState !== 'thinking') {{
+        lastState = 'thinking';
+        hadActivitySinceIdle = true;
+        domIdleEmittedForBurst = false;
+      }}
       return {{
         ok: true,
         sent: true,
         method,
         selector: usedSel,
         dom_changed: domFingerprint() !== beforeFp,
-        state_after: computeState().state,
+        state_after: stateAfter,
       }};
     }}
     if (action === 'approve') {{

@@ -492,4 +492,198 @@ describe('Page Session Gemini bridge state machine, mode API, 6-state outcomes, 
         delete window.__omtInvoke;
         delete window.__omtAgentWorkspace;
     });
+
+    it('emits report(turn_done) with outcome:success and last_reply on real DOM idle -> thinking -> idle transition', async () => {
+        const env = createBridgeEnv({ url: 'https://gemini.google.com/app/83fad6c96bb14d5d' });
+        const { doc, reports } = env;
+        try {
+            if (doc.readyState === 'loading') {
+                await new Promise((r) => doc.addEventListener('DOMContentLoaded', r, { once: true }));
+            }
+            mockRect(doc.body, { width: 1280, height: 800 });
+
+            // 1) Enter thinking: Stop response button becomes visible
+            const stopBtn = doc.createElement('button');
+            stopBtn.setAttribute('aria-label', 'Stop response');
+            mockRect(stopBtn, { x: 100, y: 700, width: 40, height: 40 });
+            doc.body.appendChild(stopBtn);
+
+            // Wait for MutationObserver debounce (250ms) so tickObserver observes `thinking`
+            await new Promise((r) => setTimeout(r, 380));
+            expect(reports.some((r) => r.kind === 'state' && r.payload?.state === 'thinking')).toBe(true);
+
+            // 2) Finish turn: assistant reply renders and Stop button disappears
+            const reply = doc.createElement('model-response');
+            reply.textContent = '1+1 等于 2。';
+            mockRect(reply, { x: 40, y: 120, width: 600, height: 40 });
+            doc.body.appendChild(reply);
+            stopBtn.remove();
+
+            await new Promise((r) => setTimeout(r, 380));
+            const turnDone = reports.find((r) => r.kind === 'turn_done');
+            expect(turnDone).toBeTruthy();
+            expect(turnDone.payload.state).toBe('idle');
+            expect(turnDone.payload.outcome).toBe('success');
+            expect(turnDone.payload.last_reply).toContain('1+1 等于 2');
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('fast-turn send_prompt syncs lastState=thinking immediately and emits turn_done even when reply completes in <300ms', async () => {
+        const env = createBridgeEnv({ url: 'https://gemini.google.com/app/fast-turn' });
+        const { doc, reports, dispatch } = env;
+        try {
+            mockRect(doc.body, { width: 1280, height: 800 });
+
+            const rich = doc.createElement('rich-textarea');
+            const editor = doc.createElement('div');
+            editor.className = 'ql-editor';
+            editor.setAttribute('contenteditable', 'true');
+            mockRect(editor, { x: 40, y: 680, width: 600, height: 40 });
+            rich.appendChild(editor);
+            doc.body.appendChild(rich);
+
+            const sendBtn = doc.createElement('button');
+            sendBtn.setAttribute('aria-label', 'Send message');
+            mockRect(sendBtn, { x: 660, y: 680, width: 40, height: 40 });
+            doc.body.appendChild(sendBtn);
+
+            // Clicking Send immediately enters thinking (Stop button appears), then
+            // finishes 60ms later (well inside send_prompt's 200ms settle window!).
+            sendBtn.addEventListener('click', () => {
+                const stopBtn = doc.createElement('button');
+                stopBtn.setAttribute('aria-label', 'Stop response');
+                mockRect(stopBtn, { x: 660, y: 680, width: 40, height: 40 });
+                doc.body.appendChild(stopBtn);
+                setTimeout(() => {
+                    const reply = doc.createElement('model-response');
+                    reply.textContent = 'Fast answer: 2';
+                    mockRect(reply, { x: 40, y: 120, width: 500, height: 32 });
+                    doc.body.appendChild(reply);
+                    stopBtn.remove();
+                }, 60);
+            });
+
+            const res = await dispatch('send_prompt', { text: '1+1 等于几' });
+            expect(res.ok).toBe(true);
+            expect(res.sent).toBe(true);
+
+            const turnDone = reports.find((r) => r.kind === 'turn_done');
+            expect(turnDone).toBeTruthy();
+            expect(turnDone.payload.outcome).toBe('success');
+            expect(turnDone.payload.last_reply).toContain('Fast answer: 2');
+        } finally {
+            env.cleanup();
+        }
+    });
+
+    it('relays page_turn_done across windows via BroadcastChannel to wake watch_subscribe without re-broadcast or duplicate fire', () => {
+        const PageMixin = fragmentClass(readSource('js/page_sessions.js'));
+        const AgentMixin = fragmentClass(readSource('js/agent_panel.js'));
+
+        // Mock BroadcastChannel bus connecting Window A (owning Page Session) and Window B (standalone Osan with watcher)
+        const channelsByName = new Map();
+        class MockBroadcastChannel {
+            constructor(name) {
+                this.name = name;
+                this._listeners = [];
+                this.posted = [];
+                if (!channelsByName.has(name)) channelsByName.set(name, new Set());
+                channelsByName.get(name).add(this);
+            }
+            addEventListener(type, fn) {
+                if (type === 'message') this._listeners.push(fn);
+            }
+            postMessage(data) {
+                this.posted.push(data);
+                for (const peer of channelsByName.get(this.name) || []) {
+                    if (peer === this) continue;
+                    for (const fn of peer._listeners) fn({ data });
+                }
+            }
+            close() {
+                channelsByName.get(this.name)?.delete(this);
+            }
+        }
+
+        const prevBC = globalThis.BroadcastChannel;
+        globalThis.BroadcastChannel = MockBroadcastChannel;
+        try {
+            localStorage.removeItem('omt_page_sessions_v1');
+
+            const mainWin = new PageMixin();
+            mainWin._shellInfo = { desktop_shell: true, page_sessions: true };
+            mainWin._isAgentOnlyWindow = () => false;
+            mainWin._pageT = (k) => k;
+            mainWin.terminals = {};
+            mainWin.sessions = [];
+            mainWin.renderSessionList = vi.fn();
+            mainWin.renderPageList = vi.fn();
+            mainWin._renderSplitChrome = vi.fn();
+            mainWin._agentNotifyPageEvent = vi.fn();
+            mainWin._initPageSessions();
+
+            const pageRec = {
+                id: 'page_cross_win_1',
+                name: 'Gemini Task',
+                url: 'https://gemini.google.com/app/83fad6c96bb14d5d',
+                preset: 'gemini',
+                yolo: false,
+                rules: {},
+                background: false,
+                page_state: 'thinking',
+            };
+            mainWin._upsertLocalPageSession(pageRec);
+
+            // Sibling standalone Osan window registers a real watch_subscribe watcher
+            const osanWin = new PageMixin();
+            osanWin._shellInfo = { desktop_shell: true, page_sessions: true };
+            osanWin._isAgentOnlyWindow = () => true;
+            osanWin._pageT = (k) => k;
+            osanWin.terminals = {};
+            osanWin.sessions = [];
+            osanWin._agentWatcherMap = AgentMixin.prototype._agentWatcherMap;
+            osanWin._agentNotifyPageEvent = AgentMixin.prototype._agentNotifyPageEvent;
+            osanWin._agentTriggerWatcher = vi.fn();
+            osanWin._initPageSessions();
+
+            const watcher = {
+                id: 'watch-cross-1',
+                chatId: 'chat-osan-1',
+                sessionId: 'page_cross_win_1',
+                events: new Set(['page_turn_done', 'page_intervention', 'page_download']),
+            };
+            osanWin._agentWatcherMap().set(watcher.id, watcher);
+
+            // Native event arrives ONLY in mainWin (owning the WebView)
+            mainWin._handleNativePageEvent({
+                event_id: 'pe_dedupe_001',
+                page_id: 'page_cross_win_1',
+                kind: 'turn_done',
+                payload: { state: 'idle', outcome: 'success', last_reply: '1+1 等于 2。' },
+            });
+
+            // 1) Sibling Osan window's watcher wakes up with page_turn_done
+            expect(osanWin._agentTriggerWatcher).toHaveBeenCalledTimes(1);
+            expect(osanWin._agentTriggerWatcher).toHaveBeenCalledWith(
+                watcher,
+                'page_turn_done',
+                expect.objectContaining({ outcome: 'success', last_reply: '1+1 等于 2。' }),
+            );
+            // 2) Receiving window NEVER re-broadcasts
+            expect(osanWin._pageHandoffChannel.posted.length).toBe(0);
+            expect(mainWin._pageHandoffChannel.posted.length).toBe(1);
+
+            // 3) Duplicate delivery with same event_id is ignored (no double trigger)
+            osanWin._handleRelayedPageEvent(mainWin._pageHandoffChannel.posted[0]);
+            expect(osanWin._agentTriggerWatcher).toHaveBeenCalledTimes(1);
+
+            clearInterval(mainWin._pageHeartbeatInterval);
+            clearInterval(mainWin._pageReconcileInterval);
+            clearInterval(osanWin._pageReconcileInterval);
+        } finally {
+            globalThis.BroadcastChannel = prevBC;
+        }
+    });
 });
