@@ -1291,7 +1291,7 @@
         setHidden('[data-arg-where="pgdn"]', isAcp);
         setHidden('hr', isAcp);
         setHidden('[data-act="nav-refit"]', isAcp);
-        setHidden('.session-font-actions', isAcp);
+        setHidden('.session-font-actions', !sid);
         setHidden('[data-act="nav-session-colors"]', isAcp || !sid);
         setHidden('[data-act="nav-refresh-snapshot"]', isAcp);
         setHidden('[data-act="nav-clear-screen"]', isAcp);
@@ -1315,12 +1315,12 @@
             navActions.hidden = count === 0;
             if (navActionsSep) navActionsSep.hidden = count === 0;
         }
+        this._syncSessionFontControl?.(dropdown.querySelector('.session-font-actions'), sid);
         if (isAcp) {
             const inputbox = document.getElementById('navInputboxItem');
             if (inputbox) inputbox.style.display = 'none';
             return;
         }
-        this._syncSessionFontControl(dropdown.querySelector('.session-font-actions'), sid);
         if (isSubTerm) {
             const subFrozen = Boolean(this.terminals?.[sid]?._subTerm?.frozen);
             this._syncFreezeButton(document.getElementById('navDropdownFreezeItem'), subFrozen, true);

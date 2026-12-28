@@ -529,6 +529,15 @@
         return { fontFamily: family, fontSize: size };
     }
 
+    _readAcpDefaultFontSize() {
+        try {
+            const sizeRaw = localStorage.getItem('term_font_size');
+            const n = parseInt(sizeRaw, 10);
+            if (Number.isFinite(n)) return Math.max(10, Math.min(24, n));
+        } catch (_) {}
+        return 14;
+    }
+
     _splitDefaultFontSize = 11;
 
     _sessionUsesSplitFont(sessionId) {
@@ -543,6 +552,9 @@
                 const size = Number(localStorage.getItem(sessionFontKey));
                 if (Number.isInteger(size) && size >= 10 && size <= 24) return size;
             } catch (_) {}
+        }
+        if (this._isAcpSession?.(sessionId)) {
+            return this._readAcpDefaultFontSize();
         }
         return this._sessionUsesSplitFont(sessionId) ? this._splitDefaultFontSize : defaultSize;
     }
@@ -662,23 +674,31 @@
         return true;
     }
 
-    // Push current font settings to every live xterm instance and refit.
+    // Push current font settings to every live xterm and ACP session instance.
     applyFontSettings(onlySessionId, fitReason = 'font-settings') {
         const { fontFamily, fontSize } = this._readFontSettings();
-        // Mirror into CSS custom properties so non-xterm widgets (Files tab,
-        // file editor, etc.) pick up the same font the user picked.
+        const acpDefaultSize = this._readAcpDefaultFontSize?.() ?? 14;
+        // Mirror into CSS custom properties so non-xterm widgets (ACP views,
+        // Files tab, file editor, etc.) pick up the same font the user picked.
         try {
             const root = document.documentElement;
             if (root && root.style) {
                 root.style.setProperty('--term-font-family', fontFamily);
                 root.style.setProperty('--term-font-size', fontSize + 'px');
+                root.style.setProperty('--acp-default-font-size', acpDefaultSize + 'px');
             }
         } catch (e) {}
         for (const sid of onlySessionId ? [onlySessionId] : Object.keys(this.terminals || {})) {
             const entry = this.terminals[sid];
             if (!entry) continue;
             const resolvedSize = this._readSessionFontSize?.(sid, fontSize) ?? fontSize;
-            if (entry.term) {
+            if (entry.isAcp) {
+                try {
+                    entry.el?.style?.setProperty('--acp-font-size', resolvedSize + 'px');
+                    entry.acpView?.root?.style?.setProperty('--acp-font-size', resolvedSize + 'px');
+                    entry.acpView?._autoResizeTextarea?.();
+                } catch (e) {}
+            } else if (entry.term) {
                 try {
                     entry.term.options.fontFamily = fontFamily;
                     entry.term.options.fontSize = resolvedSize;
@@ -5355,6 +5375,7 @@
             });
             entry.acpView = acpView;
             this.terminals[sessionId] = entry;
+            this.applyFontSettings?.(sessionId, null);
             if (!localCreate && !agentPending) void acpView.ensureCacheHydrated();
             return entry;
         }

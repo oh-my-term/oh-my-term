@@ -6641,7 +6641,11 @@
             </div>
             <div class="modal-field">
                 <label for="termFontSize">${this.tHtml('settings_terminal_font_size')}</label>
-                <input id="termFontSize" type="number" required inputmode="numeric" min="10" max="24" step="1" value="${cur.fontSize}" class="settings-number-input">
+                <div class="settings-font-size-stepper">
+                    <button type="button" class="modal-btn settings-stepper-btn" data-font-step="-1" aria-label="${this.escAttr(this.t('split_font_smaller'))}">−</button>
+                    <input id="termFontSize" type="number" required inputmode="numeric" min="10" max="24" step="1" value="${cur.fontSize}" class="settings-number-input">
+                    <button type="button" class="modal-btn settings-stepper-btn" data-font-step="1" aria-label="${this.escAttr(this.t('split_font_larger'))}">+</button>
+                </div>
             </div>
             <div class="settings-font-preview" id="termFontPreview" aria-hidden="true">${this.tHtml('settings_terminal_preview')}</div>
             <div id="settTerminalMsg" class="settings-feedback" role="status"></div>
@@ -6660,6 +6664,17 @@
         }
         el.querySelectorAll('#termFontSize, #termFontCustom').forEach(input => {
             input.addEventListener('input', () => this._terminalSettingsPreview());
+        });
+        el.querySelectorAll('[data-font-step]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const sizeInput = document.getElementById('termFontSize');
+                if (!sizeInput) return;
+                const step = Number(btn.getAttribute('data-font-step')) || 0;
+                const curVal = parseInt(sizeInput.value, 10);
+                const base = Number.isFinite(curVal) ? curVal : 14;
+                sizeInput.value = String(Math.max(10, Math.min(24, base + step)));
+                sizeInput.dispatchEvent(new Event('input', { bubbles: true }));
+            });
         });
         el.querySelector('#splitHistory')?.addEventListener('click', () => this._splitOpenHistory());
         el.querySelector('#setSplitRestoreOnLogin')?.addEventListener('change', event => {

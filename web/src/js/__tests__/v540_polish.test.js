@@ -363,6 +363,7 @@ describe('v5.4.0 polish contracts', () => {
         const actions = document.getElementById('navSessionActions');
         expect(actions.hidden).toBe(false);
         expect(document.getElementById('navSessionActionsSep').hidden).toBe(false);
+        expect(document.querySelector('#navDropdown .session-font-actions').hidden).toBe(false);
         expect(actions.querySelector('[data-act="ctx-rename-session"]')).not.toBeNull();
         expect(actions.querySelector('[data-act="ctx-toggle-pending"]')).not.toBeNull();
         expect(actions.querySelector('[data-act="ctx-toggle-acp-keep-alive"]')).not.toBeNull();

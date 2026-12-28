@@ -87,6 +87,53 @@ describe('Terminal font settings — functional harness', () => {
         expect(write.call({ applyFontSettings() { applied = true; } }, 'monospace', 14, storage)).toBe(false);
         expect(applied).toBe(false);
     });
+
+    it('applies global and per-session font sizes to ACP sessions without dropping mobile/split ACP to 11px', () => {
+        const fragment = termSrc.slice(termSrc.indexOf('    _readFontSettings() {'),
+            termSrc.indexOf('    _readTerminalAdvancedSettings() {'));
+        const applyMatch = termSrc.slice(
+            termSrc.indexOf('    applyFontSettings('),
+            termSrc.indexOf('\n    // Long-press text selection')
+        );
+        const App = new Function(`return class { ${fragment}\n${applyMatch} }`)();
+        const app = new App();
+        app.isMobile = true;
+        app._serverUrl = 'https://example.test';
+        app._userId = 7;
+        app._isAcpSession = (sid) => sid === 'dev1~acp-1';
+        let resized = 0;
+        const setProps = {};
+        const fakeStyle = { setProperty: (k, v) => { setProps[k] = v; } };
+        const fakeRootStyle = {};
+        app.terminals = {
+            'dev1~acp-1': {
+                isAcp: true,
+                el: { style: fakeStyle },
+                acpView: {
+                    root: { style: { setProperty: (k, v) => { fakeRootStyle[k] = v; } } },
+                    _autoResizeTextarea: () => { resized += 1; },
+                },
+            },
+        };
+
+        // On mobile (and Split View), ACP defaults to 14px rather than terminal's 11px.
+        expect(app._readSessionFontSize('dev1~acp-1')).toBe(14);
+        app._splitView = {};
+        expect(app._readSessionFontSize('dev1~acp-1')).toBe(14);
+
+        // Per-session +2 / reset updates --acp-font-size and resizes composer.
+        app._changeSessionFont('dev1~acp-1', 2);
+        expect(app._readSessionFontSize('dev1~acp-1')).toBe(16);
+        expect(setProps['--acp-font-size']).toBe('16px');
+        expect(fakeRootStyle['--acp-font-size']).toBe('16px');
+        expect(resized).toBeGreaterThan(0);
+
+        // Explicit global term_font_size applies after resetting per-session override.
+        localStorage.setItem('term_font_size', '18');
+        app._changeSessionFont('dev1~acp-1', 0);
+        expect(app._readSessionFontSize('dev1~acp-1')).toBe(18);
+        expect(setProps['--acp-font-size']).toBe('18px');
+    });
 });
 
 describe('Terminal advanced settings — functional harness', () => {

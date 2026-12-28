@@ -3490,7 +3490,7 @@ export const OMT_I18N_DICTIONARIES = {
         settings_terminal_custom_option: { en: 'Custom font…', zh: '自定义字体…' },
         settings_terminal_font_family: { en: 'Font family', zh: '字体族' },
         settings_terminal_custom_font: { en: 'Custom font family (CSS value)', zh: '自定义字体族（CSS 值）' },
-        settings_terminal_font_size: { en: 'Font size (10–24)', zh: '字号（10–24）' },
+        settings_terminal_font_size: { en: 'Font size (10–24, Terminal & ACP)', zh: '字号（10–24，终端与 ACP 会话）' },
         settings_terminal_apply: { en: 'Save font settings', zh: '保存字体设置' },
         settings_local_save_failed: { en: 'Could not save on this device. Check browser storage permissions or available space and try again.', zh: '未能保存到此设备。请检查浏览器的存储权限或可用空间后重试。' },
         settings_terminal_saved: { en: 'Saved and applied to all open terminals.', zh: '已保存，所有已打开的终端均已应用。' },
