@@ -578,10 +578,21 @@
             window.addEventListener('pagehide', () => this._clearMainWindowPageHeartbeat());
         }
 
-        if (typeof window !== 'undefined' && typeof window.__omtListenEvent === 'function') {
-            this._pageEventUnlisten = window.__omtListenEvent('omt-page-event', (payload) => {
-                this._handleNativePageEvent(payload);
-            });
+        if (typeof window !== 'undefined') {
+            const onPageEvent = (rawEv) => {
+                const unwrapped = (rawEv && typeof rawEv === 'object' && !rawEv.page_id && rawEv.payload && typeof rawEv.payload === 'object')
+                    ? rawEv.payload
+                    : rawEv;
+                this._handleNativePageEvent(unwrapped);
+            };
+            const useDirected = Boolean(window.__OMT_SHELL__ && window.__OMT_SHELL__.directed_events === true);
+            if (typeof window.__omtListenEvent === 'function' && (useDirected || !(window.__TAURI__?.event?.listen))) {
+                this._pageEventUnlisten = window.__omtListenEvent('omt-page-event', onPageEvent);
+            } else if (window.__TAURI__?.event && typeof window.__TAURI__.event.listen === 'function') {
+                window.__TAURI__.event.listen('omt-page-event', onPageEvent)
+                    .then((unlisten) => { this._pageEventUnlisten = unlisten; })
+                    .catch(() => {});
+            }
         }
 
         if (typeof window !== 'undefined') {
@@ -620,8 +631,11 @@
         }
     }
 
-    _handleNativePageEvent(evt) {
-        if (!evt || typeof evt !== 'object') return;
+    _handleNativePageEvent(rawEvt) {
+        if (!rawEvt || typeof rawEvt !== 'object') return;
+        const evt = (!rawEvt.page_id && rawEvt.payload && typeof rawEvt.payload === 'object' && rawEvt.payload.page_id)
+            ? rawEvt.payload
+            : rawEvt;
         const pageId = String(evt.page_id || '').trim();
         const kind = String(evt.kind || '').trim();
         const payload = (evt.payload && typeof evt.payload === 'object') ? evt.payload : {};
@@ -631,8 +645,9 @@
         let changed = false;
         // `download_finished` carries the file download URL in `payload.url`, not
         // the page's navigation URL — never overwrite `rec.url` on download events.
-        if (kind !== 'download_finished' && payload.url && payload.url !== rec.url) {
-            rec.url = String(payload.url);
+        if (kind !== 'download_finished' && typeof payload.url === 'string' && payload.url.trim()
+            && payload.url !== 'about:blank' && payload.url !== rec.url) {
+            rec.url = String(payload.url).trim();
             changed = true;
         }
         if (kind !== 'turn_done' && kind !== 'dom_idle') {
@@ -733,7 +748,7 @@
         } else if (kind === 'page_error') {
             try { console.warn('[omt-page-error]', JSON.stringify({ page_id: pageId, ...payload })); } catch (_) {}
         }
-        if (kind === 'navigation' || kind === 'page_loaded') {
+        if (kind === 'navigation' || kind === 'navigated' || kind === 'page_loaded') {
             const curSize = this._readSessionFontSize?.(pageId);
             if (typeof curSize === 'number' && curSize !== 14) {
                 void this._applyPageSessionFontSize?.(pageId, curSize);
@@ -742,10 +757,11 @@
 
         if (changed) {
             rec.updated_at = new Date().toISOString();
-            this._saveLocalPageSessions();
+            this._upsertLocalPageSession(rec);
             this._syncPageRowInSessions(rec);
             this._updatePageViewChrome(pageId);
             this.renderSessionList?.();
+            this.renderPageList?.();
             this._renderSplitChrome?.();
         }
 

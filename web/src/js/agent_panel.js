@@ -162,6 +162,10 @@
             const perm = this._agentMods().perm;
             if (perm && perm.loadYolo && !perm.loadYolo(localStorage)) this._agentSyncYolo(false);
         });
+        // Snapshot persisted per-window UI state BEFORE _agentState is created
+        // so synchronous _agentSaveUiState() calls during switchAgentView /
+        // _agentShowDocked never clobber lastSessionId before async restore runs.
+        this._agentPendingRestoreUi = this._agentReadUiState();
         this._agentState = {
             inited: true,
             harness: null,
@@ -14317,18 +14321,28 @@
                 || document.body.classList.contains('agent-mode');
             const key = this._agentWindowStateKey();
             const map = this._agentReadWindowStatesMap();
-            const activeMeta = this._agentState.sessionId
-                ? (this._agentState.sessions || []).find((m) => m && m.id === this._agentState.sessionId)
+            const existing = map[key] && typeof map[key] === 'object' ? map[key] : null;
+            const preservePendingSession = !this._agentInitRestored && !this._agentState.sessionId;
+            const effectiveSessionId = this._agentState.sessionId
+                || (preservePendingSession
+                    ? (this._agentPendingRestoreUi?.lastSessionId || existing?.lastSessionId || null)
+                    : null);
+            const activeMeta = effectiveSessionId
+                ? (this._agentState.sessions || []).find((m) => m && m.id === effectiveSessionId)
                 : null;
             const dockPx = Number(this._agentDockWidthPx)
                 || Number(parseInt(document.body.style.getPropertyValue('--osan-dock-width') || '', 10))
-                || (map[key] && Number(map[key].dockWidth))
+                || (existing && Number(existing.dockWidth))
                 || null;
             const payload = {
                 open: isOpen,
                 placement: this._agentInOwnWindow() ? 'window' : (this._agentDocked ? 'dock' : (document.body.classList.contains('agent-mode') ? 'page' : this._agentPlacement())),
-                lastSessionId: this._agentState.sessionId || null,
-                lastSessionTitle: activeMeta && activeMeta.title ? String(activeMeta.title).slice(0, 120) : (map[key]?.lastSessionTitle || null),
+                lastSessionId: effectiveSessionId,
+                lastSessionTitle: activeMeta && activeMeta.title
+                    ? String(activeMeta.title).slice(0, 120)
+                    : (effectiveSessionId
+                        ? (this._agentPendingRestoreUi?.lastSessionTitle || existing?.lastSessionTitle || null)
+                        : null),
                 sidebarTab: this._agentState.sidebarTab || 'sessions',
                 dockWidth: dockPx,
                 updatedAt: Date.now(),
@@ -14497,30 +14511,37 @@
     }
 
     async _agentRestoreSessionOnInit() {
-        if (this._agentInitRestored) return;
-        this._agentInitRestored = true;
-        const ui = this._agentReadUiState();
-        if (ui && ui.sidebarTab === 'schedules') {
-            this._agentSwitchSidebarTab('schedules');
-        }
-        const lastId = ui && ui.lastSessionId;
-        if (lastId && !this._agentState.sessionId) {
-            if ((this._agentState.sessions || []).some((m) => m.id === lastId)) {
-                await this._agentSwitchSession(lastId);
-            } else {
-                // Graceful fallback when the previously bound Osan session no
-                // longer exists: keep the window clean instead of hijacking an
-                // unrelated session, and tell the user clearly.
-                await this._agentRestoreDraftFor('__new__');
-                const missingLabel = (ui && ui.lastSessionTitle) || lastId;
-                this._agentSaveUiState();
-                this.showToast?.(
-                    this._agentT('agent_session_restore_missing', { name: missingLabel }),
-                    5000,
-                );
+        if (this._agentInitRestored || this._agentInitRestoring) return;
+        this._agentInitRestoring = true;
+        try {
+            const ui = this._agentPendingRestoreUi || this._agentReadUiState();
+            this._agentPendingRestoreUi = null;
+            if (ui && ui.sidebarTab === 'schedules') {
+                this._agentSwitchSidebarTab('schedules');
             }
-        } else if (!this._agentState.sessionId) {
-            await this._agentRestoreDraftFor('__new__');
+            const lastId = ui && ui.lastSessionId;
+            if (lastId && !this._agentState.sessionId) {
+                if ((this._agentState.sessions || []).some((m) => m.id === lastId)) {
+                    await this._agentSwitchSession(lastId);
+                } else {
+                    // Graceful fallback when the previously bound Osan session no
+                    // longer exists: keep the window clean instead of hijacking an
+                    // unrelated session, and tell the user clearly.
+                    await this._agentRestoreDraftFor('__new__');
+                    const missingLabel = (ui && ui.lastSessionTitle) || lastId;
+                    this._agentInitRestored = true;
+                    this._agentSaveUiState();
+                    this.showToast?.(
+                        this._agentT('agent_session_restore_missing', { name: missingLabel }),
+                        5000,
+                    );
+                }
+            } else if (!this._agentState.sessionId) {
+                await this._agentRestoreDraftFor('__new__');
+            }
+        } finally {
+            this._agentInitRestored = true;
+            this._agentInitRestoring = false;
         }
         setTimeout(() => {
             if (typeof window === 'undefined') return;

@@ -2058,4 +2058,61 @@ describe('Mirror switch single-confirm consolidation (B) & frosted jump-to-botto
             document.documentElement.classList.remove('omt-mac-overlay');
         }
     });
+
+    it('preserves persisted Osan lastSessionId across synchronous startup _agentSaveUiState calls and restores it on init', async () => {
+        const prevWinLabel = window.__OMT_WINDOW_LABEL__;
+        const prevNormalWin = window.__OMT_NORMAL_WINDOW__;
+        delete window.__OMT_WINDOW_LABEL__;
+        delete window.__OMT_NORMAL_WINDOW__;
+        try {
+        const AgentPanelMixin = loadMixinClass('agent_panel.js');
+        localStorage.setItem('omt_agent_window_states_v1', JSON.stringify({
+            'win:main': {
+                open: true,
+                placement: 'dock',
+                lastSessionId: 'agent-prev-session-42',
+                lastSessionTitle: 'Previous Work',
+                sidebarTab: 'sessions',
+                dockWidth: 460,
+                updatedAt: Date.now(),
+            },
+        }));
+        const app = new AgentPanelMixin();
+        app._agentInOwnWindow = () => false;
+        app._agentPlacement = () => 'dock';
+        app._agentDocked = true;
+        app._agentState = { sessionId: null, sessions: [{ id: 'agent-prev-session-42', title: 'Previous Work' }], sidebarTab: 'sessions' };
+        app._agentPendingRestoreUi = app._agentReadUiState();
+        app._agentSwitchSidebarTab = vi.fn();
+        app._agentRestoreDraftFor = vi.fn(async () => {});
+        app._agentRecoverInterruptedSessions = vi.fn(async () => {});
+        app._agentSwitchSession = vi.fn(async (id) => {
+            app._agentState.sessionId = id;
+            return true;
+        });
+
+        // Simulate synchronous `_agentSaveUiState()` fired by `switchAgentView(true)` / `_agentShowDocked()`
+        // BEFORE `_agentRestoreSessionOnInit()` finishes.
+        app._agentSaveUiState();
+        const mid = app._agentReadUiState();
+        expect(mid.lastSessionId).toBe('agent-prev-session-42');
+        expect(mid.lastSessionTitle).toBe('Previous Work');
+
+        // Async init restore must switch straight into the previously open Osan session.
+        await app._agentRestoreSessionOnInit();
+        expect(app._agentSwitchSession).toHaveBeenCalledWith('agent-prev-session-42');
+        expect(app._agentState.sessionId).toBe('agent-prev-session-42');
+        expect(app._agentInitRestored).toBe(true);
+
+        // Once restored, explicitly starting a new chat (sessionId = null) IS allowed to clear lastSessionId.
+        app._agentState.sessionId = null;
+        app._agentSaveUiState();
+        expect(app._agentReadUiState().lastSessionId).toBeNull();
+        } finally {
+            if (prevWinLabel !== undefined) window.__OMT_WINDOW_LABEL__ = prevWinLabel;
+            else delete window.__OMT_WINDOW_LABEL__;
+            if (prevNormalWin !== undefined) window.__OMT_NORMAL_WINDOW__ = prevNormalWin;
+            else delete window.__OMT_NORMAL_WINDOW__;
+        }
+    });
 });

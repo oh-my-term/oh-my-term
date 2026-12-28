@@ -1551,7 +1551,12 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
         return;
     };
     let loaded_origin = url_origin(loaded_url.as_str()).unwrap_or_default();
-    let (live_sync, to_run): ((String, bool, serde_json::Value, f64), Vec<(String, InjectedScriptInfo, String)>) = {
+    let (page_id, parent_window, live_sync, to_run): (
+        String,
+        String,
+        (String, bool, serde_json::Value, f64),
+        Vec<(String, InjectedScriptInfo, String)>,
+    ) = {
         let mut entries = state.entries.lock().unwrap();
         let Some(entry) = entries.get_mut(label) else {
             return;
@@ -1560,6 +1565,8 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
         // Prune one-shot (non-persistent) scripts from the previous document so
         // they cannot linger in `entry.scripts` and exhaust MAX_INJECTED_SCRIPTS_PER_PAGE.
         entry.scripts.retain(|_, s| s.info.persist);
+        let page_id = entry.page_id.clone();
+        let parent_window = entry.parent_window.clone();
         let nonce = entry.nonce.clone();
         let live_yolo = entry.yolo;
         let live_rules = entry.rules.clone();
@@ -1603,8 +1610,24 @@ pub fn on_child_page_loaded(app: &tauri::AppHandle, webview: &tauri::Webview, lo
             let drain = entry.script_audit.len() - 100;
             entry.script_audit.drain(0..drain);
         }
-        ((nonce, live_yolo, live_rules, live_zoom), list)
+        (page_id, parent_window, (nonce, live_yolo, live_rules, live_zoom), list)
     };
+    // Emit authoritative top-level URL change to the parent window so address
+    // bar & local persistence track redirects and full-page loads immediately.
+    crate::emit_to_window(
+        app,
+        &parent_window,
+        "omt-page-event",
+        serde_json::json!({
+            "page_id": page_id,
+            "kind": "navigated",
+            "payload": {
+                "url": loaded_url.as_str(),
+                "host": loaded_url.host_str().unwrap_or(""),
+                "timestamp": now_ms(),
+            },
+        }),
+    );
     // Re-sync live YOLO flag, custom rules, and zoom on every document load so changes
     // made after `page_session_open` are never reverted to the baked init script values.
     let (sync_nonce, live_yolo, live_rules, live_zoom) = live_sync;

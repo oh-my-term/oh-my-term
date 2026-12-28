@@ -2857,12 +2857,49 @@ pub fn build_bridge_init_script(
     }}, 250);
   }}
 
+  function emitNavigationIfChanged(force) {{
+    try {{
+      const curUrl = location.href;
+      const curTitle = document.title || '';
+      if (force || curUrl !== lastUrl || curTitle !== lastTitle) {{
+        lastUrl = curUrl;
+        lastTitle = curTitle;
+        report('navigated', null, {{
+          url: curUrl,
+          title: curTitle,
+          host: location.hostname || '',
+          timestamp: new Date().toISOString(),
+        }});
+      }}
+    }} catch (_) {{}}
+  }}
+
+  // Track SPA route transitions (e.g. Gemini `/app` -> `/app/<conversation_id>`)
+  // immediately rather than waiting for the 1.5s polling tick.
+  try {{
+    if (typeof history !== 'undefined' && history) {{
+      for (const method of ['pushState', 'replaceState']) {{
+        if (typeof history[method] === 'function') {{
+          const orig = history[method];
+          history[method] = function() {{
+            const ret = orig.apply(this, arguments);
+            setTimeout(() => emitNavigationIfChanged(false), 0);
+            return ret;
+          }};
+        }}
+      }}
+    }}
+    window.addEventListener('popstate', () => emitNavigationIfChanged(false));
+    window.addEventListener('hashchange', () => emitNavigationIfChanged(false));
+  }} catch (_) {{}}
+
   function startObserver() {{
     if (!document.documentElement) return;
     try {{
       const obs = new MutationObserver(scheduleTick);
       obs.observe(document.documentElement, {{ childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'disabled', 'aria-disabled', 'class', 'hidden', 'open'] }});
     }} catch (_) {{}}
+    emitNavigationIfChanged(true);
     setInterval(tickObserver, 1500);
     setTimeout(tickObserver, 400);
   }}

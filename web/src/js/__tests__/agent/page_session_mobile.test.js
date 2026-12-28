@@ -499,4 +499,64 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
         expect(app._getPageSessionRec(p2.id).group_name).toBe('');
         expect(document.querySelectorAll('#pageList .session-item').length).toBe(2);
     });
+
+    it('unwraps directed native omt-page-event wrapper, rewrites address bar on Gemini /app/<id> SPA navigation, and persists URL for reopen', async () => {
+        localStorage.removeItem('omt_page_sessions_v1');
+        let capturedListener = null;
+        const prevListen = window.__omtListenEvent;
+        const prevShell = window.__OMT_SHELL__;
+        window.__OMT_SHELL__ = { desktop_shell: true, directed_events: true };
+        window.__omtListenEvent = (name, fn) => {
+            if (name === 'omt-page-event') capturedListener = fn;
+            return () => {};
+        };
+        try {
+            const app = new PageMixin();
+            app._shellInfo = { desktop_shell: true, page_sessions: true };
+            app._pageT = (k) => k;
+            app.terminals = {};
+            app.sessions = [];
+            app.renderSessionList = vi.fn();
+            app._renderSplitChrome = vi.fn();
+            app._schedulePageBoundsSync = vi.fn();
+            app._initPageSessions();
+
+            const created = await app.createPageSession({
+                url: 'https://gemini.google.com/app',
+                name: 'Gemini (Carbon)',
+                open: false,
+            });
+            const entry = app._createPageTerminalEntry(created.id);
+            expect(entry.pageView.urlInput.value).toBe('https://gemini.google.com/app');
+            expect(typeof capturedListener).toBe('function');
+
+            // Simulate desktop `window.__omtDispatchNativeEvent('omt-page-event', ...)`
+            // which delivers `{ event, id, payload: { page_id, kind, payload } }`.
+            const convUrl = 'https://gemini.google.com/app/83fad6c96bb14d5d';
+            capturedListener({
+                event: 'omt-page-event',
+                id: 0,
+                payload: {
+                    page_id: created.id,
+                    kind: 'navigated',
+                    payload: {
+                        url: convUrl,
+                        title: 'GitHub 代码审查请求 - Gemini',
+                        host: 'gemini.google.com',
+                    },
+                },
+            });
+
+            // Address bar & local record must update immediately
+            expect(entry.pageView.urlInput.value).toBe(convUrl);
+            expect(app._getPageSessionRec(created.id).url).toBe(convUrl);
+
+            // Reopening in a fresh window after restart must restore the exact conversation URL
+            const stored = JSON.parse(localStorage.getItem('omt_page_sessions_v1') || '[]');
+            expect(stored.find((p) => p.id === created.id)?.url).toBe(convUrl);
+        } finally {
+            window.__omtListenEvent = prevListen;
+            window.__OMT_SHELL__ = prevShell;
+        }
+    });
 });
