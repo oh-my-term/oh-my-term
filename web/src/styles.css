@@ -12842,12 +12842,15 @@ body.theme-light .session-item.active:hover {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--omt-subtle);
+    background: var(--omt-accent);
     flex-shrink: 0;
 }
 .split-pane.active .split-pane-title::before {
-    background: var(--omt-accent);
     box-shadow: 0 0 8px var(--omt-accent-glow);
+}
+.split-pane.is-unavailable .split-pane-title::before {
+    background: var(--omt-subtle);
+    box-shadow: none;
 }
 .split-pane-header .session-font-actions {
     border: 1px solid var(--omt-border-soft);

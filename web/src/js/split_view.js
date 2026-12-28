@@ -2240,6 +2240,15 @@
                 this._splitClearReconnect(pane.sid);
             }
             pane.element.classList.toggle('active', pane.sid === current);
+            const isPage = !!this._isPageSession?.(pane.sid);
+            const unavailable = Boolean(
+                conflict
+                || entry?.ended
+                || entry?.e2eStatus === 'rejected'
+                || ['exited', 'lost', 'error', 'offline'].includes(session?.status)
+                || (!isPage && session?.device_online === false)
+            );
+            pane.element.classList.toggle('is-unavailable', unavailable);
             pane.files.setAttribute('aria-pressed', String(view.filePanels.has(pane.sid)));
             pane.terminal.hidden = preview || conflict;
             pane.preview.hidden = !preview && !conflict;
@@ -2250,7 +2259,6 @@
             pane.transfer.hidden = conflict;
             pane.transfer.disabled = !!view.connection.transferring;
             const isAcp = !!this._isAcpSession?.(pane.sid);
-            const isPage = !!this._isPageSession?.(pane.sid);
             pane.element.classList.toggle('is-page-pane', isPage);
             if (pane.subTerm) {
                 pane.subTerm.hidden = !isAcp;
