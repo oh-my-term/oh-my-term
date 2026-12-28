@@ -121,11 +121,13 @@ describe('Terminal font settings — functional harness', () => {
         app._splitView = {};
         expect(app._readSessionFontSize('dev1~acp-1')).toBe(14);
 
-        // Per-session +2 / reset updates --acp-font-size and resizes composer.
+        // Per-session +2 / reset updates --acp-font-size, --acp-font-scale, and resizes composer.
         app._changeSessionFont('dev1~acp-1', 2);
         expect(app._readSessionFontSize('dev1~acp-1')).toBe(16);
         expect(setProps['--acp-font-size']).toBe('16px');
+        expect(setProps['--acp-font-scale']).toBe((16 / 14).toFixed(4));
         expect(fakeRootStyle['--acp-font-size']).toBe('16px');
+        expect(fakeRootStyle['--acp-font-scale']).toBe((16 / 14).toFixed(4));
         expect(resized).toBeGreaterThan(0);
 
         // Explicit global term_font_size applies after resetting per-session override.
@@ -133,6 +135,15 @@ describe('Terminal font settings — functional harness', () => {
         app._changeSessionFont('dev1~acp-1', 0);
         expect(app._readSessionFontSize('dev1~acp-1')).toBe(18);
         expect(setProps['--acp-font-size']).toBe('18px');
+        expect(setProps['--acp-font-scale']).toBe((18 / 14).toFixed(4));
+
+        // Execution steps and bubble metadata/timestamps scale via --acp-font-scale.
+        const css = readSource('styles.css');
+        expect(css).toContain('.acp-view .acp-msg-meta');
+        expect(css).toContain('.acp-view .acp-tool-header');
+        expect(css).toContain('.acp-view .acp-fold-toggle');
+        expect(css).toContain('.acp-view .acp-working-indicator');
+        expect(css).toContain('var(--acp-font-scale, 1)');
     });
 });
 

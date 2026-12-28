@@ -678,6 +678,7 @@
     applyFontSettings(onlySessionId, fitReason = 'font-settings') {
         const { fontFamily, fontSize } = this._readFontSettings();
         const acpDefaultSize = this._readAcpDefaultFontSize?.() ?? 14;
+        const acpDefaultScale = (acpDefaultSize / 14).toFixed(4);
         // Mirror into CSS custom properties so non-xterm widgets (ACP views,
         // Files tab, file editor, etc.) pick up the same font the user picked.
         try {
@@ -686,6 +687,7 @@
                 root.style.setProperty('--term-font-family', fontFamily);
                 root.style.setProperty('--term-font-size', fontSize + 'px');
                 root.style.setProperty('--acp-default-font-size', acpDefaultSize + 'px');
+                root.style.setProperty('--acp-default-font-scale', acpDefaultScale);
             }
         } catch (e) {}
         for (const sid of onlySessionId ? [onlySessionId] : Object.keys(this.terminals || {})) {
@@ -693,9 +695,12 @@
             if (!entry) continue;
             const resolvedSize = this._readSessionFontSize?.(sid, fontSize) ?? fontSize;
             if (entry.isAcp) {
+                const resolvedScale = (resolvedSize / 14).toFixed(4);
                 try {
                     entry.el?.style?.setProperty('--acp-font-size', resolvedSize + 'px');
+                    entry.el?.style?.setProperty('--acp-font-scale', resolvedScale);
                     entry.acpView?.root?.style?.setProperty('--acp-font-size', resolvedSize + 'px');
+                    entry.acpView?.root?.style?.setProperty('--acp-font-scale', resolvedScale);
                     entry.acpView?._autoResizeTextarea?.();
                 } catch (e) {}
             } else if (entry.term) {

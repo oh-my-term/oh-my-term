@@ -14602,6 +14602,7 @@ body.theme-light #addClientModal .setup-target-tabs {
     --acp-column-width: clamp(860px, 88%, 1440px);
     --acp-pad-x: 10px;
     --acp-font-size: var(--acp-default-font-size, 14px);
+    --acp-font-scale: var(--acp-default-font-scale, 1);
     position: relative;
     display: flex;
     flex-direction: column;
@@ -20104,6 +20105,94 @@ select:not([hidden]) {
     .acp-queue-row { flex-wrap: wrap; }
     .acp-queue-text { flex-basis: 50%; }
     .acp-ctx-breakdown-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Proportional ACP font scaling across execution steps, timestamps/meta, plans,
+   tool cards, permissions, questions, queues, goals, and banners (base = 14px). */
+.acp-view .acp-msg-meta,
+.acp-view .acp-tool-loc,
+.acp-view .acp-tool-loc-btn,
+.acp-view .acp-tool-caret,
+.acp-view .acp-code-header,
+.acp-view .acp-code-send-btn,
+.acp-view .acp-queue-expand-btn,
+.acp-view .acp-queue-cancel-btn,
+.acp-view .acp-startup-detail,
+.acp-view .acp-startup-tip,
+.acp-view .acp-goal-badge {
+    font-size: calc(11px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-fold-caret,
+.acp-view .acp-q-rec-badge {
+    font-size: calc(10px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-perm-badge,
+.acp-view .acp-q-multi-tag,
+.acp-view .acp-queue-badge,
+.acp-view .acp-goal-status {
+    font-size: calc(10.5px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-retry-attempt-row,
+.acp-view .acp-goal-marker-badge,
+.acp-view .acp-history-floor-note,
+.acp-view .acp-fold-status,
+.acp-view .acp-fold-collapse-btn,
+.acp-view .acp-tool-expand-more-btn,
+.acp-view .acp-perm-summary-row .acp-perm-resolved-note,
+.acp-view .acp-q-tab,
+.acp-view .acp-q-option-desc,
+.acp-view .acp-queue-header-title,
+.acp-view .acp-queue-insert-all-btn,
+.acp-view .acp-user-attach-chip,
+.acp-view .acp-startup-sub,
+.acp-view .acp-startup-elapsed {
+    font-size: calc(11.5px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-thought-toggle,
+.acp-view .acp-fold-toggle,
+.acp-view .acp-fold-pager select,
+.acp-view .acp-tool-status,
+.acp-view .acp-plan-summary,
+.acp-view .acp-plan-list,
+.acp-view .acp-perm-resolved-note,
+.acp-view .acp-perm-tray-btn,
+.acp-view .acp-q-summary-q,
+.acp-view .acp-queue-row,
+.acp-view .acp-queue-detail,
+.acp-view .acp-edit-last-bar,
+.acp-view .acp-jump-bottom-btn,
+.acp-view .acp-reconnect-bar,
+.acp-view .acp-startup-step {
+    font-size: calc(12px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-tool-header,
+.acp-view .acp-working-indicator,
+.acp-view .acp-system-banner,
+.acp-view .acp-perm-btn,
+.acp-view .acp-perm-tray,
+.acp-view .acp-perm-summary-row .acp-perm-title,
+.acp-view .acp-q-nav-btn,
+.acp-view .acp-restart-bar,
+.acp-view .acp-goal-preview,
+.acp-view .acp-goal-toggle,
+.acp-view .acp-goal-text,
+.acp-view .acp-goal-editor {
+    font-size: calc(12.5px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-perm-title,
+.acp-view .acp-q-option,
+.acp-view .acp-q-marker,
+.acp-view .acp-q-summary-a,
+.acp-view .acp-empty-sub,
+.acp-view .acp-insert-choice {
+    font-size: calc(13px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-q-question,
+.acp-view .acp-startup-title {
+    font-size: calc(13.5px * var(--acp-font-scale, 1));
+}
+.acp-view .acp-empty-title {
+    font-size: calc(16px * var(--acp-font-scale, 1));
 }
 
 /* ── v5.6.0 Osan Scope, Provider Cards & Grouped Session History ─────────── */
