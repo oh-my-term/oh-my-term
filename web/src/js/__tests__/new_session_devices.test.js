@@ -638,16 +638,24 @@ it('allows selecting uninstalled ACP agents and offers guided terminal installat
     expect(installText.textContent).toContain('Codex');
     expect(installCmd.value).toBe('npm install -g --no-audit --no-fund --fetch-retries=5 --loglevel=info @openai/codex @agentclientprotocol/codex-acp');
 
-    // Mirror checkbox is visible for npm agents and toggles npmmirror registry live
+    // Mirror picker is visible for npm agents with built-in chips + custom registry input
     const mirrorRow = document.getElementById('newAcpInstallMirrorRow');
-    const mirrorCb = document.getElementById('newAcpInstallMirror');
+    const registryInput = document.getElementById('newAcpInstallRegistryInput');
+    const mirrorChips = document.querySelectorAll('#newAcpInstallMirrorCandidates .acp-install-mirror-chip');
     expect(mirrorRow.hidden).toBe(false);
-    mirrorCb.click();
-    expect(mirrorCb.checked).toBe(true);
+    expect(mirrorChips.length).toBeGreaterThanOrEqual(4);
+    const nsNpmmirrorChip = [...mirrorChips].find(b => b.dataset.mirrorUrl === 'https://registry.npmmirror.com');
+    const officialChip = [...mirrorChips].find(b => b.dataset.mirrorUrl === 'https://registry.npmjs.org');
+    nsNpmmirrorChip.click();
+    expect(registryInput.value).toBe('https://registry.npmmirror.com');
     expect(installCmd.value).toContain('--registry=https://registry.npmmirror.com');
-    mirrorCb.click();
-    expect(mirrorCb.checked).toBe(false);
-    expect(installCmd.value).not.toContain('registry.npmmirror.com');
+    // Typing a custom registry URL updates the command directly without editing the raw command
+    registryInput.value = 'https://mirrors.cloud.tencent.com/npm';
+    registryInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+    expect(installCmd.value).toContain('--registry=https://mirrors.cloud.tencent.com/npm');
+    officialChip.click();
+    expect(registryInput.value).toBe('https://registry.npmjs.org');
+    expect(installCmd.value).not.toContain('--registry=');
 
     // Switching to Antigravity hides npm mirror toggle and shows progress-bar + retry curl installer
     agent._omtDdBtn.click();

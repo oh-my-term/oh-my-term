@@ -377,17 +377,28 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.querySelectorAll('.acp-dependency button')).toHaveLength(2);
     });
 
-    it('offers global install and mirror install on npx initialize timeout for npx adapters only', () => {
+    it('offers global install and mirror picker on npx initialize timeout for npx adapters only', () => {
         view.session.agent_id = 'codex';
         view.installAdapter = vi.fn();
         emit(1, { type: 'turn_error', dependency_issue: 'npx_timeout', message: "ACP request 'initialize' timed out" });
         expect(host.textContent).toContain('timed out while downloading or upgrading npm dependencies');
-        const buttons = host.querySelectorAll('.acp-dependency button');
+        const buttons = host.querySelectorAll('.acp-dependency .acp-dependency-actions button');
         expect(buttons).toHaveLength(2);
         buttons[0].click();
+        expect(view.installAdapter).toHaveBeenNthCalledWith(1, { useMirror: false, registry: '' });
+        // Clicking the mirror button opens the inline mirror picker with built-in chips + custom URL input
         buttons[1].click();
-        expect(view.installAdapter).toHaveBeenNthCalledWith(1, { useMirror: false });
-        expect(view.installAdapter).toHaveBeenNthCalledWith(2, { useMirror: true });
+        const picker = host.querySelector('.acp-dependency .omt-npm-mirror-picker');
+        expect(picker).toBeTruthy();
+        const tencentChip = [...picker.querySelectorAll('.acp-install-mirror-chip')]
+            .find(b => b.dataset.mirrorUrl === 'https://mirrors.cloud.tencent.com/npm/');
+        expect(tencentChip).toBeTruthy();
+        tencentChip.click();
+        picker.querySelector('.acp-restart-btn.primary').click();
+        expect(view.installAdapter).toHaveBeenNthCalledWith(2, {
+            useMirror: true,
+            registry: 'https://mirrors.cloud.tencent.com/npm',
+        });
 
         // Legacy timeout on non-npx native agents should NOT render npx guidance.
         view.session.agent_id = 'qoder';
@@ -420,6 +431,53 @@ describe('AcpSessionView interactive lifecycle', () => {
             expect(actions).toEqual(['start', 'status', 'cancel', 'status']);
             expect(host.querySelector('.acp-runtime-install').textContent).toContain('acp_install_bar_cancelled');
         } finally { vi.useRealTimers(); }
+    });
+
+    it('transforms adapter upgrade banner to completed state and forwards custom registry', async () => {
+        const app = new (fragmentClass(readSource('js/dialog.js')))();
+        app.t = (k) => k;
+        app._deviceViewerTarget = () => ({ deviceId: 'dev1', profileId: 'p1', wireDeviceId: 'dev1' });
+        const requests = [];
+        const states = [];
+        app._requestDeviceCatalog = async (_, payload) => {
+            if (!payload) return {};
+            requests.push(payload.request);
+            return {
+                agent_resources: {
+                    id: payload.request.job_id,
+                    state: 'succeeded',
+                    log: ['Installing @agentclientprotocol/claude-agent-acp (registry: https://mirrors.cloud.tencent.com/npm)', 'Verified: @agentclientprotocol/claude-agent-acp@0.120.1'],
+                },
+            };
+        };
+        await app._installOnDevice({
+            host,
+            deviceId: 'dev1',
+            agentId: 'claude',
+            agentName: 'Claude Code',
+            adapter: true,
+            mirror: true,
+            registry: 'https://mirrors.cloud.tencent.com/npm/',
+            mode: 'adapter_upgrade',
+            onStateChange: (s) => states.push(s),
+        });
+        expect(requests[0]).toMatchObject({
+            kind: 'runtime',
+            action: 'start',
+            agent: 'claude',
+            adapter: true,
+            mirror: true,
+            registry: 'https://mirrors.cloud.tencent.com/npm',
+        });
+        expect(states).toEqual(['running', 'succeeded']);
+        const panel = host.querySelector('.acp-runtime-install');
+        expect(panel.classList.contains('is-succeeded')).toBe(true);
+        expect(panel.textContent).toContain('acp_adapter_upgrade_succeeded');
+        expect(panel.querySelector('.acp-restart-btn.primary')?.textContent).toBe('acp_adapter_upgrade_continue');
+        expect(panel.querySelector('pre')?.textContent).toContain('Verified: @agentclientprotocol/claude-agent-acp@0.120.1');
+        // Clicking Continue dismisses the completed banner
+        panel.querySelector('.acp-restart-btn.primary').click();
+        expect(host.querySelector('.acp-runtime-install')).toBeNull();
     });
 
     it('keeps Antigravity controls stable, opens and copies only the complete URL, and reports verification errors', () => {

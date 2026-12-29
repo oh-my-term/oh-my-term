@@ -1564,9 +1564,9 @@
     _readAcpInstallNpmRegistryPref() {
         try {
             const raw = (localStorage.getItem('omt_acp_install_npm_registry') || '').trim();
-            return raw || 'https://registry.npmmirror.com';
+            return raw || 'https://registry.npmjs.org';
         } catch (_) {
-            return 'https://registry.npmmirror.com';
+            return 'https://registry.npmjs.org';
         }
     }
 
@@ -1576,6 +1576,228 @@
             if (clean) localStorage.setItem('omt_acp_install_npm_registry', clean);
             else localStorage.removeItem('omt_acp_install_npm_registry');
         } catch (_) {}
+    }
+
+    _validateNpmRegistryUrl(raw) {
+        const clean = String(raw || '').trim();
+        if (!clean) return { ok: true, url: '' };
+        if (clean.length > 256 || !/^https?:\/\/[^\s@?#]+$/i.test(clean)) {
+            return { ok: false, url: '' };
+        }
+        try {
+            const parsed = new URL(clean);
+            if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+                return { ok: false, url: '' };
+            }
+            if (/^registry\.npmjs\.org$/i.test(parsed.hostname)) {
+                return { ok: true, url: '' };
+            }
+            return { ok: true, url: clean.replace(/\/+$/, '') };
+        } catch (_) {
+            return { ok: false, url: '' };
+        }
+    }
+
+    _npmMirrorPresetList() {
+        if (typeof this._acpInstallMirrorCandidates === 'function') {
+            return this._acpInstallMirrorCandidates();
+        }
+        const tr = (k, fb) => (typeof this.t === 'function' ? this.t(k) : fb);
+        return [
+            { label: tr('acp_install_mirror_official', 'Official npm'), region: tr('acp_install_mirror_region_global', 'Global default'), url: 'https://registry.npmjs.org' },
+            { label: tr('acp_install_mirror_npmmirror', 'npmmirror (Aliyun)'), region: tr('acp_install_mirror_region_cn', 'China mainland'), url: 'https://registry.npmmirror.com' },
+            { label: tr('acp_install_mirror_tencent', 'Tencent Cloud'), region: tr('acp_install_mirror_region_cn', 'China mainland'), url: 'https://mirrors.cloud.tencent.com/npm/' },
+            { label: tr('acp_install_mirror_huawei', 'Huawei Cloud'), region: tr('acp_install_mirror_region_cn', 'China mainland'), url: 'https://repo.huaweicloud.com/repository/npm/' },
+        ];
+    }
+
+    _buildNpmMirrorPicker({ initialRegistry = '', showConfirm = true, confirmLabel = '', onSelect = null, onConfirm = null, onCancel = null } = {}) {
+        const presets = this._npmMirrorPresetList();
+        const wrap = document.createElement('div');
+        wrap.className = 'omt-npm-mirror-picker';
+        const header = document.createElement('div');
+        header.className = 'omt-npm-mirror-header';
+        header.textContent = this.t('acp_install_npm_mirror');
+
+        const chips = document.createElement('div');
+        chips.className = 'acp-install-mirror-candidates';
+        chips.setAttribute('role', 'listbox');
+        chips.setAttribute('aria-label', this.t('acp_install_mirror_candidates_label'));
+
+        const row = document.createElement('div');
+        row.className = 'acp-install-mirror-row';
+        const input = document.createElement('input');
+        input.type = 'url';
+        input.className = 'acp-install-mirror-input';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.placeholder = this.t('acp_install_mirror_placeholder');
+        input.setAttribute('aria-label', this.t('acp_install_mirror_custom_label'));
+        input.value = String(initialRegistry || this._readAcpInstallNpmRegistryPref() || 'https://registry.npmjs.org');
+
+        const errEl = document.createElement('div');
+        errEl.className = 'omt-npm-mirror-error';
+        errEl.hidden = true;
+
+        const norm = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+        const chipBtns = presets.map((item) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'acp-install-mirror-chip';
+            btn.dataset.mirrorUrl = item.url;
+            btn.setAttribute('role', 'option');
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = item.label;
+            btn.appendChild(nameSpan);
+            if (item.region) {
+                const regionSpan = document.createElement('span');
+                regionSpan.className = 'omt-npm-mirror-region';
+                regionSpan.textContent = item.region;
+                btn.appendChild(regionSpan);
+            }
+            btn.addEventListener('click', () => {
+                input.value = item.url;
+                errEl.hidden = true;
+                syncActive();
+                const check = this._validateNpmRegistryUrl(input.value);
+                if (check.ok) {
+                    this._writeAcpInstallNpmRegistryPref(check.url || 'https://registry.npmjs.org');
+                    this._writeAcpInstallNpmMirrorPref(Boolean(check.url));
+                    onSelect?.(check.url);
+                }
+            });
+            chips.appendChild(btn);
+            return btn;
+        });
+
+        const syncActive = () => {
+            const cur = norm(input.value);
+            for (const btn of chipBtns) {
+                const active = norm(btn.dataset.mirrorUrl) === cur;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-selected', String(active));
+            }
+        };
+        syncActive();
+
+        input.addEventListener('input', () => {
+            errEl.hidden = true;
+            syncActive();
+            const check = this._validateNpmRegistryUrl(input.value);
+            if (check.ok) {
+                this._writeAcpInstallNpmRegistryPref(check.url || 'https://registry.npmjs.org');
+                this._writeAcpInstallNpmMirrorPref(Boolean(check.url));
+                onSelect?.(check.url);
+            }
+        });
+
+        const readValidated = () => {
+            const check = this._validateNpmRegistryUrl(input.value);
+            if (!check.ok) {
+                errEl.textContent = this.t('acp_install_mirror_invalid');
+                errEl.hidden = false;
+                input.focus();
+                return null;
+            }
+            this._writeAcpInstallNpmRegistryPref(check.url || 'https://registry.npmjs.org');
+            this._writeAcpInstallNpmMirrorPref(Boolean(check.url));
+            return check.url;
+        };
+
+        row.appendChild(input);
+        if (showConfirm) {
+            const applyBtn = document.createElement('button');
+            applyBtn.type = 'button';
+            applyBtn.className = 'acp-restart-btn primary';
+            applyBtn.textContent = confirmLabel || this.t('acp_install_apply_mirror');
+            applyBtn.addEventListener('click', () => {
+                const url = readValidated();
+                if (url !== null) onConfirm?.(url);
+            });
+            row.appendChild(applyBtn);
+            if (typeof onCancel === 'function') {
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.className = 'acp-restart-btn';
+                cancelBtn.textContent = this.t('cancel');
+                cancelBtn.addEventListener('click', onCancel);
+                row.appendChild(cancelBtn);
+            }
+            input.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter' && !ev.isComposing) {
+                    ev.preventDefault();
+                    const url = readValidated();
+                    if (url !== null) onConfirm?.(url);
+                }
+            });
+        }
+        wrap.append(header, chips, row, errEl);
+        return { el: wrap, input, readValidated };
+    }
+
+    _showNpmUpgradeMirrorDialog({ title, desc, confirmLabel }) {
+        return new Promise((resolve) => {
+            const overlay = document.createElement('div');
+            overlay.className = 'modal-overlay';
+            overlay.style.display = 'flex';
+            const card = document.createElement('div');
+            card.className = 'modal-content';
+            card.setAttribute('role', 'dialog');
+            card.setAttribute('aria-modal', 'true');
+            const heading = document.createElement('h3');
+            heading.textContent = title;
+            const body = document.createElement('div');
+            body.className = 'omt-npm-mirror-modal-body';
+            const descEl = document.createElement('div');
+            descEl.className = 'omt-npm-mirror-modal-desc';
+            descEl.textContent = desc;
+            const initialReg = this._readAcpInstallNpmMirrorPref()
+                ? this._readAcpInstallNpmRegistryPref()
+                : 'https://registry.npmjs.org';
+            const picker = this._buildNpmMirrorPicker({
+                initialRegistry: initialReg,
+                showConfirm: false,
+            });
+            body.append(descEl, picker.el);
+            const actions = document.createElement('div');
+            actions.className = 'modal-actions';
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'modal-btn';
+            cancelBtn.textContent = this.t('cancel');
+            const okBtn = document.createElement('button');
+            okBtn.type = 'button';
+            okBtn.className = 'modal-btn primary';
+            okBtn.textContent = confirmLabel || this.t('acp_runtime_upgrade');
+            actions.append(cancelBtn, okBtn);
+            card.append(heading, body, actions);
+            overlay.appendChild(card);
+            document.body.appendChild(overlay);
+
+            const finish = (res) => {
+                overlay.remove();
+                resolve(res);
+            };
+            cancelBtn.addEventListener('click', () => finish(null));
+            overlay.addEventListener('click', (ev) => {
+                if (ev.target === overlay) finish(null);
+            });
+            overlay.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Escape') finish(null);
+            });
+            okBtn.addEventListener('click', () => {
+                const registry = picker.readValidated();
+                if (registry !== null) finish({ registry });
+            });
+            picker.input.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter' && !ev.isComposing) {
+                    ev.preventDefault();
+                    const registry = picker.readValidated();
+                    if (registry !== null) finish({ registry });
+                }
+            });
+            okBtn.focus();
+        });
     }
 
     _applyNpmMirrorToCommand(cmd, registryOrToggle) {
@@ -1589,7 +1811,10 @@
         if (typeof registryOrToggle === 'string') {
             targetRegistry = registryOrToggle.trim();
         } else if (registryOrToggle === true) {
-            targetRegistry = this._readAcpInstallNpmRegistryPref();
+            const pref = this._readAcpInstallNpmRegistryPref();
+            targetRegistry = (!pref || /^https?:\/\/registry\.npmjs\.org\/?$/i.test(pref))
+                ? 'https://registry.npmmirror.com'
+                : pref;
         }
         if (!targetRegistry || /^https?:\/\/registry\.npmjs\.org\/?$/i.test(targetRegistry)) {
             return stripped;
@@ -1597,7 +1822,7 @@
         return stripped.replace(/(\bnpm\s+(?:install|i)\b(?:\s+-g)?)/i, `$1 --registry=${targetRegistry}`);
     }
 
-    _acpAgentInstallCommand(agentId, clientOs = '', installHint = '', { useNpmMirror = false } = {}) {
+    _acpAgentInstallCommand(agentId, clientOs = '', installHint = '', { useNpmMirror = false, registry = '' } = {}) {
         const id = String(agentId || '').trim().toLowerCase();
         const isWin = String(clientOs || '').toLowerCase().startsWith('win');
         const npmFlags = '--no-audit --no-fund --fetch-retries=5 --loglevel=info';
@@ -1632,10 +1857,11 @@
                 break;
             }
         }
+        if (registry) return this._applyNpmMirrorToCommand(base, registry);
         return useNpmMirror ? this._applyNpmMirrorToCommand(base, true) : base;
     }
 
-    _acpAdapterInstallCommand(agentId, { useMirror = false } = {}) {
+    _acpAdapterInstallCommand(agentId, { useMirror = false, registry = '' } = {}) {
         const id = String(agentId || '').trim().toLowerCase();
         const npmFlags = '--no-audit --no-fund --fetch-retries=5 --loglevel=info';
         const pkgMap = {
@@ -1646,17 +1872,36 @@
         const pkg = pkgMap[id];
         if (!pkg) return '';
         const base = `npm install -g ${npmFlags} ${pkg}`;
+        if (registry) return this._applyNpmMirrorToCommand(base, registry);
         const shouldMirror = useMirror || this._readAcpInstallNpmMirrorPref();
         return shouldMirror ? this._applyNpmMirrorToCommand(base, true) : base;
     }
 
-    async _installOnDevice({ deviceId, agentId, agentName, host, adapter = false, mirror = false, create = false }) {
+    async _installOnDevice({
+        deviceId,
+        agentId,
+        agentName,
+        host,
+        adapter = false,
+        mirror = false,
+        registry = '',
+        create = false,
+        mode = '',
+        onStateChange = null,
+    }) {
         const target = () => this._deviceViewerTarget?.(deviceId, this.allDevices) || this._deviceViewerTarget?.(deviceId, this.devices);
         const device = target();
         if (!device || !host) {
             this.showToast?.(this.t('device_upgrade_omtc_offline'), 'error');
             return;
         }
+        const regCheck = this._validateNpmRegistryUrl(registry);
+        if (!regCheck.ok) {
+            this.showToast?.(this.t('acp_install_mirror_invalid'), 'error');
+            return;
+        }
+        const effectiveRegistry = regCheck.url;
+        const effectiveMirror = Boolean(effectiveRegistry || mirror);
         const key = JSON.stringify([device.profileId, deviceId, agentId]);
         const jobs = this._deviceInstallerJobs ||= new Map();
         if (jobs.has(key)) {
@@ -1667,17 +1912,27 @@
         const offline = this._cachedSessionReason?.(deviceId);
         if (offline) return this.showToast?.(offline, 'error');
         jobs.set(key, job);
+        const isAdapterUpgrade = mode === 'adapter_upgrade';
         const panel = document.createElement('div');
-        panel.className = 'acp-restart-bar acp-runtime-install';
+        panel.className = 'acp-restart-bar acp-runtime-install is-running';
+        const head = document.createElement('div');
+        head.className = 'acp-runtime-install-head';
+        const icon = document.createElement('span');
+        icon.className = 'acp-runtime-install-icon';
+        icon.setAttribute('aria-hidden', 'true');
         const status = document.createElement('span');
+        status.className = 'acp-runtime-install-status';
         status.setAttribute('role', 'status');
+        head.append(icon, status);
+        const actionsWrap = document.createElement('div');
+        actionsWrap.className = 'acp-runtime-install-actions';
         const log = document.createElement('details');
         const summary = document.createElement('summary');
         const lines = document.createElement('pre');
         summary.textContent = this.t('acp_runtime_log');
         log.append(summary, lines);
         log.hidden = true;
-        panel.append(status, log);
+        panel.append(head, actionsWrap, log);
         panel.dataset.deviceId = deviceId;
         panel.dataset.agentId = agentId;
         for (const prev of host.querySelectorAll('.acp-runtime-install')) {
@@ -1691,21 +1946,35 @@
         } else {
             host.prepend(panel);
         }
-        const action = (label, fn) => {
+        const setVisualState = (stateName) => {
+            panel.classList.remove('is-running', 'is-succeeded', 'is-failed', 'is-cancelled');
+            panel.classList.add(`is-${stateName}`);
+            icon.textContent = stateName === 'succeeded' ? '✓'
+                : stateName === 'failed' ? '!'
+                : stateName === 'cancelled' ? '–' : '';
+        };
+        const action = (label, fn, { primary = false } = {}) => {
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = 'acp-restart-btn';
+            btn.className = primary ? 'acp-restart-btn primary' : 'acp-restart-btn';
             btn.textContent = this.t(label, { name: agentName });
             btn.addEventListener('click', fn);
-            panel.insertBefore(btn, log);
+            actionsWrap.appendChild(btn);
             return btn;
         };
         const query = async op => {
             const live = target();
             if (!live || live.profileId !== device.profileId || live.wireDeviceId !== device.wireDeviceId) throw new Error(this.t('device_upgrade_omtc_offline'));
-            const page = await this._requestDeviceCatalog(live, { op: 'agent_resources', request: {
-                kind: 'runtime', action: op, agent: agentId, adapter, mirror, job_id: job.id,
-            } });
+            const reqPayload = {
+                kind: 'runtime',
+                action: op,
+                agent: agentId,
+                adapter,
+                mirror: effectiveMirror,
+                job_id: job.id,
+            };
+            if (effectiveRegistry) reqPayload.registry = effectiveRegistry;
+            const page = await this._requestDeviceCatalog(live, { op: 'agent_resources', request: reqPayload });
             const data = page?.agent_resources;
             if (!data || data.error === 'Unsupported resource type') return { error: this.t('acp_runtime_update') };
             return data;
@@ -1724,12 +1993,50 @@
             }
         });
         cancel.disabled = true;
-        const running = this.t('acp_install_bar_running', { name: agentName });
+        onStateChange?.('running');
+        const running = this.t(isAdapterUpgrade ? 'acp_adapter_upgrade_running' : 'acp_install_bar_running', { name: agentName });
         status.textContent = running;
         const generation = this._newSessionDialogGen;
         const inDialog = () => host.id === 'newAcpPanel' && generation === this._newSessionDialogGen
             && document.getElementById('newSessionModal')?.style.display !== 'none'
             && this._selectedNewSessionDeviceId() === deviceId && document.getElementById('newAcpAgentSelect')?.value === agentId;
+        let succeeded = false;
+        let mirrorPickerEl = null;
+        const addSwitchMirrorAction = () => {
+            if (!this._acpAgentUsesNpm?.(agentId, '')) return;
+            action('acp_install_switch_mirror', () => {
+                if (mirrorPickerEl) {
+                    mirrorPickerEl.remove();
+                    mirrorPickerEl = null;
+                    return;
+                }
+                const picker = this._buildNpmMirrorPicker({
+                    initialRegistry: effectiveRegistry || this._readAcpInstallNpmRegistryPref(),
+                    confirmLabel: this.t('acp_install_apply_mirror'),
+                    onConfirm: (nextReg) => {
+                        void this._installOnDevice({
+                            deviceId,
+                            agentId,
+                            agentName,
+                            host,
+                            adapter,
+                            mirror: Boolean(nextReg),
+                            registry: nextReg,
+                            create,
+                            mode,
+                            onStateChange,
+                        });
+                    },
+                    onCancel: () => {
+                        mirrorPickerEl?.remove();
+                        mirrorPickerEl = null;
+                    },
+                });
+                mirrorPickerEl = picker.el;
+                panel.insertBefore(mirrorPickerEl, log);
+                picker.input.focus();
+            });
+        };
         try {
             let op = 'start';
             const deadline = Date.now() + 16 * 60 * 1000;
@@ -1758,7 +2065,10 @@
                     continue;
                 }
                 if (data.state === 'cancelled') {
+                    setVisualState('cancelled');
                     status.textContent = this.t('acp_install_bar_cancelled', { name: agentName });
+                    action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror: effectiveMirror, registry: effectiveRegistry, create, mode, onStateChange }));
+                    addSwitchMirrorAction();
                     return;
                 }
                 if (data.state !== 'succeeded') {
@@ -1766,8 +2076,14 @@
                         : data.state === 'timeout' ? this.t('acp_runtime_timeout') : data.failure || data.state;
                     throw new Error(this.t('acp_runtime_failed', { name: agentName, code }));
                 }
-                status.textContent = this.t('acp_install_bar_succeeded', { name: agentName });
+                succeeded = true;
+                setVisualState('succeeded');
+                status.textContent = this.t(
+                    isAdapterUpgrade ? 'acp_adapter_upgrade_succeeded' : 'acp_install_bar_succeeded',
+                    { name: agentName },
+                );
                 this._deviceAcpAgents?.delete(deviceId);
+                onStateChange?.('succeeded');
                 this.showToast?.(status.textContent, 'success');
                 if (inDialog()) {
                     await this._recheckNewSessionAcpAgents();
@@ -1777,19 +2093,31 @@
                 } else {
                     const live = target();
                     if (live && live.profileId === device.profileId) await this._requestDeviceCatalog(live, null).catch(() => {});
-                    action('acp_install_create_now', () => this.openNewSessionDialog(deviceId, { sessionKind: 'acp', agentId }));
+                    if (isAdapterUpgrade) {
+                        action('acp_adapter_upgrade_continue', () => panel.remove(), { primary: true });
+                        action('acp_install_create_now', () => this.openNewSessionDialog(deviceId, { sessionKind: 'acp', agentId }));
+                    } else {
+                        action('acp_install_create_now', () => this.openNewSessionDialog(deviceId, { sessionKind: 'acp', agentId }));
+                    }
                 }
                 return;
             }
             throw new Error(this.t('acp_runtime_timeout'));
         } catch (e) {
+            setVisualState('failed');
             status.textContent = e.message;
             this.showToast?.(e.message, 'error');
-            action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror, create }));
+            action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror: effectiveMirror, registry: effectiveRegistry, create, mode, onStateChange }));
+            addSwitchMirrorAction();
         } finally {
             jobs.delete(key);
             cancel.remove();
-            action('close', () => panel.remove());
+            if (!(succeeded && isAdapterUpgrade)) {
+                action('close', () => {
+                    panel.remove();
+                    if (!succeeded) onStateChange?.('dismissed_incomplete');
+                });
+            }
         }
     }
 
@@ -1861,14 +2189,39 @@
         });
     }
 
-    async _launchAcpAdapterInstallerFromSession({ host, deviceId, agentId, agentName, useMirror = false, upgradePi = false, cwd = '' }) {
+    async _launchAcpAdapterInstallerFromSession({
+        host,
+        deviceId,
+        agentId,
+        agentName,
+        useMirror = false,
+        registry = '',
+        upgradePi = false,
+        cwd = '',
+        fromLegacyBanner = false,
+        onStateChange = null,
+    }) {
         if (upgradePi && agentId !== 'pi') return;
+        const explicitReg = String(registry || '').trim();
+        const effectiveRegistry = explicitReg
+            ? (this._validateNpmRegistryUrl(explicitReg).url)
+            : (useMirror ? this._validateNpmRegistryUrl(this._readAcpInstallNpmRegistryPref()).url || 'https://registry.npmmirror.com' : '');
         const rawCmd = upgradePi
             ? this._acpAgentInstallCommand('pi', '', '', { useNpmMirror: this._readAcpInstallNpmMirrorPref() })
-            : this._acpAdapterInstallCommand(agentId, { useMirror });
+            : this._acpAdapterInstallCommand(agentId, { useMirror: Boolean(effectiveRegistry || useMirror), registry: effectiveRegistry });
         if (!rawCmd) return;
-        if (host && !/--registry=(?!https:\/\/registry\.npmmirror\.com(?: |$))/.test(rawCmd)) {
-            return this._installOnDevice({ deviceId, agentId, agentName, host, adapter: !upgradePi, mirror: rawCmd.includes('--registry=') });
+        if (host) {
+            return this._installOnDevice({
+                deviceId,
+                agentId,
+                agentName,
+                host,
+                adapter: !upgradePi,
+                mirror: Boolean(effectiveRegistry || rawCmd.includes('--registry=')),
+                registry: effectiveRegistry,
+                mode: fromLegacyBanner ? 'adapter_upgrade' : '',
+                onStateChange,
+            });
         }
         const sessionName = this.t('acp_install_session_name', { name: agentName || agentId || 'Agent' });
         return this._launchAcpHelperTerminal({
@@ -1944,6 +2297,61 @@
         if (updated) cmdInput.value = updated;
     }
 
+    _selectNewSessionAcpRegistry(registryUrl) {
+        const check = this._validateNpmRegistryUrl(registryUrl);
+        if (!check.ok) return;
+        this._writeAcpInstallNpmRegistryPref(check.url || 'https://registry.npmjs.org');
+        this._writeAcpInstallNpmMirrorPref(Boolean(check.url));
+        const inputEl = document.getElementById('newAcpInstallRegistryInput');
+        if (inputEl && document.activeElement !== inputEl) {
+            inputEl.value = check.url || 'https://registry.npmjs.org';
+        }
+        const cmdInput = document.getElementById('newAcpInstallCmd');
+        if (cmdInput) {
+            const updated = this._applyNpmMirrorToCommand(cmdInput.value, check.url || 'https://registry.npmjs.org');
+            if (updated) cmdInput.value = updated;
+        }
+        this._renderNewSessionAcpMirrorCandidates();
+    }
+
+    _renderNewSessionAcpMirrorCandidates() {
+        const listEl = document.getElementById('newAcpInstallMirrorCandidates');
+        const inputEl = document.getElementById('newAcpInstallRegistryInput');
+        if (!listEl) return;
+        const norm = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+        const currentUrl = norm(inputEl?.value || (this._readAcpInstallNpmMirrorPref() ? this._readAcpInstallNpmRegistryPref() : 'https://registry.npmjs.org'));
+        listEl.textContent = '';
+        for (const item of this._npmMirrorPresetList()) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            const active = norm(item.url) === currentUrl;
+            btn.className = 'acp-install-mirror-chip' + (active ? ' is-active' : '');
+            btn.dataset.mirrorUrl = item.url;
+            btn.setAttribute('role', 'option');
+            btn.setAttribute('aria-selected', String(active));
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = item.label;
+            btn.appendChild(nameSpan);
+            if (item.region) {
+                const regionSpan = document.createElement('span');
+                regionSpan.className = 'omt-npm-mirror-region';
+                regionSpan.textContent = item.region;
+                btn.appendChild(regionSpan);
+            }
+            btn.addEventListener('click', () => {
+                if (inputEl) inputEl.value = item.url;
+                this._selectNewSessionAcpRegistry(item.url);
+            });
+            listEl.appendChild(btn);
+        }
+        if (inputEl && !inputEl.dataset.omtMirrorBound) {
+            inputEl.dataset.omtMirrorBound = '1';
+            inputEl.addEventListener('input', () => {
+                this._selectNewSessionAcpRegistry(inputEl.value);
+            });
+        }
+    }
+
     _selectedNewSessionClientOs() {
         const selectedVal = document.getElementById('newDeviceId')?.value || '';
         const client = (this.clients || []).find(c => this._newSessionConnectionValue(c) === selectedVal);
@@ -1978,13 +2386,20 @@
         const clientOs = this._selectedNewSessionClientOs();
         const usesNpm = this._acpAgentUsesNpm(agentId, clientOs);
         const useNpmMirror = usesNpm && this._readAcpInstallNpmMirrorPref();
-        const cmd = this._acpAgentInstallCommand(agentId, clientOs, installHint, { useNpmMirror });
+        const savedReg = useNpmMirror ? this._readAcpInstallNpmRegistryPref() : 'https://registry.npmjs.org';
+        const regClean = this._validateNpmRegistryUrl(savedReg).url;
+        const cmd = this._acpAgentInstallCommand(agentId, clientOs, installHint, { useNpmMirror: Boolean(regClean), registry: regClean });
         const textEl = document.getElementById('newAcpInstallText');
         const cmdInput = document.getElementById('newAcpInstallCmd');
         const mirrorRow = document.getElementById('newAcpInstallMirrorRow');
-        const mirrorCb = document.getElementById('newAcpInstallMirror');
+        const registryInput = document.getElementById('newAcpInstallRegistryInput');
         if (mirrorRow) mirrorRow.hidden = !usesNpm;
-        if (mirrorCb) mirrorCb.checked = useNpmMirror;
+        if (usesNpm) {
+            if (registryInput && document.activeElement !== registryInput) {
+                registryInput.value = regClean || 'https://registry.npmjs.org';
+            }
+            this._renderNewSessionAcpMirrorCandidates();
+        }
         if (textEl) {
             textEl.textContent = (!cmd && installHint)
                 ? this.t('acp_install_prompt_hint', { name: agentName, hint: installHint })
@@ -2031,9 +2446,23 @@
             return;
         }
         const clientOs = this._selectedNewSessionClientOs();
-        const mirror = cmdText.includes('--registry=https://registry.npmmirror.com ');
-        if (cmdText === this._acpAgentInstallCommand(agentId, clientOs, '', { useNpmMirror: mirror }) && typeof this._requestDeviceCatalog === 'function') {
-            return this._installOnDevice({ deviceId, agentId, agentName, mirror, create: createAfterInstall, host: document.getElementById('newAcpPanel') });
+        const regMatch = cmdText.match(/\s--registry=(\S+)/);
+        const parsedReg = regMatch ? this._validateNpmRegistryUrl(regMatch[1]) : { ok: true, url: '' };
+        const effectiveRegistry = parsedReg.ok ? parsedReg.url : '';
+        const expectedCmd = this._acpAgentInstallCommand(agentId, clientOs, '', {
+            useNpmMirror: Boolean(effectiveRegistry),
+            registry: effectiveRegistry,
+        });
+        if (parsedReg.ok && cmdText === expectedCmd && typeof this._requestDeviceCatalog === 'function') {
+            return this._installOnDevice({
+                deviceId,
+                agentId,
+                agentName,
+                mirror: Boolean(effectiveRegistry),
+                registry: effectiveRegistry,
+                create: createAfterInstall,
+                host: document.getElementById('newAcpPanel'),
+            });
         }
         const dialogGen = this._newSessionDialogGen;
         return this._runExclusiveUiAction('newSession:installAcpAgent', {
@@ -6547,11 +6976,30 @@
                     const agentId = select.value;
                     const agentName = select.selectedOptions[0]?.dataset.agentName || agentId;
                     const deviceId = this._selectedNewSessionDeviceId();
-                    const mirror = this._readAcpInstallNpmMirrorPref() && this._readAcpInstallNpmRegistryPref() === 'https://registry.npmmirror.com';
-                    const cmd = this._acpAgentInstallCommand(agentId, this._selectedNewSessionClientOs(), '', { useNpmMirror: mirror });
+                    const clientOs = this._selectedNewSessionClientOs();
+                    const usesNpm = this._acpAgentUsesNpm(agentId, clientOs);
+                    if (usesNpm) {
+                        const picked = await this._showNpmUpgradeMirrorDialog({
+                            title: this.t('acp_runtime_upgrade'),
+                            desc: this.t('acp_runtime_upgrade_confirm', { name: agentName }),
+                            confirmLabel: this.t('acp_runtime_upgrade'),
+                        });
+                        if (picked && deviceId === this._selectedNewSessionDeviceId() && agentId === select.value) {
+                            await this._installOnDevice({
+                                deviceId,
+                                agentId,
+                                agentName,
+                                mirror: Boolean(picked.registry),
+                                registry: picked.registry,
+                                host: document.getElementById('newAcpPanel'),
+                            });
+                        }
+                        return;
+                    }
+                    const cmd = this._acpAgentInstallCommand(agentId, clientOs, '');
                     if (cmd && await this.showConfirm(this.t('acp_runtime_upgrade'), this.t('acp_runtime_confirm', { name: agentName, cmd }))
                         && deviceId === this._selectedNewSessionDeviceId() && agentId === select.value) {
-                        await this._installOnDevice({ deviceId, agentId, agentName, mirror, host: document.getElementById('newAcpPanel') });
+                        await this._installOnDevice({ deviceId, agentId, agentName, mirror: false, host: document.getElementById('newAcpPanel') });
                     }
                 },
                 'recheck-ns-acp-agents': () => { void this._recheckNewSessionAcpAgents(); },

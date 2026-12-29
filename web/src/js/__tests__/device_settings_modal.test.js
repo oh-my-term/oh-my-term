@@ -421,3 +421,35 @@ describe('per-device connection proxy section (#3 P2)', () => {
             .toEqual({ 'dev-1': { mode: 'system', url: '' } });
     });
 });
+
+describe('showDeviceSettingsModal openAddProvider jump regression', () => {
+    it('opens agent/providers sub-tab without TDZ crash and keeps Close button functional', async () => {
+        app.allDevices = [device('dev-provider', { client_version: '5.13.2', connected: true })];
+        app._deviceViewerTarget = () => ({ deviceId: 'dev-provider', profileId: 'p1', wireDeviceId: 'dev-provider' });
+        app.listDeviceLlmProvidersDetail = vi.fn().mockResolvedValue([]);
+        expect(() => app.showDeviceSettingsModal('dev-provider', {
+            initialTab: 'agent',
+            agentSubTab: 'providers',
+            openAddProvider: true,
+            agentId: 'claude',
+        })).not.toThrow();
+
+        const overlay = document.querySelector('[data-device-settings-modal]');
+        expect(overlay).toBeTruthy();
+        const providersBtn = overlay.querySelector('[data-agent-page="providers"]');
+        const providersPane = overlay.querySelector('[data-agent-pane="providers"]');
+        const agentsPane = overlay.querySelector('[data-agent-pane="agents"]');
+        expect(providersBtn?.getAttribute('aria-pressed')).toBe('true');
+        expect(providersPane?.hidden).toBe(false);
+        expect(agentsPane?.hidden).toBe(true);
+
+        // Wait for async provider list load -> Add form opens automatically
+        await new Promise((r) => setTimeout(r, 10));
+        expect(overlay.querySelector('[data-ds-llm-form-save="1"]')).toBeTruthy();
+        expect(overlay.querySelector('.ds-llm-form-grid')).toBeTruthy();
+
+        // Close button MUST respond and remove the modal overlay
+        overlay.querySelector('[data-ds-close]').click();
+        expect(document.querySelector('[data-device-settings-modal]')).toBeNull();
+    });
+});

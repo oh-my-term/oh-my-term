@@ -10463,11 +10463,185 @@ export class AcpSessionView {
         this._updateLegacyAdapterBanner(null);
     }
 
+    _npmMirrorPresets() {
+        return [
+            {
+                id: 'official',
+                label: this._tr('acp_install_mirror_official', 'Official npm'),
+                region: this._tr('acp_install_mirror_region_global', 'Global default'),
+                url: 'https://registry.npmjs.org',
+            },
+            {
+                id: 'npmmirror',
+                label: this._tr('acp_install_mirror_npmmirror', 'npmmirror (Aliyun)'),
+                region: this._tr('acp_install_mirror_region_cn', 'China mainland'),
+                url: 'https://registry.npmmirror.com',
+            },
+            {
+                id: 'tencent',
+                label: this._tr('acp_install_mirror_tencent', 'Tencent Cloud'),
+                region: this._tr('acp_install_mirror_region_cn', 'China mainland'),
+                url: 'https://mirrors.cloud.tencent.com/npm/',
+            },
+            {
+                id: 'huawei',
+                label: this._tr('acp_install_mirror_huawei', 'Huawei Cloud'),
+                region: this._tr('acp_install_mirror_region_cn', 'China mainland'),
+                url: 'https://repo.huaweicloud.com/repository/npm/',
+            },
+        ];
+    }
+
+    _validateNpmRegistryUrl(raw) {
+        const clean = String(raw || '').trim();
+        if (!clean) return { ok: true, url: '' };
+        if (clean.length > 256) return { ok: false, url: '' };
+        if (!/^https?:\/\/[^\s@?#]+$/i.test(clean)) return { ok: false, url: '' };
+        try {
+            const parsed = new URL(clean);
+            if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+                return { ok: false, url: '' };
+            }
+            if (/^registry\.npmjs\.org$/i.test(parsed.hostname)) {
+                return { ok: true, url: '' };
+            }
+            return { ok: true, url: clean.replace(/\/+$/, '') };
+        } catch (_) {
+            return { ok: false, url: '' };
+        }
+    }
+
+    _createInlineNpmMirrorPicker({ confirmLabel, onConfirm, onCancel } = {}) {
+        const presets = this._npmMirrorPresets();
+        let saved = '';
+        try {
+            saved = String(localStorage.getItem('omt_acp_install_npm_registry') || '').trim();
+        } catch (_) {}
+        const initialUrl = saved || 'https://registry.npmmirror.com';
+
+        const wrap = this._node('div', 'omt-npm-mirror-picker');
+        const header = this._node('div', 'omt-npm-mirror-header', this._tr('acp_install_npm_mirror', 'Registry mirror'));
+        const chips = this._node('div', 'acp-install-mirror-candidates');
+        chips.setAttribute('role', 'listbox');
+        chips.setAttribute('aria-label', this._tr('acp_install_mirror_candidates_label', 'Registry mirrors'));
+
+        const row = this._node('div', 'acp-install-mirror-row');
+        const input = document.createElement('input');
+        input.type = 'url';
+        input.className = 'acp-install-mirror-input';
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.value = initialUrl;
+        input.placeholder = this._tr('acp_install_mirror_placeholder', 'Custom npm registry URL (e.g. https://registry.npmmirror.com)');
+        input.setAttribute('aria-label', this._tr('acp_install_mirror_custom_label', 'Custom registry URL'));
+
+        const errEl = this._node('div', 'omt-npm-mirror-error');
+        errEl.hidden = true;
+
+        const norm = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+        const chipBtns = presets.map((item) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'acp-install-mirror-chip';
+            btn.dataset.mirrorUrl = item.url;
+            btn.setAttribute('role', 'option');
+            const nameSpan = this._node('span', '', item.label);
+            const regionSpan = this._node('span', 'omt-npm-mirror-region', item.region);
+            btn.append(nameSpan, regionSpan);
+            btn.addEventListener('click', () => {
+                input.value = item.url;
+                errEl.hidden = true;
+                syncActive();
+                input.focus();
+            });
+            chips.appendChild(btn);
+            return btn;
+        });
+
+        const syncActive = () => {
+            const cur = norm(input.value);
+            for (const btn of chipBtns) {
+                const active = norm(btn.dataset.mirrorUrl) === cur;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-selected', String(active));
+            }
+        };
+        syncActive();
+        input.addEventListener('input', () => {
+            errEl.hidden = true;
+            syncActive();
+        });
+
+        const submit = () => {
+            const check = this._validateNpmRegistryUrl(input.value);
+            if (!check.ok) {
+                errEl.textContent = this._tr(
+                    'acp_install_mirror_invalid',
+                    'Please enter a valid https:// or http:// registry URL without credentials or query parameters.',
+                );
+                errEl.hidden = false;
+                input.focus();
+                return;
+            }
+            const persisted = check.url || 'https://registry.npmjs.org';
+            try {
+                localStorage.setItem('omt_acp_install_npm_registry', persisted);
+                localStorage.setItem('omt_acp_install_npmmirror', check.url ? '1' : '0');
+            } catch (_) {}
+            onConfirm?.(check.url);
+        };
+
+        input.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' && !ev.isComposing) {
+                ev.preventDefault();
+                submit();
+            }
+        });
+
+        const applyBtn = this._node('button', 'acp-restart-btn primary', confirmLabel || this._tr('acp_legacy_adapter_upgrade_with_mirror', 'Upgrade with selected mirror'));
+        applyBtn.type = 'button';
+        applyBtn.addEventListener('click', submit);
+        row.append(input, applyBtn);
+        if (typeof onCancel === 'function') {
+            const cancelBtn = this._node('button', 'acp-restart-btn', this._tr('cancel', 'Cancel'));
+            cancelBtn.type = 'button';
+            cancelBtn.addEventListener('click', onCancel);
+            row.append(cancelBtn);
+        }
+
+        wrap.append(header, chips, row, errEl);
+        return { el: wrap, input };
+    }
+
+    setLegacyAdapterUpgradeState(state) {
+        if (!this.legacyAdapterBar) return;
+        const sid = String(this.session?.id || '');
+        if (state === 'running') {
+            this._legacyUpgradeRunning = true;
+            this.legacyAdapterBar.hidden = true;
+            return;
+        }
+        if (state === 'succeeded') {
+            this._legacyUpgradeRunning = false;
+            this._legacyAdapterInfo = null;
+            if (sid) this._skippedLegacyAdapterSessions().add(sid);
+            this.legacyAdapterBar.hidden = true;
+            this.legacyAdapterBar.replaceChildren();
+            return;
+        }
+        if (state === 'dismissed_incomplete') {
+            this._legacyUpgradeRunning = false;
+            if (this._legacyAdapterInfo && !this.isFrozen() && !(sid && this._skippedLegacyAdapterSessions().has(sid))) {
+                this._updateLegacyAdapterBanner(this._legacyAdapterInfo);
+            }
+        }
+    }
+
     _updateLegacyAdapterBanner(info) {
         this._legacyAdapterInfo = info && typeof info === 'object' ? info : null;
         if (!this.legacyAdapterBar) return;
         const sid = String(this.session?.id || '');
-        if (!this._legacyAdapterInfo || this.isFrozen() || (sid && this._skippedLegacyAdapterSessions().has(sid))) {
+        if (!this._legacyAdapterInfo || this._legacyUpgradeRunning || this.isFrozen() || (sid && this._skippedLegacyAdapterSessions().has(sid))) {
             this.legacyAdapterBar.hidden = true;
             this.legacyAdapterBar.replaceChildren();
             return;
@@ -10486,18 +10660,41 @@ export class AcpSessionView {
             { agent: agentLabel, pkg: pkgDisplay, recommended },
         ));
         const actions = this._node('div', 'acp-legacy-adapter-actions');
+        let mirrorPickerEl = null;
         if (typeof this.installAdapter === 'function') {
             const upgradeBtn = this._node('button', 'acp-restart-btn primary', this._tr('acp_legacy_adapter_upgrade', 'Upgrade adapter'));
             upgradeBtn.type = 'button';
             upgradeBtn.addEventListener('click', () => {
                 if (this._destroyed || this.isFrozen()) return;
-                void this.installAdapter({ useMirror: false });
+                void this.installAdapter({ useMirror: false, registry: '', fromLegacyBanner: true });
             });
-            const mirrorBtn = this._node('button', 'acp-restart-btn', this._tr('acp_legacy_adapter_upgrade_mirror', 'Upgrade via mirror'));
+            const mirrorBtn = this._node('button', 'acp-restart-btn', this._tr('acp_legacy_adapter_upgrade_mirror', 'Upgrade via mirror…'));
             mirrorBtn.type = 'button';
+            mirrorBtn.setAttribute('aria-expanded', 'false');
             mirrorBtn.addEventListener('click', () => {
                 if (this._destroyed || this.isFrozen()) return;
-                void this.installAdapter({ useMirror: true });
+                if (mirrorPickerEl) {
+                    mirrorPickerEl.remove();
+                    mirrorPickerEl = null;
+                    mirrorBtn.setAttribute('aria-expanded', 'false');
+                    return;
+                }
+                const picker = this._createInlineNpmMirrorPicker({
+                    confirmLabel: this._tr('acp_legacy_adapter_upgrade_with_mirror', 'Upgrade with selected mirror'),
+                    onConfirm: (registry) => {
+                        if (this._destroyed || this.isFrozen()) return;
+                        void this.installAdapter({ useMirror: Boolean(registry), registry, fromLegacyBanner: true });
+                    },
+                    onCancel: () => {
+                        mirrorPickerEl?.remove();
+                        mirrorPickerEl = null;
+                        mirrorBtn.setAttribute('aria-expanded', 'false');
+                    },
+                });
+                mirrorPickerEl = picker.el;
+                this.legacyAdapterBar.appendChild(mirrorPickerEl);
+                mirrorBtn.setAttribute('aria-expanded', 'true');
+                picker.input.focus();
             });
             actions.append(upgradeBtn, mirrorBtn);
         }
@@ -11474,13 +11671,36 @@ export class AcpSessionView {
             installBtn.type = 'button';
             installBtn.addEventListener('click', () => {
                 if (this._destroyed || this.isFrozen()) return;
-                void this.installAdapter({ useMirror: false });
+                void this.installAdapter({ useMirror: false, registry: '' });
             });
-            const mirrorBtn = this._node('button', 'acp-restart-btn', this._tr('acp_install_adapter_mirror_action', 'Install via mirror'));
+            let mirrorPickerEl = null;
+            const mirrorBtn = this._node('button', 'acp-restart-btn', this._tr('acp_install_adapter_mirror_action', 'Install via mirror…'));
             mirrorBtn.type = 'button';
+            mirrorBtn.setAttribute('aria-expanded', 'false');
             mirrorBtn.addEventListener('click', () => {
                 if (this._destroyed || this.isFrozen()) return;
-                void this.installAdapter({ useMirror: true });
+                if (mirrorPickerEl) {
+                    mirrorPickerEl.remove();
+                    mirrorPickerEl = null;
+                    mirrorBtn.setAttribute('aria-expanded', 'false');
+                    return;
+                }
+                const picker = this._createInlineNpmMirrorPicker({
+                    confirmLabel: this._tr('acp_install_adapter_with_mirror', 'Install with selected mirror'),
+                    onConfirm: (registry) => {
+                        if (this._destroyed || this.isFrozen()) return;
+                        void this.installAdapter({ useMirror: Boolean(registry), registry });
+                    },
+                    onCancel: () => {
+                        mirrorPickerEl?.remove();
+                        mirrorPickerEl = null;
+                        mirrorBtn.setAttribute('aria-expanded', 'false');
+                    },
+                });
+                mirrorPickerEl = picker.el;
+                el.appendChild(mirrorPickerEl);
+                mirrorBtn.setAttribute('aria-expanded', 'true');
+                picker.input.focus();
             });
             actions.append(installBtn, mirrorBtn);
             el.appendChild(actions);

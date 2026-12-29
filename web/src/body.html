@@ -1122,10 +1122,11 @@
                     <div id="newAcpInstallBox" class="ns-acp-install-box" hidden>
                         <div id="newAcpInstallText" class="ns-acp-install-text"></div>
                         <input id="newAcpInstallCmd" class="ns-acp-install-cmd" type="text" autocomplete="off" spellcheck="false" data-i18n-aria-label="acp_install_cmd_label" aria-label="Install command">
-                        <label id="newAcpInstallMirrorRow" class="ns-acp-install-mirror" hidden>
-                            <input id="newAcpInstallMirror" type="checkbox" data-act="toggle-ns-acp-install-mirror">
-                            <span data-i18n="acp_install_npm_mirror">Use China mirror (npmmirror) for faster downloads</span>
-                        </label>
+                        <div id="newAcpInstallMirrorRow" class="ns-acp-install-mirror" hidden>
+                            <div class="omt-npm-mirror-header" data-i18n="acp_install_npm_mirror">Registry mirror</div>
+                            <div id="newAcpInstallMirrorCandidates" class="acp-install-mirror-candidates" role="listbox" data-i18n-aria-label="acp_install_mirror_candidates_label" aria-label="Registry mirrors"></div>
+                            <input id="newAcpInstallRegistryInput" class="acp-install-mirror-input" type="url" autocomplete="off" spellcheck="false" data-i18n-placeholder="acp_install_mirror_placeholder" data-i18n-aria-label="acp_install_mirror_custom_label" placeholder="Custom npm registry URL (e.g. https://registry.npmmirror.com)" aria-label="Custom registry URL">
+                        </div>
                         <div id="newAcpInstallHint" class="ns-acp-install-hint" data-i18n="acp_install_bg_hint">Built-in installers run on the device. Custom commands open a terminal.</div>
                         <div class="ns-acp-install-actions">
                             <button type="button" id="newAcpInstallBtn" class="modal-btn primary" data-act="install-ns-acp-agent" data-i18n="acp_install_btn">Install for me</button>
