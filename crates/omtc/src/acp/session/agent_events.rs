@@ -243,10 +243,10 @@ impl AcpSession {
         }
 
         // Native async task lifecycle from `@agentclientprotocol/claude-agent-acp`
-        // (`asyncTasks` AIR capability): map onto the existing Claude background
-        // task tracker so the Tasks panel and `_session/async_task/stop` work
-        // identically without polluting chat history.
-        if self.agent_id == "claude"
+        // and `@agentclientprotocol/codex-acp` (`asyncTasks` AIR capability): map
+        // onto the background task tracker so the Tasks panel and
+        // `_session/async_task/stop` work identically without polluting chat history.
+        if (self.agent_id == "claude" || self.agent_id == "codex")
             && matches!(
                 kind,
                 "async_task_spawned" | "async_task_progress" | "async_task_state_update"

@@ -1318,6 +1318,16 @@ for line in sys.stdin:
         assert_eq!(codex["clientCapabilities"]["fs"]["readTextFile"], json!(false));
         assert_eq!(codex["clientCapabilities"]["fs"]["writeTextFile"], json!(false));
         assert!(codex["clientCapabilities"]["session"]["cursors"].is_object());
+        assert_eq!(
+            codex["clientCapabilities"]["session"]["configOptions"]["boolean"],
+            json!(true)
+        );
+        let codex_air = codex["clientCapabilities"]["_meta"]["jetbrains"]["air"]["capabilities"]
+            .as_array()
+            .expect("codex should advertise AIR capabilities");
+        for cap in ["sessionFailure", "sessionRewind", "nativeSubagentSessions", "asyncTasks"] {
+            assert!(codex_air.contains(&json!(cap)), "codex missing AIR capability {cap}");
+        }
     }
 
     #[test]

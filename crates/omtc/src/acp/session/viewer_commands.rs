@@ -567,8 +567,8 @@ impl AcpSession {
                     guard(&st).map(|_| (st.child_gen, st.claude_task_is_native_async(&task_id)))
                 };
                 let stopped = match stop_target {
-                    Ok((generation, true)) if self.is_claude_agent() => self
-                        .send_rpc_request_checked(
+                    Ok((generation, true)) if self.is_claude_agent() || self.agent_id == "codex" => {
+                        self.send_rpc_request_checked(
                             "_session/async_task/stop",
                             json!({"sessionId": session_id, "asyncTaskId": task_id}),
                             Some(Duration::from_secs(10)),
@@ -576,7 +576,8 @@ impl AcpSession {
                             guard,
                         )
                         .await
-                        .is_ok(),
+                        .is_ok()
+                    }
                     Ok((generation, false)) if self.is_claude_agent() => self
                         .send_rpc_request_checked(
                             "_omt/stop_task",
@@ -745,14 +746,16 @@ impl AcpSession {
         else {
             return;
         };
-        let Ok(quota) = tokio::task::spawn_blocking(move || {
+        let mut quota = match tokio::task::spawn_blocking(move || {
             crate::acp_quota::enrich_claude_acp_quota(&mut quota);
             quota
         })
         .await
-        else {
-            return;
+        {
+            Ok(q) => q,
+            Err(_) => return,
         };
+        crate::acp_quota::merge_cached_codex_banked_resets(&mut quota).await;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.child_gen != my_gen || st.provider_id.is_some() || st.deleted {
             return;
@@ -802,12 +805,32 @@ impl AcpSession {
                 && let Some(mut quota) =
                     crate::acp_quota::parse_acp_quota_status(&reply, &agent_id, None, now_ms())
             {
-                if let Ok(enriched) = tokio::task::spawn_blocking(move || {
+                if let Ok(mut enriched) = tokio::task::spawn_blocking(move || {
                     crate::acp_quota::enrich_claude_acp_quota(&mut quota);
                     quota
                 })
                 .await
                 {
+                    if agent_id.eq_ignore_ascii_case("codex") {
+                        crate::acp_quota::merge_cached_codex_banked_resets(&mut enriched).await;
+                        if force || enriched.banked_resets.is_empty() {
+                            if let Some(aux) = crate::acp_quota::fetch_subscription_quota(
+                                &agent_id,
+                                None,
+                                Some(session_cwd.as_str()),
+                                force,
+                            )
+                            .await
+                            {
+                                if enriched.plan.is_none() {
+                                    enriched.plan = aux.plan;
+                                }
+                                if !aux.banked_resets.is_empty() {
+                                    enriched.banked_resets = aux.banked_resets;
+                                }
+                            }
+                        }
+                    }
                     quota_opt = Some(enriched);
                 }
             }

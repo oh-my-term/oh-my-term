@@ -624,6 +624,23 @@ fn find_executable_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path_var).find_map(|dir| resolve(dir.join(program)))
 }
 
+fn bundled_codex_entry_for_adapter(adapter: &Path) -> Option<PathBuf> {
+    let canonical = adapter.canonicalize().ok();
+    [canonical.as_deref(), Some(adapter)]
+        .into_iter()
+        .flatten()
+        .flat_map(Path::ancestors)
+        .find_map(|dir| {
+            let modules = if dir.file_name().is_some_and(|part| part == "node_modules") {
+                dir.to_path_buf()
+            } else {
+                dir.join("node_modules")
+            };
+            let entry = modules.join("@openai/codex/bin/codex.js");
+            entry.is_file().then_some(entry)
+        })
+}
+
 /// Point the proxy launcher at the same Codex executable the ACP adapter would use.
 pub(crate) fn configure_codex_proxy_launcher(
     command: &str,
@@ -662,20 +679,7 @@ pub(crate) fn configure_codex_proxy_launcher(
     // globally installed Codex CLI. Locate the bundled Node entry through
     // the adapter's installation, including npm's bin symlinks and shims.
     let adapter = find_executable(command).unwrap_or_else(|| PathBuf::from(command));
-    let canonical = adapter.canonicalize().ok();
-    let bundled = [canonical.as_deref(), Some(adapter.as_path())]
-        .into_iter()
-        .flatten()
-        .flat_map(Path::ancestors)
-        .find_map(|dir| {
-            let modules = if dir.file_name().is_some_and(|part| part == "node_modules") {
-                dir.to_path_buf()
-            } else {
-                dir.join("node_modules")
-            };
-            let entry = modules.join("@openai/codex/bin/codex.js");
-            entry.is_file().then_some(entry)
-        })
+    let bundled = bundled_codex_entry_for_adapter(&adapter)
         .ok_or("Cannot locate the Codex executable for the LLM proxy")?;
     let entry = bundled
         .to_str()
@@ -835,14 +839,18 @@ fn discover_builtin_agent(
             }
         }
         BuiltinAcpAgent::Codex => {
-            // Always pass `CODEX_PATH` when a local `codex` binary is found so `@agentclientprotocol/codex-acp`
-            // reuses the host's installed Codex binary instead of failing on optional npm platform deps.
+            // `@agentclientprotocol/codex-acp` ships its own matching `@openai/codex`
+            // dependency and rejects older host CLIs (< minimumCodexVersion) if
+            // forced via `CODEX_PATH`. Only pass host `CODEX_PATH` for standalone
+            // `codex-acp` binaries that do not carry a bundled `@openai/codex`.
             let codex_cli = find_executable("codex");
-            let mut codex_env = HashMap::new();
-            if let Some(ref cli_path) = codex_cli {
-                codex_env.insert("CODEX_PATH".into(), cli_path.to_string_lossy().into_owned());
-            }
             if let Some(bin) = find_executable("codex-acp") {
+                let mut codex_env = HashMap::new();
+                if bundled_codex_entry_for_adapter(&bin).is_none()
+                    && let Some(ref cli_path) = codex_cli
+                {
+                    codex_env.insert("CODEX_PATH".into(), cli_path.to_string_lossy().into_owned());
+                }
                 Some(AcpAgentDescriptor {
                     id: spec.id.into(),
                     name: spec.display_name.into(),
@@ -861,7 +869,7 @@ fn discover_builtin_agent(
                     name: spec.display_name.into(),
                     command: npx.to_string_lossy().into_owned(),
                     args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()],
-                    env: codex_env,
+                    env: HashMap::new(),
                     available: true,
                     source: "adapter".into(),
                     install_hint: "npm i -g @agentclientprotocol/codex-acp".into(),
@@ -882,7 +890,7 @@ fn discover_builtin_agent(
         }
         BuiltinAcpAgent::Pi => {
             if let Some(bin) =
-                find_executable("pi-acp").or_else(|| find_executable("openma-pi-acp"))
+                find_executable("openma-pi-acp").or_else(|| find_executable("pi-acp"))
             {
                 Some(AcpAgentDescriptor {
                     id: spec.id.into(),
@@ -911,7 +919,7 @@ fn discover_builtin_agent(
                 Some(AcpAgentDescriptor {
                     id: spec.id.into(),
                     name: spec.display_name.into(),
-                    command: "pi-acp".into(),
+                    command: "openma-pi-acp".into(),
                     args: Vec::new(),
                     env: HashMap::new(),
                     available: false,
@@ -1007,7 +1015,7 @@ pub(crate) fn refresh_installed_agent(agent: &str, adapter: bool) -> bool {
     let bins: &[&str] = match agent {
         "claude" => &["claude-agent-acp", "claude-code-acp", "claude"],
         "codex" => &["codex-acp", "codex"],
-        "pi" => &["pi-acp", "pi"],
+        "pi" => &["openma-pi-acp", "pi-acp", "pi"],
         "antigravity" => &["agy"],
         "qoder" => &["qodercli"],
         "opencode" => &["opencode"],
@@ -1400,4 +1408,24 @@ fn pi_sdk_follows_global_cli_unless_project_has_pi() {
     std::fs::create_dir_all(&local).unwrap();
     std::fs::write(local.join("package.json"), "{}").unwrap();
     assert_eq!(pi_sdk_dir(&cwd, root.as_os_str()), None);
+}
+
+#[test]
+fn bundled_codex_entry_distinguishes_npm_adapter_from_standalone_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let standalone = dir.path().join("bin/codex-acp");
+    std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+    std::fs::write(&standalone, "#!/bin/sh\n").unwrap();
+    assert!(bundled_codex_entry_for_adapter(&standalone).is_none());
+
+    let npm_pkg = dir.path().join("lib/node_modules/@agentclientprotocol/codex-acp/dist/index.js");
+    let bundled_codex = dir.path().join("lib/node_modules/@openai/codex/bin/codex.js");
+    std::fs::create_dir_all(npm_pkg.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(bundled_codex.parent().unwrap()).unwrap();
+    std::fs::write(&npm_pkg, "console.log('acp');").unwrap();
+    std::fs::write(&bundled_codex, "console.log('codex');").unwrap();
+    assert_eq!(
+        bundled_codex_entry_for_adapter(&npm_pkg),
+        Some(bundled_codex.canonicalize().unwrap_or(bundled_codex))
+    );
 }

@@ -850,9 +850,9 @@ impl AcpSession {
                 let mut command = if let Some(path) = test_cli {
                     Command::new(path)
                 } else if bin == "pi-acp" {
-                    // Mirror built-in Pi discovery, including its npx-only installation.
-                    if let Some(path) = crate::acp_registry::find_executable(bin)
-                        .or_else(|| crate::acp_registry::find_executable("openma-pi-acp"))
+                    // Mirror built-in Pi discovery (preferring openma-pi-acp), including npx-only installs.
+                    if let Some(path) = crate::acp_registry::find_executable("openma-pi-acp")
+                        .or_else(|| crate::acp_registry::find_executable(bin))
                     {
                         Command::new(path)
                     } else {

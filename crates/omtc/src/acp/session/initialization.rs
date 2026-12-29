@@ -490,10 +490,25 @@ impl AcpSession {
             "terminal": false,
         });
         if agent_id == "codex" {
-            // Codex ACP v1 supports terminal failure tags and cursor-based `_session/rewind`.
-            capabilities["session"] = json!({ "cursors": {} });
+            // Codex ACP v1 (`@agentclientprotocol/codex-acp` 2.x) supports
+            // cursor-based `_session/rewind`, boolean config options, terminal
+            // failure tags, native subagent sessions, and AIR `asyncTasks`.
+            capabilities["session"] = json!({
+                "cursors": {},
+                "configOptions": { "boolean": true },
+            });
             capabilities["_meta"] = json!({
-                "jetbrains": { "air": { "version": 1, "capabilities": ["sessionFailure", "sessionRewind", "nativeSubagentSessions"] } },
+                "jetbrains": {
+                    "air": {
+                        "version": 1,
+                        "capabilities": [
+                            "sessionFailure",
+                            "sessionRewind",
+                            "nativeSubagentSessions",
+                            "asyncTasks"
+                        ]
+                    }
+                },
             });
         } else if agent_id == "claude" {
             // `@agentclientprotocol/claude-agent-acp` v1 supports cursor-based

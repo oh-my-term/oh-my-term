@@ -1431,6 +1431,25 @@ pub(crate) fn enrich_claude_acp_quota(quota: &mut SubscriptionQuota) {
     }
 }
 
+pub(crate) async fn merge_cached_codex_banked_resets(quota: &mut SubscriptionQuota) {
+    if !quota.agent_id.eq_ignore_ascii_case("codex") {
+        return;
+    }
+    let Some(cache) = QUOTA_CACHE.get() else {
+        return;
+    };
+    let guard = cache.lock().await;
+    let Some(cached) = guard.get("codex").and_then(|e| e.quota.as_ref()) else {
+        return;
+    };
+    if quota.plan.is_none() {
+        quota.plan = cached.plan.clone();
+    }
+    if quota.banked_resets.is_empty() && !cached.banked_resets.is_empty() {
+        quota.banked_resets = cached.banked_resets.clone();
+    }
+}
+
 pub(crate) async fn fetch_subscription_quota(
     agent_id: &str,
     agent_cmd: Option<&str>,
