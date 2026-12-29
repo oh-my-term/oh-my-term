@@ -570,4 +570,81 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
             window.__OMT_SHELL__ = prevShell;
         }
     });
+
+    it('never enters terminal WS reconnect loop for local Page Sessions and mounts pane overlays inside .page-session-viewport without covering the address bar', () => {
+        const termSrc = readFileSync(join(JS_DIR, 'terminal.js'), 'utf-8');
+        const appSrc = readFileSync(join(JS_DIR, 'app.js'), 'utf-8');
+        const splitSrc = readFileSync(join(JS_DIR, 'split_view.js'), 'utf-8');
+
+        const TermHarness = new Function(
+            `return class TermHarness {
+                ${extractMethod(termSrc, '_openSessionWS')}
+                ${extractMethod(termSrc, '_attachSession')}
+                ${extractMethod(termSrc, '_scheduleReconnect')}
+                ${extractMethod(termSrc, 'reconnectNow')}
+            };`
+        )();
+        const tApp = new TermHarness();
+        const pageSid = 'page_my7bzp38_gtpfj';
+        tApp.terminals = { [pageSid]: { isPage: true, ws: null, ended: false } };
+        tApp._isPageSession = (id) => id === pageSid;
+        tApp._mobilePaused = false;
+        tApp._splitView = true;
+        tApp._splitHideStatusOverlay = vi.fn();
+        tApp._schedulePageBoundsSync = vi.fn();
+        tApp._startReconnectAttempt = vi.fn();
+        tApp._updateHeaderReconnectBtn = vi.fn();
+        tApp._getOrCreateTerminal = vi.fn(() => { throw new Error('must not create WS terminal for page'); });
+
+        // None of the WS / reconnect entry points may touch a Page Session
+        tApp._openSessionWS(pageSid);
+        tApp._attachSession(pageSid);
+        tApp._scheduleReconnect(pageSid);
+        tApp.reconnectNow(pageSid);
+        expect(tApp._getOrCreateTerminal).not.toHaveBeenCalled();
+        expect(tApp._startReconnectAttempt).not.toHaveBeenCalled();
+        expect(tApp._splitHideStatusOverlay).toHaveBeenCalledWith(pageSid);
+        expect(tApp._schedulePageBoundsSync).toHaveBeenCalled();
+
+        // Sleep/wake _mobileTransition must also skip local Page Sessions
+        expect(extractMethod(appSrc, '_mobileTransition')).toMatch(/entry\.isPage\s*\|\|\s*this\._isPageSession\?\.\(sid\)/);
+
+        // Split View status overlay must mount inside .page-session-viewport (below .page-session-bar), not pane.terminal
+        const SplitHarness = new Function(
+            `return class SplitHarness {
+                ${extractMethod(splitSrc, '_splitOverlayHost')}
+                ${extractMethod(splitSrc, '_splitShowStatusOverlay')}
+            };`
+        )();
+        const sApp = new SplitHarness();
+        const paneTerm = document.createElement('div');
+        const pageRoot = document.createElement('div');
+        const bar = document.createElement('div');
+        bar.className = 'page-session-bar';
+        const viewport = document.createElement('div');
+        viewport.className = 'page-session-viewport';
+        pageRoot.append(bar, viewport);
+        paneTerm.appendChild(pageRoot);
+
+        // Minimal template nodes expected by _splitShowStatusOverlay
+        const tplOverlay = document.createElement('div');
+        tplOverlay.id = 'disconnectedOverlay';
+        tplOverlay.innerHTML = '<button id="overlayReconnectNowBtn"></button><button id="overlayRetryLoadingBtn"></button><button id="overlayCollapseBtn"></button>';
+        const tplCapsule = document.createElement('div');
+        tplCapsule.id = 'reconnectCapsule';
+        document.body.append(tplOverlay, tplCapsule);
+
+        const pane = { sid: pageSid, terminal: paneTerm, reconnectCollapsed: false };
+        sApp.terminals = { [pageSid]: { isPage: true, el: pageRoot, pageView: { viewport } } };
+        sApp._splitViewForSession = () => ({ panes: new Map([[pageSid, pane]]) });
+        sApp._reconnectOverlayCollapsibleModes = new Set(['reconnecting', 'disconnected']);
+        sApp._stopReconnectCountdownTicker = vi.fn();
+        sApp._setOverlayCopy = vi.fn();
+
+        const overlay = sApp._splitShowStatusOverlay(pageSid, 'disconnected', { title: 'Test' });
+        expect(overlay.parentNode).toBe(viewport);
+        expect(bar.contains(overlay)).toBe(false);
+        tplOverlay.remove();
+        tplCapsule.remove();
+    });
 });

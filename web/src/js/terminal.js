@@ -9393,7 +9393,7 @@
     _onNetworkHandover(change, materialChange = false) {
         if (materialChange) this._relayHealthByRoute?.clear();
         for (const [sid, entry] of Object.entries(this.terminals || {})) {
-            if (entry.ended || entry.detaching || entry.userDetached
+            if (!entry || entry.isPage || entry.ended || entry.detaching || entry.userDetached
                 || entry.paywallDetached || entry.quotaBlocked) continue;
             if (change != null) window.__omtNetworkDiagnostics?.beginSessionChange(sid, change);
             if (materialChange) {
@@ -9764,8 +9764,9 @@
     //   - _attachSession: reconnect timer fires for any session (fg or bg)
     _openSessionWS(sessionId) {
         if (this._mobilePaused) return;
-        const preview = this.sessions?.find(s => s.id === sessionId && s._cachedAt);
         const existingEntry = this.terminals?.[sessionId];
+        if (existingEntry?.isPage || this._isPageSession?.(sessionId)) return;
+        const preview = this.sessions?.find(s => s.id === sessionId && s._cachedAt);
         if (preview && existingEntry?.hasConnected) {
             // Live session reconnecting across a transient catalog blip: keep the
             // interactive composer intact and let the WebSocket reconnect directly
@@ -13182,6 +13183,7 @@
     _attachSession(sessionId) {
         const entry = this.terminals[sessionId];
         if (!entry) return;
+        if (entry.isPage || this._isPageSession?.(sessionId)) return;
         if (entry.ended) return;
         if (entry.ws && entry.ws.readyState === WebSocket.OPEN) return;
         this._openSessionWS(sessionId);
@@ -13359,6 +13361,7 @@
     _scheduleReconnect(sessionId) {
         const entry = this.terminals[sessionId];
         if (!entry) return;
+        if (entry.isPage || this._isPageSession?.(sessionId)) return;
         if (entry.ended) return;
         // Mid-teardown: the detach in progress owns this session's fate —
         // re-arming here would resurrect a parked session (the P2P close
@@ -13967,6 +13970,7 @@
     // Wired from #overlayRetryE2EBtn. Mirrors the manual Detach→Attach recovery.
     retryE2E(sid = this.currentSessionId) {
         if (!sid) return;
+        if (this.terminals?.[sid]?.isPage || this._isPageSession?.(sid)) return;
         this.closeOverlay(sid);
         this._detachSession(sid);
         this._attachSession(sid);
@@ -13976,6 +13980,7 @@
         if (!sid) return;
         const entry = this.terminals[sid];
         if (!entry) return;
+        if (entry.isPage || this._isPageSession?.(sid)) return;
         const deviceId = entry.deviceViewerTarget?.deviceId
             || this.sessions?.find(s => s.id === sid)?.device_id;
         if (deviceId) this._clearDeviceTofuRejected?.(deviceId);
@@ -14000,6 +14005,12 @@
         if (!sessionId) return;
         const entry = this.terminals[sessionId];
         if (!entry) return;
+        if (entry.isPage || this._isPageSession?.(sessionId)) {
+            if (this._splitView) this._splitHideStatusOverlay?.(sessionId);
+            else if (this.currentSessionId === sessionId) this._hideOverlay?.();
+            this._schedulePageBoundsSync?.();
+            return;
+        }
         if (entry.ended) {
             this._showDeadSessionOverlay(sessionId, entry);
             this._updateHeaderReconnectBtn();

@@ -11426,7 +11426,8 @@ body.theme-light .split-expanded-layer > .split-pane {
     padding: 4px 8px;
     overflow-wrap: anywhere;
 }
-.split-terminal > .split-reconnect-overlay { padding: clamp(4px, 2cqi, 12px); }
+.split-terminal > .split-reconnect-overlay,
+.page-session-viewport > .split-reconnect-overlay { padding: clamp(4px, 2cqi, 12px); }
 .files-panel-body > .files-instance { position: relative; }
 .files-panel-body > .files-instance > .split-session-dialog,
 .sub-term-panel-body > .sub-term-instance > .split-session-dialog {
@@ -11442,7 +11443,8 @@ body.theme-light .split-expanded-layer > .split-pane {
 }
 .files-instance > .split-session-dialog,
 .sub-term-instance > .split-session-dialog,
-.split-terminal > .split-session-dialog {
+.split-terminal > .split-session-dialog,
+.page-session-viewport > .split-session-dialog {
     position: absolute;
     inset: 0;
     box-sizing: border-box;

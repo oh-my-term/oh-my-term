@@ -2875,7 +2875,13 @@
         }
         const entries = Object.entries(this.terminals || {});
         let delay = 0;
+        let hasPageEntry = false;
         for (const [sid, entry] of entries) {
+            if (!entry) continue;
+            if (entry.isPage || this._isPageSession?.(sid)) {
+                hasPageEntry = true;
+                continue;
+            }
             const resume = () => {
                 if (epoch !== this._mobileEpoch || this.terminals?.[sid] !== entry
                     || entry.ended || entry.detaching || entry.userDetached || entry.paywallDetached
@@ -2886,6 +2892,7 @@
             if (this.currentSessionId === sid || this._splitPane?.(sid)) resume();
             else setTimeout(resume, Math.min(3000, delay += 200));
         }
+        if (hasPageEntry) this._schedulePageBoundsSync?.();
     }
 
     _mobileTransferActive() {

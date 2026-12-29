@@ -2074,7 +2074,7 @@
         }
         view.grid.append(pane.element);
         for (const dialog of document.body.querySelectorAll(':scope > [data-session-dialog-id]')) {
-            if (dialog.dataset.sessionDialogId === sid) this._placeSessionDialog(dialog, pane.terminal);
+            if (dialog.dataset.sessionDialogId === sid) this._placeSessionDialog(dialog, this._splitOverlayHost(sid, pane));
         }
         const entry = this.terminals[sid];
         if (entry?.el) {
@@ -2234,13 +2234,13 @@
                 pane.badges.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(badges);
                 pane.badgesHtml = badges;
             }
-            const preview = view.connection.restricted && view.connection.live !== pane.sid;
+            const isPage = !!this._isPageSession?.(pane.sid);
+            const preview = !isPage && view.connection.restricted && view.connection.live !== pane.sid;
             const conflict = entry?.splitConflict === true;
             if (preview || conflict || entry?.ended || entry?.e2eStatus === 'rejected') {
                 this._splitClearReconnect(pane.sid);
             }
             pane.element.classList.toggle('active', pane.sid === current);
-            const isPage = !!this._isPageSession?.(pane.sid);
             const unavailable = Boolean(
                 conflict
                 || entry?.ended
@@ -2432,9 +2432,19 @@
         return banner;
     }
 
+    _splitOverlayHost(sid, pane) {
+        const entry = this.terminals?.[sid];
+        if (entry?.isPage) {
+            const vp = entry.pageView?.viewport || entry.el?.querySelector?.('.page-session-viewport');
+            if (vp) return vp;
+        }
+        return pane?.terminal || null;
+    }
+
     _splitShowStatusOverlay(sid, mode, copy) {
         const pane = this._splitViewForSession(sid)?.panes.get(sid);
         if (!pane) return null;
+        const overlayHost = this._splitOverlayHost(sid, pane) || pane.terminal;
         if (!pane.reconnectOverlay) {
             const overlay = document.getElementById('disconnectedOverlay').cloneNode(true);
             const capsule = document.getElementById('reconnectCapsule').cloneNode(true);
@@ -2470,7 +2480,9 @@
             capsule.classList.add('split-reconnect-capsule');
             pane.reconnectOverlay = overlay;
             pane.reconnectCapsule = capsule;
-            pane.terminal.append(overlay, capsule);
+            overlayHost.append(overlay, capsule);
+        } else if (pane.reconnectOverlay.parentNode !== overlayHost) {
+            overlayHost.append(pane.reconnectOverlay, pane.reconnectCapsule);
         }
         const overlay = pane.reconnectOverlay;
         if (!this._reconnectOverlayCollapsibleModes.has(mode)) {
@@ -2525,6 +2537,7 @@
             entry.el.style.display = entry.isPage ? 'flex' : '';
         }
         if (entry.isPage) {
+            this._splitHideStatusOverlay?.(pane.sid);
             this._schedulePageBoundsSync?.();
             if (this.currentSessionId === pane.sid) this._splitActivate(pane.sid);
             return;
