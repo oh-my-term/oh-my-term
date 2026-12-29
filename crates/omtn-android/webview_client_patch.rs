@@ -766,7 +766,7 @@ pub const HELPERS: &str = r#"
         val s = scheme.lowercase()
         return !(s == "http" || s == "https" || s == "ws" || s == "wss" ||
             s == "data" || s == "blob" || s == "about" || s == "javascript" ||
-            s == "ftp" || s == "file" || s == "omt-web" || s == "tauri")
+            s == "ftp" || s == "file" || s == "omt-web" || s == "omt-media" || s == "tauri")
     }
 
     private fun launchExternalAppFor(view: WebView, url: String): Boolean {

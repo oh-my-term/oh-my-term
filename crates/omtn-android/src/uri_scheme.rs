@@ -115,6 +115,7 @@ pub const INTERNAL_WEB_SCHEMES: &[&str] = &[
     "ftp",
     "file",
     "omt-web",
+    "omt-media",
     "tauri",
 ];
 

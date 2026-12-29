@@ -43,6 +43,8 @@ mod omtn_network_path;
 
 #[path = "../../omtn_theme.rs"]
 mod omtn_theme;
+#[path = "../../omtn_media_stream.rs"]
+mod media_stream;
 
 #[path = "../../omtn_page_session_core.rs"]
 pub mod omtn_page_session_core;
@@ -9765,7 +9767,9 @@ fn main() {
         .manage(omtn_p2p_host::HostState::new())
         .manage(peer::PeerState::default())
         .manage(std::sync::Arc::new(page_session::PageSessionState::new()))
+        .manage(media_stream::MediaStreamState::default())
         .manage(GlobalShortcutState::default())
+        .register_asynchronous_uri_scheme_protocol("omt-media", media_stream::handle_protocol)
         .on_window_event(|window, event| {
             // Closing the confirmation window without deciding = denial —
             // never leave the gated command parked until timeout (issue #128).
@@ -9799,6 +9803,9 @@ fn main() {
                 // an active transfer behind.
                 peer::close_window_sessions(&app, window.label());
                 page_session::close_window_pages(&app, window.label());
+                app.state::<media_stream::MediaStreamState>()
+                    .0
+                    .close_owner(window.label());
                 // issue #16 W5-11 (r3): a destroyed window's unconsumed
                 // paste authorization must not survive — the gate only
                 // knows the label, and the next window may reuse it.
@@ -9817,6 +9824,11 @@ fn main() {
                 if !webview.label().starts_with("page-") {
                     page_session::close_window_pages(webview.app_handle(), webview.label());
                 }
+                webview
+                    .app_handle()
+                    .state::<media_stream::MediaStreamState>()
+                    .0
+                    .close_owner(webview.label());
             }
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                 && webview.label().starts_with("page-")
@@ -10041,6 +10053,9 @@ fn main() {
             page_session::page_session_read_download,
             page_session::page_session_upload_file,
             page_session::page_session_report,
+            media_stream::media_stream_open,
+            media_stream::media_stream_respond,
+            media_stream::media_stream_close,
         ]))
         .setup(move |app| {
             omtn_network_path::start(app.handle());

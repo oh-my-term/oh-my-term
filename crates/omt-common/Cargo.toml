@@ -15,7 +15,7 @@ serde = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 # proxy_tunnels（#3 三档代理，comment #622 下沉）：CONNECT/socks5 隧道与
 # 环境代理解析——omtc 与 omtn 共用。net/io-util/time 是隧道 TCP 所需。
-tokio = { version = "1", features = ["io-util", "net", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
 tokio-socks = "0.5"
 # 显示边界（ProxyUrl::redact）用 URL 解析器决定 authority：路径/查询
 # （可能粘着令牌）必须被丢掉，而不是只遮认证后原样带走。
@@ -47,3 +47,4 @@ rustc_version = "0.4"
 tempfile = "3"
 hex = "0.4"
 temp-env = "0.3"
+tokio = { version = "1", features = ["macros", "rt"] }

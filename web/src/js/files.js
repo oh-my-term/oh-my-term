@@ -2006,11 +2006,197 @@
     }
 
     _revokeFilePreviewUrl() {
-        if (!this._fileState()._filePreviewUrl) return;
+        const state = this._fileState();
+        if (state._fileMediaStreamId) {
+            const streamId = state._fileMediaStreamId;
+            state._fileMediaStreamId = null;
+            this._activeMediaStreams?.delete(streamId);
+            const viewEl = this._filesElement('fileViewContent');
+            const mediaEl = viewEl?.querySelector('video.file-media-preview, audio.file-media-preview');
+            if (mediaEl) {
+                try { mediaEl.pause?.(); } catch (e) {}
+                try { mediaEl.removeAttribute('src'); mediaEl.load?.(); } catch (e) {}
+            }
+            const bridge = this._mediaStreamBridge?.();
+            if (bridge?.invoke) {
+                Promise.resolve(bridge.invoke('media_stream_close', { streamId })).catch(() => {});
+            }
+        }
+        if (!state._filePreviewUrl) return;
         try {
-            URL.revokeObjectURL(this._fileState()._filePreviewUrl);
+            URL.revokeObjectURL(state._filePreviewUrl);
         } catch (e) {}
-        this._fileState()._filePreviewUrl = null;
+        state._filePreviewUrl = null;
+    }
+
+    _mediaStreamBridge() {
+        const tauri = typeof window !== 'undefined' ? window.__TAURI__ : null;
+        const invoke = tauri?.core?.invoke;
+        const listen = tauri?.event?.listen;
+        if (typeof invoke === 'function' && typeof listen === 'function') {
+            return { invoke, listen };
+        }
+        return null;
+    }
+
+    _omtcSupportsFileReadRange(sid) {
+        const entry = sid && this.terminals?.[sid];
+        const sessionRec = (this.sessions || []).find(s => s && s.id === sid);
+        const deviceId = entry?.deviceId || sessionRec?.device_id || '';
+        const ver = deviceId && typeof this._deviceOmtcVersion === 'function'
+            ? this._deviceOmtcVersion(deviceId)
+            : '';
+        if (!ver) return true;
+        const m = String(ver).match(/^v?(\d+)\.(\d+)\.(\d+)/);
+        if (!m) return true;
+        const [maj, min, pat] = [Number(m[1]), Number(m[2]), Number(m[3])];
+        if (maj !== 5) return maj > 5;
+        if (min !== 13) return min > 13;
+        return pat >= 3;
+    }
+
+    _fileReadRange(sid, ws, path, offset, length, timeoutMs = 15000) {
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (res) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(res);
+            };
+            const timer = setTimeout(() => {
+                finish({ ok: false, error: 'range read timed out', timeout: true });
+            }, timeoutMs);
+            const sent = this._fileSend({
+                type: 'file_read_range',
+                session_id: sid,
+                cwd: path,
+                data: JSON.stringify({ offset, length }),
+            }, (msg) => {
+                if (msg.error || msg.status === 'error') {
+                    finish({ ok: false, error: msg.error || msg.data || 'range read failed' });
+                    return;
+                }
+                let meta = {};
+                try { meta = JSON.parse(msg.env || '{}'); } catch (e) {}
+                finish({
+                    ok: true,
+                    dataB64: msg.data || '',
+                    offset: Number(meta.offset ?? offset),
+                    length: Number(meta.length ?? 0),
+                    totalSize: Number(meta.total_size ?? 0),
+                });
+            }, ws, { quiet: true });
+            if (sent === false) {
+                finish({ ok: false, error: 'transport not connected' });
+            }
+        });
+    }
+
+    async _ensureMediaStreamListener(bridge) {
+        if (!this._activeMediaStreams) this._activeMediaStreams = new Map();
+        if (!this._mediaStreamListenPromise) {
+            this._mediaStreamListenPromise = Promise.resolve(
+                bridge.listen('omt-media-range-req', (event) => {
+                    const p = event?.payload || {};
+                    const streamId = p.stream_id;
+                    const reqId = p.req_id;
+                    const offset = Number(p.offset);
+                    const length = Number(p.length);
+                    const stream = this._activeMediaStreams?.get(streamId);
+                    if (!stream || !reqId || !Number.isFinite(offset) || !Number.isFinite(length) || length <= 0) {
+                        Promise.resolve(bridge.invoke('media_stream_respond', {
+                            streamId: String(streamId || ''),
+                            reqId: String(reqId || ''),
+                            dataB64: null,
+                            error: 'stream closed',
+                        })).catch(() => {});
+                        return;
+                    }
+                    void this._fileReadRange(stream.sid, stream.ws, stream.path, offset, length, 18000).then((res) => {
+                        if (!this._activeMediaStreams?.has(streamId)) return;
+                        return bridge.invoke('media_stream_respond', {
+                            streamId,
+                            reqId,
+                            dataB64: res.ok ? res.dataB64 : null,
+                            error: res.ok ? null : (res.error || 'range read failed'),
+                        });
+                    }).catch(() => {});
+                })
+            ).catch((err) => {
+                this._mediaStreamListenPromise = null;
+                throw err;
+            });
+        }
+        return this._mediaStreamListenPromise;
+    }
+
+    async _tryOpenMediaStreamPreview({ sid, ws, scope, seq, path, name, mime, statusEl }) {
+        const bridge = this._mediaStreamBridge();
+        if (!bridge) return false;
+        if (!this._omtcSupportsFileReadRange(sid)) return false;
+        const probe = await this._fileReadRange(sid, ws, path, 0, 1, 2500);
+        if (!probe.ok || !Number.isFinite(probe.totalSize) || probe.totalSize <= 0) {
+            return false;
+        }
+        const stale = () => this._withFilesScope(scope, () => {
+            if (scope && !this._filesDomAlive()) return true;
+            if (this._fileState()._filePreviewSeq !== seq || this._fileState().fileManagerEditing !== path) return true;
+            return this._fileSurfaceSessionId() !== sid || (this._filesScope?.sid || this._activeFilesSessionId) !== sid;
+        });
+        if (stale()) return true;
+        try {
+            await this._ensureMediaStreamListener(bridge);
+        } catch (e) {
+            return false;
+        }
+        let opened;
+        try {
+            opened = await bridge.invoke('media_stream_open', {
+                totalSize: probe.totalSize,
+                mime,
+            });
+        } catch (e) {
+            return false;
+        }
+        if (!opened?.stream_id || !opened?.url) return false;
+        if (stale()) {
+            Promise.resolve(bridge.invoke('media_stream_close', { streamId: opened.stream_id })).catch(() => {});
+            return true;
+        }
+        this._withFilesScope(scope, () => {
+            this._revokeFilePreviewUrl();
+            this._activeMediaStreams.set(opened.stream_id, { sid, ws, path });
+            this._fileState()._fileMediaStreamId = opened.stream_id;
+            this._fileState()._filePreviewSize = probe.totalSize;
+            this._updateFileEditorMeta();
+            if (statusEl) statusEl.textContent = '';
+            this._filesElement('fileEditorContent').value = '';
+            this._filesElement('fileEditorEncoding').style.display = 'none';
+            const viewEl = this._filesElement('fileViewContent');
+            if (!viewEl) return;
+            viewEl.className = '';
+            const tag = mime.startsWith('video/') ? 'video' : 'audio';
+            const extraAttrs = tag === 'video' ? ' playsinline' : '';
+            viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(
+                '<div class="file-media-wrap"><' + tag + ' class="file-media-preview" controls' + extraAttrs
+                + ' preload="metadata" src="' + this.escAttr(opened.url) + '"></' + tag + '></div>'
+            );
+            const mediaEl = viewEl.querySelector(tag + '.file-media-preview');
+            if (mediaEl) {
+                let metaLoaded = false;
+                mediaEl.addEventListener('loadedmetadata', () => { metaLoaded = true; }, { once: true });
+                mediaEl.addEventListener('error', () => {
+                    if (metaLoaded) return;
+                    this._withFilesScope(scope, () => {
+                        if (this._fileState()._fileMediaStreamId !== opened.stream_id) return;
+                        this._revokeFilePreviewUrl();
+                        void this._loadPreviewBytes(path, name, 'media', mime, { disableStream: true });
+                    });
+                }, { once: true });
+            }
+        });
+        return true;
     }
 
     _rememberFilePreviewUrl(url) {
@@ -2596,7 +2782,7 @@
     // "download" of the same file doesn't re-pull it from the device
     // (omta#2). A sequence number guards against stale results after the
     // user navigates away mid-fetch.
-    async _loadPreviewBytes(path, name, viewerKind, viewerMime) {
+    async _loadPreviewBytes(path, name, viewerKind, viewerMime, opts = {}) {
         // NOTE: the sequence is bumped BELOW, after the busy refusals — a
         // refused request used to consume the sequence, which invalidated
         // the IN-FLIGHT preview's staleness guard and left a blank viewer
@@ -2610,6 +2796,32 @@
         const sid = this._fileSurfaceSessionId();
         const sidEntry = sid && this.terminals && this.terminals[sid];
         const sidWs = (sidEntry && sidEntry.ws) || this._fileSurfaceWs();
+        const scope = this._splitFilePanel(sid);
+        const statusEl = this._filesElement('fileEditorStatus');
+        const resolvedMime = viewerKind === 'media'
+            ? (this._previewMime(viewerMime) || this._mediaMimeType(name) || '')
+            : '';
+
+        // Prefer in-process `omt-media://` HTTP Range streaming for audio/video
+        // when running inside an upgraded omtn shell against an omtc that
+        // supports `file_read_range`. Falls back seamlessly to the full-file
+        // chunked preview on older omtn, older omtc, or plain web browsers.
+        if (!opts.disableStream && viewerKind === 'media'
+            && (resolvedMime.startsWith('video/') || resolvedMime.startsWith('audio/'))) {
+            seq = (this._fileState()._filePreviewSeq = (this._fileState()._filePreviewSeq || 0) + 1);
+            const streamed = await this._tryOpenMediaStreamPreview({
+                sid,
+                ws: sidWs,
+                scope,
+                seq,
+                path,
+                name,
+                mime: resolvedMime,
+                statusEl,
+            });
+            if (streamed) return;
+        }
+
         // Session-scope transfer mutex (restored at session level after the
         // per-session migration): another pull (preview or download) still
         // running on THIS session means busy — the old global lock enforced
@@ -2642,8 +2854,6 @@
             }
             return;
         }
-        const scope = this._splitFilePanel(sid);
-        const statusEl = this._filesElement('fileEditorStatus');
         seq = (this._fileState()._filePreviewSeq = (this._fileState()._filePreviewSeq || 0) + 1);
         this._renderPreviewProgress(seq);
         const result = await this._fetchFileBytes(path, {

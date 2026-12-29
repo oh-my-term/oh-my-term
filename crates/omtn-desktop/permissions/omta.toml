@@ -130,6 +130,9 @@ commands.allow = [
     "tailscale_local_peers",
     "local_omtc_installed",
     "local_omtc_add",
+    "media_stream_open",
+    "media_stream_respond",
+    "media_stream_close",
 ]
 
 # Admin windows share the main window's origin and JWT but do NOT need the

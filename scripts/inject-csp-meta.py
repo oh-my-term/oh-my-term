@@ -64,7 +64,7 @@ POLICY_DIRECTIVES = (
     "script-src 'self' blob: 'wasm-unsafe-eval' {hashes}; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
-    "media-src 'self' blob:; "
+    "media-src 'self' blob: omt-media: http://omt-media.localhost https://omt-media.localhost; "
     "frame-src 'self' blob:; "
     "font-src 'self' data:; "
     # omtn only: the omts host is user-configured, so WebSocket/fetch to any

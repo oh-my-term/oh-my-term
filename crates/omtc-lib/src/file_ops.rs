@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+const MAX_RANGE_READ_BYTES: u64 = omt_common::media_stream::MEDIA_BLOCK_SIZE;
 
 #[derive(Serialize)]
 struct FileEntry {
@@ -88,6 +89,7 @@ impl FileOperationQueue {
                     "file_list_drives" => handle_file_list_drives,
                     "file_probe" => handle_file_probe,
                     "file_read" => handle_file_read,
+                    "file_read_range" => handle_file_read_range,
                     "file_write" => handle_file_write,
                     "file_mkdir" => handle_file_mkdir,
                     "file_delete" => handle_file_delete,
@@ -463,6 +465,92 @@ pub fn handle_file_read(tx: &mpsc::Sender<TerminalMessage>, msg: TerminalMessage
                     },
                 );
             }
+        }
+        Err(e) => send(tx, err_resp(resp_type, &msg, e.to_string())),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct FileReadRangeRequest {
+    offset: u64,
+    length: u64,
+}
+
+/// Stateless bounded byte-range read for streaming media preview (`omt-media://`).
+/// Runs over existing `TYPE_FILE_OP` without grabbing the single-download lock.
+pub fn handle_file_read_range(tx: &mpsc::Sender<TerminalMessage>, msg: TerminalMessage) {
+    let resp_type = "file_read_range_resp";
+    let req: FileReadRangeRequest = match serde_json::from_str(&msg.data) {
+        Ok(r) => r,
+        Err(e) => {
+            send(tx, err_resp(resp_type, &msg, format!("invalid range request: {e}")));
+            return;
+        }
+    };
+    if req.length == 0 {
+        send(tx, err_resp(resp_type, &msg, "range length must be > 0".into()));
+        return;
+    }
+    let path = resolve_user_path(&msg.cwd);
+    let total_size = match std::fs::metadata(&path) {
+        Ok(meta) if !meta.is_file() => {
+            send(tx, err_resp(resp_type, &msg, "not a regular file".into()));
+            return;
+        }
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            send(tx, err_resp(resp_type, &msg, e.to_string()));
+            return;
+        }
+    };
+    if req.offset >= total_size {
+        send(
+            tx,
+            TerminalMessage {
+                data: String::new(),
+                env: serde_json::json!({
+                    "offset": req.offset,
+                    "length": 0u64,
+                    "total_size": total_size,
+                })
+                .to_string(),
+                ..ok_resp(resp_type, &msg)
+            },
+        );
+        return;
+    }
+    let want = req.length.min(MAX_RANGE_READ_BYTES).min(total_size - req.offset) as usize;
+    let read = (|| -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&path)?;
+        f.seek(SeekFrom::Start(req.offset))?;
+        let mut buf = vec![0u8; want];
+        let mut filled = 0usize;
+        while filled < want {
+            let n = f.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    })();
+    match read {
+        Ok(bytes) => {
+            send(
+                tx,
+                TerminalMessage {
+                    data: STANDARD.encode(&bytes),
+                    env: serde_json::json!({
+                        "offset": req.offset,
+                        "length": bytes.len(),
+                        "total_size": total_size,
+                    })
+                    .to_string(),
+                    ..ok_resp(resp_type, &msg)
+                },
+            );
         }
         Err(e) => send(tx, err_resp(resp_type, &msg, e.to_string())),
     }
@@ -1914,5 +2002,44 @@ mod tests {
         assert_eq!(replies.recv().await.unwrap().msg_type, "file_mkdir_resp");
         drop(queue);
         while replies.recv().await.is_some() {}
+    }
+
+    #[test]
+    fn file_read_range_reads_exact_slice_caps_length_and_handles_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut msg = make_msg("file_read_range", path.to_str().unwrap());
+        msg.data = r#"{"offset":100,"length":256}"#.into();
+        handle_file_read_range(&tx, msg);
+        let resp = rx.try_recv().unwrap();
+        assert_eq!(resp.msg_type, "file_read_range_resp");
+        assert_eq!(resp.status, "ok");
+        let decoded = STANDARD.decode(&resp.data).unwrap();
+        assert_eq!(decoded, payload[100..356]);
+        let meta: serde_json::Value = serde_json::from_str(&resp.env).unwrap();
+        assert_eq!(meta["offset"], 100);
+        assert_eq!(meta["length"], 256);
+        assert_eq!(meta["total_size"], 4096);
+
+        // Past EOF returns ok with empty payload and total_size.
+        let mut eof_msg = make_msg("file_read_range", path.to_str().unwrap());
+        eof_msg.data = r#"{"offset":5000,"length":64}"#.into();
+        handle_file_read_range(&tx, eof_msg);
+        let eof_resp = rx.try_recv().unwrap();
+        assert_eq!(eof_resp.status, "ok");
+        assert!(eof_resp.data.is_empty());
+        let eof_meta: serde_json::Value = serde_json::from_str(&eof_resp.env).unwrap();
+        assert_eq!(eof_meta["total_size"], 4096);
+        assert_eq!(eof_meta["length"], 0);
+
+        // Zero length is rejected.
+        let mut bad_msg = make_msg("file_read_range", path.to_str().unwrap());
+        bad_msg.data = r#"{"offset":0,"length":0}"#.into();
+        handle_file_read_range(&tx, bad_msg);
+        assert_eq!(rx.try_recv().unwrap().status, "error");
     }
 }

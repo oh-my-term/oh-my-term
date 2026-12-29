@@ -48,7 +48,7 @@ CONTRACT = {
     'script-src': {"'self'", 'blob:', "'wasm-unsafe-eval'"},  # + any sha256-* hashes
     'style-src': {"'self'", "'unsafe-inline'"},
     'img-src': {"'self'", 'data:', 'blob:'},
-    'media-src': {"'self'", 'blob:'},
+    'media-src': {"'self'", 'blob:', 'omt-media:', 'http://omt-media.localhost', 'https://omt-media.localhost'},
     'frame-src': {"'self'", 'blob:'},
     'font-src': {"'self'", 'data:'},
     # THE runtime pin target: omtn_shell::pin_entry_csp_connect_src strips

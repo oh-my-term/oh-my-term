@@ -3870,7 +3870,8 @@ async fn run_terminal_link(
                     });
                 }
             }
-            "file_list" | "file_list_drives" | "file_probe" | "file_read" | "file_write"
+            "file_list" | "file_list_drives" | "file_probe" | "file_read" | "file_read_range"
+            | "file_write"
             | "file_mkdir" | "file_delete" | "file_rename" | "file_move" | "file_copy"
             | "file_paste_dir" => {
                 file_operations.enqueue(&ws_tx, msg)

@@ -97,6 +97,8 @@ mod omtn_direct;
 
 #[path = "../../omtn_shell.rs"]
 mod omtn_shell;
+#[path = "../../omtn_media_stream.rs"]
+pub mod media_stream;
 
 #[path = "../../omtn_theme.rs"]
 mod omtn_theme;
@@ -397,7 +399,16 @@ pub fn run() {
 
     let builder = tauri::Builder::default()
         .append_invoke_initialization_script(mobile_shell_init_script())
+        .manage(crate::media_stream::MediaStreamState::default())
+        .register_asynchronous_uri_scheme_protocol("omt-media", crate::media_stream::handle_protocol)
         .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                webview
+                    .app_handle()
+                    .state::<crate::media_stream::MediaStreamState>()
+                    .0
+                    .close_owner(webview.label());
+            }
             if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 connections::close_all_connections();
             }
@@ -1045,6 +1056,9 @@ pub fn run() {
             crate::page_session::page_session_downloads,
             crate::page_session::page_session_read_download,
             crate::page_session::page_session_upload_file,
+            crate::media_stream::media_stream_open,
+            crate::media_stream::media_stream_respond,
+            crate::media_stream::media_stream_close,
             // Desktop-only experimental harness (feature `agent`): mobile
             // builds compile none of these commands; omta gates on the
             // ShellInfo agent bits, which read false without the feature.

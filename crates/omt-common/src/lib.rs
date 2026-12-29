@@ -11,6 +11,7 @@ pub mod frame;
 pub mod identity_handshake;
 pub mod identity_sign_gate;
 pub mod identity_signature;
+pub mod media_stream;
 pub mod message;
 pub mod metainfo;
 #[cfg(test)]
