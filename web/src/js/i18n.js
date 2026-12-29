@@ -1119,6 +1119,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_custom_model_apply: { en: 'Apply', zh: '应用' },
         acp_provider_switched: { en: 'Switched LLM provider to {name}.', zh: '已切换 LLM Provider 为 {name}。' },
         acp_provider_switched_default: { en: 'Switched LLM provider back to device default.', zh: '已切换回设备默认 LLM 环境。' },
+        acp_session_renamed_notice: { en: 'Session renamed to "{name}".', zh: '会话已重命名为「{name}」。' },
         acp_resume_history_label: { en: 'Resume historical session (optional)', zh: '恢复历史会话（可选）' },
         acp_resume_browse_btn: { en: 'Browse history', zh: '选择历史会话' },
         acp_resume_hide_btn: { en: 'Hide history', zh: '收起列表' },

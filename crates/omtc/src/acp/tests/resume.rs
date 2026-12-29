@@ -760,6 +760,17 @@ for raw in sys.stdin:
         assert!(codex_log.contains("session/set_title"), "codex log: {codex_log}");
         assert!(codex_log.contains("New Codex Title"), "codex log: {codex_log}");
         assert!(!codex_log.contains("session/prompt"), "codex must not send prompt when RPC succeeds");
+        {
+            let st = s_codex.state.lock().unwrap();
+            assert!(
+                st.history.iter().any(|(ev, _)| {
+                    ev.event["type"] == "system_notice"
+                        && ev.event["kind"] == "session_renamed"
+                        && ev.event["name"] == "New Codex Title"
+                }),
+                "native RPC rename should record a session_renamed system_notice in history"
+            );
+        }
         s_codex.kill().await;
 
         // 2. Claude does NOT send bogus `/rename` prompt turns when RPC returns -32601;

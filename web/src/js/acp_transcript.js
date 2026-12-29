@@ -111,7 +111,10 @@ export class AcpTranscript {
                 break;
 
             case 'system_notice': {
-                const text = String(ev.text || '').trim();
+                const renamed = ev.kind === 'session_renamed' && typeof ev.name === 'string' && ev.name.trim();
+                const text = renamed
+                    ? this.translate('acp_session_renamed_notice', 'Session renamed to "{name}".', { name: ev.name.trim() })
+                    : String(ev.text || '').trim();
                 if (text) {
                     this.items.push({
                         kind: 'system',

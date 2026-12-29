@@ -192,6 +192,16 @@ impl AcpSession {
             }
         };
 
+        let emit_rename_notice = || {
+            self.emit_event(json!({
+                "type": "system_notice",
+                "kind": "session_renamed",
+                "name": clean,
+                "text": format!("Session renamed to \"{clean}\"."),
+            }));
+            let _ = self.persist_to_disk();
+        };
+
         let title_params = json!({
             "sessionId": acp_sid,
             "title": clean,
@@ -208,6 +218,7 @@ impl AcpSession {
         {
             Ok(_) => {
                 mark_omt_name_pinned(false);
+                emit_rename_notice();
                 return;
             }
             Err(err) if is_method_not_found(&err) => {}
@@ -231,6 +242,7 @@ impl AcpSession {
             {
                 Ok(_) => {
                     mark_omt_name_pinned(false);
+                    emit_rename_notice();
                     return;
                 }
                 Err(err) if is_method_not_found(&err) => {}
@@ -289,6 +301,8 @@ impl AcpSession {
                 );
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pending_claude_custom_title = None;
+                drop(st);
+                emit_rename_notice();
             } else {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pending_claude_custom_title = Some(clean.clone());

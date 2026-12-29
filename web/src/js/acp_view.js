@@ -7028,6 +7028,10 @@ export class AcpSessionView {
                     this.goalMinimized = false;
                     this.goalExpanded = false;
                 }
+                if (!fromCache && !this.inSnapshot && this._sendingPrompt
+                    && /^\/goal(?:\s|$)/i.test(String(this._sendingPrompt.text || '').trim())) {
+                    this._ackSendingPrompt(this._sendingPrompt.reqId);
+                }
                 break;
             }
 

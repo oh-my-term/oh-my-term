@@ -2132,4 +2132,72 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             host.remove();
         }
     });
+
+    it('clears composer on goal_update ACK for /goal prompts and renders localized session_renamed history notice', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const sent = [];
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-goal-ack-1',
+            session: { id: 'acp-goal-ack-1', name: 'Codex', agent_id: 'codex', agent_name: 'Codex', agent_state: 'idle' },
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+            t: (key, params) => {
+                if (key === 'acp_session_renamed_notice') return `会话已重命名为「${params?.name}」。`;
+                return key;
+            },
+        });
+        try {
+            // 1. Sending /goal clears composer immediately when goal_update arrives (without user_message).
+            view.textarea.value = '/goal Port project to macOS';
+            expect(view._submitPrompt()).toBe(true);
+            expect(view._sendingPrompt).toBeTruthy();
+            expect(view.textarea.value).toBe('/goal Port project to macOS');
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 10,
+                event: {
+                    type: 'goal_update',
+                    goal_rev: 2,
+                    goal: { objective: 'Port project to macOS', status: 'active', source: 'agent_meta' },
+                },
+            }) + '\n');
+            expect(view._sendingPrompt).toBeNull();
+            expect(view.textarea.value).toBe('');
+
+            // 2. An unrelated goal_update does NOT prematurely ACK a regular non-/goal prompt.
+            view.textarea.value = 'regular question';
+            expect(view._submitPrompt()).toBe(true);
+            expect(view._sendingPrompt).toBeTruthy();
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 11,
+                event: {
+                    type: 'goal_update',
+                    goal_rev: 3,
+                    goal: null,
+                },
+            }) + '\n');
+            expect(view._sendingPrompt).toBeTruthy();
+            expect(view.textarea.value).toBe('regular question');
+            view._clearSendingPromptState();
+
+            // 3. session_renamed system_notice renders localized feedback in session history.
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 12,
+                event: {
+                    type: 'system_notice',
+                    kind: 'session_renamed',
+                    name: 'feelime-issue4',
+                    text: 'Session renamed to "feelime-issue4".',
+                },
+            }) + '\n');
+            const notice = view.items.find(it => it.kind === 'system' && it.text.includes('feelime-issue4'));
+            expect(notice).toBeTruthy();
+            expect(notice.text).toBe('会话已重命名为「feelime-issue4」。');
+        } finally {
+            view.destroy();
+            host.remove();
+        }
+    });
 });
