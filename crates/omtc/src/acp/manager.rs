@@ -1321,6 +1321,14 @@ impl AcpManager {
                     return;
                 }
             }
+            if init_session
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .supports_quota_status
+            {
+                init_session.spawn_refresh_subscription_quota(false);
+            }
             if let Some(custom_name) = initial_custom_name {
                 init_session
                     .apply_initial_user_session_name(custom_name)

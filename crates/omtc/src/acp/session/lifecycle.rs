@@ -843,6 +843,9 @@ impl AcpSession {
             tracing::debug!(sid = %self.id, %err, "using the agent-reported model on wake");
         }
         self.notify_catalog();
+        if supports_quota {
+            self.spawn_refresh_subscription_quota(false);
+        }
         let pending_rename = self
             .state
             .lock()

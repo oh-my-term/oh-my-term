@@ -378,6 +378,9 @@ impl AcpSession {
         tokio::spawn(async move {
             exit_session.wait_for_exit(my_gen).await;
         });
+        if supports_quota {
+            self.spawn_refresh_subscription_quota(false);
+        }
 
         Ok((active_sid, open_meta, replayed_events, ready_ev))
     }
