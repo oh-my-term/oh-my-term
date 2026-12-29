@@ -1593,6 +1593,10 @@
                         <button type="button" class="setup-tab" data-direct-os="windows" role="tab" aria-selected="false" data-act="switch-direct-os" data-arg-os="windows"><span data-i18n="setup_windows">Windows</span></button>
                     </div>
                 </div>
+                <div id="setupDirectInstallPubkeyNotice" class="setup-direct-install-pubkey-notice" hidden>
+                    <div id="setupDirectInstallPubkeyStatus" role="status" class="setup-direct-field-hint"></div>
+                    <button type="button" id="setupDirectInstallPubkeyRetry" class="setup-action-btn primary" data-act="direct-guide-retry" data-i18n="retry" hidden>Retry</button>
+                </div>
                 <div id="setupDirectPaneUnix" style="display:block;margin-bottom:4px">
                     <div class="setup-install-command">
                         <button type="button" class="setup-copy-btn" data-act="copy-install-cmd" data-arg-id="setupDirectLinuxCmd" data-i18n="copy">Copy</button>

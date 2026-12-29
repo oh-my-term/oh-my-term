@@ -1515,7 +1515,7 @@ fn pubkey_with_default_comment_impl(line: String, default: Option<String>) -> St
 fn identity_profile_id(window: &tauri::WebviewWindow, requested: Option<&str>) -> Result<String, String> {
     match requested {
         Some(profile_id) => Ok(crate::workspace_profile_or_owner(window, profile_id)?.id),
-        None => Ok(crate::require_window_profile(window)?.id),
+        None => crate::identity_window_profile_id(window),
     }
 }
 

@@ -1046,4 +1046,40 @@ describe('Unified Add Device single-modal flow', () => {
         const v6Yaml = app._parseDirectConfigPaste('omt_direct:\n  addresses:\n    - 192.168.1.20:4222\n    - "[240e:38b::1]:4222"\n    - 127.0.0.1:4222\n');
         expect(v6Yaml.addrs).toEqual(['192.168.1.20:4222', '[240e:38b::1]:4222', '127.0.0.1:4222']);
     });
+
+    it('blocks Direct install command rendering without OMT_AUTHORIZED_PUBKEY and recovers on retry', async () => {
+        app._nativeIdentityBridge = true;
+        let shouldFail = true;
+        app._getIdentityPublicKeySSH = vi.fn(async () => {
+            if (shouldFail) throw new Error('window main is not bound to an active profile');
+            return 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRecoveredKey user@mac';
+        });
+
+        await app.openAddClient({ target: 'direct', directMode: 'install' });
+        await flushMicrotasks();
+
+        // Must never render a broken OMT_DIRECT=1 command missing OMT_AUTHORIZED_PUBKEY.
+        expect(byId('setupDirectPaneUnix').style.display).toBe('none');
+        expect(byId('setupDirectPaneWindows').style.display).toBe('none');
+        expect(byId('setupDirectLinuxCmd').textContent).toBe('');
+        expect(byId('setupDirectWindowsCmd').textContent).toBe('');
+        expect(byId('setupDirectInstallPubkeyNotice').hidden).toBe(false);
+        expect(byId('setupDirectInstallPubkeyRetry').hidden).toBe(false);
+        expect(byId('setupDirectInstallPubkeyStatus').textContent).toContain('window main is not bound to an active profile');
+
+        // Switching OS while pubkey is missing keeps both command panes hidden.
+        app._switchDirectSetupOs('windows');
+        expect(byId('setupDirectPaneWindows').style.display).toBe('none');
+        app._switchDirectSetupOs('unix');
+
+        // Retrying after key becomes available renders a valid command containing OMT_AUTHORIZED_PUBKEY.
+        shouldFail = false;
+        await app._loadDirectPublicKey();
+        await flushMicrotasks();
+        expect(byId('setupDirectInstallPubkeyNotice').hidden).toBe(true);
+        expect(byId('setupDirectPaneUnix').style.display).toBe('block');
+        expect(byId('setupDirectLinuxCmd').textContent).toContain('OMT_AUTHORIZED_PUBKEY=');
+        expect(byId('setupDirectLinuxCmd').textContent).toContain('AAAAC3NzaC1lZDI1NTE5AAAAIRecoveredKey');
+        expect(byId('setupDirectWindowsCmd').textContent).toContain("$env:OMT_AUTHORIZED_PUBKEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRecoveredKey user@mac'");
+    });
 });

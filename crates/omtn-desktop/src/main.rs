@@ -646,6 +646,45 @@ fn require_window_profile(window: &tauri::WebviewWindow) -> Result<Profile, Stri
     })
 }
 
+fn resolve_identity_window_profile_id(
+    label: &str,
+    binding: Option<&WindowBinding>,
+    registry: &ProfileRegistry,
+    resolved_window_profile: Option<&Profile>,
+) -> Result<String, String> {
+    if let Some(profile) = resolved_window_profile {
+        return Ok(profile.id.clone());
+    }
+    if registry.profiles.is_empty()
+        && binding.is_some_and(|b| b.role == WindowRole::Terminal && b.profile_id == DEFAULT_PROFILE_ID)
+    {
+        return Ok(DEFAULT_PROFILE_ID.to_string());
+    }
+    Err(format!("window {label} is not bound to an active profile"))
+}
+
+/// Resolve the owning profile ID for desktop identity commands.
+///
+/// Matches `serve_entry` / `onboarding_*`: on a virgin install with zero
+/// profiles, `"main"` is legitimately bound to `DEFAULT_PROFILE_ID` before the
+/// first account or direct device is created, so reading the global SSH public
+/// key in the Add Device (Direct) wizard must succeed instead of failing with
+/// `"window main is not bound to an active profile"`. Once any profile (or
+/// tombstone) exists, or for any non-terminal/unbound window, this still fails
+/// closed identically to `require_window_profile`.
+pub(crate) fn identity_window_profile_id(window: &tauri::WebviewWindow) -> Result<String, String> {
+    let state = window.app_handle().state::<ProfilesState>();
+    let binding = state.binding(window.label());
+    let registry = state.snapshot();
+    let profile = window_profile(window);
+    resolve_identity_window_profile_id(
+        window.label(),
+        binding.as_ref(),
+        &registry,
+        profile.as_ref(),
+    )
+}
+
 /// Deliver an app event payload to exactly ONE WebView (issue #18).
 ///
 /// `AppHandle::emit_to(label, ...)` only filters LOOPBACK callbacks by
@@ -8579,6 +8618,17 @@ fn apply_confirmed_profile_create(
             reg.bootstrap_completed = true;
             Ok(())
         })?;
+        // If "main" was opened against an empty registry (e.g. after deleting all
+        // previous profiles, so bootstrap_completed was already true and the new
+        // direct device received a non-default profile_id), rebind "main" to the
+        // newly active profile so identity commands keep resolving cleanly.
+        let updated = state.snapshot();
+        if state
+            .binding("main")
+            .is_some_and(|b| b.role == WindowRole::Terminal && find_profile(&updated, &b.profile_id).is_none())
+        {
+            state.bind_window("main", profile_id, WindowRole::Terminal);
+        }
         emit_to_window(app, "main", "workspace-profiles-changed", serde_json::json!({}));
         return Ok(());
     }
@@ -10576,6 +10626,51 @@ mod profile_tests {
             "a reused window label must never resurrect its old instance id"
         );
         assert_eq!(state.binding("terminal-2").unwrap().profile_id, b);
+    }
+
+    #[test]
+    fn identity_window_profile_id_allows_fresh_default_terminal_only() {
+        let empty = ProfileRegistry::default();
+        let default_term = WindowBinding {
+            profile_id: DEFAULT_PROFILE_ID.to_string(),
+            role: WindowRole::Terminal,
+            instance_id: 1,
+        };
+        let default_admin = WindowBinding {
+            profile_id: DEFAULT_PROFILE_ID.to_string(),
+            role: WindowRole::Admin,
+            instance_id: 2,
+        };
+        assert_eq!(
+            resolve_identity_window_profile_id("main", Some(&default_term), &empty, None).unwrap(),
+            DEFAULT_PROFILE_ID,
+            "fresh install main terminal window must resolve default identity before first profile"
+        );
+        assert!(
+            resolve_identity_window_profile_id("admin", Some(&default_admin), &empty, None).is_err(),
+            "non-terminal window must remain fail-closed even on empty registry"
+        );
+        assert!(
+            resolve_identity_window_profile_id("profile-switcher", None, &empty, None).is_err(),
+            "unbound window must remain fail-closed even on empty registry"
+        );
+
+        let non_empty = omtn_profiles::parse_registry(
+            r#"{"schema":1,"profiles":[
+                {"id":"p_11111111111111111111111111111111","name":"P","web_base_url":"https://example.com/omt/","storage_mode":"webview_partition","profile_rev":1,"lifecycle_state":"active","created_at":1}
+            ],"last_active_profile_id":"p_11111111111111111111111111111111","bootstrap_completed":true}"#,
+        )
+        .unwrap();
+        assert!(
+            resolve_identity_window_profile_id("main", Some(&default_term), &non_empty, None).is_err(),
+            "stale default binding must fail closed once registry is non-empty"
+        );
+        let active = &non_empty.profiles[0];
+        assert_eq!(
+            resolve_identity_window_profile_id("terminal-2", Some(&default_term), &non_empty, Some(active)).unwrap(),
+            active.id,
+            "active window profile always wins"
+        );
     }
 
     #[test]

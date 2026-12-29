@@ -3,7 +3,7 @@
 
 
 
-  "version": "5.13.0",
+  "version": "5.13.1",
   "identifier": "com.ohmyterm.desktop",
   "build": {
     "frontendDist": "../omta-loader"

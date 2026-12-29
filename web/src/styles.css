@@ -14128,6 +14128,20 @@ body.theme-light #addClientModal .setup-target-tabs {
     font-family: var(--omt-mono-font);
     font-size: 10.5px;
 }
+.setup-direct-install-pubkey-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    margin-bottom: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--omt-border-soft);
+    background: var(--omt-surface-raised);
+}
+.setup-direct-install-pubkey-notice[hidden] {
+    display: none;
+}
 .setup-direct-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;

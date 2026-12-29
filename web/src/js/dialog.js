@@ -2986,6 +2986,9 @@
         this._directSetupMode = (opts && opts.directMode === 'install') ? 'install' : 'installed';
         this._directSetupOs = this._defaultInstallOs();
         this._directAuthPubkey = '';
+        this._directAuthPubkeyLoading = false;
+        this._directAuthPubkeyError = '';
+        this._directAuthPubkeyGen = 0;
         this._resetDirectDeviceForm();
         this._fillDirectSaveTargetSelect();
         this._fillDirectMirrorSelect();
@@ -4344,7 +4347,12 @@
             activePane.classList.add('setup-pane-enter');
         }
         if (this._directSetupMode === 'install') {
-            this._renderDirectInstallCommands();
+            if (!this._directAuthPubkey
+                && !(this._directAuthPubkeyLoading && this._directAuthPubkeyGen === this._setupGeneration)) {
+                void this._loadDirectPublicKey();
+            } else {
+                this._renderDirectInstallCommands();
+            }
         }
     }
 
@@ -4382,10 +4390,32 @@
             btn.classList.toggle('active', active);
             btn.setAttribute('aria-selected', active ? 'true' : 'false');
         });
+        const hasPubkey = Boolean(this._directAuthPubkey);
         const unixPane = document.getElementById('setupDirectPaneUnix');
         const winPane = document.getElementById('setupDirectPaneWindows');
-        if (unixPane) unixPane.style.display = os === 'unix' ? 'block' : 'none';
-        if (winPane) winPane.style.display = os === 'windows' ? 'block' : 'none';
+        if (unixPane) unixPane.style.display = hasPubkey && os === 'unix' ? 'block' : 'none';
+        if (winPane) winPane.style.display = hasPubkey && os === 'windows' ? 'block' : 'none';
+        this._syncDirectInstallPubkeyNotice();
+    }
+
+    _syncDirectInstallPubkeyNotice() {
+        const notice = document.getElementById('setupDirectInstallPubkeyNotice');
+        const statusEl = document.getElementById('setupDirectInstallPubkeyStatus');
+        const retryBtn = document.getElementById('setupDirectInstallPubkeyRetry');
+        if (!notice) return;
+        if (this._directAuthPubkey) {
+            notice.hidden = true;
+            if (retryBtn) retryBtn.hidden = true;
+            return;
+        }
+        const loading = Boolean(this._directAuthPubkeyLoading && this._directAuthPubkeyGen === this._setupGeneration);
+        notice.hidden = false;
+        if (statusEl) {
+            statusEl.textContent = loading
+                ? this.t('add_device_direct_pubkey_loading')
+                : (this._directAuthPubkeyError || this.t('add_device_direct_install_pubkey_missing'));
+        }
+        if (retryBtn) retryBtn.hidden = loading;
     }
 
     async _loadDirectPublicKey() {
@@ -4399,6 +4429,12 @@
         const nextBtn = document.querySelector('[data-act="direct-guide-next"]');
         let publicKey = this._directAuthPubkey || '';
         if (!publicKey) {
+            if (this._directAuthPubkeyLoading && this._directAuthPubkeyGen === generation) {
+                return '';
+            }
+            this._directAuthPubkeyLoading = true;
+            this._directAuthPubkeyGen = generation;
+            this._directAuthPubkeyError = '';
             if (row) row.hidden = true;
             if (copyBtn) copyBtn.hidden = true;
             if (retryBtn) retryBtn.hidden = true;
@@ -4410,6 +4446,7 @@
                 statusEl.textContent = this.t('add_device_direct_pubkey_loading');
                 statusEl.hidden = false;
             }
+            this._renderDirectInstallCommands();
             if (this._nativeIdentityBridge || this._isTauri) {
                 try {
                     publicKey = await this._getIdentityPublicKeySSH({ global: true }, { key: 'unlock_identity_action_add_device' }) || '';
@@ -4421,7 +4458,9 @@
                 publicKey = this._identityPublicKeyWithClientName() || '';
             }
             if (!this._isActiveSetupWizardGeneration(generation)) return '';
+            this._directAuthPubkeyLoading = false;
             this._directAuthPubkey = String(publicKey || '').trim();
+            this._directAuthPubkeyError = this._directAuthPubkey ? '' : failure;
         }
         if (code) code.textContent = this._directAuthPubkey;
         if (row) row.hidden = !this._directAuthPubkey;
@@ -4558,6 +4597,18 @@
         const advBadge = document.getElementById('setupDirectAdvBadge');
         if (advBadge) advBadge.hidden = !(listen || hasCustomDerp || stunDomain);
         const authorizedPubkey = this._directAuthPubkey || '';
+        if (!authorizedPubkey) {
+            if (linuxEl) {
+                delete linuxEl.dataset.fullCmd;
+                linuxEl.textContent = '';
+            }
+            if (winEl) {
+                delete winEl.dataset.fullCmd;
+                winEl.textContent = '';
+            }
+            this._renderDirectSetupPane();
+            return;
+        }
         const installShUrl = installShHost.replace(/\/+$/, '') + '/install-v3.sh?nocache=' + Date.now();
         const envParts = [
             'OMT_DIRECT=1',
@@ -4568,7 +4619,7 @@
         if (listen) envParts.push('OMT_DIRECT_LISTEN=' + this._shellQuote(listen));
         if (hasCustomDerp) envParts.push('OMT_DERP_URL=' + this._shellQuote(customDerp));
         if (stunDomain) envParts.push('OMTC_STUN_DOMAIN=' + this._shellQuote(stunDomain));
-        if (authorizedPubkey) envParts.push('OMT_AUTHORIZED_PUBKEY=' + this._shellQuote(authorizedPubkey));
+        envParts.push('OMT_AUTHORIZED_PUBKEY=' + this._shellQuote(authorizedPubkey));
         if (linuxEl) {
             this._setInstallCmdBox(
                 'setupDirectLinuxCmd',
@@ -4586,7 +4637,7 @@
                 ...(listen ? ['$env:OMT_DIRECT_LISTEN=' + psQuote(listen)] : []),
                 ...(hasCustomDerp ? ['$env:OMT_DERP_URL=' + psQuote(customDerp)] : []),
                 ...(stunDomain ? ['$env:OMTC_STUN_DOMAIN=' + psQuote(stunDomain)] : []),
-                ...(authorizedPubkey ? ['$env:OMT_AUTHORIZED_PUBKEY=' + psQuote(authorizedPubkey)] : []),
+                '$env:OMT_AUTHORIZED_PUBKEY=' + psQuote(authorizedPubkey),
                 "$p=Join-Path $env:TEMP 'omt-install-v3.ps1'",
                 'for($i=1;$i -le 3;$i++){try{Invoke-WebRequest -UseBasicParsing '
                     + psQuote(installPs1Url) + ' -OutFile $p -ErrorAction Stop;break}'
@@ -4596,6 +4647,7 @@
             ];
             this._setInstallCmdBox('setupDirectWindowsCmd', psParts.join('; '));
         }
+        this._renderDirectSetupPane();
         if (fromUserEdit) {
             for (const id of ['setupDirectUnixUpdated', 'setupDirectWinUpdated']) {
                 const pill = document.getElementById(id);

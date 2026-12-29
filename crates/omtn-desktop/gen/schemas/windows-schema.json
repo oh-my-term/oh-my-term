@@ -405,10 +405,28 @@
           "markdownDescription": "Full omtn-desktop command set for the bundled omta in the main, admin, and terminal windows."
         },
         {
+          "description": "Passive report-only callback from embedded page-* child webviews (validated by label + per-webview random nonce).",
+          "type": "string",
+          "const": "allow-page-bridge",
+          "markdownDescription": "Passive report-only callback from embedded page-* child webviews (validated by label + per-webview random nonce)."
+        },
+        {
+          "description": "Embedded page session management commands for business windows (main / terminal-*).",
+          "type": "string",
+          "const": "allow-page-sessions",
+          "markdownDescription": "Embedded page session management commands for business windows (main / terminal-*)."
+        },
+        {
           "description": "Peer transfer: the per-window native service, pairing roster and encrypted transfer commands. Granted only to business windows (main / terminal-*).",
           "type": "string",
           "const": "allow-peer-transfer",
           "markdownDescription": "Peer transfer: the per-window native service, pairing roster and encrypted transfer commands. Granted only to business windows (main / terminal-*)."
+        },
+        {
+          "description": "Read the profile list and open Admin for the profile chosen in the native picker.",
+          "type": "string",
+          "const": "allow-profile-admin-picker",
+          "markdownDescription": "Read the profile list and open Admin for the profile chosen in the native picker."
         },
         {
           "description": "Trusted profile switcher: loader entry plus the profile registry commands. No terminal, agent, ssh, identity or admin commands.",
