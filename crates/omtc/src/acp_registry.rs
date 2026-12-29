@@ -41,30 +41,129 @@ pub(crate) struct AcpAgentPublicInfo {
     pub adapter_upgrade_hint: String,
 }
 
+fn parse_major_minor_patch(ver: &str) -> Option<(u64, u64, u64)> {
+    let core = ver.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn read_adapter_package_version(adapter: &Path, pkg_name: &str) -> Option<String> {
+    let canonical = adapter.canonicalize().ok();
+    let pkg_json = [canonical.as_deref(), Some(adapter)]
+        .into_iter()
+        .flatten()
+        .flat_map(Path::ancestors)
+        .find_map(|dir| {
+            let direct = dir.join("package.json");
+            if direct.is_file()
+                && let Ok(raw) = std::fs::read_to_string(&direct)
+                && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
+                && doc.get("name").and_then(|v| v.as_str()) == Some(pkg_name)
+            {
+                return doc
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+            let modules = if dir.file_name().is_some_and(|part| part == "node_modules") {
+                dir.to_path_buf()
+            } else {
+                dir.join("node_modules")
+            };
+            let nested = modules.join(pkg_name).join("package.json");
+            if nested.is_file()
+                && let Ok(raw) = std::fs::read_to_string(&nested)
+                && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw)
+                && doc.get("name").and_then(|v| v.as_str()) == Some(pkg_name)
+            {
+                return doc
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
+            None
+        });
+    pkg_json
+}
+
 impl AcpAgentDescriptor {
-    /// Returns `true` when this descriptor resolves to a deprecated ACP adapter
-    /// binary/package (e.g. `@zed-industries/claude-code-acp`) that should be
-    /// upgraded to its actively maintained replacement.
+    /// Returns `true` when this descriptor resolves to a deprecated or outdated
+    /// ACP adapter binary/package that should be upgraded to unlock full capabilities.
     pub(crate) fn is_legacy_adapter(&self) -> bool {
-        if self.id != "claude" {
-            return false;
+        self.legacy_adapter_metadata().is_some()
+    }
+
+    pub(crate) fn legacy_adapter_metadata(&self) -> Option<(&'static str, &'static str, String)> {
+        match self.id.as_str() {
+            "claude" => {
+                let is_old = Path::new(&self.command)
+                    .file_stem()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new("claude-code-acp")))
+                    || self
+                        .args
+                        .iter()
+                        .any(|a| a.contains("@zed-industries/claude-code-acp"));
+                is_old.then(|| {
+                    let ver = read_adapter_package_version(
+                        Path::new(&self.command),
+                        "@zed-industries/claude-code-acp",
+                    )
+                    .unwrap_or_default();
+                    (
+                        "@zed-industries/claude-code-acp",
+                        "@agentclientprotocol/claude-agent-acp",
+                        ver,
+                    )
+                })
+            }
+            "codex" => {
+                if self.source != "native" {
+                    return None;
+                }
+                let ver = read_adapter_package_version(
+                    Path::new(&self.command),
+                    "@agentclientprotocol/codex-acp",
+                )?;
+                let parsed = parse_major_minor_patch(&ver)?;
+                (parsed < (2, 0, 0)).then_some((
+                    "@agentclientprotocol/codex-acp",
+                    "@agentclientprotocol/codex-acp",
+                    ver,
+                ))
+            }
+            "pi" => {
+                if self.source != "native" {
+                    return None;
+                }
+                let stem_is_legacy = Path::new(&self.command)
+                    .file_stem()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new("pi-acp")));
+                if stem_is_legacy {
+                    let ver = read_adapter_package_version(Path::new(&self.command), "pi-acp")
+                        .unwrap_or_default();
+                    return Some(("pi-acp", "@openma/pi-acp", ver));
+                }
+                let ver = read_adapter_package_version(Path::new(&self.command), "@openma/pi-acp")?;
+                let parsed = parse_major_minor_patch(&ver)?;
+                (parsed < (0, 1, 9)).then_some(("@openma/pi-acp", "@openma/pi-acp", ver))
+            }
+            _ => None,
         }
-        Path::new(&self.command)
-            .file_stem()
-            .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new("claude-code-acp")))
-            || self
-                .args
-                .iter()
-                .any(|a| a.contains("@zed-industries/claude-code-acp"))
     }
 
     pub(crate) fn to_public(&self) -> AcpAgentPublicInfo {
-        let upgrade_recommended = self.available && self.is_legacy_adapter();
-        let upgrade_hint = if upgrade_recommended {
-            "npm i -g @agentclientprotocol/claude-agent-acp".to_string()
-        } else {
-            String::new()
-        };
+        let upgrade_meta = self.available.then(|| self.legacy_adapter_metadata()).flatten();
+        let upgrade_recommended = upgrade_meta.is_some();
+        let upgrade_hint = upgrade_meta
+            .map(|(_, recommended, _)| format!("npm i -g {recommended}"))
+            .unwrap_or_default();
         AcpAgentPublicInfo {
             id: self.id.clone(),
             name: self.name.clone(),

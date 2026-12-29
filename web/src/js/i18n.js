@@ -2059,7 +2059,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_source_custom: { en: 'Custom', zh: '自定义' },
         acp_agent_missing: { en: 'Click to enable', zh: '点击启用' },
         acp_agent_upgrade_short: { en: 'Upgrade', zh: '升级' },
-        acp_legacy_adapter_banner: { en: 'Deprecated Claude ACP adapter ({pkg}) detected. Upgrade to {recommended} for native quota tracking, Fast mode, in-place rewind, and live subagents.', zh: '检测到旧版 Claude ACP 适配模块（{pkg}），建议升级至 {recommended} 以支持原生额度、快速模式、原地编辑与实时子 Agent 等完整能力。' },
+        acp_legacy_adapter_banner: { en: 'Outdated {agent} ACP adapter ({pkg}) detected. Upgrade to {recommended} for fuller native capabilities (quota tracking, rewind, async tasks, and live subagents).', zh: '检测到旧版 {agent} ACP 适配模块（{pkg}），建议升级至 {recommended} 以支持更完整的原生能力（实时额度、原地编辑、异步任务与子 Agent 等）。' },
         acp_legacy_adapter_upgrade: { en: 'Upgrade adapter', zh: '升级适配模块' },
         acp_legacy_adapter_upgrade_mirror: { en: 'Upgrade via mirror', zh: '镜像升级' },
         acp_legacy_adapter_skip: { en: 'Skip for now', zh: '本次跳过' },

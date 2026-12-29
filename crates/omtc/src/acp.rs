@@ -2266,27 +2266,61 @@ fn parse_native_subagents_capability(init: &Value, agent_caps: Option<&Value>) -
     sess_subagents || air_subagents
 }
 
+fn parse_semver_tuple(ver: &str) -> Option<(u64, u64, u64)> {
+    let core = ver.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
 fn detect_legacy_claude_adapter(
     agent_id: &str,
     reported_name: &str,
     agent_version: &str,
     supports_quota: bool,
 ) -> Option<Value> {
-    if !is_claude_agent_id(agent_id) {
-        return None;
-    }
     let name_lower = reported_name.trim().to_ascii_lowercase();
     let ver = agent_version.trim();
-    let is_legacy = name_lower.contains("claude-code-acp")
-        || (!supports_quota && ver.starts_with("0.16."));
-    if !is_legacy {
-        return None;
+    if is_claude_agent_id(agent_id) {
+        let is_legacy = name_lower.contains("claude-code-acp")
+            || (!supports_quota && ver.starts_with("0.16."));
+        return is_legacy.then(|| {
+            json!({
+                "agent_id": "claude",
+                "legacy_package": "@zed-industries/claude-code-acp",
+                "recommended_package": "@agentclientprotocol/claude-agent-acp",
+                "agent_version": ver,
+            })
+        });
     }
-    Some(json!({
-        "legacy_package": "@zed-industries/claude-code-acp",
-        "recommended_package": "@agentclientprotocol/claude-agent-acp",
-        "agent_version": ver,
-    }))
+    if agent_id.eq_ignore_ascii_case("codex") {
+        let old_ver = parse_semver_tuple(ver).is_some_and(|v| v < (2, 0, 0));
+        let is_legacy = old_ver || (!supports_quota && !ver.is_empty());
+        return is_legacy.then(|| {
+            json!({
+                "agent_id": "codex",
+                "legacy_package": "@agentclientprotocol/codex-acp",
+                "recommended_package": "@agentclientprotocol/codex-acp",
+                "agent_version": ver,
+            })
+        });
+    }
+    if agent_id.eq_ignore_ascii_case("pi") {
+        let legacy_name = name_lower == "pi-acp";
+        let old_ver = parse_semver_tuple(ver).is_some_and(|v| v < (0, 1, 9));
+        let is_legacy = legacy_name || old_ver;
+        return is_legacy.then(|| {
+            json!({
+                "agent_id": "pi",
+                "legacy_package": if legacy_name { "pi-acp" } else { "@openma/pi-acp" },
+                "recommended_package": "@openma/pi-acp",
+                "agent_version": ver,
+            })
+        });
+    }
+    None
 }
 
 fn now_ms() -> u64 {
