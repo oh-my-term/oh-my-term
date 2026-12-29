@@ -93,6 +93,48 @@ fn read_adapter_package_version(adapter: &Path, pkg_name: &str) -> Option<String
     pkg_json
 }
 
+fn read_cached_npx_package_version(key: &str, pkg_name: &str) -> Option<String> {
+    let base = std::env::var_os("npm_config_cache")
+        .or_else(|| std::env::var_os("NPM_CONFIG_CACHE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::var_os("LOCALAPPDATA")
+                    .or_else(|| std::env::var_os("APPDATA"))
+                    .filter(|v| !v.is_empty())
+                    .map(|dir| PathBuf::from(dir).join("npm-cache"))
+            }
+            #[cfg(not(windows))]
+            {
+                std::env::home_dir().map(|h| h.join(".npm"))
+            }
+        })?;
+    let pkg_json = base
+        .join("_npx")
+        .join(key)
+        .join("node_modules")
+        .join(pkg_name)
+        .join("package.json");
+    if !pkg_json.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&pkg_json).ok()?;
+    let doc = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    if doc.get("name").and_then(|v| v.as_str()) != Some(pkg_name) {
+        return None;
+    }
+    doc.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) const MIN_CODEX_ACP_VERSION: (u64, u64, u64) = (2, 18, 0);
+pub(crate) const MIN_PI_ACP_VERSION: (u64, u64, u64) = (0, 1, 9);
+
 impl AcpAgentDescriptor {
     /// Returns `true` when this descriptor resolves to a deprecated or outdated
     /// ACP adapter binary/package that should be upgraded to unlock full capabilities.
@@ -124,35 +166,72 @@ impl AcpAgentDescriptor {
                 })
             }
             "codex" => {
-                if self.source != "native" {
-                    return None;
+                if self.source == "native" {
+                    if let Some(ver) = read_adapter_package_version(
+                        Path::new(&self.command),
+                        "@zed-industries/codex-acp",
+                    ) {
+                        return Some((
+                            "@zed-industries/codex-acp",
+                            "@agentclientprotocol/codex-acp",
+                            ver,
+                        ));
+                    }
+                    let ver = read_adapter_package_version(
+                        Path::new(&self.command),
+                        "@agentclientprotocol/codex-acp",
+                    )?;
+                    let parsed = parse_major_minor_patch(&ver)?;
+                    return (parsed < MIN_CODEX_ACP_VERSION).then_some((
+                        "@agentclientprotocol/codex-acp",
+                        "@agentclientprotocol/codex-acp",
+                        ver,
+                    ));
                 }
-                let ver = read_adapter_package_version(
-                    Path::new(&self.command),
-                    "@agentclientprotocol/codex-acp",
-                )?;
-                let parsed = parse_major_minor_patch(&ver)?;
-                (parsed < (2, 0, 0)).then_some((
-                    "@agentclientprotocol/codex-acp",
-                    "@agentclientprotocol/codex-acp",
-                    ver,
-                ))
+                if self.source == "adapter" {
+                    let ver = read_cached_npx_package_version(
+                        "4877722a062902ce",
+                        "@agentclientprotocol/codex-acp",
+                    )?;
+                    let parsed = parse_major_minor_patch(&ver)?;
+                    return (parsed < MIN_CODEX_ACP_VERSION).then_some((
+                        "@agentclientprotocol/codex-acp",
+                        "@agentclientprotocol/codex-acp",
+                        ver,
+                    ));
+                }
+                None
             }
             "pi" => {
-                if self.source != "native" {
-                    return None;
+                if self.source == "native" {
+                    let stem_is_legacy = Path::new(&self.command)
+                        .file_stem()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new("pi-acp")));
+                    if stem_is_legacy {
+                        let ver = read_adapter_package_version(Path::new(&self.command), "pi-acp")
+                            .unwrap_or_default();
+                        return Some(("pi-acp", "@openma/pi-acp", ver));
+                    }
+                    let ver =
+                        read_adapter_package_version(Path::new(&self.command), "@openma/pi-acp")?;
+                    let parsed = parse_major_minor_patch(&ver)?;
+                    return (parsed < MIN_PI_ACP_VERSION).then_some((
+                        "@openma/pi-acp",
+                        "@openma/pi-acp",
+                        ver,
+                    ));
                 }
-                let stem_is_legacy = Path::new(&self.command)
-                    .file_stem()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new("pi-acp")));
-                if stem_is_legacy {
-                    let ver = read_adapter_package_version(Path::new(&self.command), "pi-acp")
-                        .unwrap_or_default();
-                    return Some(("pi-acp", "@openma/pi-acp", ver));
+                if self.source == "adapter" {
+                    let ver =
+                        read_cached_npx_package_version("1838d32e444bd871", "@openma/pi-acp")?;
+                    let parsed = parse_major_minor_patch(&ver)?;
+                    return (parsed < MIN_PI_ACP_VERSION).then_some((
+                        "@openma/pi-acp",
+                        "@openma/pi-acp",
+                        ver,
+                    ));
                 }
-                let ver = read_adapter_package_version(Path::new(&self.command), "@openma/pi-acp")?;
-                let parsed = parse_major_minor_patch(&ver)?;
-                (parsed < (0, 1, 9)).then_some(("@openma/pi-acp", "@openma/pi-acp", ver))
+                None
             }
             _ => None,
         }
@@ -1112,9 +1191,9 @@ pub(crate) fn refresh_installed_agent(agent: &str, adapter: bool) -> bool {
     let mut cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
     *cache = None;
     let bins: &[&str] = match agent {
-        "claude" => &["claude-agent-acp", "claude-code-acp", "claude"],
+        "claude" => &["claude-agent-acp", "claude"],
         "codex" => &["codex-acp", "codex"],
-        "pi" => &["openma-pi-acp", "pi-acp", "pi"],
+        "pi" => &["openma-pi-acp", "pi"],
         "antigravity" => &["agy"],
         "qoder" => &["qodercli"],
         "opencode" => &["opencode"],
@@ -1123,6 +1202,25 @@ pub(crate) fn refresh_installed_agent(agent: &str, adapter: bool) -> bool {
     bins.iter().take(if adapter { 1 } else { bins.len() }).all(|bin| {
         find_executable(bin).is_some() || (*bin == "pi-acp" && find_executable("openma-pi-acp").is_some())
     })
+}
+
+pub(crate) fn installed_agent_summary(agent: &str, adapter: bool) -> Option<String> {
+    let (bin_name, pkg_name) = match (agent, adapter) {
+        ("claude", _) => ("claude-agent-acp", Some("@agentclientprotocol/claude-agent-acp")),
+        ("codex", _) => ("codex-acp", Some("@agentclientprotocol/codex-acp")),
+        ("pi", _) => ("openma-pi-acp", Some("@openma/pi-acp")),
+        ("antigravity", _) => ("agy", None),
+        ("qoder", _) => ("qodercli", Some("@qoder-ai/qodercli")),
+        ("opencode", _) => ("opencode", None),
+        _ => return None,
+    };
+    let path = find_executable(bin_name)?;
+    if let Some(pkg) = pkg_name
+        && let Some(ver) = read_adapter_package_version(&path, pkg)
+    {
+        return Some(format!("{pkg}@{ver}"));
+    }
+    Some(bin_name.to_string())
 }
 
 pub(crate) fn discover_agents_cached() -> Vec<AcpAgentDescriptor> {

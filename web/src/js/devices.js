@@ -3648,6 +3648,30 @@
             if (ok) showFooterSaveFeedback(this._deviceT('device_settings_saved_inline'));
         });
 
+        const showSectionStatus = (sectionEl, text) => {
+            const status = sectionEl?.querySelector?.('.device-settings-status');
+            if (!status) return;
+            status.textContent = text;
+            status.classList.add('visible');
+            clearTimeout(this._deviceSettingsStatusTimer);
+            this._deviceSettingsStatusTimer = setTimeout(() => {
+                status.classList.remove('visible');
+            }, 2000);
+        };
+        const pages = overlay.querySelectorAll('[data-agent-page]');
+        const activateAgentSubtab = (page) => {
+            if (!page || !pages.length) return;
+            const targetBtn = Array.from(pages).find(item => item.dataset.agentPage === page);
+            if (!targetBtn) return;
+            pages.forEach(item => item.setAttribute('aria-pressed', String(item === targetBtn)));
+            overlay.querySelectorAll('[data-agent-pane]').forEach(pane => {
+                pane.hidden = pane.dataset.agentPane !== page;
+            });
+        };
+        pages.forEach(btn => btn.addEventListener('click', () => {
+            activateAgentSubtab(btn.dataset.agentPage);
+        }));
+
         const activate = (tab) => {
             currentTab = tab;
             overlay.querySelectorAll('[data-ds-tab]').forEach(btn => {
@@ -3672,6 +3696,9 @@
                 if (!body.firstChild) this._renderTerminalColorEditor(body, 'device', deviceId);
             }
             if (tab === 'agent') {
+                if (modalOpts?.agentSubTab || modalOpts?.openAddProvider) {
+                    activateAgentSubtab(String(modalOpts?.agentSubTab || 'providers'));
+                }
                 const llmPanel = overlay.querySelector('[data-ds-llm-providers-panel]');
                 if (llmPanel && !llmPanel._omtMounted) {
                     llmPanel._omtMounted = true;
@@ -3705,17 +3732,6 @@
         overlay.querySelectorAll('.device-settings-mobile-menu [data-ds-tab]').forEach(btn => {
             btn.addEventListener('click', () => activate(btn.getAttribute('data-ds-tab')));
         });
-
-        const showSectionStatus = (sectionEl, text) => {
-            const status = sectionEl.querySelector('.device-settings-status');
-            if (!status) return;
-            status.textContent = text;
-            status.classList.add('visible');
-            clearTimeout(this._deviceSettingsStatusTimer);
-            this._deviceSettingsStatusTimer = setTimeout(() => {
-                status.classList.remove('visible');
-            }, 2000);
-        };
         const p2pSwitch = overlay.querySelector('#deviceSettingsP2pOff');
         if (p2pSwitch) {
             p2pSwitch.addEventListener('change', () => {
@@ -3902,13 +3918,6 @@
                 showSectionStatus(acpUseLastSwitch.closest('.ds-section'), this._deviceT('device_settings_session_saved'));
             });
         }
-        const pages = overlay.querySelectorAll('[data-agent-page]');
-        pages.forEach(btn => btn.addEventListener('click', () => {
-            pages.forEach(item => item.setAttribute('aria-pressed', String(item === btn)));
-            overlay.querySelectorAll('[data-agent-pane]').forEach(pane => {
-                pane.hidden = pane.dataset.agentPane !== btn.dataset.agentPage;
-            });
-        }));
         overlay.querySelectorAll('.ds-acp-agent-default-row').forEach((row) => {
             const agId = row.getAttribute('data-ds-agent-id') || '';
             const proxy = row.querySelector('[data-ds-agent-proxy]');

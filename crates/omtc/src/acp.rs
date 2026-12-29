@@ -2296,12 +2296,14 @@ fn detect_legacy_claude_adapter(
         });
     }
     if agent_id.eq_ignore_ascii_case("codex") {
-        let old_ver = parse_semver_tuple(ver).is_some_and(|v| v < (2, 0, 0));
-        let is_legacy = old_ver || (!supports_quota && !ver.is_empty());
+        let zed_legacy = name_lower.contains("zed-industries") || name_lower == "codex-acp-zed";
+        let old_ver = parse_semver_tuple(ver)
+            .is_some_and(|v| v < crate::acp_registry::MIN_CODEX_ACP_VERSION);
+        let is_legacy = zed_legacy || old_ver || (!supports_quota && !ver.is_empty());
         return is_legacy.then(|| {
             json!({
                 "agent_id": "codex",
-                "legacy_package": "@agentclientprotocol/codex-acp",
+                "legacy_package": if zed_legacy { "@zed-industries/codex-acp" } else { "@agentclientprotocol/codex-acp" },
                 "recommended_package": "@agentclientprotocol/codex-acp",
                 "agent_version": ver,
             })
@@ -2309,7 +2311,8 @@ fn detect_legacy_claude_adapter(
     }
     if agent_id.eq_ignore_ascii_case("pi") {
         let legacy_name = name_lower == "pi-acp";
-        let old_ver = parse_semver_tuple(ver).is_some_and(|v| v < (0, 1, 9));
+        let old_ver = parse_semver_tuple(ver)
+            .is_some_and(|v| v < crate::acp_registry::MIN_PI_ACP_VERSION);
         let is_legacy = legacy_name || old_ver;
         return is_legacy.then(|| {
             json!({

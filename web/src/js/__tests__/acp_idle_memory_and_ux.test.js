@@ -1902,7 +1902,52 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             expect(bar).toBeTruthy();
             expect(bar.hidden).toBe(false);
             bar.querySelector('.acp-restart-btn.primary')?.click();
-            expect(installCalls).toEqual([{ useMirror: false }]);
+            expect(installCalls).toEqual([{ useMirror: false, registry: '', fromLegacyBanner: true }]);
+
+            // Clicking mirror upgrade opens unified mirror picker with custom URL input.
+            const mirrorBtn = bar.querySelectorAll('.acp-legacy-adapter-actions button')[1];
+            mirrorBtn.click();
+            const picker = bar.querySelector('.omt-npm-mirror-picker');
+            expect(picker).toBeTruthy();
+            const customInput = picker.querySelector('.acp-install-mirror-input');
+            customInput.value = 'https://registry.example.com/npm';
+            customInput.dispatchEvent(new Event('input', { bubbles: true }));
+            picker.querySelector('.acp-restart-btn.primary').click();
+            expect(installCalls[1]).toEqual({
+                useMirror: true,
+                registry: 'https://registry.example.com/npm',
+                fromLegacyBanner: true,
+            });
+
+            // Upgrade lifecycle: running hides banner; succeeded permanently clears it.
+            view.setLegacyAdapterUpgradeState('running');
+            expect(bar.hidden).toBe(true);
+            view.setLegacyAdapterUpgradeState('dismissed_incomplete');
+            expect(bar.hidden).toBe(false);
+            view.setLegacyAdapterUpgradeState('succeeded');
+            expect(bar.hidden).toBe(true);
+
+            // Reset for Skip test:
+            window.__omtSkippedLegacyAdapterSessions?.clear?.();
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 0,
+                event: {
+                    type: 'snapshot_begin',
+                    after_seq: 0,
+                    first_seq: 1,
+                    latest_seq: 0,
+                    agent_id: 'claude',
+                    agent_name: 'Claude Code',
+                    state: 'idle',
+                    legacy_adapter: {
+                        legacy_package: '@zed-industries/claude-code-acp',
+                        recommended_package: '@agentclientprotocol/claude-agent-acp',
+                        agent_version: '0.16.2',
+                    },
+                },
+            }) + '\n');
+            expect(bar.hidden).toBe(false);
 
             // Clicking Skip hides banner for this session across re-attach.
             bar.querySelector('.acp-legacy-adapter-skip')?.click();

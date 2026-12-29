@@ -17716,16 +17716,55 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     flex-wrap: wrap;
 }
 .ns-acp-install-mirror {
-    display: inline-flex;
-    align-items: center;
+    display: flex;
+    flex-direction: column;
     gap: 6px;
     font-size: 12px;
     color: var(--omt-text);
-    cursor: pointer;
-    user-select: none;
 }
 .ns-acp-install-mirror[hidden] {
     display: none;
+}
+.omt-npm-mirror-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+    box-sizing: border-box;
+}
+.acp-legacy-adapter-bar .omt-npm-mirror-picker,
+.acp-dependency .omt-npm-mirror-picker,
+.acp-runtime-install .omt-npm-mirror-picker {
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--omt-border-soft);
+}
+.omt-npm-mirror-header {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--omt-muted);
+}
+.omt-npm-mirror-region {
+    font-size: 10.5px;
+    color: var(--omt-muted);
+}
+.acp-install-mirror-chip.is-active .omt-npm-mirror-region {
+    color: var(--omt-accent);
+    opacity: 0.85;
+}
+.omt-npm-mirror-error {
+    font-size: 11.5px;
+    color: var(--omt-danger);
+}
+.omt-npm-mirror-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.omt-npm-mirror-modal-desc {
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--omt-text);
 }
 .ns-acp-install-hint {
     font-size: 11.5px;
@@ -18517,10 +18556,100 @@ select:not([hidden]) {
 }
 
 .acp-restart-bar.acp-runtime-install[hidden] { display: none; }
-.acp-runtime-install { max-height: 40%; overflow: auto; overflow-wrap: anywhere; }
-.acp-runtime-install details { flex-basis: 100%; }
-.acp-runtime-install pre { white-space: pre-wrap; margin: 4px 0; }
-.acp-runtime-install summary { cursor: pointer; }
+.acp-runtime-install {
+    max-height: 45%;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    background: color-mix(in srgb, var(--omt-accent) 6%, var(--omt-surface));
+    border-bottom: 1px solid color-mix(in srgb, var(--omt-accent) 26%, var(--omt-border));
+    gap: 8px 10px;
+}
+.acp-runtime-install.is-succeeded {
+    background: var(--omt-success-bg);
+    border-bottom-color: var(--omt-success-border);
+}
+.acp-runtime-install.is-failed {
+    background: var(--omt-danger-bg);
+    border-bottom-color: var(--omt-danger-border);
+}
+.acp-runtime-install.is-cancelled {
+    background: var(--omt-muted-bg);
+    border-bottom-color: var(--omt-border);
+}
+.acp-runtime-install-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 220px;
+    min-width: 0;
+}
+.acp-runtime-install-icon {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--omt-accent);
+}
+.acp-runtime-install.is-running .acp-runtime-install-icon {
+    border: 2px solid color-mix(in srgb, var(--omt-accent) 28%, transparent);
+    border-top-color: var(--omt-accent);
+    border-radius: 50%;
+    animation: acp-install-spin 0.85s linear infinite;
+}
+.acp-runtime-install.is-succeeded .acp-runtime-install-icon {
+    color: var(--omt-success);
+}
+.acp-runtime-install.is-failed .acp-runtime-install-icon {
+    color: var(--omt-danger);
+}
+.acp-runtime-install.is-cancelled .acp-runtime-install-icon {
+    color: var(--omt-muted);
+}
+.acp-runtime-install-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    line-height: 1.45;
+    font-weight: 500;
+    color: var(--omt-text);
+}
+.acp-runtime-install-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.acp-runtime-install details {
+    flex-basis: 100%;
+    min-width: 0;
+}
+.acp-runtime-install pre {
+    white-space: pre-wrap;
+    margin: 6px 0 2px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--omt-border-soft);
+    background: var(--omt-surface);
+    color: var(--omt-text);
+    font-family: var(--omt-mono-font);
+    font-size: 11.5px;
+    line-height: 1.45;
+    max-height: 14em;
+    overflow: auto;
+}
+.acp-runtime-install summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--omt-muted);
+    user-select: none;
+}
+.acp-runtime-install summary:hover {
+    color: var(--omt-text);
+}
 .acp-login-panel[hidden] { display: none; }
 .acp-restart-bar.acp-login-panel {
     max-height: 45%;
@@ -18580,8 +18709,8 @@ select:not([hidden]) {
     flex-wrap: wrap;
     gap: 8px;
     padding: 8px 14px;
-    background: color-mix(in srgb, var(--omt-warm, #d97706) 14%, var(--omt-surface));
-    border-bottom: 1px solid color-mix(in srgb, var(--omt-warm, #d97706) 45%, var(--omt-border));
+    background: color-mix(in srgb, var(--omt-accent) 7%, var(--omt-surface));
+    border-bottom: 1px solid color-mix(in srgb, var(--omt-accent) 26%, var(--omt-border));
     font-size: 12.5px;
     color: var(--omt-text);
     flex-shrink: 0;

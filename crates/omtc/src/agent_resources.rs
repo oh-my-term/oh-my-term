@@ -20,6 +20,7 @@ pub(crate) struct Request {
     agent: String,
     adapter: bool,
     mirror: bool,
+    registry: String,
     job_id: String,
     cwd: String,
     kind: String,

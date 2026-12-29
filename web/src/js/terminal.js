@@ -5249,6 +5249,7 @@
                 openAddProvider: acpSession?.device_id
                     ? () => this.showDeviceSettingsModal?.(acpSession.device_id, {
                         initialTab: 'agent',
+                        agentSubTab: 'providers',
                         openAddProvider: true,
                         agentId: acpSession.agent_id || '',
                     })
@@ -5303,13 +5304,18 @@
                     }
                     : null,
                 installAdapter: acpSession?.device_id && ['claude', 'codex', 'pi'].includes(acpSession.agent_id)
-                    ? ({ useMirror = false, upgradePi = false } = {}) => this._launchAcpAdapterInstallerFromSession?.({
+                    ? ({ useMirror = false, registry = '', upgradePi = false, fromLegacyBanner = false } = {}) => this._launchAcpAdapterInstallerFromSession?.({
                         upgradePi,
                         host: acpView?.loginPanel?.parentElement,
                         deviceId: acpSession.device_id,
                         agentId: acpSession.agent_id,
                         agentName: acpSession.agent_name || acpSession.agent_id,
                         useMirror: Boolean(useMirror),
+                        registry: String(registry || '').trim(),
+                        fromLegacyBanner: Boolean(fromLegacyBanner),
+                        onStateChange: fromLegacyBanner
+                            ? (state) => acpView?.setLegacyAdapterUpgradeState?.(state)
+                            : null,
                         cwd: acpSession.cwd || '',
                     })
                     : null,
@@ -11768,10 +11774,10 @@
     _acpInstallMirrorCandidates() {
         const tr = (k, fb) => (typeof this.t === 'function' ? this.t(k) : fb);
         return [
-            { label: tr('acp_install_mirror_npmmirror', 'npmmirror (Aliyun)'), url: 'https://registry.npmmirror.com' },
-            { label: tr('acp_install_mirror_tencent', 'Tencent Cloud'), url: 'https://mirrors.cloud.tencent.com/npm/' },
-            { label: tr('acp_install_mirror_huawei', 'Huawei Cloud'), url: 'https://repo.huaweicloud.com/repository/npm/' },
-            { label: tr('acp_install_mirror_official', 'Official npm'), url: 'https://registry.npmjs.org' },
+            { label: tr('acp_install_mirror_official', 'Official npm'), region: tr('acp_install_mirror_region_global', 'Global default'), url: 'https://registry.npmjs.org' },
+            { label: tr('acp_install_mirror_npmmirror', 'npmmirror (Aliyun)'), region: tr('acp_install_mirror_region_cn', 'China mainland'), url: 'https://registry.npmmirror.com' },
+            { label: tr('acp_install_mirror_tencent', 'Tencent Cloud'), region: tr('acp_install_mirror_region_cn', 'China mainland'), url: 'https://mirrors.cloud.tencent.com/npm/' },
+            { label: tr('acp_install_mirror_huawei', 'Huawei Cloud'), region: tr('acp_install_mirror_region_cn', 'China mainland'), url: 'https://repo.huaweicloud.com/repository/npm/' },
         ];
     }
 
@@ -11779,22 +11785,27 @@
         const listEl = document.getElementById('acpInstallMirrorCandidates');
         const inputEl = document.getElementById('acpInstallMirrorInput');
         if (!listEl) return;
-        const currentUrl = (inputEl?.value || '').trim();
+        const norm = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+        const currentUrl = norm(inputEl?.value || '');
         listEl.textContent = '';
         for (const item of this._acpInstallMirrorCandidates()) {
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = 'acp-install-mirror-chip' + (currentUrl === item.url ? ' is-active' : '');
+            const active = currentUrl === norm(item.url);
+            btn.className = 'acp-install-mirror-chip' + (active ? ' is-active' : '');
             btn.setAttribute('role', 'option');
-            btn.setAttribute('aria-selected', String(currentUrl === item.url));
+            btn.setAttribute('aria-selected', String(active));
             btn.dataset.act = 'acp-install-pick-mirror';
             btn.dataset.argUrl = item.url;
             const nameSpan = document.createElement('span');
             nameSpan.textContent = item.label;
-            const urlSpan = document.createElement('span');
-            urlSpan.className = 'acp-install-mirror-chip-url';
-            urlSpan.textContent = item.url.replace(/^https?:\/\//, '').replace(/\/$/, '');
-            btn.append(nameSpan, urlSpan);
+            btn.appendChild(nameSpan);
+            if (item.region) {
+                const regionSpan = document.createElement('span');
+                regionSpan.className = 'omt-npm-mirror-region';
+                regionSpan.textContent = item.region;
+                btn.appendChild(regionSpan);
+            }
             listEl.appendChild(btn);
         }
     }
