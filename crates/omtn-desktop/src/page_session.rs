@@ -14,6 +14,24 @@ pub use crate::omtn_page_session_core::{
 };
 
 static PAGE_POPUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Number of consecutive `page_session_action` timeouts before a page
+/// session's JS<->Rust IPC bridge is marked unhealthy.
+const BRIDGE_UNHEALTHY_TIMEOUT_THRESHOLD: u32 = 2;
+/// Timeout for a single lightweight bridge liveness probe.
+const BRIDGE_PROBE_TIMEOUT_MS: u64 = 1_200;
+/// Total verification window after a soft `location.reload()` before escalating
+/// to an in-place webview rebuild.
+const RELOAD_PROBE_WINDOW_MS: u64 = 3_000;
+/// Maximum time `page_session_rebuild` waits for the recreated webview's bridge
+/// to answer before restoring bounds visibly anyway.
+const REBUILD_READY_WAIT_MS: u64 = 2_500;
+/// Maximum time a hidden popup that never started a download may linger.
+const POPUP_IDLE_TTL_SECS: u64 = 45;
+/// Maximum time a hidden download popup may linger if `DownloadEvent::Finished`
+/// never fires (e.g. cancelled or stalled transfer).
+const POPUP_DOWNLOAD_MAX_TTL_SECS: u64 = 600;
+
 use sha2::{Digest, Sha256};
 use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
@@ -22,6 +40,70 @@ use url::Url;
 struct StoredScript {
     info: InjectedScriptInfo,
     code: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BridgeHealth {
+    consecutive_timeouts: u32,
+    unhealthy: bool,
+    last_reply_ms: u64,
+    last_timeout_ms: u64,
+    in_flight_approval_actions: u32,
+}
+
+impl BridgeHealth {
+    fn record_reply(&mut self, ts_ms: u64) {
+        self.consecutive_timeouts = 0;
+        self.unhealthy = false;
+        self.last_reply_ms = ts_ms;
+    }
+
+    fn record_timeout(&mut self, ts_ms: u64) -> (u32, bool) {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        self.last_timeout_ms = ts_ms;
+        if self.consecutive_timeouts >= BRIDGE_UNHEALTHY_TIMEOUT_THRESHOLD {
+            self.unhealthy = true;
+        }
+        (self.consecutive_timeouts, self.unhealthy)
+    }
+
+    fn reset_for_rebuild(&mut self) {
+        self.consecutive_timeouts = 0;
+        self.unhealthy = false;
+        self.in_flight_approval_actions = 0;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn should_escalate_auto_recovery(
+        &self,
+        page_state: &str,
+        action: &str,
+        probe_responded: bool,
+    ) -> bool {
+        if probe_responded || !self.unhealthy {
+            return false;
+        }
+        // Do not pull the webview out from under an actively running approval/YOLO
+        // action unless no approval action is mid-flight.
+        if self.in_flight_approval_actions > 0 {
+            return false;
+        }
+        let _ = (page_state, action);
+        true
+    }
+}
+
+struct RebuildSnapshot {
+    page_id: String,
+    url: String,
+    yolo: bool,
+    partition: String,
+    ephemeral_salt: String,
+    rules: serde_json::Value,
+    zoom: f64,
+    last_bounds: PageBounds,
+    download_dir: std::path::PathBuf,
+    popup_labels: Vec<String>,
 }
 
 struct PageEntry {
@@ -33,6 +115,7 @@ struct PageEntry {
     title: String,
     yolo: bool,
     partition: String,
+    ephemeral_salt: String,
     ephemeral_dir: Option<std::path::PathBuf>,
     rules: serde_json::Value,
     state: String,
@@ -47,6 +130,7 @@ struct PageEntry {
     pending_download_dest: HashMap<String, std::path::PathBuf>,
     download_dir: std::path::PathBuf,
     popup_labels: Vec<String>,
+    health: BridgeHealth,
 }
 
 #[derive(Default)]
@@ -54,13 +138,14 @@ pub struct PageSessionState {
     entries: Mutex<HashMap<String, PageEntry>>, // keyed by webview_label
     by_owner_and_page: Mutex<HashMap<(String, String), String>>, // (parent_window, page_id) -> webview_label
     pending: Mutex<HashMap<(String, String), oneshot::Sender<serde_json::Value>>>, // (webview_label, request_id)
-    /// Per-label async mutex so concurrent `page_session_open` calls for the
-    /// same `(parent_window, page_id)` serialize instead of racing into
-    /// `WebviewWindowBuilder::build()` with a duplicate label.
+    /// Per-label async mutex so concurrent `page_session_open` / `rebuild` /
+    /// `close` calls for the same `(parent_window, page_id)` serialize instead
+    /// of racing into `WebviewWindowBuilder::build()` with a duplicate label.
     open_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Labels currently being destroyed programmatically via
-    /// `remove_child_webview` so the window's `CloseRequested` handler lets the
-    /// teardown proceed instead of calling `api.prevent_close()`.
+    /// `remove_child_webview` or `rebuild_page_session_inner` so the window's
+    /// `CloseRequested` handler lets the teardown proceed instead of calling
+    /// `api.prevent_close()`.
     allowing_close: Mutex<HashSet<String>>,
 }
 
@@ -87,6 +172,129 @@ impl PageSessionState {
 
     fn is_close_allowed(&self, label: &str) -> bool {
         self.allowing_close.lock().unwrap().contains(label)
+    }
+
+    fn record_bridge_reply(&self, label: &str, ts_ms: u64) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(label) {
+            entry.health.record_reply(ts_ms);
+        }
+    }
+
+    fn record_bridge_timeout(&self, label: &str, ts_ms: u64) -> (u32, bool) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(label) {
+            entry.health.record_timeout(ts_ms)
+        } else {
+            (0, false)
+        }
+    }
+
+    fn is_bridge_unhealthy(&self, label: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(label)
+            .map(|e| e.health.unhealthy)
+            .unwrap_or(false)
+    }
+
+    fn last_bridge_reply_ms(&self, label: &str) -> u64 {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(label)
+            .map(|e| e.health.last_reply_ms)
+            .unwrap_or(0)
+    }
+
+    fn begin_approval_action(&self, label: &str) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(label) {
+            entry.health.in_flight_approval_actions =
+                entry.health.in_flight_approval_actions.saturating_add(1);
+        }
+    }
+
+    fn end_approval_action(&self, label: &str) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(label) {
+            entry.health.in_flight_approval_actions =
+                entry.health.in_flight_approval_actions.saturating_sub(1);
+        }
+    }
+
+    fn drop_pending_for_label(&self, label: &str) -> usize {
+        let mut pending = self.pending.lock().unwrap();
+        let before = pending.len();
+        pending.retain(|(l, _), _| l != label);
+        before.saturating_sub(pending.len())
+    }
+
+    fn take_popup_labels(&self, label: &str) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get_mut(label)
+            .map(|e| std::mem::take(&mut e.popup_labels))
+            .unwrap_or_default()
+    }
+
+    fn remove_popup_label(&self, label: &str, popup_label: &str) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(label) {
+            entry.popup_labels.retain(|l| l != popup_label);
+        }
+    }
+
+    fn prepare_entry_for_rebuild(
+        &self,
+        label: &str,
+        override_url: Option<&str>,
+    ) -> Result<RebuildSnapshot, String> {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(label) else {
+            return Err("page session entry missing".to_string());
+        };
+        let target_url = match override_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => validate_page_url(u)?.to_string(),
+            None => entry.url.clone(),
+        };
+        let popup_labels = std::mem::take(&mut entry.popup_labels);
+        entry.pending_download_dest.clear();
+        // Keep persistent scripts for automatic re-injection on `on_child_page_loaded`,
+        // dropping one-shot scripts from the dead document.
+        entry.scripts.retain(|_, s| s.info.persist);
+        Ok(RebuildSnapshot {
+            page_id: entry.page_id.clone(),
+            url: target_url,
+            yolo: entry.yolo,
+            partition: entry.partition.clone(),
+            ephemeral_salt: entry.ephemeral_salt.clone(),
+            rules: entry.rules.clone(),
+            zoom: entry.zoom,
+            last_bounds: entry.last_bounds.clone(),
+            download_dir: entry.download_dir.clone(),
+            popup_labels,
+        })
+    }
+
+    fn swap_nonce_for_rebuild(
+        &self,
+        label: &str,
+        new_nonce: &str,
+        target_url: &str,
+    ) -> Result<String, String> {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(label) else {
+            return Err("page session entry missing".to_string());
+        };
+        let old_nonce = std::mem::replace(&mut entry.nonce, new_nonce.to_string());
+        entry.url = target_url.to_string();
+        entry.state = "loading".to_string();
+        entry.health.reset_for_rebuild();
+        Ok(old_nonce)
+    }
+
+    fn restore_nonce_after_rebuild_failure(&self, label: &str, old_nonce: &str) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(label) {
+            entry.nonce = old_nonce.to_string();
+        }
     }
 }
 
@@ -290,6 +498,56 @@ fn list_downloads_merging_disk(
     out
 }
 
+/// Schedule asynchronous destruction of a helper popup window so teardown never
+/// runs re-entrantly inside a WebKit `WKDownloadDelegate` callback.
+fn schedule_popup_destroy(app: tauri::AppHandle, popup_label: String) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(popup_win) = app.get_webview_window(&popup_label) {
+            let _ = popup_win.destroy();
+        }
+    });
+}
+
+/// On macOS, `webView:createWebViewWithConfiguration:` shallow-copies the opener's
+/// `WKWebViewConfiguration`, so `target_configuration.userContentController` points
+/// to the **same** `WKUserContentController` instance as the opener Page Session.
+/// When wry later drops the popup `InnerWebView` (e.g. after a download finishes),
+/// `InnerWebView::drop` calls `removeScriptMessageHandlerForName:@"ipc"` on that
+/// shared controller — permanently killing the opener's `page_session_report` IPC
+/// bridge! Replacing `userContentController` with a fresh instance keeps the exact
+/// `WKWebViewConfiguration` pointer (and its cookies / `WKWebsiteDataStore` /
+/// `WKProcessPool`) required by WebKit while isolating popup teardown from the
+/// opener's IPC channel.
+#[cfg(target_os = "macos")]
+fn isolate_macos_popup_user_content_controller(features: &tauri::webview::NewWindowFeatures) {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send, sel};
+
+    let cfg_ptr = Retained::as_ptr(&features.opener().target_configuration) as *const AnyObject;
+    if cfg_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let cfg: &AnyObject = &*cfg_ptr;
+        let sel_set_ucc = sel!(setUserContentController:);
+        let has_setter: Bool = msg_send![cfg, respondsToSelector: sel_set_ucc];
+        if !has_setter.as_bool() {
+            return;
+        }
+        let fresh_ucc: Option<Retained<AnyObject>> =
+            msg_send![class!(WKUserContentController), new];
+        if let Some(ucc) = fresh_ucc {
+            let ucc_ptr: *const AnyObject = Retained::as_ptr(&ucc);
+            let _: () = msg_send![cfg, setUserContentController: ucc_ptr];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn isolate_macos_popup_user_content_controller(_features: &tauri::webview::NewWindowFeatures) {}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_page_download_event(
     app: &tauri::AppHandle,
@@ -298,12 +556,12 @@ fn handle_page_download_event(
     child_label: &str,
     parent_label: &str,
     page_id: &str,
-    popup_ctx: Option<(&str, &Arc<AtomicBool>)>,
+    popup_ctx: Option<(&str, &Arc<AtomicBool>, &Arc<AtomicBool>)>,
     event: tauri::webview::DownloadEvent<'_>,
 ) -> bool {
     match event {
         tauri::webview::DownloadEvent::Requested { url, destination } => {
-            if let Some((_, started_flag)) = popup_ctx {
+            if let Some((_, started_flag, _)) = popup_ctx {
                 started_flag.store(true, Ordering::Relaxed);
             }
             let raw_name = destination
@@ -387,14 +645,12 @@ fn handle_page_download_event(
                     }),
                 );
             }
-            // Auto-destroy hidden helper popup windows once their download finishes.
-            if let Some((popup_label, _)) = popup_ctx {
-                if let Some(entry) = state.entries.lock().unwrap().get_mut(child_label) {
-                    entry.popup_labels.retain(|l| l != popup_label);
-                }
-                if let Some(popup_win) = app.get_webview_window(popup_label) {
-                    let _ = popup_win.destroy();
-                }
+            // Auto-destroy hidden helper popup windows once their download finishes,
+            // deferred off the delegate callback stack so WebKit finishes cleanup first.
+            if let Some((popup_label, _, finished_flag)) = popup_ctx {
+                finished_flag.store(true, Ordering::Relaxed);
+                state.remove_popup_label(child_label, popup_label);
+                schedule_popup_destroy(app.clone(), popup_label.to_string());
             }
             true
         }
@@ -813,6 +1069,540 @@ fn dispatch_eval_action(
     webview.eval(&script).map_err(|e| format!("eval failed: {e}"))
 }
 
+struct PageWebviewBuildSpec<'a> {
+    child_label: &'a str,
+    parent_label: &'a str,
+    page_id: &'a str,
+    profile_id: &'a str,
+    parsed_url: &'a Url,
+    bounds: &'a PageBounds,
+    initial_visible: bool,
+    initial_focused: bool,
+    init_script: &'a str,
+    partition_norm: &'a str,
+    ephemeral_salt: &'a str,
+    download_dir: &'a std::path::Path,
+}
+
+fn build_page_webview_window(
+    app: &tauri::AppHandle,
+    state: &Arc<PageSessionState>,
+    spec: &PageWebviewBuildSpec<'_>,
+) -> Result<(tauri::WebviewWindow, Option<std::path::PathBuf>), String> {
+    let dl_state = Arc::clone(state);
+    let dl_child_label = spec.child_label.to_string();
+    let dl_parent_label = spec.parent_label.to_string();
+    let dl_page_id = spec.page_id.to_string();
+    let dl_dir_main = spec.download_dir.to_path_buf();
+
+    let nw_app = app.clone();
+    let nw_state = Arc::clone(state);
+    let nw_child_label = spec.child_label.to_string();
+    let nw_parent_label = spec.parent_label.to_string();
+    let nw_page_id = spec.page_id.to_string();
+    let nw_download_dir = spec.download_dir.to_path_buf();
+
+    // Keep a full desktop viewport even when opened hidden (`visible: false`)
+    // so responsive layouts, bounding rects, and <canvas> work accurately in background mode.
+    let init_w = if spec.bounds.width >= 16.0 {
+        spec.bounds.width
+    } else {
+        1280.0
+    };
+    let init_h = if spec.bounds.height >= 16.0 {
+        spec.bounds.height
+    } else {
+        800.0
+    };
+    let (init_x, init_y) = compute_overlay_screen_pos(app, spec.parent_label, spec.bounds);
+
+    // IMPORTANT (Tauri v2 multi-webview trap): calling `parent_win.add_child(...)`
+    // makes `parent_win.is_webview_window()` return `false`, causing EVERY command
+    // in omtn-desktop taking `tauri::WebviewWindow` (agent_http_fetch, ws_proxy,
+    // bash, etc.) to fail with `"current webview is not a WebviewWindow"`.
+    // Hosting each Page Session in its own dedicated `WebviewWindow` keeps the
+    // parent window a clean single-webview `WebviewWindow` forever.
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        spec.child_label,
+        WebviewUrl::External(spec.parsed_url.clone()),
+    )
+    .title(spec.parsed_url.host_str().unwrap_or("Page Session"))
+    .decorations(spec.bounds.standalone)
+    .shadow(spec.bounds.standalone)
+    .skip_taskbar(!spec.bounds.standalone)
+    .resizable(spec.bounds.standalone)
+    .visible(spec.initial_visible)
+    .focused(spec.initial_focused)
+    .inner_size(init_w, init_h)
+    .position(init_x, init_y)
+    .user_agent(page_session_user_agent())
+    .initialization_script(spec.init_script)
+    .on_navigation(|target_url| allows_page_session_navigation_url(target_url))
+    .on_new_window(move |target_url, features| {
+        // Sites like Google Gemini trigger `<generated-file>` ZIP / Export
+        // downloads via `window.open(...)` or `<a target="_blank">`. Without
+        // `on_new_window`, wry's macOS WKUIDelegate returns nil and silently
+        // drops the download before any network request is made.
+        if !allows_page_session_navigation_url(&target_url) {
+            return tauri::webview::NewWindowResponse::Deny;
+        }
+        // Isolate the popup's WKUserContentController on macOS BEFORE building
+        // so popup teardown never removes `"ipc"` from the opener's controller.
+        isolate_macos_popup_user_content_controller(&features);
+
+        let seq = PAGE_POPUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let popup_label = format!("{nw_child_label}-pop-{seq}");
+        let popup_started_download = Arc::new(AtomicBool::new(false));
+        let popup_finished_download = Arc::new(AtomicBool::new(false));
+        let Ok(blank_url) = "about:blank".parse::<Url>() else {
+            return tauri::webview::NewWindowResponse::Deny;
+        };
+
+        let pop_dl_state = Arc::clone(&nw_state);
+        let pop_dl_dir = nw_download_dir.clone();
+        let pop_dl_child = nw_child_label.clone();
+        let pop_dl_parent = nw_parent_label.clone();
+        let pop_dl_page = nw_page_id.clone();
+        let pop_dl_label = popup_label.clone();
+        let pop_dl_started = Arc::clone(&popup_started_download);
+        let pop_dl_finished = Arc::clone(&popup_finished_download);
+
+        let pop_load_state = Arc::clone(&nw_state);
+        let pop_load_child = nw_child_label.clone();
+        let pop_load_started = Arc::clone(&popup_started_download);
+
+        let pop_win_builder = WebviewWindowBuilder::new(
+            &nw_app,
+            &popup_label,
+            WebviewUrl::External(blank_url),
+        )
+        .window_features(features)
+        .title(target_url.host_str().unwrap_or("Page Popup"))
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .user_agent(page_session_user_agent())
+        .on_navigation(|u| allows_page_session_navigation_url(u))
+        .on_download(move |wv, event| {
+            handle_page_download_event(
+                wv.app_handle(),
+                &pop_dl_state,
+                &pop_dl_dir,
+                &pop_dl_child,
+                &pop_dl_parent,
+                &pop_dl_page,
+                Some((&pop_dl_label, &pop_dl_started, &pop_dl_finished)),
+                event,
+            )
+        })
+        .on_page_load(move |win, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                && !pop_load_started.load(Ordering::Relaxed)
+                && payload.url().as_str() != "about:blank"
+            {
+                // Legitimate interactive popup (e.g. OAuth sign-in) finished
+                // loading an HTML page instead of starting a download: reveal
+                // it when the parent Page Session is visible.
+                let parent_visible = pop_load_state
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&pop_load_child)
+                    .map(|e| e.visible)
+                    .unwrap_or(false);
+                if parent_visible {
+                    let _ = win.set_skip_taskbar(false);
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+        });
+
+        match pop_win_builder.build() {
+            Ok(popup_win) => {
+                if let Some(entry) = nw_state.entries.lock().unwrap().get_mut(&nw_child_label) {
+                    entry.popup_labels.push(popup_label.clone());
+                }
+                let cleanup_state = Arc::clone(&nw_state);
+                let cleanup_child = nw_child_label.clone();
+                let cleanup_label = popup_label.clone();
+                popup_win.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
+                        cleanup_state.remove_popup_label(&cleanup_child, &cleanup_label);
+                    }
+                });
+                // Reap stray hidden popups that either never started a download
+                // (`POPUP_IDLE_TTL_SECS`) or started a download whose `Finished`
+                // callback never fired (`POPUP_DOWNLOAD_MAX_TTL_SECS`).
+                let ttl_app = nw_app.clone();
+                let ttl_state = Arc::clone(&nw_state);
+                let ttl_child = nw_child_label.clone();
+                let ttl_label = popup_label.clone();
+                let ttl_started = Arc::clone(&popup_started_download);
+                let ttl_finished = Arc::clone(&popup_finished_download);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(POPUP_IDLE_TTL_SECS)).await;
+                    if ttl_finished.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if !ttl_started.load(Ordering::Relaxed) {
+                        if let Some(win) = ttl_app.get_webview_window(&ttl_label) {
+                            if !win.is_visible().unwrap_or(false) {
+                                ttl_state.remove_popup_label(&ttl_child, &ttl_label);
+                                let _ = win.destroy();
+                            }
+                        }
+                        return;
+                    }
+                    let extra_secs = POPUP_DOWNLOAD_MAX_TTL_SECS.saturating_sub(POPUP_IDLE_TTL_SECS);
+                    tokio::time::sleep(Duration::from_secs(extra_secs)).await;
+                    if ttl_finished.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(win) = ttl_app.get_webview_window(&ttl_label) {
+                        if !win.is_visible().unwrap_or(false) {
+                            ttl_state.remove_popup_label(&ttl_child, &ttl_label);
+                            let _ = win.destroy();
+                        }
+                    }
+                });
+                tauri::webview::NewWindowResponse::Create { window: popup_win }
+            }
+            Err(_) => tauri::webview::NewWindowResponse::Deny,
+        }
+    })
+    .on_download(move |wv, event| {
+        handle_page_download_event(
+            wv.app_handle(),
+            &dl_state,
+            &dl_dir_main,
+            &dl_child_label,
+            &dl_parent_label,
+            &dl_page_id,
+            None,
+            event,
+        )
+    });
+
+    #[cfg(target_os = "macos")]
+    let ephemeral_dir_to_cleanup: Option<std::path::PathBuf> = {
+        builder = builder.data_store_identifier(page_data_store_identifier_for_partition(
+            spec.profile_id,
+            spec.partition_norm,
+            spec.ephemeral_salt,
+        ));
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ephemeral_dir_to_cleanup: Option<std::path::PathBuf> = {
+        let (data_dir, cleanup) = page_webview_data_dir(
+            app,
+            spec.profile_id,
+            spec.partition_norm,
+            spec.ephemeral_salt,
+        )?;
+        builder = builder.data_directory(data_dir);
+        cleanup
+    };
+
+    let child = builder
+        .build()
+        .map_err(|e| format!("failed to create page session webview window: {e}"))?;
+
+    // Disable macOS WKWebView window occlusion throttling so background or
+    // screen-locked Page Sessions keep `document.hidden === false` and finish
+    // heavy SPA hydration instead of stalling at `readyState: "loading"`.
+    configure_macos_page_webview_unthrottled(&child);
+
+    // If a user clicks the window close button on a standalone decorated Page Session
+    // window, demote it cleanly to background mode instead of killing the live session.
+    // Programmatic teardown (`remove_child_webview` / `rebuild_page_session_inner`) sets
+    // `allowing_close` and calls `destroy()`, bypassing this interception so closed
+    // windows never leak as zombies.
+    {
+        let close_win = child.clone();
+        let close_state = Arc::clone(state);
+        let close_child_label = spec.child_label.to_string();
+        let close_parent_label = spec.parent_label.to_string();
+        let close_page_id = spec.page_id.to_string();
+        child.on_window_event(move |event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                close_state.clear_allow_close(&close_child_label);
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if close_state.is_close_allowed(&close_child_label) {
+                    return;
+                }
+                api.prevent_close();
+                detach_page_window_from_parent(&close_win);
+                let _ = park_page_window_background(&close_win);
+                if let Some(entry) = close_state
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get_mut(&close_child_label)
+                {
+                    entry.visible = false;
+                    entry.standalone = false;
+                    entry.last_bounds.visible = false;
+                    entry.last_bounds.standalone = false;
+                }
+                crate::emit_to_window(
+                    close_win.app_handle(),
+                    &close_parent_label,
+                    "omt-page-event",
+                    serde_json::json!({
+                        "page_id": close_page_id,
+                        "kind": "page_hidden",
+                        "payload": { "reason": "window_closed_to_background" },
+                    }),
+                );
+            }
+        });
+    }
+
+    Ok((child, ephemeral_dir_to_cleanup))
+}
+
+async fn destroy_child_window_and_wait(
+    app: &tauri::AppHandle,
+    state: &PageSessionState,
+    child_label: &str,
+) {
+    state.allow_close(child_label);
+    if let Some(existing_win) = app.get_webview_window(child_label) {
+        detach_page_window_from_parent(&existing_win);
+        let _ = existing_win.destroy();
+    } else if let Some(existing_wv) = app.get_webview(child_label) {
+        let _ = existing_wv.close();
+    }
+    for _ in 0..40 {
+        if app.get_webview_window(child_label).is_none()
+            && app.get_webview(child_label).is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    state.clear_allow_close(child_label);
+}
+
+async fn probe_bridge_alive(
+    app: &tauri::AppHandle,
+    state: &PageSessionState,
+    child_label: &str,
+    timeout_ms: u64,
+) -> bool {
+    let nonce = {
+        let entries = state.entries.lock().unwrap();
+        match entries.get(child_label) {
+            Some(e) => e.nonce.clone(),
+            None => return false,
+        }
+    };
+    let Some(child) = app.get_webview(child_label) else {
+        return false;
+    };
+    let req_id = format!(
+        "probe-{}-{}",
+        Instant::now().elapsed().as_nanos(),
+        &generate_nonce()[..8]
+    );
+    let (tx, rx) = oneshot::channel();
+    state
+        .pending
+        .lock()
+        .unwrap()
+        .insert((child_label.to_string(), req_id.clone()), tx);
+
+    if dispatch_native_eval(
+        &child,
+        &nonce,
+        &req_id,
+        "return { alive: true, ready_state: document.readyState };",
+    )
+    .is_err()
+    {
+        state
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&(child_label.to_string(), req_id));
+        return false;
+    }
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(Ok(val)) => {
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if ok {
+                state.record_bridge_reply(child_label, now_ms());
+            }
+            ok
+        }
+        Ok(Err(_)) => false,
+        Err(_) => {
+            state
+                .pending
+                .lock()
+                .unwrap()
+                .remove(&(child_label.to_string(), req_id));
+            false
+        }
+    }
+}
+
+async fn rebuild_page_session_inner(
+    app: &tauri::AppHandle,
+    state: &Arc<PageSessionState>,
+    parent_label: &str,
+    page_id: &str,
+    override_url: Option<&str>,
+) -> Result<PageSessionSummary, String> {
+    let child_label = {
+        let idx = state.by_owner_and_page.lock().unwrap();
+        idx.get(&(parent_label.to_string(), page_id.to_string()))
+            .cloned()
+    }
+    .ok_or_else(|| "page session not open in this window".to_string())?;
+
+    let profile = crate::require_profile_for_label(app, parent_label)?;
+
+    // Serialize with open/close/other rebuilds for this exact label.
+    let open_lock = state.open_lock_for(&child_label);
+    let _open_guard = open_lock.lock().await;
+
+    let snap = state.prepare_entry_for_rebuild(&child_label, override_url)?;
+    let parsed_url = validate_page_url(&snap.url)?;
+
+    // 1. Drop pending requests waiting on the wedged webview.
+    state.drop_pending_for_label(&child_label);
+
+    // 2. Destroy any lingering hidden popup windows from the old webview.
+    for popup_label in &snap.popup_labels {
+        if let Some(popup_win) = app.get_webview_window(popup_label) {
+            let _ = popup_win.destroy();
+        }
+    }
+
+    // 3. Destroy the old child webview window and wait for Tauri label release.
+    destroy_child_window_and_wait(app, state, &child_label).await;
+
+    // 4. Regenerate nonce + init script; install new nonce before build so early
+    //    `page_session_report` calls from the recreated webview are accepted.
+    let new_nonce = generate_nonce();
+    let init_script = build_bridge_init_script(&snap.page_id, &new_nonce, snap.yolo, &snap.rules);
+    let old_nonce = state.swap_nonce_for_rebuild(&child_label, &new_nonce, parsed_url.as_str())?;
+
+    // For docked views, keep the rebuilt window parked off-screen during initial
+    // bootstrap so the parent's backdrop image covers the white startup frame.
+    let want_visible =
+        snap.last_bounds.visible && snap.last_bounds.width >= 4.0 && snap.last_bounds.height >= 4.0;
+    let start_visible = want_visible && snap.last_bounds.standalone;
+
+    let build_res = build_page_webview_window(
+        app,
+        state,
+        &PageWebviewBuildSpec {
+            child_label: &child_label,
+            parent_label,
+            page_id: &snap.page_id,
+            profile_id: &profile.id,
+            parsed_url: &parsed_url,
+            bounds: &snap.last_bounds,
+            initial_visible: start_visible,
+            initial_focused: false,
+            init_script: &init_script,
+            partition_norm: &snap.partition,
+            ephemeral_salt: &snap.ephemeral_salt,
+            download_dir: &snap.download_dir,
+        },
+    );
+    let (child, _ephemeral_dir) = match build_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            state.restore_nonce_after_rebuild_failure(&child_label, &old_nonce);
+            return Err(err);
+        }
+    };
+
+    if !start_visible {
+        detach_page_window_from_parent(&child);
+        let _ = park_page_window_background(&child);
+    }
+
+    // Wait briefly for the recreated bridge to respond before bringing the
+    // webview on-screen over the backdrop.
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_millis(REBUILD_READY_WAIT_MS) {
+        let remaining =
+            REBUILD_READY_WAIT_MS.saturating_sub(wait_start.elapsed().as_millis() as u64);
+        if remaining == 0 {
+            break;
+        }
+        if probe_bridge_alive(app, state, &child_label, remaining.min(600)).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // Re-read the latest bounds & zoom in case a resize arrived mid-rebuild.
+    let (final_bounds, final_zoom) = {
+        let entries = state.entries.lock().unwrap();
+        entries
+            .get(&child_label)
+            .map(|e| (e.last_bounds.clone(), e.zoom))
+            .unwrap_or_else(|| (snap.last_bounds.clone(), snap.zoom))
+    };
+
+    let mut restore_bounds = final_bounds.clone();
+    restore_bounds.focus = false;
+    apply_bounds(app, parent_label, &child, &restore_bounds, None)?;
+    if (final_zoom - 1.0).abs() > f64::EPSILON {
+        let _ = child.set_zoom(final_zoom);
+    }
+
+    let summary = {
+        let mut entries = state.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(&child_label) else {
+            return Err("page session entry missing after rebuild".to_string());
+        };
+        entry.visible =
+            final_bounds.visible && final_bounds.width >= 4.0 && final_bounds.height >= 4.0;
+        entry.standalone = final_bounds.standalone;
+        PageSessionSummary {
+            page_id: entry.page_id.clone(),
+            webview_label: entry.webview_label.clone(),
+            parent_window: entry.parent_window.clone(),
+            url: entry.url.clone(),
+            title: entry.title.clone(),
+            yolo: entry.yolo,
+            partition: entry.partition.clone(),
+            state: entry.state.clone(),
+            auto_approved_count: entry.auto_approved_count,
+            downloads_count: entry.downloads.len(),
+            visible: entry.visible,
+        }
+    };
+
+    crate::emit_to_window(
+        app,
+        parent_label,
+        "omt-page-event",
+        serde_json::json!({
+            "page_id": summary.page_id,
+            "kind": "rebuilt",
+            "payload": {
+                "url": summary.url,
+                "timestamp": now_ms(),
+            },
+        }),
+    );
+
+    Ok(summary)
+}
+
 #[tauri::command]
 pub async fn page_session_open(
     window: tauri::Webview,
@@ -903,17 +1693,7 @@ pub async fn page_session_open(
             // `state.entries` record, e.g. after a previous teardown or recovery).
             // Destroy it programmatically before recreating so `builder.build()`
             // never collides with `a webview with label '...' already exists`.
-            state.allow_close(&child_label);
-            let _ = existing_win.destroy();
-            for _ in 0..25 {
-                if window.app_handle().get_webview_window(&child_label).is_none()
-                    && window.app_handle().get_webview(&child_label).is_none()
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            state.clear_allow_close(&child_label);
+            destroy_child_window_and_wait(window.app_handle(), &state, &child_label).await;
         }
     }
     state.clear_allow_close(&child_label);
@@ -953,244 +1733,26 @@ pub async fn page_session_open(
     let ephemeral_salt = format!("{page_id}-{}", &nonce[..12]);
     let init_script = build_bridge_init_script(&page_id, &nonce, yolo_flag, &rules_val);
     let download_dir = page_download_dir(window.app_handle(), &profile.id, &page_id)?;
-    let dl_state = Arc::clone(&state);
-    let dl_child_label = child_label.clone();
-    let dl_parent_label = parent_label.clone();
-    let dl_page_id = page_id.clone();
-    let dl_dir_main = download_dir.clone();
-
-    let nw_app = window.app_handle().clone();
-    let nw_state = Arc::clone(&state);
-    let nw_child_label = child_label.clone();
-    let nw_parent_label = parent_label.clone();
-    let nw_page_id = page_id.clone();
-    let nw_download_dir = download_dir.clone();
-
     let is_visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
-    // Keep a full desktop viewport even when opened hidden (`visible: false`)
-    // so responsive layouts, bounding rects, and <canvas> work accurately in background mode.
-    let init_w = if bounds.width >= 16.0 { bounds.width } else { 1280.0 };
-    let init_h = if bounds.height >= 16.0 { bounds.height } else { 800.0 };
-    let (init_x, init_y) = compute_overlay_screen_pos(window.app_handle(), &parent_label, &bounds);
 
-    // IMPORTANT (Tauri v2 multi-webview trap): calling `parent_win.add_child(...)`
-    // makes `parent_win.is_webview_window()` return `false`, causing EVERY command
-    // in omtn-desktop taking `tauri::WebviewWindow` (agent_http_fetch, ws_proxy,
-    // bash, etc.) to fail with `"current webview is not a WebviewWindow"`.
-    // Hosting each Page Session in its own dedicated `WebviewWindow` keeps the
-    // parent window a clean single-webview `WebviewWindow` forever.
-    let mut builder = WebviewWindowBuilder::new(
+    let (child, ephemeral_dir_to_cleanup) = build_page_webview_window(
         window.app_handle(),
-        &child_label,
-        WebviewUrl::External(parsed_url.clone()),
-    )
-    .title(parsed_url.host_str().unwrap_or("Page Session"))
-    .decorations(bounds.standalone)
-    .shadow(bounds.standalone)
-    .skip_taskbar(!bounds.standalone)
-    .resizable(bounds.standalone)
-    .visible(is_visible)
-    .focused(is_visible && (bounds.standalone || bounds.focus))
-    .inner_size(init_w, init_h)
-    .position(init_x, init_y)
-    .user_agent(page_session_user_agent())
-    .initialization_script(&init_script)
-    .on_navigation(|target_url| allows_page_session_navigation_url(target_url))
-    .on_new_window(move |target_url, features| {
-        // Sites like Google Gemini trigger `<generated-file>` ZIP / Export
-        // downloads via `window.open(...)` or `<a target="_blank">`. Without
-        // `on_new_window`, wry's macOS WKUIDelegate returns nil and silently
-        // drops the download before any network request is made.
-        if !allows_page_session_navigation_url(&target_url) {
-            return tauri::webview::NewWindowResponse::Deny;
-        }
-        let seq = PAGE_POPUP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let popup_label = format!("{nw_child_label}-pop-{seq}");
-        let popup_started_download = Arc::new(AtomicBool::new(false));
-        let Ok(blank_url) = "about:blank".parse::<Url>() else {
-            return tauri::webview::NewWindowResponse::Deny;
-        };
-
-        let pop_dl_state = Arc::clone(&nw_state);
-        let pop_dl_dir = nw_download_dir.clone();
-        let pop_dl_child = nw_child_label.clone();
-        let pop_dl_parent = nw_parent_label.clone();
-        let pop_dl_page = nw_page_id.clone();
-        let pop_dl_label = popup_label.clone();
-        let pop_dl_started = Arc::clone(&popup_started_download);
-
-        let pop_load_state = Arc::clone(&nw_state);
-        let pop_load_child = nw_child_label.clone();
-        let pop_load_started = Arc::clone(&popup_started_download);
-
-        let pop_win_builder = WebviewWindowBuilder::new(
-            &nw_app,
-            &popup_label,
-            WebviewUrl::External(blank_url),
-        )
-        .window_features(features)
-        .title(target_url.host_str().unwrap_or("Page Popup"))
-        .visible(false)
-        .focused(false)
-        .skip_taskbar(true)
-        .user_agent(page_session_user_agent())
-        .on_navigation(|u| allows_page_session_navigation_url(u))
-        .on_download(move |wv, event| {
-            handle_page_download_event(
-                wv.app_handle(),
-                &pop_dl_state,
-                &pop_dl_dir,
-                &pop_dl_child,
-                &pop_dl_parent,
-                &pop_dl_page,
-                Some((&pop_dl_label, &pop_dl_started)),
-                event,
-            )
-        })
-        .on_page_load(move |win, payload| {
-            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
-                && !pop_load_started.load(Ordering::Relaxed)
-                && payload.url().as_str() != "about:blank"
-            {
-                // Legitimate interactive popup (e.g. OAuth sign-in) finished
-                // loading an HTML page instead of starting a download: reveal
-                // it when the parent Page Session is visible.
-                let parent_visible = pop_load_state
-                    .entries
-                    .lock()
-                    .unwrap()
-                    .get(&pop_load_child)
-                    .map(|e| e.visible)
-                    .unwrap_or(false);
-                if parent_visible {
-                    let _ = win.set_skip_taskbar(false);
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
-        });
-
-        match pop_win_builder.build() {
-            Ok(popup_win) => {
-                if let Some(entry) = nw_state.entries.lock().unwrap().get_mut(&nw_child_label) {
-                    entry.popup_labels.push(popup_label.clone());
-                }
-                let cleanup_state = Arc::clone(&nw_state);
-                let cleanup_child = nw_child_label.clone();
-                let cleanup_label = popup_label.clone();
-                popup_win.on_window_event(move |event| {
-                    if matches!(event, tauri::WindowEvent::Destroyed) {
-                        if let Some(entry) = cleanup_state.entries.lock().unwrap().get_mut(&cleanup_child) {
-                            entry.popup_labels.retain(|l| l != &cleanup_label);
-                        }
-                    }
-                });
-                // Reap stray hidden popups that never started a download and
-                // never became visible (e.g. cancelled two-step `window.open('')`).
-                let ttl_app = nw_app.clone();
-                let ttl_state = Arc::clone(&nw_state);
-                let ttl_child = nw_child_label.clone();
-                let ttl_label = popup_label.clone();
-                let ttl_started = Arc::clone(&popup_started_download);
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(120)).await;
-                    if ttl_started.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if let Some(win) = ttl_app.get_webview_window(&ttl_label) {
-                        if !win.is_visible().unwrap_or(false) {
-                            if let Some(entry) = ttl_state.entries.lock().unwrap().get_mut(&ttl_child) {
-                                entry.popup_labels.retain(|l| l != &ttl_label);
-                            }
-                            let _ = win.destroy();
-                        }
-                    }
-                });
-                tauri::webview::NewWindowResponse::Create { window: popup_win }
-            }
-            Err(_) => tauri::webview::NewWindowResponse::Deny,
-        }
-    })
-    .on_download(move |wv, event| {
-        handle_page_download_event(
-            wv.app_handle(),
-            &dl_state,
-            &dl_dir_main,
-            &dl_child_label,
-            &dl_parent_label,
-            &dl_page_id,
-            None,
-            event,
-        )
-    });
-
-    #[cfg(target_os = "macos")]
-    let ephemeral_dir_to_cleanup: Option<std::path::PathBuf> = {
-        builder = builder.data_store_identifier(page_data_store_identifier_for_partition(
-            &profile.id,
-            &partition_norm,
-            &ephemeral_salt,
-        ));
-        None
-    };
-    #[cfg(not(target_os = "macos"))]
-    let ephemeral_dir_to_cleanup: Option<std::path::PathBuf> = {
-        let (data_dir, cleanup) =
-            page_webview_data_dir(window.app_handle(), &profile.id, &partition_norm, &ephemeral_salt)?;
-        builder = builder.data_directory(data_dir);
-        cleanup
-    };
-
-    let child = builder
-        .build()
-        .map_err(|e| format!("failed to create page session webview window: {e}"))?;
-
-    // Disable macOS WKWebView window occlusion throttling so background or
-    // screen-locked Page Sessions keep `document.hidden === false` and finish
-    // heavy SPA hydration instead of stalling at `readyState: "loading"`.
-    configure_macos_page_webview_unthrottled(&child);
-
-    // If a user clicks the window close button on a standalone decorated Page Session
-    // window, demote it cleanly to background mode instead of killing the live session.
-    // Programmatic teardown (`remove_child_webview`) sets `allowing_close` and calls
-    // `destroy()`, bypassing this interception so closed windows never leak as zombies.
-    {
-        let close_win = child.clone();
-        let close_state = Arc::clone(&state);
-        let close_child_label = child_label.clone();
-        let close_parent_label = parent_label.clone();
-        let close_page_id = page_id.clone();
-        child.on_window_event(move |event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                close_state.clear_allow_close(&close_child_label);
-                return;
-            }
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if close_state.is_close_allowed(&close_child_label) {
-                    return;
-                }
-                api.prevent_close();
-                detach_page_window_from_parent(&close_win);
-                let _ = park_page_window_background(&close_win);
-                if let Some(entry) = close_state.entries.lock().unwrap().get_mut(&close_child_label) {
-                    entry.visible = false;
-                    entry.standalone = false;
-                    entry.last_bounds.visible = false;
-                    entry.last_bounds.standalone = false;
-                }
-                crate::emit_to_window(
-                    close_win.app_handle(),
-                    &close_parent_label,
-                    "omt-page-event",
-                    serde_json::json!({
-                        "page_id": close_page_id,
-                        "kind": "page_hidden",
-                        "payload": { "reason": "window_closed_to_background" },
-                    }),
-                );
-            }
-        });
-    }
+        &state,
+        &PageWebviewBuildSpec {
+            child_label: &child_label,
+            parent_label: &parent_label,
+            page_id: &page_id,
+            profile_id: &profile.id,
+            parsed_url: &parsed_url,
+            bounds: &bounds,
+            initial_visible: is_visible,
+            initial_focused: is_visible && (bounds.standalone || bounds.focus),
+            init_script: &init_script,
+            partition_norm: &partition_norm,
+            ephemeral_salt: &ephemeral_salt,
+            download_dir: &download_dir,
+        },
+    )?;
 
     if !is_visible {
         detach_page_window_from_parent(&child);
@@ -1231,6 +1793,7 @@ pub async fn page_session_open(
                 title: summary.title.clone(),
                 yolo: yolo_flag,
                 partition: partition_norm,
+                ephemeral_salt,
                 ephemeral_dir: ephemeral_dir_to_cleanup,
                 rules: rules_val,
                 state: "loading".to_string(),
@@ -1245,6 +1808,7 @@ pub async fn page_session_open(
                 pending_download_dest: HashMap::new(),
                 download_dir,
                 popup_labels: Vec::new(),
+                health: BridgeHealth::default(),
             },
         );
     }
@@ -1454,27 +2018,133 @@ pub async fn page_session_navigate(
 }
 
 #[tauri::command]
+pub async fn page_session_rebuild(
+    window: tauri::Webview,
+    state: tauri::State<'_, Arc<PageSessionState>>,
+    page_id: String,
+    url: Option<String>,
+) -> Result<PageSessionSummary, String> {
+    require_business_window(&window)?;
+    let page_id = sanitize_page_id(&page_id)?;
+    let parent_label = window.label().to_string();
+    rebuild_page_session_inner(
+        window.app_handle(),
+        &state,
+        &parent_label,
+        &page_id,
+        url.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn page_session_reload(
     window: tauri::Webview,
     state: tauri::State<'_, Arc<PageSessionState>>,
     page_id: String,
-) -> Result<(), String> {
+    force_rebuild: Option<bool>,
+) -> Result<serde_json::Value, String> {
     require_business_window(&window)?;
     let page_id = sanitize_page_id(&page_id)?;
+    let parent_label = window.label().to_string();
     let child_label = {
         let idx = state.by_owner_and_page.lock().unwrap();
-        idx.get(&(window.label().to_string(), page_id)).cloned()
+        idx.get(&(parent_label.clone(), page_id.clone())).cloned()
     }
     .ok_or_else(|| "page session not open in this window".to_string())?;
 
-    let child = window
+    if force_rebuild.unwrap_or(false) || state.is_bridge_unhealthy(&child_label) {
+        let summary = rebuild_page_session_inner(
+            window.app_handle(),
+            &state,
+            &parent_label,
+            &page_id,
+            None,
+        )
+        .await?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "rebuilt": true,
+            "reason": if force_rebuild.unwrap_or(false) { "forced" } else { "bridge_unhealthy" },
+            "summary": summary,
+        }));
+    }
+
+    let reload_started_ms = now_ms();
+    let eval_ok = window
         .app_handle()
         .get_webview(&child_label)
-        .ok_or_else(|| "page session webview not found".to_string())?;
+        .map(|child| child.eval("location.reload()").is_ok())
+        .unwrap_or(false);
 
-    child
-        .eval("location.reload()")
-        .map_err(|e| format!("reload failed: {e}"))
+    if !eval_ok {
+        let summary = rebuild_page_session_inner(
+            window.app_handle(),
+            &state,
+            &parent_label,
+            &page_id,
+            None,
+        )
+        .await?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "rebuilt": true,
+            "reason": "soft_reload_eval_failed",
+            "summary": summary,
+        }));
+    }
+
+    // Verify the JS<->Rust bridge responds after soft reload; escalate to an
+    // in-place rebuild if the bridge remains unresponsive.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let deadline = Instant::now() + Duration::from_millis(RELOAD_PROBE_WINDOW_MS);
+    let mut bridge_alive = false;
+    while Instant::now() < deadline {
+        if state.last_bridge_reply_ms(&child_label) > reload_started_ms {
+            bridge_alive = true;
+            break;
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if rem == 0 {
+            break;
+        }
+        if probe_bridge_alive(
+            window.app_handle(),
+            &state,
+            &child_label,
+            rem.min(BRIDGE_PROBE_TIMEOUT_MS),
+        )
+        .await
+        {
+            bridge_alive = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    if bridge_alive {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "rebuilt": false,
+        }));
+    }
+
+    let summary = rebuild_page_session_inner(
+        window.app_handle(),
+        &state,
+        &parent_label,
+        &page_id,
+        None,
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "rebuilt": true,
+        "reason": "bridge_unresponsive_after_reload",
+        "summary": summary,
+    }))
 }
 
 #[tauri::command]
@@ -2000,6 +2670,28 @@ pub async fn page_session_action(
         .get_webview(&child_label)
         .ok_or_else(|| "page session webview not found".to_string())?;
 
+    struct ApprovalInFlightGuard {
+        state: Arc<PageSessionState>,
+        label: String,
+        active: bool,
+    }
+    impl Drop for ApprovalInFlightGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.state.end_approval_action(&self.label);
+            }
+        }
+    }
+    let is_approval_action = matches!(action.as_str(), "approve" | "deny");
+    if is_approval_action {
+        state.begin_approval_action(&child_label);
+    }
+    let _approval_guard = ApprovalInFlightGuard {
+        state: Arc::clone(&state),
+        label: child_label.clone(),
+        active: is_approval_action,
+    };
+
     let req_id = format!(
         "req-{}-{}",
         Instant::now().elapsed().as_nanos(),
@@ -2043,17 +2735,27 @@ pub async fn page_session_action(
         .clamp(1000, MAX_ACTION_TIMEOUT_MS);
 
     match tokio::time::timeout(Duration::from_millis(wait_ms), rx).await {
-        Ok(Ok(val)) => Ok(val),
+        Ok(Ok(val)) => {
+            state.record_bridge_reply(&child_label, now_ms());
+            Ok(val)
+        }
         Ok(Err(_)) => Err("page session action cancelled (webview closed)".to_string()),
         Err(_) => {
             state
                 .pending
                 .lock()
                 .unwrap()
-                .remove(&(child_label, req_id));
-            Err(format!(
-                "page session action `{action}` timed out after {wait_ms}ms (page may still be loading or blocked)"
-            ))
+                .remove(&(child_label.clone(), req_id));
+            let (streak, unhealthy) = state.record_bridge_timeout(&child_label, now_ms());
+            if unhealthy {
+                Err(format!(
+                    "page session action `{action}` timed out after {wait_ms}ms (bridge unresponsive after {streak} consecutive timeouts; rebuild recommended)"
+                ))
+            } else {
+                Err(format!(
+                    "page session action `{action}` timed out after {wait_ms}ms (page may still be loading or blocked)"
+                ))
+            }
         }
     }
 }
@@ -2397,6 +3099,7 @@ pub fn page_session_report(
         if !constant_time_eq(&entry.nonce, &nonce) {
             return Err("invalid page bridge nonce".to_string());
         }
+        entry.health.record_reply(now_ms());
         if let Some(u) = payload.get("url").and_then(|v| v.as_str()) {
             if !u.is_empty() {
                 entry.url = u.chars().take(2048).collect();
@@ -2446,10 +3149,7 @@ fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label:
         let mut idx = state.by_owner_and_page.lock().unwrap();
         idx.retain(|_, v| v != label);
     }
-    {
-        let mut pending = state.pending.lock().unwrap();
-        pending.retain(|(l, _), _| l != label);
-    }
+    state.drop_pending_for_label(label);
     if let Some(win) = app.get_webview_window(label) {
         detach_page_window_from_parent(&win);
         let _ = win.destroy();
@@ -2897,5 +3597,247 @@ mod tests {
         // Deduplicates when already present in memory.
         let merged_again = list_downloads_merging_disk(&merged, dir.path());
         assert_eq!(merged_again.len(), 1);
+    }
+
+    fn make_test_entry(label: &str, parent: &str, page_id: &str, partition: &str) -> PageEntry {
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "inj_persist".to_string(),
+            StoredScript {
+                info: InjectedScriptInfo {
+                    injection_id: "inj_persist".to_string(),
+                    name: "keep-probe".to_string(),
+                    world: "isolated".to_string(),
+                    persist: true,
+                    origin: "https://gemini.google.com".to_string(),
+                    sha256: "abc".to_string(),
+                    length: 10,
+                    created_at_ms: 100,
+                },
+                code: "console.log(1)".to_string(),
+            },
+        );
+        scripts.insert(
+            "inj_oneshot".to_string(),
+            StoredScript {
+                info: InjectedScriptInfo {
+                    injection_id: "inj_oneshot".to_string(),
+                    name: "temp-probe".to_string(),
+                    world: "isolated".to_string(),
+                    persist: false,
+                    origin: "https://gemini.google.com".to_string(),
+                    sha256: "def".to_string(),
+                    length: 10,
+                    created_at_ms: 101,
+                },
+                code: "console.log(2)".to_string(),
+            },
+        );
+        PageEntry {
+            page_id: page_id.to_string(),
+            webview_label: label.to_string(),
+            parent_window: parent.to_string(),
+            nonce: "nonce_initial_1234".to_string(),
+            url: "https://gemini.google.com/app/conv-42".to_string(),
+            title: "Gemini".to_string(),
+            yolo: true,
+            partition: partition.to_string(),
+            ephemeral_salt: format!("{page_id}-ephem-salt"),
+            ephemeral_dir: Some(std::path::PathBuf::from("/tmp/omt-test-ephem")),
+            rules: serde_json::json!({ "approve_button_texts": ["Allow"] }),
+            state: "idle".to_string(),
+            auto_approved_count: 3,
+            visible: true,
+            standalone: false,
+            zoom: 1.25,
+            last_bounds: PageBounds {
+                x: 40.0,
+                y: 80.0,
+                width: 900.0,
+                height: 640.0,
+                visible: true,
+                standalone: false,
+                focus: false,
+            },
+            scripts,
+            script_audit: Vec::new(),
+            downloads: vec![PageDownloadRecord {
+                id: "dl_1".to_string(),
+                filename: "export.zip".to_string(),
+                path: "/tmp/export.zip".to_string(),
+                url: "https://gemini.google.com/dl".to_string(),
+                size_bytes: 512,
+                success: true,
+                completed_at_ms: 200,
+            }],
+            pending_download_dest: HashMap::from([(
+                "https://gemini.google.com/in-flight".to_string(),
+                std::path::PathBuf::from("/tmp/in-flight.zip"),
+            )]),
+            download_dir: std::path::PathBuf::from("/tmp/omt-test-downloads"),
+            popup_labels: vec![format!("{label}-pop-1"), format!("{label}-pop-2")],
+            health: BridgeHealth::default(),
+        }
+    }
+
+    #[test]
+    fn bridge_health_tracks_consecutive_timeouts_resets_on_reply_and_guards_approval_flow() {
+        let state = PageSessionState::new();
+        let label = make_child_webview_label("main", "page_health_1");
+        state
+            .entries
+            .lock()
+            .unwrap()
+            .insert(label.clone(), make_test_entry(&label, "main", "page_health_1", "default"));
+
+        // Single timeout does NOT mark bridge unhealthy (avoids surprising rebuilds on slow single actions).
+        let (streak1, unhealthy1) = state.record_bridge_timeout(&label, 1000);
+        assert_eq!(streak1, 1);
+        assert!(!unhealthy1);
+        assert!(!state.is_bridge_unhealthy(&label));
+
+        // A valid bridge reply resets the timeout streak completely.
+        state.record_bridge_reply(&label, 1500);
+        assert_eq!(state.last_bridge_reply_ms(&label), 1500);
+        assert!(!state.is_bridge_unhealthy(&label));
+
+        // Two consecutive timeouts mark the bridge unhealthy.
+        let (s1, u1) = state.record_bridge_timeout(&label, 2000);
+        assert_eq!((s1, u1), (1, false));
+        let (s2, u2) = state.record_bridge_timeout(&label, 3000);
+        assert_eq!((s2, u2), (2, true));
+        assert!(state.is_bridge_unhealthy(&label));
+
+        // Escalation guard: healthy probe suppresses recovery; active in-flight
+        // approval action suppresses recovery until it finishes; dead probe with
+        // no in-flight approval action permits recovery.
+        {
+            let entries = state.entries.lock().unwrap();
+            let h = &entries.get(&label).unwrap().health;
+            assert!(!h.should_escalate_auto_recovery("idle", "read_state", true));
+            assert!(h.should_escalate_auto_recovery("idle", "read_state", false));
+        }
+        state.begin_approval_action(&label);
+        {
+            let entries = state.entries.lock().unwrap();
+            let h = &entries.get(&label).unwrap().health;
+            assert!(!h.should_escalate_auto_recovery("awaiting_approval", "approve", false));
+        }
+        state.end_approval_action(&label);
+        {
+            let entries = state.entries.lock().unwrap();
+            let h = &entries.get(&label).unwrap().health;
+            assert!(h.should_escalate_auto_recovery("awaiting_approval", "approve", false));
+        }
+    }
+
+    #[test]
+    fn rebuild_helpers_preserve_entry_state_slot_and_ephemeral_salt_while_dropping_pending_and_popups() {
+        let state = PageSessionState::new();
+        let label = make_child_webview_label("main", "page_rebuild_1");
+        let other_label = make_child_webview_label("main", "page_other_2");
+        state
+            .by_owner_and_page
+            .lock()
+            .unwrap()
+            .insert(("main".to_string(), "page_rebuild_1".to_string()), label.clone());
+        state.entries.lock().unwrap().insert(
+            label.clone(),
+            make_test_entry(&label, "main", "page_rebuild_1", "ephemeral"),
+        );
+
+        // Seed pending channels for both this label and an unrelated sibling label.
+        let (tx_a, rx_a) = oneshot::channel::<serde_json::Value>();
+        let (tx_b, mut rx_b) = oneshot::channel::<serde_json::Value>();
+        {
+            let mut pending = state.pending.lock().unwrap();
+            pending.insert((label.clone(), "req-dead-1".to_string()), tx_a);
+            pending.insert((other_label.clone(), "req-live-2".to_string()), tx_b);
+        }
+
+        // Simulate 2 consecutive timeouts before rebuild.
+        state.record_bridge_timeout(&label, 100);
+        state.record_bridge_timeout(&label, 200);
+        assert!(state.is_bridge_unhealthy(&label));
+
+        // Drop pending entries strictly for the rebuilt label; sibling stays untouched.
+        let dropped = state.drop_pending_for_label(&label);
+        assert_eq!(dropped, 1);
+        assert!(rx_a.blocking_recv().is_err());
+        assert!(rx_b.try_recv().is_err()); // still open, not closed
+        assert_eq!(state.pending.lock().unwrap().len(), 1);
+
+        // Prepare snapshot for rebuild: drains popup_labels, clears in-flight
+        // download dests, retains persistent scripts only, keeps all session state.
+        let snap = state.prepare_entry_for_rebuild(&label, None).unwrap();
+        assert_eq!(snap.page_id, "page_rebuild_1");
+        assert_eq!(snap.url, "https://gemini.google.com/app/conv-42");
+        assert!(snap.yolo);
+        assert_eq!(snap.partition, "ephemeral");
+        assert_eq!(snap.ephemeral_salt, "page_rebuild_1-ephem-salt");
+        assert_eq!(snap.zoom, 1.25);
+        assert_eq!(snap.last_bounds.width, 900.0);
+        assert_eq!(
+            snap.popup_labels,
+            vec![format!("{label}-pop-1"), format!("{label}-pop-2")]
+        );
+
+        // Swap nonce for rebuild & verify health reset + rollback path.
+        let old_nonce = state
+            .swap_nonce_for_rebuild(&label, "nonce_fresh_9999", &snap.url)
+            .unwrap();
+        assert_eq!(old_nonce, "nonce_initial_1234");
+        assert!(!state.is_bridge_unhealthy(&label));
+
+        {
+            let entries = state.entries.lock().unwrap();
+            let entry = entries.get(&label).unwrap();
+            assert_eq!(entry.nonce, "nonce_fresh_9999");
+            assert_eq!(entry.state, "loading");
+            assert_eq!(entry.title, "Gemini");
+            assert_eq!(entry.auto_approved_count, 3);
+            assert_eq!(entry.downloads.len(), 1);
+            assert!(entry.pending_download_dest.is_empty());
+            assert!(entry.popup_labels.is_empty());
+            assert!(entry.scripts.contains_key("inj_persist"));
+            assert!(!entry.scripts.contains_key("inj_oneshot"));
+            assert_eq!(entry.ephemeral_salt, "page_rebuild_1-ephem-salt");
+            assert_eq!(
+                entry.ephemeral_dir,
+                Some(std::path::PathBuf::from("/tmp/omt-test-ephem"))
+            );
+        }
+        // `by_owner_and_page` slot stays intact throughout rebuild.
+        assert_eq!(
+            state
+                .by_owner_and_page
+                .lock()
+                .unwrap()
+                .get(&("main".to_string(), "page_rebuild_1".to_string())),
+            Some(&label)
+        );
+
+        // Verify failure rollback restores previous nonce cleanly.
+        state.restore_nonce_after_rebuild_failure(&label, &old_nonce);
+        assert_eq!(
+            state.entries.lock().unwrap().get(&label).unwrap().nonce,
+            "nonce_initial_1234"
+        );
+    }
+
+    #[test]
+    fn popup_label_cleanup_removes_individual_and_drains_all() {
+        let state = PageSessionState::new();
+        let label = make_child_webview_label("main", "page_pop_1");
+        state
+            .entries
+            .lock()
+            .unwrap()
+            .insert(label.clone(), make_test_entry(&label, "main", "page_pop_1", "default"));
+
+        state.remove_popup_label(&label, &format!("{label}-pop-1"));
+        let remaining = state.take_popup_labels(&label);
+        assert_eq!(remaining, vec![format!("{label}-pop-2")]);
+        assert!(state.take_popup_labels(&label).is_empty());
     }
 }

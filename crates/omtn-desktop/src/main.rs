@@ -10027,6 +10027,7 @@ fn main() {
             page_session::page_session_set_zoom,
             page_session::page_session_navigate,
             page_session::page_session_reload,
+            page_session::page_session_rebuild,
             page_session::page_session_history,
             page_session::page_session_set_yolo,
             page_session::page_session_set_rules,

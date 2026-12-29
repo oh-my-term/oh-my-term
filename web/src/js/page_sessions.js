@@ -2011,6 +2011,7 @@
         ]);
         for (const sid of pageIds) {
             if (this._pageStandaloneOpen?.has(sid)) continue;
+            if (this._pageRebuildingPromises?.has(sid)) continue;
             const entry = this.terminals?.[sid];
             const vp = entry?.pageView?.viewport;
             let bounds = { x: 0, y: 0, width: 1, height: 1, visible: false, standalone: false, focus: false };
@@ -2083,10 +2084,141 @@
         return normalized;
     }
 
-    async _pageReload(sessionId) {
+    _isPageActionTimeoutError(err) {
+        const msg = String((err && err.message) || err || '');
+        return /timed out/i.test(msg);
+    }
+
+    _hidePageBackdropIfUnoccluded(sessionId, entry) {
+        const img = entry?.pageView?.backdropImg;
+        if (!img) return;
+        const vp = entry?.pageView?.viewport;
+        if (!vp || !this._isPageViewportOccluded(vp)) {
+            img.hidden = true;
+        }
+    }
+
+    async _probePageBridge(sessionId, timeoutMs = 2000) {
+        if (!this._pageSessionsSupported() || !this._pageNativeOpen?.has(sessionId)) return false;
+        try {
+            const res = await this._pageInvoke('page_session_action', {
+                pageId: sessionId,
+                action: 'eval',
+                payload: { code: 'return { alive: true, ready_state: document.readyState };' },
+                timeoutMs,
+            });
+            return !!(res && res.ok === true);
+        } catch (_) {
+            return false;
+        }
+    }
+
+    async _pageRebuild(sessionId, { url = null, reason = '' } = {}) {
+        if (!this._pageSessionsSupported()) return null;
+        const rec = this._getPageSessionRec(sessionId);
+        if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
+        if (!this._pageNativeOpen?.has(sessionId)) {
+            const opened = await this._ensureNativePageOpen(sessionId);
+            return opened ? { ok: true, rebuilt: false } : null;
+        }
+        this._pageRebuildingPromises ||= new Map();
+        if (this._pageRebuildingPromises.has(sessionId)) {
+            return this._pageRebuildingPromises.get(sessionId);
+        }
+
+        const run = (async () => {
+            const entry = this.terminals?.[sessionId];
+            const vp = entry?.pageView?.viewport;
+            const shouldHoldBackdrop = !!(
+                entry?.pageView?.backdropImg
+                && !this._pageStandaloneOpen?.has(sessionId)
+                && vp
+                && entry.el?.style?.display !== 'none'
+            );
+            if (shouldHoldBackdrop) {
+                await this._capturePageBackdrop(sessionId, entry);
+            }
+            try {
+                const invokeArgs = { pageId: sessionId };
+                if (url) invokeArgs.url = String(url);
+                const summary = await this._pageInvoke('page_session_rebuild', invokeArgs);
+                // Confirm the recreated bridge responds before dropping the backdrop.
+                const deadline = Date.now() + 2500;
+                while (Date.now() < deadline) {
+                    if (await this._probePageBridge(sessionId, 800)) break;
+                    await new Promise((r) => setTimeout(r, 120));
+                }
+                const curSize = this._readSessionFontSize?.(sessionId);
+                if (typeof curSize === 'number' && curSize !== 14) {
+                    void this._applyPageSessionFontSize?.(sessionId, curSize);
+                }
+                try {
+                    console.info('[omt-page-rebuild]', JSON.stringify({
+                        page_id: sessionId,
+                        reason: reason || 'manual',
+                        url: summary?.url || rec.url,
+                    }));
+                } catch (_) {}
+                return { ok: true, rebuilt: true, summary };
+            } finally {
+                if (shouldHoldBackdrop) {
+                    this._hidePageBackdropIfUnoccluded(sessionId, entry);
+                }
+            }
+        })().finally(() => {
+            if (this._pageRebuildingPromises?.get(sessionId) === run) {
+                this._pageRebuildingPromises.delete(sessionId);
+            }
+            this._schedulePageBoundsSync?.();
+        });
+
+        this._pageRebuildingPromises.set(sessionId, run);
+        return run;
+    }
+
+    async _pageReload(sessionId, { forceRebuild = false } = {}) {
         if (!this._pageSessionsSupported()) return;
         await this._ensureNativePageOpen(sessionId);
-        await this._pageInvoke('page_session_reload', { pageId: sessionId });
+        if (forceRebuild) {
+            return await this._pageRebuild(sessionId, { reason: 'reload_force' });
+        }
+        // Hold the last frame via backdrop because `page_session_reload` may
+        // escalate to an in-place webview rebuild if the bridge is unresponsive.
+        const entry = this.terminals?.[sessionId];
+        const vp = entry?.pageView?.viewport;
+        const shouldHoldBackdrop = !!(
+            entry?.pageView?.backdropImg
+            && !this._pageStandaloneOpen?.has(sessionId)
+            && vp
+            && entry.el?.style?.display !== 'none'
+        );
+        this._pageRebuildingPromises ||= new Map();
+        const run = (async () => {
+            if (shouldHoldBackdrop) {
+                await this._capturePageBackdrop(sessionId, entry);
+            }
+            try {
+                const res = await this._pageInvoke('page_session_reload', { pageId: sessionId });
+                if (res && res.rebuilt) {
+                    const curSize = this._readSessionFontSize?.(sessionId);
+                    if (typeof curSize === 'number' && curSize !== 14) {
+                        void this._applyPageSessionFontSize?.(sessionId, curSize);
+                    }
+                }
+                return res;
+            } finally {
+                if (shouldHoldBackdrop) {
+                    this._hidePageBackdropIfUnoccluded(sessionId, entry);
+                }
+            }
+        })().finally(() => {
+            if (this._pageRebuildingPromises?.get(sessionId) === run) {
+                this._pageRebuildingPromises.delete(sessionId);
+            }
+            this._schedulePageBoundsSync?.();
+        });
+        this._pageRebuildingPromises.set(sessionId, run);
+        return await run;
     }
 
     async _pageNavigateHistory(sessionId, direction) {
@@ -2145,7 +2277,7 @@
         return rec.rules;
     }
 
-    async _pageRunAction(sessionId, action, payload = {}, timeoutMs = 15000) {
+    async _pageRunAction(sessionId, action, payload = {}, timeoutMs = 15000, _opts = {}) {
         const rec = this._getPageSessionRec(sessionId);
         if (!rec) throw new Error(`Unknown page session: ${sessionId}`);
         if (!this._pageSessionsSupported()) {
@@ -2160,12 +2292,31 @@
             // Allow newly opened webview a moment to boot its bridge.
             await new Promise(r => setTimeout(r, 400));
         }
-        return this._pageInvoke('page_session_action', {
-            pageId: sessionId,
-            action,
-            payload: payload || {},
-            timeoutMs,
-        });
+        try {
+            return await this._pageInvoke('page_session_action', {
+                pageId: sessionId,
+                action,
+                payload: payload || {},
+                timeoutMs,
+            });
+        } catch (err) {
+            const canAutoRecover = !_opts._retried
+                && this._isPageActionTimeoutError(err)
+                && this._pageNativeOpen?.has(sessionId);
+            if (!canAutoRecover) throw err;
+
+            // Probe bridge liveness before rebuilding: a healthy bridge means the
+            // action was legitimately slow (e.g. wait_for or mid-approval UI).
+            const alive = await this._probePageBridge(sessionId, 2000);
+            if (alive) throw err;
+
+            try {
+                await this._pageRebuild(sessionId, { reason: `action_timeout:${action}` });
+            } catch (_) {
+                throw err;
+            }
+            return await this._pageRunAction(sessionId, action, payload, timeoutMs, { _retried: true });
+        }
     }
 
     async _pageInjectScript(sessionId, { code, name = '', world = 'isolated', persist = false, origin = '' } = {}) {
