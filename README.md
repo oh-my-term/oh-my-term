@@ -30,15 +30,18 @@ cargo build --locked --release -p omtc
 
 If the app cannot connect, run `./target/release/omtc status` to check the processes and `./target/release/omtc tofu` to check the actual port. The default listener tries ports 4222 through 4242 in order.
 
-## Repository map
+## Modules & repository map
 
-| Component | Source | Purpose |
-|---|---|---|
-| omtc | [CLI](crates/omtc) · [runtime](crates/omtc-lib) · [launcher](crates/omtc-launcher) | Run and retain sessions on the remote machine |
-| omtn | [Desktop](crates/omtn-desktop) · [mobile](crates/omtn-android) | Native apps with direct connections |
-| omta | [UI](web) · [updater](crates/omta-updater) | Signed interface bundle for desktop and mobile apps |
-| omts | [Service](crates/omts) · [MySQL storage](crates/omts-storage) | Sign-in, device registration and relay |
-| Shared code | [Protocol](proto/omt_v3.proto) · [types](crates/omt-common) · [P2P](crates/omt-p2p) · [peer sessions](crates/omt-peer) · [password authentication](crates/omt-pake-wasm) | Negotiate connections, verify identity and exchange data |
+Each module name starts with `omt` (*Oh My Term*) followed by a single-letter role suffix:
+
+| Module | Name | Source | Purpose |
+|---|---|---|---|
+| `omts` | **S**erver | [Service](crates/omts) · [MySQL storage](crates/omts-storage) | Account sign-in, device registration, discovery, and encrypted traffic relay (also runnable as a standalone relay / DERP node) |
+| `omtc` | **C**lient (device agent) | [CLI](crates/omtc) · [runtime](crates/omtc-lib) · [launcher](crates/omtc-launcher) | Runs on the target machine to host and retain terminal (PTY) and coding-agent (ACP) sessions across disconnects |
+| `omtn` | **N**ative app | [Desktop](crates/omtn-desktop) · [mobile](crates/omtn-android) | Native desktop (macOS/Windows/Linux) and mobile (iOS/Android) shell with direct/P2P transport, keystore, and embedded `omta` loader |
+| `omta` | **A**ssets (UI bundle) | [UI](web) · [updater](crates/omta-updater) | Ed25519-signed web UI bundle (terminal, Agent chat, soft keyboard, Files, Osan) shared by desktop and mobile apps with independent OTA updates |
+| `omtd` | **D**istribution (release channel) | [Release scripts](scripts/release) · [nginx templates](deploy/nginx) | Signed release artifact set and download mirror (`metainfo.json`, `omta-update.json`, `omtc`/`omtn` binaries, and installers) hosted on GitHub Releases, Gitee, or self-hosted mirrors |
+| Shared crates | — | [Protocol](proto/omt_v3.proto) · [types](crates/omt-common) · [P2P](crates/omt-p2p) · [peer sessions](crates/omt-peer) · [password auth](crates/omt-pake-wasm) | Connection negotiation, identity verification, and end-to-end encrypted data exchange |
 
 ## Working with coding agents
 

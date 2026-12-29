@@ -4418,6 +4418,31 @@
         if (retryBtn) retryBtn.hidden = loading;
     }
 
+    _formatDirectPubkeyError(error) {
+        const raw = String(error?.message || error || '').trim();
+        const code = String(error?.code || '').trim();
+        if (code === 'cancelled' || /^cancelled$/i.test(raw)) {
+            return this.t('add_device_pubkey_err_cancelled');
+        }
+        if (/not bound to an active profile/i.test(raw)) {
+            return this.t('add_device_pubkey_err_unbound_profile');
+        }
+        if (code === 'passphrase_invalid' || /passphrase_invalid/i.test(raw)) {
+            return this.t('add_device_pubkey_err_passphrase_invalid');
+        }
+        if (/^key_file_(?:unavailable|invalid):/i.test(raw)) {
+            const detail = raw.replace(/^key_file_(?:unavailable|invalid):\s*/i, '').trim() || raw;
+            return this.t('add_device_pubkey_err_key_unavailable', { detail });
+        }
+        if (this._isIdentityUnlockError?.(error) && raw) {
+            return raw;
+        }
+        if (raw) {
+            return this.t('add_device_pubkey_err_generic', { message: raw });
+        }
+        return this.t('add_device_direct_pubkey_missing');
+    }
+
     async _loadDirectPublicKey() {
         const generation = this._setupGeneration;
         const retryBtn = document.querySelector('[data-act="direct-guide-retry"]');
@@ -4451,8 +4476,7 @@
                 try {
                     publicKey = await this._getIdentityPublicKeySSH({ global: true }, { key: 'unlock_identity_action_add_device' }) || '';
                 } catch (e) {
-                    failure = this._isIdentityUnlockError?.(e) ? e.message
-                        : this.t('add_device_key_failed', { message: String(e?.message || e) });
+                    failure = this._formatDirectPubkeyError(e);
                 }
             } else if (this.cryptoReady && this._identity) {
                 publicKey = this._identityPublicKeyWithClientName() || '';

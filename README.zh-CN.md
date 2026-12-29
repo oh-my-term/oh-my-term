@@ -30,15 +30,18 @@ cargo build --locked --release -p omtc
 
 如果连不上，先看 `./target/release/omtc status`，确认进程正在运行，再用 `./target/release/omtc tofu` 核对实际监听端口。默认从 4222 开始尝试，端口被占用时会顺延到 4242。
 
-## 仓库结构
+## 模块命名与仓库结构
 
-| 组件 | 源码 | 用途 |
-|---|---|---|
-| omtc | [命令行](crates/omtc) · [终端运行时](crates/omtc-lib) · [启动器](crates/omtc-launcher) | 在设备上运行和保留会话 |
-| omtn | [桌面](crates/omtn-desktop) · [移动端](crates/omtn-android) | 原生应用，支持直连 |
-| omta | [界面源码](web) · [更新器](crates/omta-updater) | 桌面和移动应用共用的签名界面包 |
-| omts | [服务](crates/omts) · [MySQL 存储](crates/omts-storage) | 登录、设备注册和连接中继 |
-| 共享代码 | [协议](proto/omt_v3.proto) · [通用类型](crates/omt-common) · [P2P](crates/omt-p2p) · [设备互联](crates/omt-peer) · [密码认证](crates/omt-pake-wasm) | 两端协商连接、验证身份并交换数据 |
+项目核心模块统一以 `omt`（Oh My Term）加单个字母后缀命名，分别对应不同职责：
+
+| 模块 | 命名含义 | 源码 | 作用 |
+|---|---|---|---|
+| `omts` | **S**erver（服务端） | [服务](crates/omts) · [MySQL 存储](crates/omts-storage) | 负责账号登录、设备注册发现和加密流量中继，也可单独部署为纯中继 / DERP 节点 |
+| `omtc` | **C**lient（设备端） | [命令行](crates/omtc) · [终端运行时](crates/omtc-lib) · [启动器](crates/omtc-launcher) | 安装在被连接机器上，负责托管并保活终端（PTY）与编码助手（ACP）会话 |
+| `omtn` | **N**ative（原生客户端） | [桌面](crates/omtn-desktop) · [移动端](crates/omtn-android) | 桌面端（macOS/Windows/Linux）和移动端（iOS/Android）原生外壳，提供直连/P2P 传输、本地密钥库，并负责验签加载 `omta` |
+| `omta` | **A**ssets（界面资源包） | [界面源码](web) · [更新器](crates/omta-updater) | 桌面和移动应用共用的 Ed25519 签名界面包（终端、Agent 对话、软键盘、文件管理、Osan 等），支持独立热更新 |
+| `omtd` | **D**istribution（发布分发通道） | [发布脚本](scripts/release) · [nginx 模板](deploy/nginx) | 签名发布产物集合与下载镜像（含 `metainfo.json`、`omta-update.json`、各平台 `omtc`/`omtn` 安装包与安装脚本），承载于 GitHub Releases、Gitee 或内网自建镜像 |
+| 共享代码 | — | [协议](proto/omt_v3.proto) · [通用类型](crates/omt-common) · [P2P](crates/omt-p2p) · [设备互联](crates/omt-peer) · [密码认证](crates/omt-pake-wasm) | 两端协商连接、验证身份并交换端到端加密数据 |
 
 ## 使用编码助手参与开发
 

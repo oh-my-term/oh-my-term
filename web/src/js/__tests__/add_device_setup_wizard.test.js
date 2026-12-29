@@ -894,7 +894,7 @@ describe('Unified Add Device single-modal flow', () => {
         expect(next.hidden).toBe(true);
         expect(retry.hidden).toBe(false);
         await actions['direct-guide-retry']();
-        expect(byId('setupDirectAuthPubkeyStatus').textContent).toContain('Later');
+        expect(byId('setupDirectAuthPubkeyStatus').textContent).toContain('Skip');
         expect(next.disabled).toBe(true);
         await actions['direct-guide-retry']();
         expect(byId('setupDirectAuthPubkey').textContent).toBe('ssh-ed25519 TESTKEY');
@@ -1065,7 +1065,13 @@ describe('Unified Add Device single-modal flow', () => {
         expect(byId('setupDirectWindowsCmd').textContent).toBe('');
         expect(byId('setupDirectInstallPubkeyNotice').hidden).toBe(false);
         expect(byId('setupDirectInstallPubkeyRetry').hidden).toBe(false);
-        expect(byId('setupDirectInstallPubkeyStatus').textContent).toContain('window main is not bound to an active profile');
+        expect(byId('setupDirectInstallPubkeyStatus').textContent).toContain('update the desktop app');
+        expect(byId('setupDirectInstallPubkeyStatus').textContent).not.toContain('window main is not bound');
+        expect(byId('setupDirectAuthPubkeyStatus').textContent).toContain('update the desktop app');
+        expect(app._formatDirectPubkeyError(Object.assign(new Error('cancelled'), { name: 'IdentityUnlockError', code: 'cancelled' })))
+            .toContain('Identity key unlock was cancelled');
+        expect(app._formatDirectPubkeyError(new Error('key_file_invalid: unsupported key')))
+            .toContain('unsupported key');
 
         // Switching OS while pubkey is missing keeps both command panes hidden.
         app._switchDirectSetupOs('windows');
