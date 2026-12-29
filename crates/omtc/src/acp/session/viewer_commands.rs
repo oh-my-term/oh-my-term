@@ -708,6 +708,39 @@ impl AcpSession {
         });
     }
 
+    pub(in crate::acp) async fn handle_acp_quota_status_update(
+        self: &Arc<Self>,
+        params: Value,
+        my_gen: u64,
+    ) {
+        let agent_id = self.agent_id.clone();
+        let Some(mut quota) =
+            crate::acp_quota::parse_acp_quota_status(&params, &agent_id, None, now_ms())
+        else {
+            return;
+        };
+        let Ok(quota) = tokio::task::spawn_blocking(move || {
+            crate::acp_quota::enrich_claude_acp_quota(&mut quota);
+            quota
+        })
+        .await
+        else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.child_gen != my_gen || st.provider_id.is_some() || st.deleted {
+            return;
+        }
+        let ev = json!({
+            "type": "subscription_quota",
+            "quota": quota,
+        });
+        if st.latest_subscription_quota.as_ref() != Some(&ev) {
+            st.latest_subscription_quota = Some(ev.clone());
+            st.emit_event(ev);
+        }
+    }
+
     pub(crate) fn spawn_refresh_subscription_quota(self: &Arc<Self>, force: bool) {
         let Some(spec) = omt_common::acp_agents::BuiltinAcpAgent::from_id(&self.agent_id)
             .map(omt_common::acp_agents::BuiltinAcpAgent::spec)
@@ -717,26 +750,53 @@ impl AcpSession {
         if spec.quota_probe == omt_common::acp_agents::AcpQuotaProbe::None {
             return;
         }
-        let session_cwd = {
+        let (session_cwd, live_quota_rpc) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.provider_id.is_some() {
                 return;
             }
-            st.cwd.clone()
+            let rpc = (st.supports_quota_status && st.running && !st.sleeping && st.acp_session_id.is_some())
+                .then_some(st.child_gen);
+            (st.cwd.clone(), rpc)
         };
         let session = self.clone();
         let agent_id = self.agent_id.clone();
         tokio::spawn(async move {
-            let agent_cmd = crate::acp_registry::resolve_agent(&agent_id)
-                .ok()
-                .map(|desc| desc.command);
-            let quota_opt = crate::acp_quota::fetch_subscription_quota(
-                &agent_id,
-                agent_cmd.as_deref(),
-                Some(session_cwd.as_str()),
-                force,
-            )
-            .await;
+            let mut quota_opt = None;
+            if let Some(child_gen) = live_quota_rpc
+                && let Ok(reply) = session
+                    .send_rpc_request_checked(
+                        "quota/status",
+                        json!({}),
+                        Some(Duration::from_secs(8)),
+                        child_gen,
+                        |_| Ok(()),
+                    )
+                    .await
+                && let Some(mut quota) =
+                    crate::acp_quota::parse_acp_quota_status(&reply, &agent_id, None, now_ms())
+            {
+                if let Ok(enriched) = tokio::task::spawn_blocking(move || {
+                    crate::acp_quota::enrich_claude_acp_quota(&mut quota);
+                    quota
+                })
+                .await
+                {
+                    quota_opt = Some(enriched);
+                }
+            }
+            if quota_opt.is_none() {
+                let agent_cmd = crate::acp_registry::resolve_agent(&agent_id)
+                    .ok()
+                    .map(|desc| desc.command);
+                quota_opt = crate::acp_quota::fetch_subscription_quota(
+                    &agent_id,
+                    agent_cmd.as_deref(),
+                    Some(session_cwd.as_str()),
+                    force,
+                )
+                .await;
+            }
             let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.provider_id.is_some() || st.deleted {
                 return;

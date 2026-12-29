@@ -75,11 +75,10 @@ impl AcpSession {
 
     pub(in crate::acp) fn build_claude_session_meta_from_state(&self) -> Option<Value> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let thought_level = config_option_value(
+        let thought_level = thought_level_config_value(
             st.latest_config_options
                 .as_ref()
                 .or(st.resuming_config_options.as_ref()),
-            "thought_level",
         );
         self.build_claude_session_meta(
             st.active_proxy_env.as_ref(),
@@ -536,6 +535,7 @@ impl AcpSession {
             .or_else(|| init_res.get("agent_capabilities"));
         let (supports_load_session, supports_list_sessions, supports_fork_session) =
             parse_session_capabilities(agent_caps);
+        let supports_quota_status = parse_quota_capability(agent_caps);
         let prompt_capabilities = parse_prompt_capabilities(&init_res, agent_caps);
         let agent_info = init_res
             .get("agentInfo")
@@ -713,6 +713,7 @@ impl AcpSession {
             st.startup_model_target = wanted_model;
             st.check_prompt_model(&self.agent_id)?;
             st.unprompted_local = unprompted_local;
+            st.supports_quota_status = supports_quota_status;
             st.record_agent_ready(AgentReady {
                 acp_session_id: &acp_session_id,
                 supports_load_session,

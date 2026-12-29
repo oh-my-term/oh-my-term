@@ -1287,6 +1287,150 @@ async fn probe_claude(
     cached.map(|(_, q)| q)
 }
 
+pub(crate) fn parse_acp_quota_status(
+    doc: &Value,
+    agent_id: &str,
+    plan_hint: Option<String>,
+    ts_ms: u64,
+) -> Option<SubscriptionQuota> {
+    let pools = doc.get("pools")?.as_array()?;
+    let mut groups = Vec::new();
+    let agent_lower = agent_id.trim().to_ascii_lowercase();
+    let default_group_name = match agent_lower.as_str() {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        other if !other.is_empty() => other,
+        _ => "Default",
+    };
+
+    for pool in pools {
+        let Some(pool_obj) = pool.as_object() else {
+            continue;
+        };
+        let pool_id = pool_obj
+            .get("poolId")
+            .or_else(|| pool_obj.get("pool_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let pool_label = pool_obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_group_name);
+        let Some(meters) = pool_obj.get("meters").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut windows = Vec::new();
+        for meter in meters {
+            let Some(meter_obj) = meter.as_object() else {
+                continue;
+            };
+            let Some(used_pct) = meter_obj
+                .get("usedPercent")
+                .or_else(|| meter_obj.get("used_percent"))
+                .and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            let meter_id = meter_obj
+                .get("meterId")
+                .or_else(|| meter_obj.get("meter_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let raw_window = meter_obj
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let (win_name, win_minutes) = match (raw_window, meter_id) {
+                ("PT5H", _) | (_, "five_hour") => ("5h".to_string(), 300u32),
+                ("P1D", _) | (_, "daily") => ("daily".to_string(), 1_440u32),
+                ("P7D", _) => ("weekly".to_string(), 10_080u32),
+                ("P30D", _) | (_, "monthly_cap") | (_, "monthly") => ("monthly".to_string(), 43_200u32),
+                (_, id) if id.starts_with("seven_day") => ("weekly".to_string(), 10_080u32),
+                (w, _) if !w.is_empty() => window_name_to_minutes(w),
+                (_, id) if !id.is_empty() => window_name_to_minutes(id),
+                _ => ("weekly".to_string(), 10_080u32),
+            };
+            let resets_at = meter_obj
+                .get("resetsAt")
+                .or_else(|| meter_obj.get("resets_at"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            windows.push(QuotaWindow {
+                window: win_name,
+                window_minutes: win_minutes,
+                remaining_pct: used_percent_to_remaining(used_pct),
+                resets_at,
+                resets_at_ms: None,
+            });
+        }
+        if windows.is_empty() {
+            continue;
+        }
+        sort_windows(&mut windows);
+        let (group_name, models_hint) = if pool_id == "plan" {
+            (default_group_name.to_string(), None)
+        } else if pool_id.starts_with("seven_day_") {
+            let model = pool_label
+                .strip_suffix(" weekly")
+                .or_else(|| pool_label.strip_suffix(" Weekly"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pool_label);
+            let name = if default_group_name == "Claude" && !model.starts_with("Claude") {
+                format!("Claude {model}")
+            } else {
+                model.to_string()
+            };
+            (name, Some(model.to_string()))
+        } else {
+            (pool_label.to_string(), None)
+        };
+        groups.push(QuotaGroup {
+            name: group_name,
+            models_hint,
+            windows,
+        });
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    Some(SubscriptionQuota {
+        agent_id: agent_id.trim().to_ascii_lowercase(),
+        plan: plan_hint,
+        updated_at_ms: ts_ms,
+        groups,
+        banked_resets: Vec::new(),
+    })
+}
+
+pub(crate) fn enrich_claude_acp_quota(quota: &mut SubscriptionQuota) {
+    if !quota.agent_id.eq_ignore_ascii_case("claude") {
+        return;
+    }
+    if quota.plan.is_none() {
+        quota.plan = read_claude_plan_hint();
+    }
+    if let Some(claude_json_path) = claude_state_json_path()
+        && let Some((_, cached)) =
+            read_claude_cached_usage_from(&claude_json_path, quota.plan.clone(), quota.updated_at_ms)
+    {
+        if quota.plan.is_none() {
+            quota.plan = cached.plan;
+        }
+        if quota.banked_resets.is_empty() && !cached.banked_resets.is_empty() {
+            quota.banked_resets = cached.banked_resets;
+        }
+    }
+}
+
 pub(crate) async fn fetch_subscription_quota(
     agent_id: &str,
     agent_cmd: Option<&str>,
@@ -1649,5 +1793,77 @@ mod tests {
         // Second entry accounts for availableCount(2) - detailed(1) = 1 extra credit.
         assert_eq!(q.banked_resets[1].remaining_count, 1);
         assert!(q.banked_resets[1].direct_consume);
+    }
+
+    #[test]
+    fn parses_acp_quota_status_pools_for_claude() {
+        let doc = serde_json::json!({
+            "pools": [
+                {
+                    "poolId": "plan",
+                    "label": "Plan usage",
+                    "state": "available",
+                    "meters": [
+                        {
+                            "meterId": "five_hour",
+                            "label": "5-hour limit",
+                            "usedPercent": 23.4,
+                            "window": "PT5H",
+                            "resetsAt": "2026-12-29T16:00:00.000Z",
+                            "status": "ok"
+                        },
+                        {
+                            "meterId": "seven_day",
+                            "label": "Weekly limit",
+                            "usedPercent": 41.0,
+                            "window": "P7D",
+                            "resetsAt": "2027-01-03T00:00:00.000Z",
+                            "status": "ok"
+                        }
+                    ]
+                },
+                {
+                    "poolId": "seven_day_opus",
+                    "label": "Opus weekly",
+                    "state": "available",
+                    "meters": [
+                        {
+                            "meterId": "seven_day",
+                            "label": "Weekly limit",
+                            "usedPercent": 60.0,
+                            "window": "P7D",
+                            "resetsAt": "2027-01-03T00:00:00.000Z"
+                        }
+                    ]
+                },
+                {
+                    "poolId": "extra_usage",
+                    "label": "Extra usage",
+                    "state": "unavailable",
+                    "meters": []
+                }
+            ]
+        });
+        let q = parse_acp_quota_status(&doc, "claude", Some("max".into()), 1_700_000_000_000)
+            .expect("should parse pools");
+        assert_eq!(q.agent_id, "claude");
+        assert_eq!(q.plan.as_deref(), Some("max"));
+        assert_eq!(q.groups.len(), 2);
+        assert_eq!(q.groups[0].name, "Claude");
+        assert_eq!(q.groups[0].windows.len(), 2);
+        assert_eq!(q.groups[0].windows[0].window, "5h");
+        assert_eq!(q.groups[0].windows[0].remaining_pct, 77);
+        assert_eq!(
+            q.groups[0].windows[0].resets_at.as_deref(),
+            Some("2026-12-29T16:00:00.000Z")
+        );
+        assert_eq!(q.groups[0].windows[1].window, "weekly");
+        assert_eq!(q.groups[0].windows[1].remaining_pct, 59);
+        assert_eq!(q.groups[1].name, "Claude Opus");
+        assert_eq!(q.groups[1].models_hint.as_deref(), Some("Opus"));
+        assert_eq!(q.groups[1].windows[0].remaining_pct, 40);
+
+        // Empty pools returns None so callers can fall back cleanly.
+        assert!(parse_acp_quota_status(&serde_json::json!({ "pools": [] }), "claude", None, 1).is_none());
     }
 }

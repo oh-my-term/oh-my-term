@@ -29,7 +29,7 @@ pub(super) fn target(agent: &AcpAgentDescriptor) -> Option<(&'static str, &'stat
         return None;
     }
     let (pkg, key) = match agent.id.as_str() {
-        "claude" => ("@zed-industries/claude-code-acp", "7b8cde7936c78aff"),
+        "claude" => ("@agentclientprotocol/claude-agent-acp", "d820eb7d96bc2600"),
         "codex" => ("@agentclientprotocol/codex-acp", "4877722a062902ce"),
         "pi" => ("@openma/pi-acp", "1838d32e444bd871"),
         _ => return None,
@@ -39,7 +39,7 @@ pub(super) fn target(agent: &AcpAgentDescriptor) -> Option<(&'static str, &'stat
 
 fn preferred_bin_name(agent_id: &str) -> Option<&'static str> {
     match agent_id {
-        "claude" => Some("claude-code-acp"),
+        "claude" => Some("claude-agent-acp"),
         "codex" => Some("codex-acp"),
         "pi" => Some("openma-pi-acp"),
         _ => None,
@@ -369,8 +369,8 @@ pub(crate) async fn repair(id: &str) -> Outcome {
 mod tests {
     use super::*;
 
-    const PKG: &str = "@zed-industries/claude-code-acp";
-    const KEY: &str = "7b8cde7936c78aff";
+    const PKG: &str = "@agentclientprotocol/claude-agent-acp";
+    const KEY: &str = "d820eb7d96bc2600";
 
     fn agent() -> AcpAgentDescriptor {
         AcpAgentDescriptor {
@@ -445,7 +445,7 @@ mod tests {
         fs::write(pkg_dir.join("dist/index.js"), "console.log('ok');").unwrap();
         fs::write(
             pkg_dir.join("package.json"),
-            json!({"name": PKG, "bin": {"claude-code-acp": "./dist/index.js"}}).to_string(),
+            json!({"name": PKG, "bin": {"claude-agent-acp": "./dist/index.js"}}).to_string(),
         )
         .unwrap();
 
@@ -458,7 +458,7 @@ mod tests {
         fixture(&dir, true);
         fs::write(
             pkg_dir.join("package.json"),
-            json!({"name": PKG, "bin": {"claude-code-acp": "./dist/index.js"}}).to_string(),
+            json!({"name": PKG, "bin": {"claude-agent-acp": "./dist/index.js"}}).to_string(),
         )
         .unwrap();
         let launched = cached_direct_launch_in(&a, root, fake_node.clone())
@@ -472,7 +472,7 @@ mod tests {
         // Traversal in package.json bin is rejected.
         fs::write(
             pkg_dir.join("package.json"),
-            json!({"name": PKG, "bin": {"claude-code-acp": "../escape.js"}}).to_string(),
+            json!({"name": PKG, "bin": {"claude-agent-acp": "../escape.js"}}).to_string(),
         )
         .unwrap();
         assert_eq!(cached_direct_launch_in(&a, root, fake_node), None);
@@ -515,6 +515,56 @@ mod tests {
         drop(lock);
         assert_eq!(repair_at(&a, root, PKG, KEY).await, Outcome::Failed);
         assert_eq!(incomplete(&root.join(KEY), PKG), Some(true));
+    }
+
+    #[test]
+    fn claude_agent_acp_does_not_force_host_claude_executable_and_parses_effort_and_quota() {
+        // New `@agentclientprotocol/claude-agent-acp` bundles a newer Claude CLI
+        // and must NOT have `CLAUDE_CODE_EXECUTABLE` forced onto a potentially older host `claude`.
+        let new_npx = agent();
+        let cmd_new_npx =
+            agent_command_with_options(&new_npx, &HashMap::new(), Path::new("."), false, false)
+                .unwrap();
+        let env_new_npx: HashMap<_, _> = cmd_new_npx.as_std().get_envs().collect();
+        assert!(!env_new_npx.contains_key(std::ffi::OsStr::new("CLAUDE_CODE_EXECUTABLE")));
+
+        let new_native = AcpAgentDescriptor {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            command: "/usr/local/bin/claude-agent-acp".into(),
+            args: Vec::new(),
+            source: "native".into(),
+            env: HashMap::new(),
+            available: true,
+            install_hint: String::new(),
+        };
+        let cmd_new_native =
+            agent_command_with_options(&new_native, &HashMap::new(), Path::new("."), false, false)
+                .unwrap();
+        let env_new_native: HashMap<_, _> = cmd_new_native.as_std().get_envs().collect();
+        assert!(!env_new_native.contains_key(std::ffi::OsStr::new("CLAUDE_CODE_EXECUTABLE")));
+
+        // `thought_level_config_value` recognizes both new `id: "effort"` (`category: "thought_level"`)
+        // and legacy `id: "thought_level"`, while skipping the `"default"` sentinel.
+        let new_opts = json!([
+            { "id": "effort", "category": "thought_level", "currentValue": "high" }
+        ]);
+        assert_eq!(super::super::thought_level_config_value(Some(&new_opts)), Some("high"));
+
+        let default_opts = json!([
+            { "id": "effort", "category": "thought_level", "currentValue": "default" }
+        ]);
+        assert_eq!(super::super::thought_level_config_value(Some(&default_opts)), None);
+
+        let legacy_opts = json!([
+            { "id": "thought_level", "category": "thought_level", "currentValue": "max" }
+        ]);
+        assert_eq!(super::super::thought_level_config_value(Some(&legacy_opts)), Some("max"));
+
+        // `parse_quota_capability` matches ACP `agentCapabilities.quota`.
+        assert!(super::super::parse_quota_capability(Some(&json!({ "quota": {} }))));
+        assert!(!super::super::parse_quota_capability(Some(&json!({ "quota": false }))));
+        assert!(!super::super::parse_quota_capability(Some(&json!({}))));
     }
 
     #[tokio::test]

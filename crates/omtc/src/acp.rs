@@ -99,11 +99,20 @@ pub(crate) fn agent_command_with_options(
         crate::acp_registry::configure_pi_sdk(command.as_std_mut(), cwd);
     }
     if descriptor.id == "claude" && (descriptor.source == "native" || npx_repair::target(descriptor).is_some()) {
-        // The adapter bundles an older CLI with its own model catalog. Use
-        // the installed Claude Code for first-party sessions and sign-in.
+        // Legacy `@zed-industries/claude-code-acp` bundled an older CLI; inject
+        // host `claude` only for it. `@agentclientprotocol/claude-agent-acp`
+        // bundles its own newer native CLI and fails startup if forced onto an
+        // older host `claude` (< minimumClaudeCodeVersion).
+        let is_legacy_claude_code_acp = Path::new(&descriptor.command)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new("claude-code-acp")))
+            || descriptor.args.iter().any(|a| a.contains("@zed-industries/claude-code-acp"));
         let executable = "CLAUDE_CODE_EXECUTABLE";
-        if !use_proxy && !extra_env.contains_key(executable)
-            && !descriptor.env.contains_key(executable) && std::env::var_os(executable).is_none()
+        if is_legacy_claude_code_acp
+            && !use_proxy
+            && !extra_env.contains_key(executable)
+            && !descriptor.env.contains_key(executable)
+            && std::env::var_os(executable).is_none()
             && let Some(path) = crate::acp_registry::find_executable("claude")
             && path.is_absolute()
             && (!cfg!(windows) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
@@ -894,6 +903,7 @@ struct SessionState {
     supports_load_session: bool,
     supports_list_sessions: bool,
     supports_fork_session: bool,
+    supports_quota_status: bool,
     active_goal: Option<AcpGoalState>,
     goal_rev: u64,
     active_turn_goal_rev: u64,
@@ -1575,6 +1585,20 @@ fn config_option_value<'a>(options: Option<&'a Value>, id: &str) -> Option<&'a s
     config_option(options, id).and_then(config_option_current_value)
 }
 
+fn thought_level_config_value(options: Option<&Value>) -> Option<&str> {
+    options?
+        .as_array()?
+        .iter()
+        .find(|option| {
+            option["category"] == "thought_level"
+                || option["id"] == "thought_level"
+                || option["id"] == "effort"
+        })
+        .and_then(config_option_current_value)
+        .map(str::trim)
+        .filter(|val| !val.is_empty() && !val.eq_ignore_ascii_case("default"))
+}
+
 fn native_permission_observation(mode: Option<&str>) -> NativePermission {
     match mode.filter(|mode| !mode.is_empty()) {
         Some(mode) => NativePermission::Current(truncate_str(mode, 256)),
@@ -2104,6 +2128,13 @@ fn parse_session_capabilities(agent_caps: Option<&Value>) -> (bool, bool, bool) 
         .map(|v| !v.is_null() && *v != Value::Bool(false))
         .unwrap_or(false);
     (load, list, fork)
+}
+
+fn parse_quota_capability(agent_caps: Option<&Value>) -> bool {
+    agent_caps
+        .and_then(|c| c.get("quota"))
+        .map(|v| !v.is_null() && *v != Value::Bool(false))
+        .unwrap_or(false)
 }
 
 fn now_ms() -> u64 {

@@ -1602,7 +1602,7 @@
                     ? 'irm https://antigravity.google/cli/install.ps1 | iex'
                     : 'curl -fL --progress-bar --retry 3 --retry-delay 2 --connect-timeout 15 https://antigravity.google/cli/install.sh | bash';
             case 'claude':
-                base = `npm install -g ${npmFlags} @anthropic-ai/claude-code @zed-industries/claude-code-acp`;
+                base = `npm install -g ${npmFlags} @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp`;
                 break;
             case 'codex':
                 base = `npm install -g ${npmFlags} @openai/codex @agentclientprotocol/codex-acp`;
@@ -1633,7 +1633,7 @@
         const id = String(agentId || '').trim().toLowerCase();
         const npmFlags = '--no-audit --no-fund --fetch-retries=5 --loglevel=info';
         const pkgMap = {
-            claude: '@zed-industries/claude-code-acp',
+            claude: '@agentclientprotocol/claude-agent-acp',
             codex: '@agentclientprotocol/codex-acp',
             pi: '@openma/pi-acp',
         };

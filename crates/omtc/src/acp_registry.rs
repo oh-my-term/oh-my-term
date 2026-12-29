@@ -766,8 +766,8 @@ fn discover_builtin_agent(
             }
         }
         BuiltinAcpAgent::Claude => {
-            if let Some(bin) = find_executable("claude-code-acp")
-                .or_else(|| find_executable("claude-agent-acp"))
+            if let Some(bin) = find_executable("claude-agent-acp")
+                .or_else(|| find_executable("claude-code-acp"))
             {
                 Some(AcpAgentDescriptor {
                     id: spec.id.into(),
@@ -786,22 +786,22 @@ fn discover_builtin_agent(
                     id: spec.id.into(),
                     name: spec.display_name.into(),
                     command: npx.to_string_lossy().into_owned(),
-                    args: vec!["-y".into(), "@zed-industries/claude-code-acp".into()],
+                    args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()],
                     env: HashMap::new(),
                     available: true,
                     source: "adapter".into(),
-                    install_hint: "npm i -g @zed-industries/claude-code-acp".into(),
+                    install_hint: "npm i -g @agentclientprotocol/claude-agent-acp".into(),
                 })
             } else {
                 Some(AcpAgentDescriptor {
                     id: spec.id.into(),
                     name: spec.display_name.into(),
-                    command: "claude-code-acp".into(),
+                    command: "claude-agent-acp".into(),
                     args: Vec::new(),
                     env: HashMap::new(),
                     available: false,
                     source: "adapter".into(),
-                    install_hint: "Install `claude` + `npm i -g @zed-industries/claude-code-acp`"
+                    install_hint: "Install `claude` + `npm i -g @agentclientprotocol/claude-agent-acp`"
                         .into(),
                 })
             }
@@ -977,7 +977,7 @@ pub(crate) fn refresh_installed_agent(agent: &str, adapter: bool) -> bool {
     let mut cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
     *cache = None;
     let bins: &[&str] = match agent {
-        "claude" => &["claude-code-acp", "claude"],
+        "claude" => &["claude-agent-acp", "claude-code-acp", "claude"],
         "codex" => &["codex-acp", "codex"],
         "pi" => &["pi-acp", "pi"],
         "antigravity" => &["agy"],

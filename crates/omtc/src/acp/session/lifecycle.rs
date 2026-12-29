@@ -208,11 +208,10 @@ impl AcpSession {
                 current_acp_model(st.latest_models.as_ref(), st.latest_config_options.as_ref())
                     == Some(*model)
             });
-            let thought = config_option_value(
+            let thought = thought_level_config_value(
                 st.latest_config_options
                     .as_ref()
                     .or(st.resuming_config_options.as_ref()),
-                "thought_level",
             )
             .map(String::from);
             (
@@ -420,6 +419,7 @@ impl AcpSession {
             .get("agentCapabilities")
             .or_else(|| init_val.get("agent_capabilities"));
         let (supports_load, supports_list, supports_fork) = parse_session_capabilities(init_caps);
+        let supports_quota = parse_quota_capability(init_caps);
         let resumed_prompt_caps = parse_prompt_capabilities(&init_val, init_caps);
         let resumed_agent_info = init_val
             .get("agentInfo")
@@ -757,6 +757,7 @@ impl AcpSession {
                 st.supports_load_session = supports_load;
                 st.supports_list_sessions = supports_list;
                 st.supports_fork_session = supports_fork;
+                st.supports_quota_status = supports_quota;
                 if resumed_prompt_caps.is_some() {
                     st.prompt_capabilities = resumed_prompt_caps.clone();
                 }

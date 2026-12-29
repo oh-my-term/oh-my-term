@@ -135,6 +135,7 @@ impl AcpSession {
             .get("agentCapabilities")
             .or_else(|| init_val.get("agent_capabilities"));
         let (supports_load, supports_list, supports_fork) = parse_session_capabilities(init_caps);
+        let supports_quota = parse_quota_capability(init_caps);
         let prompt_caps = parse_prompt_capabilities(&init_val, init_caps);
         let agent_info = init_val
             .get("agentInfo")
@@ -152,11 +153,10 @@ impl AcpSession {
 
         let current_thought_level = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            config_option_value(
+            thought_level_config_value(
                 st.latest_config_options
                     .as_ref()
                     .or(st.resuming_config_options.as_ref()),
-                "thought_level",
             )
             .map(String::from)
         };
@@ -343,6 +343,7 @@ impl AcpSession {
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.supports_quota_status = supports_quota;
             st.commit_respawn_child_caps(RespawnCaps {
                 new_lease: new_lease.take(),
                 new_proxy_env: new_proxy_env.take(),

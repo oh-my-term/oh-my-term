@@ -152,6 +152,12 @@ impl AcpSession {
             if method == "session/update" {
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 self.handle_session_update(params, my_gen);
+            } else if method == "quota/status_update" {
+                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                let session = self.clone();
+                tokio::spawn(async move {
+                    session.handle_acp_quota_status_update(params, my_gen).await;
+                });
             }
             return;
         }

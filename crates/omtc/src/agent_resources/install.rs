@@ -24,8 +24,8 @@ static JOBS: LazyLock<Mutex<HashMap<String, Job>>> = LazyLock::new(Default::defa
 
 fn packages(agent: &str, adapter: bool) -> Result<&'static str> {
     Ok(match (agent, adapter) {
-        ("claude", false) => "@anthropic-ai/claude-code @zed-industries/claude-code-acp",
-        ("claude", true) => "@zed-industries/claude-code-acp",
+        ("claude", false) => "@anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp",
+        ("claude", true) => "@agentclientprotocol/claude-agent-acp",
         ("codex", false) => "@openai/codex @agentclientprotocol/codex-acp",
         ("codex", true) => "@agentclientprotocol/codex-acp",
         ("pi", false) => "@earendil-works/pi-coding-agent@1 @openma/pi-acp",
