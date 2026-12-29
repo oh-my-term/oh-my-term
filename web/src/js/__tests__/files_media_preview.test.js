@@ -309,4 +309,105 @@ describe('Files media preview', () => {
         expect(document.getElementById('fileEditorEncoding').textContent).toBe('GBK');
     });
 
+    it('renders a full-featured video player with play/pause, seek, speed, zoom/fit, mute, and fullscreen', async () => {
+        const app = loadApp();
+        app._fetchFileBytes = async function(path) {
+            this.sent.push({ type: 'fetch_chunks', cwd: path });
+            return { bytes: new Uint8Array([0x00, 0x00, 0x00, 0x18]), name: 'clip.mp4', totalSize: 4 };
+        };
+
+        app.fileOpen('/tmp/clip.mp4');
+        await new Promise(r => setTimeout(r, 0));
+
+        const shell = document.querySelector('[data-file-video-shell]');
+        const video = document.querySelector('#fileViewContent video.file-media-preview');
+        expect(shell).toBeTruthy();
+        expect(video).toBeTruthy();
+        expect(video.getAttribute('src')).toBe('blob:preview');
+
+        // Mock HTMLMediaElement properties/methods for jsdom
+        let paused = true;
+        let currentTime = 20;
+        Object.defineProperty(video, 'paused', { configurable: true, get: () => paused });
+        Object.defineProperty(video, 'duration', { configurable: true, value: 120 });
+        Object.defineProperty(video, 'currentTime', {
+            configurable: true,
+            get: () => currentTime,
+            set: (v) => { currentTime = v; },
+        });
+        video.play = vi.fn(() => {
+            paused = false;
+            video.dispatchEvent(new Event('play'));
+            return Promise.resolve();
+        });
+        video.pause = vi.fn(() => {
+            paused = true;
+            video.dispatchEvent(new Event('pause'));
+        });
+        video.dispatchEvent(new Event('loadedmetadata'));
+        expect(document.querySelector('[data-video-time-dur]').textContent).toBe('2:00');
+        expect(document.querySelector('[data-video-time-cur]').textContent).toBe('0:20');
+
+        // Play / Pause
+        document.querySelector('[data-video-play-btn]').click();
+        expect(video.play).toHaveBeenCalledTimes(1);
+        expect(shell.classList.contains('is-playing')).toBe(true);
+        document.querySelector('[data-video-play-btn]').click();
+        expect(video.pause).toHaveBeenCalledTimes(1);
+        expect(shell.classList.contains('is-playing')).toBe(false);
+
+        // Seek -10s / +10s
+        document.querySelector('[data-video-act="seek-fwd"]').click();
+        expect(currentTime).toBe(30);
+        document.querySelector('[data-video-act="seek-back"]').click();
+        expect(currentTime).toBe(20);
+
+        // Timeline range scrubber
+        const seekInput = document.querySelector('[data-video-seek]');
+        seekInput.value = '500';
+        seekInput.dispatchEvent(new Event('input'));
+        expect(currentTime).toBe(60);
+        expect(document.querySelector('[data-video-time-cur]').textContent).toBe('1:00');
+
+        // Playback speed menu
+        const speedMenu = document.querySelector('[data-video-speed-menu]');
+        expect(speedMenu.hidden).toBe(true);
+        document.querySelector('[data-video-act="speed-toggle"]').click();
+        expect(speedMenu.hidden).toBe(false);
+        document.querySelector('[data-video-rate="1.5"]').click();
+        expect(video.playbackRate).toBe(1.5);
+        expect(document.querySelector('[data-video-act="speed-toggle"]').textContent).toBe('1.5×');
+        expect(speedMenu.hidden).toBe(true);
+
+        // Zoom in / reset + fit/fill toggle
+        document.querySelector('[data-video-act="zoom-in"]').click();
+        expect(document.querySelector('[data-video-act="zoom-reset"]').textContent).toBe('125%');
+        expect(video.style.transform).toContain('scale(1.250)');
+        document.querySelector('[data-video-act="zoom-reset"]').click();
+        expect(document.querySelector('[data-video-act="zoom-reset"]').textContent).toBe('100%');
+        expect(video.style.transform).toBe('');
+
+        document.querySelector('[data-video-act="fit-toggle"]').click();
+        expect(video.classList.contains('is-cover')).toBe(true);
+        document.querySelector('[data-video-act="fit-toggle"]').click();
+        expect(video.classList.contains('is-cover')).toBe(false);
+
+        // Mute toggle
+        expect(video.muted).toBe(false);
+        document.querySelector('[data-video-act="mute"]').click();
+        expect(video.muted).toBe(true);
+
+        // Fullscreen toggle + Escape exit
+        document.querySelector('[data-video-fs-btn]').click();
+        expect(shell.classList.contains('is-pseudo-fullscreen')).toBe(true);
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        expect(shell.classList.contains('is-pseudo-fullscreen')).toBe(false);
+
+        // Teardown on revoke exits fullscreen cleanly
+        document.querySelector('[data-video-fs-btn]').click();
+        expect(shell.classList.contains('is-pseudo-fullscreen')).toBe(true);
+        app._revokeFilePreviewUrl();
+        expect(shell.classList.contains('is-pseudo-fullscreen')).toBe(false);
+    });
+
 });

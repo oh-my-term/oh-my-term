@@ -302,6 +302,9 @@ describe('in-preview loading progress (omta#2b)', () => {
         const meta = wrap.querySelector('[data-file-preview-meta]').textContent;
         expect(meta).toContain('50 B / 100 B');
         expect(meta).toContain('50%');
+        expect(wrap.querySelector('[data-file-preview-bytes]').textContent).toBe('50 B / 100 B');
+        expect(wrap.querySelector('[data-file-preview-pct]').textContent).toBe('50%');
+        expect(document.getElementById('fileEditorStatus').textContent).toBe('');
         expect(wrap.querySelector('[data-file-preview-fill]').style.width).toBe('50%');
 
         fetch.resolve({ bytes: new Uint8Array([37]), name: 'x.pdf', totalSize: 100 });

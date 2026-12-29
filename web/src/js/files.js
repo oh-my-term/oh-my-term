@@ -2007,6 +2007,11 @@
 
     _revokeFilePreviewUrl() {
         const state = this._fileState();
+        if (typeof state._fileVideoCleanup === 'function') {
+            const cleanup = state._fileVideoCleanup;
+            state._fileVideoCleanup = null;
+            try { cleanup(); } catch (e) {}
+        }
         if (state._fileMediaStreamId) {
             const streamId = state._fileMediaStreamId;
             state._fileMediaStreamId = null;
@@ -2175,25 +2180,35 @@
             this._filesElement('fileEditorEncoding').style.display = 'none';
             const viewEl = this._filesElement('fileViewContent');
             if (!viewEl) return;
-            viewEl.className = '';
-            const tag = mime.startsWith('video/') ? 'video' : 'audio';
-            const extraAttrs = tag === 'video' ? ' playsinline' : '';
-            viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(
-                '<div class="file-media-wrap"><' + tag + ' class="file-media-preview" controls' + extraAttrs
-                + ' preload="metadata" src="' + this.escAttr(opened.url) + '"></' + tag + '></div>'
-            );
-            const mediaEl = viewEl.querySelector(tag + '.file-media-preview');
-            if (mediaEl) {
-                let metaLoaded = false;
-                mediaEl.addEventListener('loadedmetadata', () => { metaLoaded = true; }, { once: true });
-                mediaEl.addEventListener('error', () => {
-                    if (metaLoaded) return;
-                    this._withFilesScope(scope, () => {
-                        if (this._fileState()._fileMediaStreamId !== opened.stream_id) return;
-                        this._revokeFilePreviewUrl();
-                        void this._loadPreviewBytes(path, name, 'media', mime, { disableStream: true });
-                    });
-                }, { once: true });
+            const onPreMetaError = () => {
+                this._withFilesScope(scope, () => {
+                    if (this._fileState()._fileMediaStreamId !== opened.stream_id) return;
+                    this._revokeFilePreviewUrl();
+                    void this._loadPreviewBytes(path, name, 'media', mime, { disableStream: true });
+                });
+            };
+            if (mime.startsWith('video/')) {
+                this._mountVideoPlayer(viewEl, {
+                    src: opened.url,
+                    name,
+                    mime,
+                    isStream: true,
+                    onPreMetaError,
+                });
+            } else {
+                viewEl.className = '';
+                viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(
+                    '<div class="file-media-wrap file-audio-wrap"><audio class="file-media-preview" controls'
+                    + ' preload="metadata" src="' + this.escAttr(opened.url) + '"></audio></div>'
+                );
+                const mediaEl = viewEl.querySelector('audio.file-media-preview');
+                if (mediaEl) {
+                    let metaLoaded = false;
+                    mediaEl.addEventListener('loadedmetadata', () => { metaLoaded = true; }, { once: true });
+                    mediaEl.addEventListener('error', () => {
+                        if (!metaLoaded) onPreMetaError();
+                    }, { once: true });
+                }
             }
         });
         return true;
@@ -2905,12 +2920,23 @@
     _renderPreviewProgress(seq) {
         const viewEl = this._filesElement('fileViewContent');
         if (!viewEl) return;
+        // The centered progress card carries the loading status; clearing the
+        // toolbar status prevents a cramped/truncated "Loading…" badge next to
+        // the file size on narrow mobile widths.
+        const statusEl = this._filesElement('fileEditorStatus');
+        if (statusEl) statusEl.textContent = '';
         viewEl.className = '';
         viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
             <div class="file-preview-progress" data-file-preview-progress role="status">
-                <div class="file-preview-progress-title">${this._fileTHtml('files_fetching_preview')}</div>
+                <div class="file-preview-progress-head">
+                    <div class="file-preview-progress-title">${this._fileTHtml('files_fetching_preview')}</div>
+                    <div class="file-preview-progress-speed" data-file-preview-speed></div>
+                </div>
                 <div class="file-preview-progress-bar"><div class="file-preview-progress-fill" data-file-preview-fill></div></div>
-                <div class="file-preview-progress-meta" data-file-preview-meta></div>
+                <div class="file-preview-progress-meta" data-file-preview-meta>
+                    <span class="file-preview-progress-bytes" data-file-preview-bytes></span>
+                    <span class="file-preview-progress-pct" data-file-preview-pct></span>
+                </div>
             </div>`);
         this._fileState()._previewProgressState = { seq, lastT: 0, lastBytes: 0, speed: 0 };
     }
@@ -2937,18 +2963,31 @@
             fill.classList.toggle('indeterminate', !known);
             if (known) fill.style.width = Math.max(0, Math.min(100, percent)).toFixed(1) + '%';
         }
-        const meta = wrap.querySelector('[data-file-preview-meta]');
-        if (meta) {
-            const mb = (n) => this._formatSize(n || 0);
-            let text = this._fileT('files_fetching_preview_meta', {
-                received: mb(receivedBytes),
-                total: totalSize > 0 ? mb(totalSize) : '—',
-                percent: totalSize > 0 ? Math.round(percent) : '…',
-            });
-            if (state.speed > 0) {
-                text += ' · ' + this._fileT('files_fetching_preview_speed', { speed: mb(state.speed) });
+        const mb = (n) => this._formatSize(n || 0);
+        const bytesEl = wrap.querySelector('[data-file-preview-bytes]');
+        const pctEl = wrap.querySelector('[data-file-preview-pct]');
+        const speedEl = wrap.querySelector('[data-file-preview-speed]');
+        if (bytesEl && pctEl) {
+            bytesEl.textContent = mb(receivedBytes) + ' / ' + (totalSize > 0 ? mb(totalSize) : '—');
+            pctEl.textContent = totalSize > 0 ? Math.round(percent) + '%' : '…';
+            if (speedEl) {
+                speedEl.textContent = state.speed > 0
+                    ? this._fileT('files_fetching_preview_speed', { speed: mb(state.speed) })
+                    : '';
             }
-            meta.textContent = text;
+        } else {
+            const meta = wrap.querySelector('[data-file-preview-meta]');
+            if (meta) {
+                let text = this._fileT('files_fetching_preview_meta', {
+                    received: mb(receivedBytes),
+                    total: totalSize > 0 ? mb(totalSize) : '—',
+                    percent: totalSize > 0 ? Math.round(percent) : '…',
+                });
+                if (state.speed > 0) {
+                    text += ' · ' + this._fileT('files_fetching_preview_speed', { speed: mb(state.speed) });
+                }
+                meta.textContent = text;
+            }
         }
     }
 
@@ -3296,12 +3335,515 @@
                 });
             }
         } else if (mime.startsWith('video/')) {
-            viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="file-media-wrap"><video class="file-media-preview" controls src="' + src + '"></video></div>');
+            this._mountVideoPlayer(viewEl, { src, name, mime, isStream: false });
         } else if (mime.startsWith('audio/')) {
-            viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="file-media-wrap"><audio class="file-media-preview" controls src="' + src + '"></audio></div>');
+            viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="file-media-wrap file-audio-wrap"><audio class="file-media-preview" controls src="' + this.escAttr(src) + '"></audio></div>');
         } else {
             this.fileDownload(this._fileState().fileManagerEditing);
         }
+    }
+
+    _formatMediaTime(sec) {
+        const s = Number.isFinite(sec) && sec > 0 ? Math.floor(sec) : 0;
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const r = s % 60;
+        const pad = (n) => (n < 10 ? '0' + n : String(n));
+        return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+    }
+
+    _mountVideoPlayer(viewEl, { src, name, isStream, onPreMetaError } = {}) {
+        if (!viewEl || !src) return;
+        const state = this._fileState();
+        if (typeof state._fileVideoCleanup === 'function') {
+            const prevCleanup = state._fileVideoCleanup;
+            state._fileVideoCleanup = null;
+            try { prevCleanup(); } catch (e) {}
+        }
+        viewEl.className = 'file-media-view';
+        this._applyTextWrap?.();
+
+        const t = (key, fallback) => {
+            const v = this._fileT?.(key);
+            return v && v !== key ? v : fallback;
+        };
+        const rates = [0.5, 0.75, 1, 1.25, 1.5, 2];
+        const playSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7z"/></svg>';
+        const pauseSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
+        const volSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+        const muteSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+        const fsEnterSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M21 16v3a2 2 0 0 1-2 2h-3"/></svg>';
+        const fsExitSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="M14 10l7-7"/><path d="M3 21l7-7"/></svg>';
+        const speedOptsHtml = rates.map((r) => (
+            '<button type="button" class="file-video-speed-opt' + (r === 1 ? ' is-active' : '')
+            + '" data-video-rate="' + r + '">' + r + '×</button>'
+        )).join('');
+
+        viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(''
+            + '<div class="file-media-shell file-video-shell" data-file-video-shell>'
+            + '  <div class="file-video-stage" data-file-video-stage>'
+            + '    <video class="file-media-preview file-video-el" playsinline preload="metadata" src="' + this.escAttr(src) + '"></video>'
+            + '    <button type="button" class="file-video-center-play" data-video-act="toggle-play" title="' + this.escAttr(t('files_video_play', 'Play')) + '" aria-label="' + this.escAttr(t('files_video_play', 'Play')) + '">'
+            + '      <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7z"/></svg>'
+            + '    </button>'
+            + '    <div class="file-video-hud" data-file-video-hud hidden></div>'
+            + '    <div class="file-video-fs-top" data-file-video-fs-top>'
+            + '      <span class="file-video-fs-title">' + this.escHtml(name || '') + '</span>'
+            + '      <button type="button" class="file-video-btn file-video-fs-exit" data-video-act="fullscreen" title="' + this.escAttr(t('files_exit_fullscreen', 'Exit fullscreen')) + '" aria-label="' + this.escAttr(t('files_exit_fullscreen', 'Exit fullscreen')) + '">×</button>'
+            + '    </div>'
+            + '  </div>'
+            + '  <div class="file-video-controls" data-file-video-controls>'
+            + '    <div class="file-video-progress-row">'
+            + '      <span class="file-video-time" data-video-time-cur>0:00</span>'
+            + '      <div class="file-video-scrubber">'
+            + '        <div class="file-video-track">'
+            + '          <div class="file-video-buffered" data-video-buffered></div>'
+            + '          <div class="file-video-played" data-video-played></div>'
+            + '        </div>'
+            + '        <input type="range" class="file-video-seek" data-video-seek min="0" max="1000" step="1" value="0" aria-label="' + this.escAttr(t('files_video_seek', 'Seek timeline')) + '">'
+            + '      </div>'
+            + '      <span class="file-video-time" data-video-time-dur>0:00</span>'
+            + '    </div>'
+            + '    <div class="file-video-actions-row">'
+            + '      <div class="file-video-group file-video-group-play">'
+            + '        <button type="button" class="file-video-btn" data-video-act="toggle-play" data-video-play-btn title="' + this.escAttr(t('files_video_play', 'Play')) + '" aria-label="' + this.escAttr(t('files_video_play', 'Play')) + '">' + playSvg + '</button>'
+            + '        <button type="button" class="file-video-btn file-video-text-btn" data-video-act="seek-back" title="' + this.escAttr(t('files_video_seek_back', 'Rewind 10s')) + '" aria-label="' + this.escAttr(t('files_video_seek_back', 'Rewind 10s')) + '">-10s</button>'
+            + '        <button type="button" class="file-video-btn file-video-text-btn" data-video-act="seek-fwd" title="' + this.escAttr(t('files_video_seek_fwd', 'Forward 10s')) + '" aria-label="' + this.escAttr(t('files_video_seek_fwd', 'Forward 10s')) + '">+10s</button>'
+            + '        <button type="button" class="file-video-btn" data-video-act="mute" data-video-mute-btn title="' + this.escAttr(t('files_video_mute', 'Mute')) + '" aria-label="' + this.escAttr(t('files_video_mute', 'Mute')) + '">' + volSvg + '</button>'
+            + '        <input type="range" class="file-video-volume" data-video-volume min="0" max="1" step="0.05" value="1" aria-label="' + this.escAttr(t('files_video_volume', 'Volume')) + '">'
+            + '      </div>'
+            + '      <div class="file-video-group file-video-group-view">'
+            + '        <div class="file-video-speed-wrap">'
+            + '          <button type="button" class="file-video-btn file-video-text-btn file-video-speed-btn" data-video-act="speed-toggle" title="' + this.escAttr(t('files_video_speed', 'Playback speed')) + '" aria-label="' + this.escAttr(t('files_video_speed', 'Playback speed')) + '">1×</button>'
+            + '          <div class="file-video-speed-menu" data-video-speed-menu hidden>' + speedOptsHtml + '</div>'
+            + '        </div>'
+            + '        <button type="button" class="file-video-btn file-video-text-btn" data-video-act="fit-toggle" data-video-fit-btn title="' + this.escAttr(t('files_video_fit_toggle', 'Toggle fit / fill')) + '" aria-label="' + this.escAttr(t('files_video_fit_toggle', 'Toggle fit / fill')) + '">' + this.escHtml(t('files_video_fit', 'Fit')) + '</button>'
+            + '        <button type="button" class="file-video-btn file-video-zoom-btn" data-video-act="zoom-out" title="' + this.escAttr(t('files_zoom_out', 'Zoom out')) + '" aria-label="' + this.escAttr(t('files_zoom_out', 'Zoom out')) + '">−</button>'
+            + '        <button type="button" class="file-video-btn file-video-zoom-label" data-video-act="zoom-reset" title="' + this.escAttr(t('files_zoom_reset', 'Reset zoom')) + '" aria-label="' + this.escAttr(t('files_zoom_reset', 'Reset zoom')) + '">100%</button>'
+            + '        <button type="button" class="file-video-btn file-video-zoom-btn" data-video-act="zoom-in" title="' + this.escAttr(t('files_zoom_in', 'Zoom in')) + '" aria-label="' + this.escAttr(t('files_zoom_in', 'Zoom in')) + '">+</button>'
+            + '        <button type="button" class="file-video-btn" data-video-act="fullscreen" data-video-fs-btn title="' + this.escAttr(t('files_fullscreen', 'Fullscreen')) + '" aria-label="' + this.escAttr(t('files_fullscreen', 'Fullscreen')) + '" aria-pressed="false">' + fsEnterSvg + '</button>'
+            + '      </div>'
+            + '    </div>'
+            + '  </div>'
+            + '</div>');
+
+        const shell = viewEl.querySelector('[data-file-video-shell]');
+        const stage = viewEl.querySelector('[data-file-video-stage]');
+        const video = viewEl.querySelector('video.file-media-preview');
+        const hudEl = viewEl.querySelector('[data-file-video-hud]');
+        const seekInput = viewEl.querySelector('[data-video-seek]');
+        const playedBar = viewEl.querySelector('[data-video-played]');
+        const bufferedBar = viewEl.querySelector('[data-video-buffered]');
+        const curTimeEl = viewEl.querySelector('[data-video-time-cur]');
+        const durTimeEl = viewEl.querySelector('[data-video-time-dur]');
+        const playBtn = viewEl.querySelector('[data-video-play-btn]');
+        const muteBtn = viewEl.querySelector('[data-video-mute-btn]');
+        const volInput = viewEl.querySelector('[data-video-volume]');
+        const speedBtn = viewEl.querySelector('[data-video-act="speed-toggle"]');
+        const speedMenu = viewEl.querySelector('[data-video-speed-menu]');
+        const fitBtn = viewEl.querySelector('[data-video-fit-btn]');
+        const zoomLabel = viewEl.querySelector('[data-video-act="zoom-reset"]');
+        const fsBtn = viewEl.querySelector('[data-video-fs-btn]');
+        if (!shell || !stage || !video) return;
+
+        let metaLoaded = false;
+        let scrubbing = false;
+        let zoom = 1;
+        let panX = 0;
+        let panY = 0;
+        let fitMode = 'contain';
+        let isFullscreen = false;
+        let enteredNativeFs = false;
+        let unregEsc = null;
+        let hudTimer = null;
+        let tapTimer = null;
+        let lastTapAt = 0;
+        let lastTapZone = '';
+
+        const setTrusted = (el, html) => {
+            if (el) el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
+        };
+        const showHud = (text) => {
+            if (!hudEl || !text) return;
+            hudEl.textContent = text;
+            hudEl.hidden = false;
+            clearTimeout(hudTimer);
+            hudTimer = setTimeout(() => { hudEl.hidden = true; }, 750);
+        };
+        const clampPan = () => {
+            if (zoom <= 1) {
+                panX = 0;
+                panY = 0;
+                return;
+            }
+            const maxX = Math.max(0, (stage.clientWidth * (zoom - 1)) / 2);
+            const maxY = Math.max(0, (stage.clientHeight * (zoom - 1)) / 2);
+            panX = Math.max(-maxX, Math.min(maxX, panX));
+            panY = Math.max(-maxY, Math.min(maxY, panY));
+        };
+        const applyTransform = (announce = false) => {
+            if (zoom < 1.04) zoom = 1;
+            zoom = Math.max(1, Math.min(4, zoom));
+            clampPan();
+            if (zoom === 1) {
+                video.style.transform = '';
+                stage.classList.remove('is-zoomed');
+            } else {
+                video.style.transform = 'translate3d(' + Math.round(panX) + 'px, ' + Math.round(panY) + 'px, 0) scale(' + zoom.toFixed(3) + ')';
+                stage.classList.add('is-zoomed');
+            }
+            const pct = Math.round(zoom * 100) + '%';
+            if (zoomLabel) zoomLabel.textContent = pct;
+            if (announce) showHud(pct);
+        };
+        const setFitMode = (next) => {
+            fitMode = next === 'cover' ? 'cover' : 'contain';
+            video.classList.toggle('is-cover', fitMode === 'cover');
+            const label = fitMode === 'cover' ? t('files_video_fill', 'Fill') : t('files_video_fit', 'Fit');
+            if (fitBtn) fitBtn.textContent = label;
+            showHud(label);
+        };
+        const syncPlayUi = () => {
+            const playing = !video.paused && !video.ended;
+            shell.classList.toggle('is-playing', playing);
+            setTrusted(playBtn, playing ? pauseSvg : playSvg);
+            const label = playing ? t('files_video_pause', 'Pause') : t('files_video_play', 'Play');
+            playBtn?.setAttribute('title', label);
+            playBtn?.setAttribute('aria-label', label);
+        };
+        const syncMuteUi = () => {
+            const muted = !!video.muted || video.volume === 0;
+            setTrusted(muteBtn, muted ? muteSvg : volSvg);
+            const label = muted ? t('files_video_unmute', 'Unmute') : t('files_video_mute', 'Mute');
+            muteBtn?.setAttribute('title', label);
+            muteBtn?.setAttribute('aria-label', label);
+            if (volInput) volInput.value = String(muted ? 0 : (Number.isFinite(video.volume) ? video.volume : 1));
+        };
+        const syncProgressUi = () => {
+            const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+            const cur = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0;
+            if (curTimeEl) curTimeEl.textContent = this._formatMediaTime(cur);
+            if (durTimeEl) durTimeEl.textContent = this._formatMediaTime(dur);
+            const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
+            if (playedBar) playedBar.style.width = pct.toFixed(2) + '%';
+            if (seekInput && !scrubbing) seekInput.value = String(Math.round(pct * 10));
+            if (bufferedBar && dur > 0 && video.buffered && video.buffered.length > 0) {
+                try {
+                    const end = video.buffered.end(video.buffered.length - 1);
+                    const bPct = Math.max(0, Math.min(100, (end / dur) * 100));
+                    bufferedBar.style.width = bPct.toFixed(2) + '%';
+                } catch (e) {}
+            }
+        };
+        const togglePlay = () => {
+            if (video.paused || video.ended) {
+                const p = video.play?.();
+                if (p && typeof p.catch === 'function') p.catch(() => {});
+            } else {
+                video.pause?.();
+            }
+            syncPlayUi();
+        };
+        const seekBy = (delta) => {
+            const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+            const next = Math.max(0, Math.min(dur, (Number.isFinite(video.currentTime) ? video.currentTime : 0) + delta));
+            try { video.currentTime = next; } catch (e) {}
+            syncProgressUi();
+            showHud((delta > 0 ? '+' : '') + delta + 's');
+        };
+        const setSpeed = (rate) => {
+            const next = Number(rate) || 1;
+            try { video.playbackRate = next; } catch (e) {}
+            if (speedBtn) speedBtn.textContent = next + '×';
+            speedMenu?.querySelectorAll('[data-video-rate]').forEach((btn) => {
+                btn.classList.toggle('is-active', Number(btn.getAttribute('data-video-rate')) === next);
+            });
+            if (speedMenu) speedMenu.hidden = true;
+            showHud(next + '×');
+        };
+        const setFullscreen = (next) => {
+            const want = !!next;
+            if (want === isFullscreen) return;
+            isFullscreen = want;
+            shell.classList.toggle('is-pseudo-fullscreen', isFullscreen);
+            shell.classList.remove('is-controls-hidden');
+            setTrusted(fsBtn, isFullscreen ? fsExitSvg : fsEnterSvg);
+            fsBtn?.setAttribute('aria-pressed', isFullscreen ? 'true' : 'false');
+            const fsLabel = isFullscreen
+                ? t('files_exit_fullscreen', 'Exit fullscreen')
+                : t('files_fullscreen', 'Fullscreen');
+            fsBtn?.setAttribute('title', fsLabel);
+            fsBtn?.setAttribute('aria-label', fsLabel);
+            if (isFullscreen) {
+                if (typeof this._registerPopupEscape === 'function') {
+                    unregEsc = this._registerPopupEscape(shell, () => setFullscreen(false));
+                }
+                if (typeof shell.requestFullscreen === 'function') {
+                    Promise.resolve(shell.requestFullscreen()).catch(() => {});
+                }
+            } else {
+                if (unregEsc) {
+                    try { unregEsc(); } catch (e) {}
+                    unregEsc = null;
+                }
+                if (enteredNativeFs && document.fullscreenElement === shell && typeof document.exitFullscreen === 'function') {
+                    Promise.resolve(document.exitFullscreen()).catch(() => {});
+                }
+                enteredNativeFs = false;
+            }
+            applyTransform(false);
+        };
+
+        const onFullscreenChange = () => {
+            if (document.fullscreenElement === shell) {
+                enteredNativeFs = true;
+                if (!isFullscreen) setFullscreen(true);
+            } else if (enteredNativeFs && isFullscreen) {
+                enteredNativeFs = false;
+                setFullscreen(false);
+            }
+        };
+        document.addEventListener('fullscreenchange', onFullscreenChange);
+
+        const onDocClick = (ev) => {
+            if (speedMenu && !speedMenu.hidden && !ev.target.closest?.('.file-video-speed-wrap')) {
+                speedMenu.hidden = true;
+            }
+        };
+        document.addEventListener('click', onDocClick);
+
+        const onKeyDown = (ev) => {
+            if (!document.contains(shell)) return;
+            const tag = ev.target?.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ev.target?.isContentEditable) {
+                if (ev.key === 'Escape' && isFullscreen) {
+                    ev.preventDefault();
+                    setFullscreen(false);
+                }
+                return;
+            }
+            if (ev.key === 'Escape' && isFullscreen) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                setFullscreen(false);
+            } else if (ev.key === ' ' || ev.key === 'k' || ev.key === 'K') {
+                ev.preventDefault();
+                togglePlay();
+            } else if (ev.key === 'ArrowLeft' || ev.key === 'j' || ev.key === 'J') {
+                ev.preventDefault();
+                seekBy(-10);
+            } else if (ev.key === 'ArrowRight' || ev.key === 'l' || ev.key === 'L') {
+                ev.preventDefault();
+                seekBy(10);
+            } else if (ev.key === 'm' || ev.key === 'M') {
+                ev.preventDefault();
+                video.muted = !video.muted;
+                syncMuteUi();
+            } else if (ev.key === 'f' || ev.key === 'F') {
+                ev.preventDefault();
+                setFullscreen(!isFullscreen);
+            } else if (ev.key === '+' || ev.key === '=') {
+                ev.preventDefault();
+                zoom = Math.min(4, zoom * 1.25);
+                applyTransform(true);
+            } else if (ev.key === '-') {
+                ev.preventDefault();
+                zoom = Math.max(1, zoom / 1.25);
+                applyTransform(true);
+            } else if (ev.key === '0') {
+                ev.preventDefault();
+                zoom = 1;
+                applyTransform(true);
+            }
+        };
+        document.addEventListener('keydown', onKeyDown, true);
+
+        video.addEventListener('loadedmetadata', () => {
+            metaLoaded = true;
+            syncProgressUi();
+            syncPlayUi();
+            syncMuteUi();
+        });
+        video.addEventListener('play', syncPlayUi);
+        video.addEventListener('pause', syncPlayUi);
+        video.addEventListener('ended', syncPlayUi);
+        video.addEventListener('timeupdate', syncProgressUi);
+        video.addEventListener('durationchange', syncProgressUi);
+        video.addEventListener('progress', syncProgressUi);
+        video.addEventListener('volumechange', syncMuteUi);
+        if (typeof onPreMetaError === 'function') {
+            video.addEventListener('error', () => {
+                if (!metaLoaded) onPreMetaError();
+            }, { once: true });
+        }
+
+        if (seekInput) {
+            const startScrub = () => { scrubbing = true; };
+            const endScrub = () => { scrubbing = false; syncProgressUi(); };
+            seekInput.addEventListener('pointerdown', startScrub);
+            seekInput.addEventListener('touchstart', startScrub, { passive: true });
+            seekInput.addEventListener('pointerup', endScrub);
+            seekInput.addEventListener('touchend', endScrub);
+            seekInput.addEventListener('change', endScrub);
+            seekInput.addEventListener('input', () => {
+                const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+                const frac = Math.max(0, Math.min(1, Number(seekInput.value) / 1000));
+                if (dur > 0) {
+                    const target = frac * dur;
+                    try { video.currentTime = target; } catch (e) {}
+                    if (curTimeEl) curTimeEl.textContent = this._formatMediaTime(target);
+                }
+                if (playedBar) playedBar.style.width = (frac * 100).toFixed(2) + '%';
+            });
+        }
+        if (volInput) {
+            volInput.addEventListener('input', () => {
+                const v = Math.max(0, Math.min(1, Number(volInput.value)));
+                video.volume = v;
+                video.muted = v === 0;
+                syncMuteUi();
+            });
+        }
+
+        shell.addEventListener('click', (ev) => {
+            const rateBtn = ev.target.closest?.('[data-video-rate]');
+            if (rateBtn) {
+                ev.stopPropagation();
+                setSpeed(rateBtn.getAttribute('data-video-rate'));
+                return;
+            }
+            const actBtn = ev.target.closest?.('[data-video-act]');
+            if (!actBtn) return;
+            ev.stopPropagation();
+            const act = actBtn.getAttribute('data-video-act');
+            if (act === 'toggle-play') togglePlay();
+            else if (act === 'seek-back') seekBy(-10);
+            else if (act === 'seek-fwd') seekBy(10);
+            else if (act === 'mute') {
+                video.muted = !video.muted;
+                if (!video.muted && video.volume === 0) video.volume = 1;
+                syncMuteUi();
+            } else if (act === 'speed-toggle') {
+                if (speedMenu) speedMenu.hidden = !speedMenu.hidden;
+            } else if (act === 'fit-toggle') {
+                setFitMode(fitMode === 'contain' ? 'cover' : 'contain');
+            } else if (act === 'zoom-in') {
+                zoom = Math.min(4, zoom * 1.25);
+                applyTransform(true);
+            } else if (act === 'zoom-out') {
+                zoom = Math.max(1, zoom / 1.25);
+                applyTransform(true);
+            } else if (act === 'zoom-reset') {
+                zoom = 1;
+                applyTransform(true);
+            } else if (act === 'fullscreen') {
+                setFullscreen(!isFullscreen);
+            }
+        });
+
+        // Stage gestures: wheel zoom, pinch-to-zoom, drag-to-pan when zoomed,
+        // single tap (play/pause in inline, toggle chrome in fullscreen),
+        // double tap left/right (-10s / +10s) or center (toggle 2x zoom).
+        let panLast = null;
+        let dragMoved = 0;
+        let pinching = false;
+        let pinchDist0 = 0;
+        let pinchZoom0 = 1;
+        const pinchDist = (touches) => Math.hypot(
+            touches[0].clientX - touches[1].clientX,
+            touches[0].clientY - touches[1].clientY,
+        );
+        stage.addEventListener('wheel', (ev) => {
+            ev.preventDefault();
+            zoom = Math.max(1, Math.min(4, zoom * (ev.deltaY < 0 ? 1.15 : 1 / 1.15)));
+            applyTransform(true);
+        }, { passive: false });
+        stage.addEventListener('pointerdown', (ev) => {
+            if (ev.target.closest?.('button') || pinching) return;
+            dragMoved = 0;
+            if (zoom <= 1) return;
+            panLast = { x: ev.clientX, y: ev.clientY };
+            stage.classList.add('dragging');
+            try { stage.setPointerCapture(ev.pointerId); } catch (e) {}
+        });
+        stage.addEventListener('pointermove', (ev) => {
+            if (!panLast || pinching) return;
+            const dx = ev.clientX - panLast.x;
+            const dy = ev.clientY - panLast.y;
+            dragMoved += Math.hypot(dx, dy);
+            panX += dx;
+            panY += dy;
+            panLast = { x: ev.clientX, y: ev.clientY };
+            applyTransform(false);
+        });
+        const endPan = () => {
+            panLast = null;
+            stage.classList.remove('dragging');
+        };
+        stage.addEventListener('pointerup', endPan);
+        stage.addEventListener('pointercancel', endPan);
+        stage.addEventListener('touchstart', (ev) => {
+            if (ev.touches.length !== 2) return;
+            pinching = true;
+            panLast = null;
+            pinchDist0 = pinchDist(ev.touches);
+            pinchZoom0 = zoom;
+        }, { passive: true });
+        stage.addEventListener('touchmove', (ev) => {
+            if (!pinching || ev.touches.length !== 2 || !pinchDist0) return;
+            ev.preventDefault();
+            zoom = Math.max(1, Math.min(4, pinchZoom0 * (pinchDist(ev.touches) / pinchDist0)));
+            applyTransform(true);
+        }, { passive: false });
+        const endPinch = () => { pinching = false; pinchDist0 = 0; };
+        stage.addEventListener('touchend', endPinch);
+        stage.addEventListener('touchcancel', endPinch);
+
+        stage.addEventListener('click', (ev) => {
+            if (ev.target.closest?.('button') || dragMoved >= 6) {
+                dragMoved = 0;
+                return;
+            }
+            const rect = stage.getBoundingClientRect();
+            const relX = rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
+            const zone = relX < 0.3 ? 'left' : (relX > 0.7 ? 'right' : 'center');
+            const now = Date.now();
+            if (now - lastTapAt < 260 && zone === lastTapZone) {
+                clearTimeout(tapTimer);
+                lastTapAt = 0;
+                if (zone === 'left') seekBy(-10);
+                else if (zone === 'right') seekBy(10);
+                else {
+                    zoom = zoom > 1.05 ? 1 : 2;
+                    applyTransform(true);
+                }
+                return;
+            }
+            lastTapAt = now;
+            lastTapZone = zone;
+            clearTimeout(tapTimer);
+            tapTimer = setTimeout(() => {
+                if (isFullscreen) {
+                    shell.classList.toggle('is-controls-hidden');
+                } else {
+                    togglePlay();
+                }
+            }, 220);
+        });
+
+        syncPlayUi();
+        syncMuteUi();
+        syncProgressUi();
+
+        state._fileVideoCleanup = () => {
+            clearTimeout(hudTimer);
+            clearTimeout(tapTimer);
+            document.removeEventListener('fullscreenchange', onFullscreenChange);
+            document.removeEventListener('click', onDocClick);
+            document.removeEventListener('keydown', onKeyDown, true);
+            if (isFullscreen) setFullscreen(false);
+            try { video.pause?.(); } catch (e) {}
+        };
     }
 
     // Width-based zoom: at z=1 the img falls back to the CSS fit rules; any
