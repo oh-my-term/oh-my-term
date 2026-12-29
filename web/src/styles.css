@@ -14182,6 +14182,21 @@ body.theme-light #addClientModal .setup-target-tabs {
     line-height: 1.5;
     color: var(--omt-subtle);
 }
+.setup-direct-net-mode {
+    display: grid;
+    gap: 6px;
+    margin-bottom: 4px;
+    padding: 9px 11px;
+    border: 1px solid var(--omt-border-soft);
+    border-radius: 8px;
+    background: var(--omt-surface-raised);
+}
+.setup-direct-net-tabs {
+    flex-wrap: wrap;
+}
+.setup-direct-net-hint {
+    margin: 0;
+}
 .setup-direct-stun {
     border: 1px solid var(--omt-border-soft);
     border-radius: 8px;

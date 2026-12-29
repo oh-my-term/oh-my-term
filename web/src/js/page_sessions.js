@@ -650,9 +650,10 @@
         if (!rec) return;
 
         let changed = false;
-        // `download_finished` carries the file download URL in `payload.url`, not
-        // the page's navigation URL — never overwrite `rec.url` on download events.
-        if (kind !== 'download_finished' && typeof payload.url === 'string' && payload.url.trim()
+        // `download_started` / `download_finished` carry the file download URL in
+        // `payload.url`, not the page's navigation URL — never overwrite `rec.url`.
+        const isDownloadEvent = kind === 'download_started' || kind === 'download_finished';
+        if (!isDownloadEvent && typeof payload.url === 'string' && payload.url.trim()
             && payload.url !== 'about:blank' && payload.url !== rec.url) {
             rec.url = String(payload.url).trim();
             changed = true;
@@ -744,8 +745,11 @@
                 }, 1500);
                 this._pageAutoCloseTimers.set(pageId, timer);
             }
+        } else if (kind === 'download_started') {
+            try { console.info('[omt-page-download]', JSON.stringify({ event: 'started', page_id: pageId, filename: payload.filename || '', url: payload.url || '' })); } catch (_) {}
         } else if (kind === 'download_finished') {
             rec.downloads_count = (rec.downloads_count || 0) + 1;
+            try { console.info('[omt-page-download]', JSON.stringify({ event: 'finished', page_id: pageId, filename: payload.filename || '', size_bytes: payload.size_bytes || 0, success: payload.success !== false })); } catch (_) {}
             changed = true;
         } else if (kind === 'page_hidden') {
             rec.background = true;
@@ -832,7 +836,8 @@
         // Keep local page record metadata aligned without re-saving or re-broadcasting.
         const rec = this._pageSessionsById?.get(pageId);
         if (rec) {
-            if (kind !== 'download_finished' && typeof payload.url === 'string' && payload.url.trim()
+            if (kind !== 'download_started' && kind !== 'download_finished'
+                && typeof payload.url === 'string' && payload.url.trim()
                 && payload.url !== 'about:blank') {
                 rec.url = String(payload.url).trim();
             }

@@ -1,6 +1,7 @@
 //! Native Tailscale & DERP / IP-DERP CLI commands and persistent DERP keypair.
 //!
-//! `omtc tailscale status`     — show local Tailscale IPs, DERP node_key, configured DERP/IP-DERP servers & copy-paste YAML
+//! `omtc tailscale status`     — show active network profile, local Tailscale IPs, DERP node_key, saved servers & copy-paste YAML
+//! `omtc tailscale use`        — switch between `official` (Tailscale account direct), `custom` (self-hosted DERP), and `trial` (OMT trial DERP)
 //! `omtc tailscale test`       — probe a DERP or IP-DERP server (prints RTT + TLS leaf cert SHA-256 fingerprint)
 //! `omtc tailscale set-derp`   — configure DERP / IP-DERP servers without switching away from current mode
 //! `omtc tailscale clear-derp` — clear saved DERP / IP-DERP servers
@@ -10,20 +11,183 @@ use crate::derp_config::*;
 use omt_p2p::derp::probe_derp_server;
 use omtc_lib::config::ClientConfig;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailscaleProfile {
+    Official,
+    Custom,
+    Trial,
+}
+
+fn detect_active_profile(cfg: &ClientConfig) -> TailscaleProfile {
+    if cfg.tailscale_derp_explicitly_disabled() {
+        TailscaleProfile::Official
+    } else if !cfg.parsed_tailscale_derp_servers().unwrap_or_default().is_empty() {
+        TailscaleProfile::Custom
+    } else {
+        TailscaleProfile::Trial
+    }
+}
+
+fn official_tailscale_install_hint() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Install Tailscale from the App Store or `brew install --cask tailscale`, then sign in (or run `tailscale up`)."
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Install Tailscale via `winget install Tailscale.Tailscale` (or https://tailscale.com/download/windows), then sign in."
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Install Tailscale via `curl -fsSL https://tailscale.com/install.sh | sh`, then run `sudo tailscale up`."
+    }
+}
+
 pub(crate) async fn cmd_tailscale(args: &[String]) {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" | "show" => cmd_tailscale_status().await,
+        "use" | "switch" => cmd_tailscale_use(&args[1..]).await,
         "test" | "probe" => cmd_tailscale_test(&args[1..]).await,
         "set-derp" => cmd_tailscale_set_derp(&args[1..]).await,
         "clear-derp" => cmd_tailscale_clear_derp(&args[1..]).await,
         "-h" | "--help" | "help" => println!("{USAGE}"),
         other => {
             eprintln!(
-                "omtc tailscale: unknown subcommand '{other}' (expected: status, test, set-derp, clear-derp)"
+                "omtc tailscale: unknown subcommand '{other}' (expected: status, use, test, set-derp, clear-derp)"
             );
             std::process::exit(2);
         }
+    }
+}
+
+async fn cmd_tailscale_use(args: &[String]) {
+    if has_help_flag(args, &[]) || args.is_empty() {
+        println!("{USAGE}");
+        if args.is_empty() {
+            std::process::exit(2);
+        }
+        return;
+    }
+    let profile = args[0].as_str();
+    let rest = &args[1..];
+    match profile {
+        "official" | "account" => cmd_tailscale_use_official(rest).await,
+        "custom" | "self-hosted" | "derp" => cmd_tailscale_set_derp(rest).await,
+        "trial" | "default" | "omt" => cmd_tailscale_use_trial(rest).await,
+        other => {
+            eprintln!(
+                "omtc tailscale use: unknown profile '{other}' (expected: official, custom, trial)"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+async fn cmd_tailscale_use_official(args: &[String]) {
+    if has_help_flag(args, &[]) {
+        println!("{USAGE}");
+        return;
+    }
+    let mut no_restart = false;
+    for arg in args {
+        match arg.as_str() {
+            "--no-restart" => no_restart = true,
+            other => {
+                eprintln!("omtc tailscale use official: unknown option '{other}'");
+                std::process::exit(2);
+            }
+        }
+    }
+    let cfg_path = ClientConfig::default_config_path();
+    let mut cfg = match ClientConfig::load_or_absent(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error reading {}: {e}", cfg_path.display());
+            std::process::exit(1);
+        }
+    };
+    cfg.tailscale_derp_servers = Some("off".into());
+    if cfg.run_mode.is_none() || cfg.run_mode == Some(omtc_lib::config::RunMode::Tailscale) {
+        cfg.run_mode = Some(omtc_lib::config::RunMode::Direct);
+    }
+    if let Err(e) = crate::launch::resolve_launch_from_config(&cfg) {
+        eprintln!(
+            "Error: cannot switch to official Tailscale direct profile in current mode ({e}).\n\
+             Run `omtc mode direct` first if this device is registered to omts."
+        );
+        std::process::exit(1);
+    }
+    if let Err(e) = cfg.save(&cfg_path) {
+        eprintln!("Error saving {}: {e}", cfg_path.display());
+        std::process::exit(1);
+    }
+    let ts_ips = omt_p2p::tailscale::local_tailscale_ips();
+    println!("Switched network profile to: official (Tailscale official account direct/relay).");
+    if ts_ips.is_empty() {
+        println!("Note: no local Tailscale IP (100.64.x.x) detected yet.");
+        println!("  {}", official_tailscale_install_hint());
+        println!("  Once signed in on both machines, connect directly to this machine's 100.x.y.z address.");
+    } else {
+        let joined: Vec<String> = ts_ips.iter().map(|ip| ip.to_string()).collect();
+        println!("Detected official Tailscale IP(s): {}", joined.join(", "));
+    }
+    crate::cmd_mode::apply_mode_transport_transition_pub(no_restart).await;
+    if !no_restart {
+        crate::cmd_mode::print_direct_yaml_after_transition_pub().await;
+    }
+}
+
+async fn cmd_tailscale_use_trial(args: &[String]) {
+    if has_help_flag(args, &[]) {
+        println!("{USAGE}");
+        return;
+    }
+    let mut no_restart = false;
+    for arg in args {
+        match arg.as_str() {
+            "--no-restart" => no_restart = true,
+            other => {
+                eprintln!("omtc tailscale use trial: unknown option '{other}'");
+                std::process::exit(2);
+            }
+        }
+    }
+    let kp = match load_or_create_derp_keypair() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("Error initializing DERP keypair: {e}");
+            std::process::exit(1);
+        }
+    };
+    let cfg_path = ClientConfig::default_config_path();
+    let mut cfg = match ClientConfig::load_or_absent(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error reading {}: {e}", cfg_path.display());
+            std::process::exit(1);
+        }
+    };
+    cfg.tailscale_derp_servers = None;
+    if cfg.run_mode.is_none() {
+        cfg.run_mode = Some(omtc_lib::config::RunMode::Direct);
+    }
+    if let Err(e) = crate::launch::resolve_launch_from_config(&cfg) {
+        eprintln!("Error: cannot switch to OMT trial DERP profile ({e}).");
+        std::process::exit(1);
+    }
+    if let Err(e) = cfg.save(&cfg_path) {
+        eprintln!("Error saving {}: {e}", cfg_path.display());
+        std::process::exit(1);
+    }
+    println!(
+        "Switched network profile to: trial (OMT trial DERP {}, node_key: {}).",
+        omt_common::models::DEFAULT_PUBLIC_DERP_TXT,
+        kp.node_key_string()
+    );
+    crate::cmd_mode::apply_mode_transport_transition_pub(no_restart).await;
+    if !no_restart {
+        crate::cmd_mode::print_direct_yaml_after_transition_pub().await;
     }
 }
 
@@ -38,6 +202,21 @@ async fn cmd_tailscale_status() {
 
     let cfg_path = ClientConfig::default_config_path();
     let cfg = ClientConfig::load_or_absent(&cfg_path).unwrap_or_default();
+    let active_profile = detect_active_profile(&cfg);
+    match active_profile {
+        TailscaleProfile::Official => {
+            println!("network profile: official (Tailscale official account direct/relay; switch via `omtc tailscale use custom --derp <url>` or `omtc tailscale use trial`)");
+            if ts_ips.is_empty() {
+                println!("  tip: {}", official_tailscale_install_hint());
+            }
+        }
+        TailscaleProfile::Custom => {
+            println!("network profile: custom (self-hosted DERP; switch via `omtc tailscale use official` or `omtc tailscale use trial`)");
+        }
+        TailscaleProfile::Trial => {
+            println!("network profile: trial (OMT trial DERP {}; switch via `omtc tailscale use official` or `omtc tailscale use custom --derp <url>`)", omt_common::models::DEFAULT_PUBLIC_DERP_TXT);
+        }
+    }
     let servers = cfg.parsed_tailscale_derp_servers().unwrap_or_default();
     let kp = if !servers.is_empty() || cfg.run_mode == Some(omtc_lib::config::RunMode::Tailscale) {
         load_or_create_derp_keypair().ok()
@@ -406,5 +585,17 @@ mod tests {
         assert!(!has_help_flag(&s(&["--derp", "https://a.test", "--derp-name", "--help"]), &[]));
         assert!(!has_help_flag(&s(&["--listen", "--help"]), &["--listen"]));
         assert!(!has_help_flag(&s(&["--", "--help"]), &[]));
+    }
+
+    #[test]
+    fn detect_active_profile_distinguishes_official_custom_and_trial() {
+        let mut cfg = ClientConfig::default();
+        assert_eq!(detect_active_profile(&cfg), TailscaleProfile::Trial);
+
+        cfg.tailscale_derp_servers = Some("off".into());
+        assert_eq!(detect_active_profile(&cfg), TailscaleProfile::Official);
+
+        cfg.tailscale_derp_servers = Some(r#"[{"url":"https://derp.example.com","ip_derp":false}]"#.into());
+        assert_eq!(detect_active_profile(&cfg), TailscaleProfile::Custom);
     }
 }

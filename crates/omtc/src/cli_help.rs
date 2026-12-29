@@ -1,10 +1,18 @@
 pub(crate) const TAILSCALE_USAGE: &str = "omtc tailscale status
+omtc tailscale use official [--no-restart]
+omtc tailscale use custom --derp <url> [--ip-derp] [--cert-sha256 <pin>] [--sni <host>] [--derp-map <file|json>] [--no-restart]
+omtc tailscale use trial [--no-restart]
 omtc tailscale test --derp <url> [--ip-derp]
 omtc tailscale set-derp --derp <url> [--ip-derp] [--cert-sha256 <pin>] [--sni <host>]
 omtc tailscale set-derp --derp-map <file|json> [--no-restart]
 omtc tailscale clear-derp [--no-restart]
 
-Use status to see local IPs, the node key, saved servers and connection YAML.
+Profiles for `omtc tailscale use`:
+  official   Reuse official Tailscale account direct/relay (recommended)
+  custom     Use your own self-hosted DERP / omts relay (recommended; better relay quality, no device limit)
+  trial      Use OMT trial DERP discovery (txt://stun.ohmyterm.com) for quick setup
+
+Use status to see the active profile, local Tailscale IPs, node key, saved servers and connection YAML.
 Use test to check latency and the server certificate fingerprint.
 To switch modes, run `omtc mode tailscale --derp <url>`.";
 

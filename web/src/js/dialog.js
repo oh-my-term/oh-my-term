@@ -2985,6 +2985,7 @@
         this._setupSelectedAccountId = chosenAccountId;
         this._directSetupMode = (opts && opts.directMode === 'install') ? 'install' : 'installed';
         this._directSetupOs = this._defaultInstallOs();
+        this._directNetMode = 'official';
         this._directAuthPubkey = '';
         this._directAuthPubkeyLoading = false;
         this._directAuthPubkeyError = '';
@@ -4372,6 +4373,33 @@
         this._renderDirectSetupPane();
     }
 
+    _switchDirectNetMode(mode) {
+        const next = (mode === 'custom' || mode === 'trial') ? mode : 'official';
+        this._directNetMode = next;
+        this._renderDirectNetModeUi();
+        this._renderDirectInstallCommands(true);
+    }
+
+    _renderDirectNetModeUi() {
+        const mode = (this._directNetMode === 'custom' || this._directNetMode === 'trial')
+            ? this._directNetMode
+            : 'official';
+        document.querySelectorAll('#setupDirectNetModeTabs [data-direct-net]').forEach(btn => {
+            const active = btn.dataset.directNet === mode;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        const hintEl = document.getElementById('setupDirectNetModeHint');
+        if (hintEl) {
+            const key = mode === 'custom'
+                ? 'add_device_direct_net_custom_hint'
+                : (mode === 'trial' ? 'add_device_direct_net_trial_hint' : 'add_device_direct_net_official_hint');
+            hintEl.textContent = this.t(key);
+        }
+        const customRow = document.getElementById('setupDirectCustomDerpRow');
+        if (customRow) customRow.hidden = mode !== 'custom';
+    }
+
     _renderDirectSetupPane() {
         const mode = this._directSetupMode === 'install' ? 'install' : 'installed';
         const os = this._directSetupOs === 'windows' ? 'windows' : 'unix';
@@ -4395,6 +4423,7 @@
         const winPane = document.getElementById('setupDirectPaneWindows');
         if (unixPane) unixPane.style.display = hasPubkey && os === 'unix' ? 'block' : 'none';
         if (winPane) winPane.style.display = hasPubkey && os === 'windows' ? 'block' : 'none';
+        this._renderDirectNetModeUi();
         this._syncDirectInstallPubkeyNotice();
     }
 
@@ -4615,11 +4644,14 @@
                 || (this._readOmtcPubkey ? this._readOmtcPubkey() : ''));
         const insecureHost = this._needsInsecureReleaseHostEnv(installShHost);
         const listen = (document.getElementById('setupDirectListen')?.value || '').trim();
+        const netMode = (this._directNetMode === 'custom' || this._directNetMode === 'trial')
+            ? this._directNetMode
+            : 'official';
         const customDerp = (document.getElementById('setupDirectInstallDerp')?.value || '').trim();
-        const hasCustomDerp = Boolean(customDerp && customDerp !== 'txt://stun.ohmyterm.com');
+        const hasCustomDerp = Boolean(netMode === 'custom' && customDerp && customDerp !== 'txt://stun.ohmyterm.com');
         const stunDomain = (document.getElementById('setupDirectStunDomain')?.value || '').trim();
         const advBadge = document.getElementById('setupDirectAdvBadge');
-        if (advBadge) advBadge.hidden = !(listen || hasCustomDerp || stunDomain);
+        if (advBadge) advBadge.hidden = !(listen || stunDomain);
         const authorizedPubkey = this._directAuthPubkey || '';
         if (!authorizedPubkey) {
             if (linuxEl) {
@@ -4636,6 +4668,7 @@
         const installShUrl = installShHost.replace(/\/+$/, '') + '/install-v3.sh?nocache=' + Date.now();
         const envParts = [
             'OMT_DIRECT=1',
+            'OMT_TAILSCALE_MODE=' + netMode,
             'OMT_RELEASE_HOST=' + this._shellQuote(installShHost),
         ];
         if (insecureHost) envParts.push('OMT_ALLOW_INSECURE_RELEASE_HOST=1');
@@ -4655,6 +4688,7 @@
             const installPs1Url = installShHost.replace(/\/+$/, '') + '/install-v3.ps1?nocache=' + Date.now();
             const psParts = [
                 "$env:OMT_DIRECT='1'",
+                '$env:OMT_TAILSCALE_MODE=' + psQuote(netMode),
                 '$env:OMT_RELEASE_HOST=' + psQuote(installShHost),
                 ...(insecureHost ? ["$env:OMT_ALLOW_INSECURE_RELEASE_HOST='1'"] : []),
                 ...(omtcPubkey ? ['$env:OMT_RELEASE_PUBKEY_B64=' + psQuote(omtcPubkey)] : []),
@@ -6637,6 +6671,7 @@
                 'setup-tailscale-parse-derpmap': () => { void this._parseDerpMapImport(); },
                 'setup-tailscale-load-peers': (el) => { void this._loadLocalTailscalePeers(el); },
                 'switch-direct-os': (el) => this._switchDirectSetupOs(el.getAttribute('data-arg-os')),
+                'switch-direct-net-mode': (el) => this._switchDirectNetMode(el.getAttribute('data-arg-net')),
                 'setup-open-downloads': () => { this.closeAddClient(); this.openVersionModal?.(); },
             },
             input: {

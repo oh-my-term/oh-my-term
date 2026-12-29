@@ -135,6 +135,30 @@ pub fn allows_page_session_url(url: &Url) -> bool {
     }
 }
 
+/// Navigation / popup URL allowlist for an already-open Page Session WebView.
+/// Extends `allows_page_session_url` with safe `blob:http(s)://...` (non-tauri
+/// origin) and `data:` URLs so client-side Blob/Data downloads triggered without
+/// WebKit's `shouldPerformDownload` flag are not cancelled before reaching
+/// `on_download`.
+pub fn allows_page_session_navigation_url(url: &Url) -> bool {
+    if allows_page_session_url(url) {
+        return true;
+    }
+    match url.scheme() {
+        "blob" => {
+            let inner = url.as_str().strip_prefix("blob:").unwrap_or("");
+            Url::parse(inner)
+                .map(|parsed| {
+                    matches!(parsed.scheme(), "http" | "https")
+                        && !is_reserved_local_tauri_host(parsed.host_str())
+                })
+                .unwrap_or(false)
+        }
+        "data" => true,
+        _ => false,
+    }
+}
+
 fn is_reserved_local_tauri_host(host: Option<&str>) -> bool {
     let Some(host) = host else {
         return true;

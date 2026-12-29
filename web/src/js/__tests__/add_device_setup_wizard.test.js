@@ -1085,7 +1085,24 @@ describe('Unified Add Device single-modal flow', () => {
         expect(byId('setupDirectInstallPubkeyNotice').hidden).toBe(true);
         expect(byId('setupDirectPaneUnix').style.display).toBe('block');
         expect(byId('setupDirectLinuxCmd').textContent).toContain('OMT_AUTHORIZED_PUBKEY=');
+        expect(byId('setupDirectLinuxCmd').textContent).toContain('OMT_TAILSCALE_MODE=official');
         expect(byId('setupDirectLinuxCmd').textContent).toContain('AAAAC3NzaC1lZDI1NTE5AAAAIRecoveredKey');
         expect(byId('setupDirectWindowsCmd').textContent).toContain("$env:OMT_AUTHORIZED_PUBKEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRecoveredKey user@mac'");
+
+        // Switching across the 3 cross-network options updates the generated commands & DERP input visibility.
+        expect(byId('setupDirectCustomDerpRow').hidden).toBe(true);
+        app._switchDirectNetMode('custom');
+        expect(byId('setupDirectCustomDerpRow').hidden).toBe(false);
+        byId('setupDirectInstallDerp').value = 'https://derp.example.com';
+        app._renderDirectInstallCommands(true);
+        expect(byId('setupDirectLinuxCmd').textContent).toContain('OMT_TAILSCALE_MODE=custom');
+        expect(byId('setupDirectLinuxCmd').textContent).toContain("OMT_DERP_URL='https://derp.example.com'");
+        expect(byId('setupDirectWindowsCmd').textContent).toContain("$env:OMT_TAILSCALE_MODE='custom'");
+        expect(byId('setupDirectWindowsCmd').textContent).toContain("$env:OMT_DERP_URL='https://derp.example.com'");
+
+        app._switchDirectNetMode('trial');
+        expect(byId('setupDirectCustomDerpRow').hidden).toBe(true);
+        expect(byId('setupDirectLinuxCmd').textContent).toContain('OMT_TAILSCALE_MODE=trial');
+        expect(byId('setupDirectLinuxCmd').textContent).not.toContain('OMT_DERP_URL=');
     });
 });
