@@ -34,14 +34,14 @@ cargo build --locked --release -p omtc
 
 项目核心模块统一以 `omt`（Oh My Term）加单个字母后缀命名，分别对应不同职责：
 
-| 模块 | 命名含义 | 源码 | 作用 |
-|---|---|---|---|
-| `omts` | **S**erver（服务端） | [服务](crates/omts) · [MySQL 存储](crates/omts-storage) | 负责账号登录、设备注册发现和加密流量中继，也可单独部署为纯中继 / DERP 节点 |
-| `omtc` | **C**lient（设备端） | [命令行](crates/omtc) · [终端运行时](crates/omtc-lib) · [启动器](crates/omtc-launcher) | 安装在被连接机器上，负责托管并保活终端（PTY）与编码助手（ACP）会话 |
-| `omtn` | **N**ative（原生客户端） | [桌面](crates/omtn-desktop) · [移动端](crates/omtn-android) | 桌面端（macOS/Windows/Linux）和移动端（iOS/Android）原生外壳，提供直连/P2P 传输、本地密钥库，并负责验签加载 `omta` |
-| `omta` | **A**ssets（界面资源包） | [界面源码](web) · [更新器](crates/omta-updater) | 桌面和移动应用共用的 Ed25519 签名界面包（终端、Agent 对话、软键盘、文件管理、Osan 等），支持独立热更新 |
-| `omtd` | **D**istribution（发布分发通道） | [发布脚本](scripts/release) · [nginx 模板](deploy/nginx) | 签名发布产物集合与下载镜像（含 `metainfo.json`、`omta-update.json`、各平台 `omtc`/`omtn` 安装包与安装脚本），承载于 GitHub Releases、Gitee 或内网自建镜像 |
-| 共享代码 | — | [协议](proto/omt_v3.proto) · [通用类型](crates/omt-common) · [P2P](crates/omt-p2p) · [设备互联](crates/omt-peer) · [密码认证](crates/omt-pake-wasm) | 两端协商连接、验证身份并交换端到端加密数据 |
+| 模块 | 命名含义 | 源码 | 发布仓 | 作用 |
+|---|---|---|---|---|
+| `omts` | **S**erver（服务端） | [服务](crates/omts) · [MySQL 存储](crates/omts-storage) | [release-omts](https://github.com/oh-my-term/release-omts/releases) | 负责账号登录、设备注册发现和加密流量中继，也可单独部署为纯中继 / DERP 节点 |
+| `omtc` | **C**lient（设备端） | [命令行](crates/omtc) · [终端运行时](crates/omtc-lib) · [启动器](crates/omtc-launcher) | [release-omtc](https://github.com/oh-my-term/release-omtc/releases) | 安装在被连接机器上，负责托管并保活终端（PTY）与编码助手（ACP）会话 |
+| `omtn` | **N**ative（原生客户端） | [桌面](crates/omtn-desktop) · [移动端](crates/omtn-android) | [release-omtn](https://github.com/oh-my-term/release-omtn/releases) | 桌面端（macOS/Windows/Linux）和移动端（iOS/Android）原生外壳，提供直连/P2P 传输、本地密钥库，并负责验签加载 `omta` |
+| `omta` | **A**ssets（界面资源包） | [界面源码](web) · [更新器](crates/omta-updater) | [release-omta](https://github.com/oh-my-term/release-omta/releases) | 桌面和移动应用共用的 Ed25519 签名界面包（终端、Agent 对话、软键盘、文件管理、Osan 等），支持独立热更新 |
+| `omtd` | **D**istribution（发布分发通道） | [发布脚本](scripts/release) · [nginx 模板](deploy/nginx) | [GitHub](https://github.com/oh-my-term) · [Gitee](https://gitee.com/oh-my-term) | 签名发布产物集合与下载镜像（含 `metainfo.json`、`omta-update.json`、各平台 `omtc`/`omtn` 安装包与安装脚本），承载于 GitHub Releases、Gitee 或内网自建镜像 |
+| 共享代码 | — | [协议](proto/omt_v3.proto) · [通用类型](crates/omt-common) · [P2P](crates/omt-p2p) · [设备互联](crates/omt-peer) · [密码认证](crates/omt-pake-wasm) | — | 两端协商连接、验证身份并交换端到端加密数据 |
 
 ## 使用编码助手参与开发
 

@@ -34,14 +34,14 @@ If the app cannot connect, run `./target/release/omtc status` to check the proce
 
 Each module name starts with `omt` (*Oh My Term*) followed by a single-letter role suffix:
 
-| Module | Name | Source | Purpose |
-|---|---|---|---|
-| `omts` | **S**erver | [Service](crates/omts) · [MySQL storage](crates/omts-storage) | Account sign-in, device registration, discovery, and encrypted traffic relay (also runnable as a standalone relay / DERP node) |
-| `omtc` | **C**lient (device agent) | [CLI](crates/omtc) · [runtime](crates/omtc-lib) · [launcher](crates/omtc-launcher) | Runs on the target machine to host and retain terminal (PTY) and coding-agent (ACP) sessions across disconnects |
-| `omtn` | **N**ative app | [Desktop](crates/omtn-desktop) · [mobile](crates/omtn-android) | Native desktop (macOS/Windows/Linux) and mobile (iOS/Android) shell with direct/P2P transport, keystore, and embedded `omta` loader |
-| `omta` | **A**ssets (UI bundle) | [UI](web) · [updater](crates/omta-updater) | Ed25519-signed web UI bundle (terminal, Agent chat, soft keyboard, Files, Osan) shared by desktop and mobile apps with independent OTA updates |
-| `omtd` | **D**istribution (release channel) | [Release scripts](scripts/release) · [nginx templates](deploy/nginx) | Signed release artifact set and download mirror (`metainfo.json`, `omta-update.json`, `omtc`/`omtn` binaries, and installers) hosted on GitHub Releases, Gitee, or self-hosted mirrors |
-| Shared crates | — | [Protocol](proto/omt_v3.proto) · [types](crates/omt-common) · [P2P](crates/omt-p2p) · [peer sessions](crates/omt-peer) · [password auth](crates/omt-pake-wasm) | Connection negotiation, identity verification, and end-to-end encrypted data exchange |
+| Module | Name | Source | Releases | Purpose |
+|---|---|---|---|---|
+| `omts` | **S**erver | [Service](crates/omts) · [MySQL storage](crates/omts-storage) | [release-omts](https://github.com/oh-my-term/release-omts/releases) | Account sign-in, device registration, discovery, and encrypted traffic relay (also runnable as a standalone relay / DERP node) |
+| `omtc` | **C**lient (device agent) | [CLI](crates/omtc) · [runtime](crates/omtc-lib) · [launcher](crates/omtc-launcher) | [release-omtc](https://github.com/oh-my-term/release-omtc/releases) | Runs on the target machine to host and retain terminal (PTY) and coding-agent (ACP) sessions across disconnects |
+| `omtn` | **N**ative app | [Desktop](crates/omtn-desktop) · [mobile](crates/omtn-android) | [release-omtn](https://github.com/oh-my-term/release-omtn/releases) | Native desktop (macOS/Windows/Linux) and mobile (iOS/Android) shell with direct/P2P transport, keystore, and embedded `omta` loader |
+| `omta` | **A**ssets (UI bundle) | [UI](web) · [updater](crates/omta-updater) | [release-omta](https://github.com/oh-my-term/release-omta/releases) | Ed25519-signed web UI bundle (terminal, Agent chat, soft keyboard, Files, Osan) shared by desktop and mobile apps with independent OTA updates |
+| `omtd` | **D**istribution (release channel) | [Release scripts](scripts/release) · [nginx templates](deploy/nginx) | [GitHub](https://github.com/oh-my-term) · [Gitee](https://gitee.com/oh-my-term) | Signed release artifact set and download mirror (`metainfo.json`, `omta-update.json`, `omtc`/`omtn` binaries, and installers) hosted on GitHub Releases, Gitee, or self-hosted mirrors |
+| Shared crates | — | [Protocol](proto/omt_v3.proto) · [types](crates/omt-common) · [P2P](crates/omt-p2p) · [peer sessions](crates/omt-peer) · [password auth](crates/omt-pake-wasm) | — | Connection negotiation, identity verification, and end-to-end encrypted data exchange |
 
 ## Working with coding agents
 
