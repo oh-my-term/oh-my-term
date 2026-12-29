@@ -1877,6 +1877,28 @@
         return shouldMirror ? this._applyNpmMirrorToCommand(base, true) : base;
     }
 
+    _deviceOmtcVersion(deviceId) {
+        const lists = [this.allDevices, this.devices, this.clients];
+        for (const list of lists) {
+            if (!Array.isArray(list)) continue;
+            const found = list.find(d => d && (d.id === deviceId || d.device_id === deviceId));
+            const ver = String(found?.client_version || '').trim();
+            if (ver) return ver;
+        }
+        return '';
+    }
+
+    _omtcSupportsModernClaudeAdapter(deviceId) {
+        const ver = this._deviceOmtcVersion(deviceId);
+        if (!ver) return true;
+        const m = ver.match(/^v?(\d+)\.(\d+)\.(\d+)/);
+        if (!m) return true;
+        const [maj, min, pat] = [Number(m[1]), Number(m[2]), Number(m[3])];
+        if (maj !== 5) return maj > 5;
+        if (min !== 13) return min > 13;
+        return pat >= 2;
+    }
+
     async _installOnDevice({
         deviceId,
         agentId,
@@ -1893,6 +1915,11 @@
         const device = target();
         if (!device || !host) {
             this.showToast?.(this.t('device_upgrade_omtc_offline'), 'error');
+            return;
+        }
+        if (agentId === 'claude' && !this._omtcSupportsModernClaudeAdapter(deviceId)) {
+            const ver = this._deviceOmtcVersion(deviceId);
+            this.showToast?.(this.t('acp_legacy_adapter_omtc_upgrade_required', { version: ver }), 'error');
             return;
         }
         const regCheck = this._validateNpmRegistryUrl(registry);

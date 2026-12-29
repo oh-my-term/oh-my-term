@@ -2067,6 +2067,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_adapter_upgrade_running: { en: 'Upgrading {name} ACP adapter…', zh: '正在升级 {name} 适配模块…' },
         acp_adapter_upgrade_succeeded: { en: '{name} adapter upgrade complete. You can continue using the session (new or restarted sessions will use the updated adapter).', zh: '{name} 适配模块升级完成，可以继续使用（新建或重启会话后将自动启用新版适配模块）。' },
         acp_adapter_upgrade_continue: { en: 'Continue', zh: '继续使用' },
+        acp_legacy_adapter_omtc_upgrade_required: { en: 'This device is running omtc {version}, whose built-in installer still targets the legacy Claude adapter. Upgrade omtc on the device (≥ 5.13.2) and restart it first.', zh: '该设备当前运行的 omtc 版本为 {version}，其内置安装仍指向旧版 Claude 适配器。请先将该设备的 omtc 升级到 ≥ 5.13.2 并重启后再升级适配模块。' },
         acp_agent_not_installed: { en: 'This ACP agent is not installed on the target device.', zh: '目标设备上未安装该 ACP Agent。' },
         acp_install_prompt: { en: '"{name}" is not installed on this device. Would you like us to install it for you?', zh: '「{name}」尚未在此设备上安装，是否需要帮你安装？' },
         acp_install_prompt_hint: { en: '"{name}" is not installed on this device ({hint}). You can enter an install command below to run it in a terminal.', zh: '「{name}」尚未在此设备上安装（{hint}）。可在下方输入安装命令后自动打开终端安装。' },

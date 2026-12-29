@@ -480,6 +480,27 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.querySelector('.acp-runtime-install')).toBeNull();
     });
 
+    it('blocks built-in Claude adapter upgrade when target device omtc is older than 5.13.2', async () => {
+        const app = new (fragmentClass(readSource('js/dialog.js')))();
+        app.t = (k, vars) => (vars?.version ? `${k}:${vars.version}` : k);
+        app.allDevices = [{ id: 'dev-old', client_version: '5.12.1' }];
+        app._deviceViewerTarget = () => ({ deviceId: 'dev-old', profileId: 'p1', wireDeviceId: 'dev-old' });
+        app._requestDeviceCatalog = vi.fn();
+        app.showToast = vi.fn();
+        await app._installOnDevice({
+            host,
+            deviceId: 'dev-old',
+            agentId: 'claude',
+            agentName: 'Claude Code',
+            adapter: true,
+        });
+        expect(app._requestDeviceCatalog).not.toHaveBeenCalled();
+        expect(app.showToast).toHaveBeenCalledWith('acp_legacy_adapter_omtc_upgrade_required:5.12.1', 'error');
+        expect(app._omtcSupportsModernClaudeAdapter('dev-old')).toBe(false);
+        app.allDevices = [{ id: 'dev-new', client_version: '5.13.2-beta.4' }];
+        expect(app._omtcSupportsModernClaudeAdapter('dev-new')).toBe(true);
+    });
+
     it('keeps Antigravity controls stable, opens and copies only the complete URL, and reports verification errors', () => {
         view.session.agent_id = view.agentId = 'antigravity';
         view.acpSessionId = '';
