@@ -932,7 +932,7 @@
                     <div class="omta-update-hint">${this.tHtml('settings_mirror_pubkey_hint')}</div>
                 </div>
                 <div data-mirror-drift class="omta-update-hint" style="display:none;margin-top:8px"></div>
-                <div data-mirror-pending class="omta-update-hint" style="display:none;margin-top:8px;color:var(--omt-warning,#d97706);font-weight:500"></div>
+                <div data-mirror-pending class="omta-update-hint" style="display:none;margin-top:8px;color:var(--omt-warm);font-weight:500"></div>
                 <div class="omta-update-actions" style="margin-top:10px">
                     <button type="button" class="modal-btn primary" data-act="mirror-apply">${this.tHtml('settings_mirror_apply')}</button>
                 </div>

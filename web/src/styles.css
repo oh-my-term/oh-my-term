@@ -1576,7 +1576,7 @@ svg[stroke="currentColor"] {
             font-size: 14px;
         }
 
-        /* Output watchdog banner (R10) — warm amber notice, theme-aware */
+        /* Output watchdog banner (R10) — theme-aligned surface */
         .output-watchdog-banner {
             display: flex;
             align-items: center;
@@ -1584,9 +1584,9 @@ svg[stroke="currentColor"] {
             padding: 6px 12px;
             font-size: 12px;
             line-height: 1.45;
-            background: color-mix(in srgb, var(--omt-warm) 18%, var(--omt-surface));
-            border-bottom: 1px solid var(--omt-warm);
-            color: var(--omt-warm);
+            background: color-mix(in srgb, var(--omt-accent) 7%, var(--omt-surface));
+            border-bottom: 1px solid color-mix(in srgb, var(--omt-accent) 26%, var(--omt-border));
+            color: var(--omt-text);
         }
         .output-watchdog-stats {
             flex-shrink: 0;
@@ -1598,8 +1598,8 @@ svg[stroke="currentColor"] {
             margin-left: auto;
             padding: 3px 14px;
             font-size: 12px;
-            background: var(--omt-warm);
-            color: var(--omt-bg);
+            background: var(--omt-accent);
+            color: var(--omt-accent-ink);
             border: none;
             border-radius: 4px;
             cursor: pointer;
@@ -5980,11 +5980,11 @@ svg[stroke="currentColor"] {
            _activeTerminalTheme(); the outer frame stays transparent so the
            ambient backdrop reads as the "paper" around the canvas. */
         body.theme-light #terminalPlaceholder { color: var(--omt-subtle); }
-        /* Output watchdog banner keeps its warning hue, tuned for paper */
+        /* Output watchdog banner follows the active theme surface/accent */
         body.theme-light .output-watchdog-banner {
-            background: color-mix(in srgb, var(--omt-warm) 18%, var(--omt-surface));
-            border-bottom-color: var(--omt-warm);
-            color: var(--omt-warm);
+            background: color-mix(in srgb, var(--omt-accent) 7%, var(--omt-surface));
+            border-bottom-color: color-mix(in srgb, var(--omt-accent) 26%, var(--omt-border));
+            color: var(--omt-text);
         }
         body.theme-light .output-watchdog-stats { color: var(--omt-muted); }
 
@@ -10150,16 +10150,16 @@ body.theme-light .omt-toast { box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); }
     max-width: calc(100% - 16px);
     overflow: hidden;
     text-overflow: ellipsis;
-    background: color-mix(in srgb, var(--omt-warm) 18%, var(--omt-surface));
-    border: 1px solid var(--omt-warm);
-    color: var(--omt-warm);
+    background: color-mix(in srgb, var(--omt-accent) 10%, var(--omt-surface));
+    border: 1px solid color-mix(in srgb, var(--omt-accent) 36%, var(--omt-border));
+    color: var(--omt-accent);
     pointer-events: none;
     white-space: nowrap;
 }
 body.theme-light .term-sel-freeze-badge {
-    background: color-mix(in srgb, var(--omt-warm) 14%, var(--omt-surface));
-    border-color: var(--omt-warm);
-    color: var(--omt-warm);
+    background: color-mix(in srgb, var(--omt-accent) 10%, var(--omt-surface));
+    border-color: color-mix(in srgb, var(--omt-accent) 36%, var(--omt-border));
+    color: var(--omt-accent);
 }
 
 /* Add-device dialog: antivirus notice above the Windows install command.
@@ -15283,7 +15283,7 @@ body.theme-light #addClientModal .setup-target-tabs {
 }
 .acp-goal-status.status-blocked,
 .acp-goal-status.status-limited {
-    color: var(--omt-warning, #d97706);
+    color: var(--omt-warm);
     border-color: currentColor;
 }
 .acp-goal-actions {
@@ -16043,7 +16043,7 @@ body.theme-light #addClientModal .setup-target-tabs {
     color: var(--omt-info);
 }
 .acp-status-pill.state-awaiting_permission {
-    background: rgba(255, 180, 84, 0.2);
+    background: color-mix(in srgb, var(--omt-warm) 14%, var(--omt-surface));
     color: var(--omt-warm);
 }
 .acp-status-pill.state-error {
@@ -16726,17 +16726,17 @@ ol.acp-md-list ol.acp-md-list ol.acp-md-list { list-style-type: lower-roman; }
     justify-content: space-between;
     gap: 10px;
     padding: 7px 14px;
-    background: rgba(255, 180, 84, 0.14);
-    border-top: 1px solid rgba(255, 180, 84, 0.45);
-    color: var(--omt-warm);
+    background: color-mix(in srgb, var(--omt-accent) 7%, var(--omt-surface));
+    border-top: 1px solid color-mix(in srgb, var(--omt-accent) 28%, var(--omt-border));
+    color: var(--omt-text);
     font-size: 12.5px;
     font-weight: 600;
     flex-shrink: 0;
 }
 .acp-perm-tray-btn {
-    border: 1px solid var(--omt-warm);
-    background: transparent;
-    color: var(--omt-warm);
+    border: 1px solid color-mix(in srgb, var(--omt-accent) 45%, var(--omt-border));
+    background: var(--omt-surface);
+    color: var(--omt-accent);
     padding: 3px 10px;
     border-radius: 6px;
     font-size: 12px;
@@ -17130,7 +17130,7 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     display: none;
 }
 .acp-fold-group.mode-auto_retry {
-    border-left: 3px solid color-mix(in srgb, var(--omt-warn, #d97706) 55%, var(--omt-border-soft));
+    border-left: 3px solid color-mix(in srgb, var(--omt-warm) 55%, var(--omt-border-soft));
 }
 .acp-retry-attempt-row {
     display: flex;
@@ -17225,9 +17225,13 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     border: 1px solid var(--omt-border);
 }
 .sidebar-alert-banner.is-warn {
-    background: rgba(255, 180, 84, 0.14);
-    border-color: rgba(255, 180, 84, 0.45);
-    color: var(--omt-warm);
+    background: color-mix(in srgb, var(--omt-accent) 7%, var(--omt-surface));
+    border-color: color-mix(in srgb, var(--omt-accent) 30%, var(--omt-border));
+    color: var(--omt-text);
+}
+.sidebar-alert-banner.is-warn .sidebar-alert-btn {
+    border-color: color-mix(in srgb, var(--omt-accent) 45%, var(--omt-border));
+    color: var(--omt-accent);
 }
 .sidebar-alert-banner.is-info {
     background: var(--omt-surface-raised);
@@ -17247,9 +17251,9 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     cursor: pointer;
 }
 .device-state-tag.device-state-untrusted {
-    background: rgba(255, 180, 84, 0.18);
+    background: color-mix(in srgb, var(--omt-warm) 12%, var(--omt-surface));
     color: var(--omt-warm);
-    border: 1px solid rgba(255, 180, 84, 0.48);
+    border: 1px solid color-mix(in srgb, var(--omt-warm) 35%, var(--omt-border));
     cursor: pointer;
     font: inherit;
     font-size: 10.5px;
@@ -18508,26 +18512,26 @@ select:not([hidden]) {
 .acp-reconnect-bar:has(.public-stun-hint) { max-height: 45%; overflow-y: auto; }
 .acp-reconnect-bar {
     padding: 6px 14px;
-    background: color-mix(in srgb, var(--omt-warm, #d97706) 14%, var(--omt-surface));
-    border-bottom: 1px solid color-mix(in srgb, var(--omt-warm, #d97706) 42%, var(--omt-border));
+    background: var(--omt-surface-raised);
+    border-bottom: 1px solid var(--omt-border);
     color: var(--omt-text);
     font-size: 12px;
     flex-shrink: 0;
 }
 .acp-reconnect-bar.is-connecting {
-    background: color-mix(in srgb, var(--omt-info) 12%, var(--omt-surface));
-    border-bottom-color: color-mix(in srgb, var(--omt-info) 38%, var(--omt-border));
+    background: color-mix(in srgb, var(--omt-accent) 7%, var(--omt-surface));
+    border-bottom-color: color-mix(in srgb, var(--omt-accent) 26%, var(--omt-border));
 }
 .acp-reconnect-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: var(--omt-warm, #d97706);
+    background: var(--omt-accent);
     flex-shrink: 0;
     animation: acpPulse 1.1s ease-in-out infinite;
 }
 .acp-reconnect-bar.is-connecting .acp-reconnect-dot {
-    background: var(--omt-info);
+    background: var(--omt-accent);
 }
 .acp-reconnect-left {
     display: inline-flex;
@@ -23512,9 +23516,9 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
 .agent-setup-card p { margin: 0; color: var(--omt-muted); }
 .agent-setup-card .osan-preset-bar { justify-content: center; }
 .osan-session-status { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 8px; font-size: 10.5px; font-weight: 600; background: var(--omt-border-soft); color: var(--omt-text); }
-.osan-session-status.is-approval, .osan-session-status.is-question { background: #ffb454; color: #1c1405; }
+.osan-session-status.is-approval, .osan-session-status.is-question { background: color-mix(in srgb, var(--omt-warm) 16%, var(--omt-surface)); border: 1px solid color-mix(in srgb, var(--omt-warm) 35%, transparent); color: var(--omt-warm); }
 .agent-tab-badge { margin-left: 4px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 15px; background: var(--omt-border-soft); color: var(--omt-text); }
-.agent-tab-badge.is-waiting { background: #ffb454; color: #1c1405; }
+.agent-tab-badge.is-waiting { background: color-mix(in srgb, var(--omt-warm) 16%, var(--omt-surface)); border: 1px solid color-mix(in srgb, var(--omt-warm) 35%, transparent); color: var(--omt-warm); }
 .agent-placement { display: inline-flex; flex: 0 0 auto; border: 1px solid var(--omt-border-soft); border-radius: 8px; overflow: hidden; }
 .agent-placement[hidden], .agent-placement-btn[hidden] { display: none; }
 .agent-placement-btn { display: inline-grid; place-items: center; width: 32px; height: 30px; padding: 0; border: 0; background: transparent; color: var(--omt-muted); cursor: pointer; }
@@ -23774,7 +23778,7 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
     color: var(--omt-text);
 }
 .page-state-pill.is-idle { background: var(--omt-border-soft); color: var(--omt-muted); }
-.page-state-pill.is-approval { background: #ffb454; color: #1c1405; }
+.page-state-pill.is-approval { background: color-mix(in srgb, var(--omt-warm) 16%, var(--omt-surface)); border: 1px solid color-mix(in srgb, var(--omt-warm) 35%, transparent); color: var(--omt-warm); }
 .page-state-pill.is-thinking { background: var(--omt-accent-soft); color: var(--omt-accent); }
 .page-state-pill.is-login { background: var(--omt-danger-bg); color: var(--omt-danger); }
 .page-yolo-btn,
@@ -23828,7 +23832,7 @@ body.agent-docked .agent-msg-user-card { max-width: 92%; }
 }
 .split-pane-page-dot.state-idle { background: #22c55e; }
 .split-pane-page-dot.state-thinking { background: var(--omt-accent); }
-.split-pane-page-dot.state-awaiting_approval { background: #ffb454; }
+.split-pane-page-dot.state-awaiting_approval { background: var(--omt-warm); }
 .split-pane-page-dot.state-login_required { background: var(--omt-danger, #ef4444); }
 .split-pane.is-page-pane .page-session-bar {
     border-top: 0;
