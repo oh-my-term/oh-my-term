@@ -495,6 +495,29 @@ impl AcpSession {
             capabilities["_meta"] = json!({
                 "jetbrains": { "air": { "version": 1, "capabilities": ["sessionFailure", "sessionRewind", "nativeSubagentSessions"] } },
             });
+        } else if agent_id == "claude" {
+            // `@agentclientprotocol/claude-agent-acp` v1 supports cursor-based
+            // `_session/rewind`, boolean config options (`fast`, `ultracode`),
+            // structured `sessionFailure`, live `nativeSubagentSessions`, and
+            // `asyncTasks` (`_session/async_task/stop`). Legacy `claude-code-acp`
+            // safely ignores these unknown clientCapabilities fields.
+            capabilities["session"] = json!({
+                "cursors": {},
+                "configOptions": { "boolean": true },
+            });
+            capabilities["_meta"] = json!({
+                "jetbrains": {
+                    "air": {
+                        "version": 1,
+                        "capabilities": [
+                            "sessionFailure",
+                            "sessionRewind",
+                            "nativeSubagentSessions",
+                            "asyncTasks"
+                        ]
+                    }
+                },
+            });
         }
         json!({
             "protocolVersion": 1,
@@ -536,6 +559,7 @@ impl AcpSession {
         let (supports_load_session, supports_list_sessions, supports_fork_session) =
             parse_session_capabilities(agent_caps);
         let supports_quota_status = parse_quota_capability(agent_caps);
+        let supports_native_subagents = parse_native_subagents_capability(&init_res, agent_caps);
         let prompt_capabilities = parse_prompt_capabilities(&init_res, agent_caps);
         let agent_info = init_res
             .get("agentInfo")
@@ -550,6 +574,12 @@ impl AcpSession {
             .and_then(Value::as_str)
             .unwrap_or(&self.agent_name)
             .to_string();
+        let legacy_adapter = detect_legacy_claude_adapter(
+            &self.agent_id,
+            &reported_name,
+            &agent_version,
+            supports_quota_status,
+        );
 
         let current_cwd = self.current_cwd();
         let cur_gen = self.state.lock().unwrap_or_else(|e| e.into_inner()).child_gen;
@@ -685,7 +715,7 @@ impl AcpSession {
             tracing::warn!(agent = %self.agent_id, model = %req_model, %err, "could not apply requested default model");
         }
 
-        let ready_ev = json!({
+        let mut ready_ev = json!({
             "type": "session_ready",
             "agent_id": self.agent_id,
             "agent_name": reported_name,
@@ -707,6 +737,9 @@ impl AcpSession {
                 "fork_session": supports_fork_session,
             },
         });
+        if let Some(ref legacy) = legacy_adapter {
+            ready_ev["legacy_adapter"] = legacy.clone();
+        }
 
         let startup_downgrade = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -714,6 +747,8 @@ impl AcpSession {
             st.check_prompt_model(&self.agent_id)?;
             st.unprompted_local = unprompted_local;
             st.supports_quota_status = supports_quota_status;
+            st.supports_native_subagents = supports_native_subagents;
+            st.legacy_adapter = legacy_adapter;
             st.record_agent_ready(AgentReady {
                 acp_session_id: &acp_session_id,
                 supports_load_session,

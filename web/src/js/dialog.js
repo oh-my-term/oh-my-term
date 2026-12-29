@@ -1480,16 +1480,22 @@
             const opt = document.createElement('option');
             opt.value = agent.id;
             const srcLabel = agent.available
-                ? (agent.source === 'native'
-                    ? tr('acp_source_native', 'Native ACP')
-                    : agent.source === 'custom'
-                        ? tr('acp_source_custom', 'Custom')
-                        : tr('acp_source_adapter', 'Adapter'))
-                : tr('acp_agent_missing', 'Not installed');
+                ? (agent.adapter_upgrade_recommended
+                    ? tr('acp_agent_upgrade_short', 'Upgrade')
+                    : (agent.source === 'native'
+                        ? tr('acp_source_native', 'Native ACP')
+                        : agent.source === 'custom'
+                            ? tr('acp_source_custom', 'Custom')
+                            : tr('acp_source_adapter', 'Adapter')))
+                : tr('acp_agent_missing', 'Click to enable');
             opt.textContent = `${agent.name || agent.id} · ${srcLabel}`;
             opt.dataset.agentId = agent.id;
             opt.dataset.agentName = agent.name || agent.id;
             opt.dataset.available = agent.available ? '1' : '0';
+            if (agent.adapter_upgrade_recommended) {
+                opt.dataset.adapterUpgrade = '1';
+                if (agent.adapter_upgrade_hint) opt.title = agent.adapter_upgrade_hint;
+            }
             if (agent.install_hint) {
                 opt.dataset.installHint = agent.install_hint;
                 if (!agent.available) opt.title = agent.install_hint;
@@ -1959,7 +1965,10 @@
             if (!missing && progress.parentElement === box) box.after(progress);
         }
         const upgrade = document.getElementById('newAcpUpgradeBtn');
-        if (upgrade) upgrade.hidden = missing || !this._deviceAcpAgents?.has(deviceId) || !selectedOpt || !this._acpAgentInstallCommand(select.value, this._selectedNewSessionClientOs());
+        if (upgrade) {
+            upgrade.hidden = missing || !this._deviceAcpAgents?.has(deviceId) || !selectedOpt || !this._acpAgentInstallCommand(select.value, this._selectedNewSessionClientOs());
+            upgrade.classList.toggle('is-recommended', !upgrade.hidden && selectedOpt?.dataset?.adapterUpgrade === '1');
+        }
         box.hidden = !missing;
         if (!missing) return;
 

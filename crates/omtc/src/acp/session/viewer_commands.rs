@@ -310,13 +310,21 @@ impl AcpSession {
                     }
                 };
                 if let Some((acp_sid, child_gen)) = awake {
+                    let (effective_id, effective_val) = {
+                        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        resolve_config_option_write(
+                            st.latest_config_options.as_ref(),
+                            &config_id,
+                            &value,
+                        )
+                    };
                     let res = self
                         .send_rpc_request_checked(
                             "session/set_config_option",
                             json!({
                                 "sessionId": acp_sid,
-                                "configId": config_id,
-                                "value": value,
+                                "configId": effective_id,
+                                "value": effective_val,
                             }),
                             Some(RPC_TIMEOUT),
                             child_gen,
@@ -325,14 +333,16 @@ impl AcpSession {
                         .await;
                     match res {
                         Ok(reply) => {
-                            if acp_config_options(&reply).is_none() || config_option_value(
-                                acp_config_options(&reply),
-                                &config_id,
-                            ).is_none() && value.is_string()
-                            {
+                            let reply_opts = acp_config_options(&reply);
+                            let confirmed = config_option(reply_opts, &effective_id).is_some_and(|opt| {
+                                opt.get("currentValue")
+                                    .or_else(|| opt.get("current_value"))
+                                    .is_some_and(|v| !v.is_null())
+                            });
+                            if reply_opts.is_none() || (!confirmed && effective_val.is_string()) {
                                 self.emit_event(json!({
                                     "type": "turn_error",
-                                    "message": format!("Agent omitted the current value for config option '{config_id}'"),
+                                    "message": format!("Agent omitted the current value for config option '{effective_id}'"),
                                 }));
                             }
                         }
@@ -552,15 +562,31 @@ impl AcpSession {
             }
             ViewerCommand::StopBackgroundTask { session_id, task_id } => {
                 let guard = |st: &SessionState| st.check_stop_task(&session_id, &task_id);
-                let generation = {
+                let stop_target = {
                     let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard(&st).map(|_| st.child_gen)
+                    guard(&st).map(|_| (st.child_gen, st.claude_task_is_native_async(&task_id)))
                 };
-                let stopped = match generation {
-                    Ok(generation) if self.is_claude_agent() => self.send_rpc_request_checked(
-                        "_omt/stop_task", json!({"sessionId": session_id, "taskId": task_id}),
-                        Some(Duration::from_secs(10)), generation, guard,
-                    ).await.is_ok(),
+                let stopped = match stop_target {
+                    Ok((generation, true)) if self.is_claude_agent() => self
+                        .send_rpc_request_checked(
+                            "_session/async_task/stop",
+                            json!({"sessionId": session_id, "asyncTaskId": task_id}),
+                            Some(Duration::from_secs(10)),
+                            generation,
+                            guard,
+                        )
+                        .await
+                        .is_ok(),
+                    Ok((generation, false)) if self.is_claude_agent() => self
+                        .send_rpc_request_checked(
+                            "_omt/stop_task",
+                            json!({"sessionId": session_id, "taskId": task_id}),
+                            Some(Duration::from_secs(10)),
+                            generation,
+                            guard,
+                        )
+                        .await
+                        .is_ok(),
                     _ => false,
                 };
                 let reply = json!({"type":"task_stop_result", "session_id":session_id,

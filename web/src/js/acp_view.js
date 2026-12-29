@@ -3058,6 +3058,8 @@ export class AcpSessionView {
         // Restart-and-continue confirmation banner (when live mode switch needs restart)
         this.restartBar = this._node('div', 'acp-restart-bar');
         this.restartBar.hidden = true;
+        this.legacyAdapterBar = this._node('div', 'acp-restart-bar acp-legacy-adapter-bar');
+        this.legacyAdapterBar.hidden = true;
         this.loginPanel = this._node('div', 'acp-restart-bar acp-login-panel');
         this.loginPanel.hidden = true;
 
@@ -3443,6 +3445,7 @@ export class AcpSessionView {
         content.append(
             this.reconnectBar,
             this.restartBar,
+            this.legacyAdapterBar,
             this.loginPanel,
             this.planBar,
             this.streamStage,
@@ -4833,7 +4836,7 @@ export class AcpSessionView {
         // Expose `/fast` in slash autocomplete whenever the session advertises
         // a `fast-mode` speed config option (e.g. Codex Fast mode) and the agent
         // did not already publish a `/fast` command.
-        const fastOpt = this._getSpeedConfigOptions().find(o => o.id === 'fast-mode')
+        const fastOpt = this._getSpeedConfigOptions().find(o => o.id === 'fast-mode' || o.id === 'fast')
             || this._getSpeedConfigOptions()[0] || null;
         if (fastOpt && hit.prefix === '/' && hit.atStart
             && !matches.some(m => m.label.toLowerCase() === '/fast')) {
@@ -5138,7 +5141,7 @@ export class AcpSessionView {
         // Handle `/fast`, `/fast on`, `/fast off` directly via ACP `set_config`
         // whenever the session exposes a `fast-mode` speed config option.
         if (!readyAttachments.length && /^\/fast(?:\s+(on|off))?$/i.test(text)) {
-            const fastOpt = this._getSpeedConfigOptions().find(o => o.id === 'fast-mode')
+            const fastOpt = this._getSpeedConfigOptions().find(o => o.id === 'fast-mode' || o.id === 'fast')
                 || this._getSpeedConfigOptions()[0] || null;
             if (fastOpt) {
                 const arg = text.split(/\s+/)[1]?.toLowerCase() || '';
@@ -6320,6 +6323,9 @@ export class AcpSessionView {
             }
             if (ev.agent_id && ev.agent_id !== this.agentId) this._setComposerAgent(ev.agent_id);
             if (ev.agent_name) this.agentName = ev.agent_name;
+            if (ev.legacy_adapter && typeof ev.legacy_adapter === 'object') {
+                this._updateLegacyAdapterBanner(ev.legacy_adapter);
+            }
             if (ev.acp_session_id) this.acpSessionId = ev.acp_session_id;
             if (ev.cwd && ev.cwd !== this.cwd) {
                 this.cwd = ev.cwd;
@@ -6610,6 +6616,7 @@ export class AcpSessionView {
                 if (ev.agent_id && ev.agent_id !== this.agentId) this._setComposerAgent(ev.agent_id);
                 if (ev.agent_name) this.agentName = ev.agent_name;
                 if (ev.agent_version) this.agentVersion = ev.agent_version;
+                this._syncLegacyAdapterFromReady(ev);
                 if (ev.acp_session_id) this.acpSessionId = ev.acp_session_id;
                 if (typeof ev.session_name === 'string' && ev.session_name.trim()) {
                     this.onSessionNameChanged?.(ev.session_name.trim());
@@ -9767,7 +9774,7 @@ export class AcpSessionView {
         const thoughtLabel = thought?.currentLabel || '';
         const speedOpts = this._getSpeedConfigOptions();
         const activeSpeed = speedOpts.find(o => o.enabled) || null;
-        const primarySpeed = activeSpeed || speedOpts.find(o => o.id === 'fast-mode') || speedOpts[0] || null;
+        const primarySpeed = activeSpeed || speedOpts.find(o => o.id === 'fast-mode' || o.id === 'fast') || speedOpts[0] || null;
         const quotaSummary = this._resolveSubscriptionQuotaSummary(model);
         this._renderQuotaRing(quotaSummary);
         const titleParts = [name];
@@ -10370,6 +10377,7 @@ export class AcpSessionView {
             || rawLower === 'extra' || rawLower === 'max';
         if (!generic) return raw;
         const map = {
+            default: ['acp_model_default', 'Default'],
             off: ['acp_thought_level_off', 'Off'],
             none: ['acp_thought_level_off', 'Off'],
             minimal: ['acp_thought_level_minimal', 'Minimal'],
@@ -10381,6 +10389,84 @@ export class AcpSessionView {
         };
         const entry = map[key];
         return entry ? this._tr(entry[0], entry[1]) : (raw || String(value || ''));
+    }
+
+    _skippedLegacyAdapterSessions() {
+        const g = typeof window !== 'undefined' ? window : globalThis;
+        if (!(g.__omtSkippedLegacyAdapterSessions instanceof Set)) {
+            g.__omtSkippedLegacyAdapterSessions = new Set();
+        }
+        return g.__omtSkippedLegacyAdapterSessions;
+    }
+
+    _syncLegacyAdapterFromReady(ev) {
+        if (ev?.legacy_adapter && typeof ev.legacy_adapter === 'object') {
+            this._updateLegacyAdapterBanner(ev.legacy_adapter);
+            return;
+        }
+        const agentId = String(ev?.agent_id || this.agentId || '').trim().toLowerCase();
+        if (agentId !== 'claude') {
+            this._updateLegacyAdapterBanner(null);
+            return;
+        }
+        const name = String(ev?.agent_name || this.agentName || '').trim().toLowerCase();
+        const ver = String(ev?.agent_version || this.agentVersion || '').trim();
+        if (name.includes('claude-code-acp') || /^0\.16\./.test(ver)) {
+            this._updateLegacyAdapterBanner({
+                legacy_package: '@zed-industries/claude-code-acp',
+                recommended_package: '@agentclientprotocol/claude-agent-acp',
+                agent_version: ver,
+            });
+            return;
+        }
+        if (name.includes('claude-agent-acp') || (ver && !/^0\.16\./.test(ver))) {
+            this._updateLegacyAdapterBanner(null);
+        }
+    }
+
+    _updateLegacyAdapterBanner(info) {
+        this._legacyAdapterInfo = info && typeof info === 'object' ? info : null;
+        if (!this.legacyAdapterBar) return;
+        const sid = String(this.session?.id || '');
+        if (!this._legacyAdapterInfo || this.isFrozen() || (sid && this._skippedLegacyAdapterSessions().has(sid))) {
+            this.legacyAdapterBar.hidden = true;
+            this.legacyAdapterBar.replaceChildren();
+            return;
+        }
+        const pkg = String(this._legacyAdapterInfo.legacy_package || '@zed-industries/claude-code-acp');
+        const recommended = String(this._legacyAdapterInfo.recommended_package || '@agentclientprotocol/claude-agent-acp');
+        this.legacyAdapterBar.replaceChildren();
+        const msg = this._node('span', 'acp-legacy-adapter-text', this._tr(
+            'acp_legacy_adapter_banner',
+            'Deprecated Claude ACP adapter ({pkg}) detected. Upgrade to {recommended} for native quota tracking, Fast mode, in-place rewind, and live subagents.',
+            { pkg, recommended },
+        ));
+        const actions = this._node('div', 'acp-legacy-adapter-actions');
+        if (typeof this.installAdapter === 'function') {
+            const upgradeBtn = this._node('button', 'acp-restart-btn primary', this._tr('acp_legacy_adapter_upgrade', 'Upgrade adapter'));
+            upgradeBtn.type = 'button';
+            upgradeBtn.addEventListener('click', () => {
+                if (this._destroyed || this.isFrozen()) return;
+                void this.installAdapter({ useMirror: false });
+            });
+            const mirrorBtn = this._node('button', 'acp-restart-btn', this._tr('acp_legacy_adapter_upgrade_mirror', 'Upgrade via mirror'));
+            mirrorBtn.type = 'button';
+            mirrorBtn.addEventListener('click', () => {
+                if (this._destroyed || this.isFrozen()) return;
+                void this.installAdapter({ useMirror: true });
+            });
+            actions.append(upgradeBtn, mirrorBtn);
+        }
+        const skipBtn = this._node('button', 'acp-restart-btn acp-legacy-adapter-skip', this._tr('acp_legacy_adapter_skip', 'Skip for now'));
+        skipBtn.type = 'button';
+        skipBtn.addEventListener('click', () => {
+            if (sid) this._skippedLegacyAdapterSessions().add(sid);
+            this.legacyAdapterBar.hidden = true;
+            this.legacyAdapterBar.replaceChildren();
+        });
+        actions.append(skipBtn);
+        this.legacyAdapterBar.append(msg, actions);
+        this.legacyAdapterBar.hidden = false;
     }
 
     _getThoughtLevelSummary() {
@@ -10413,7 +10499,8 @@ export class AcpSessionView {
         const normalizedTitle = rawTitle.toLowerCase();
         const isGenericTitle = !rawTitle || normalizedTitle === 'thinking'
             || normalizedTitle === 'thinking level' || normalizedTitle === 'thought level'
-            || normalizedTitle === 'reasoning' || normalizedTitle === 'reasoning effort';
+            || normalizedTitle === 'reasoning' || normalizedTitle === 'reasoning effort'
+            || normalizedTitle === 'effort';
         return {
             id: String(thought.id || 'thought_level'),
             name: isGenericTitle ? this._tr('acp_thinking_level', 'Thinking level') : rawTitle,
@@ -10430,7 +10517,7 @@ export class AcpSessionView {
             const id = String(opt.id || '').trim();
             const cat = String(opt.category || '').trim().toLowerCase();
             const idLow = id.toLowerCase();
-            if (cat !== 'speed' && idLow !== 'fast-mode' && idLow !== 'ultrafast-mode') continue;
+            if (cat !== 'speed' && idLow !== 'fast-mode' && idLow !== 'fast' && idLow !== 'ultrafast-mode') continue;
             const rawVal = opt.currentValue ?? opt.current_value ?? opt.value;
             const isBoolean = String(opt.type || '').toLowerCase() === 'boolean' || typeof rawVal === 'boolean';
             const enabled = typeof rawVal === 'boolean'
@@ -10446,14 +10533,16 @@ export class AcpSessionView {
             if (onValue == null || offValue == null) continue;
             const name = isUltra
                 ? this._tr('acp_ultrafast_mode', 'Ultrafast mode')
-                : (idLow === 'fast-mode'
+                : ((idLow === 'fast-mode' || idLow === 'fast')
                     ? this._tr('acp_fast_mode', 'Fast mode')
                     : String(opt.name || id));
             const shortName = isUltra
                 ? this._tr('acp_ultrafast_short', 'Ultrafast')
                 : this._tr('acp_fast_short', 'Fast');
             const description = String(opt.description || '').trim()
-                || (idLow === 'fast-mode' ? this._tr('acp_fast_mode_desc', '1.5x speed, increased usage') : '');
+                || ((idLow === 'fast-mode' || idLow === 'fast')
+                    ? this._tr('acp_fast_mode_desc', '1.5x speed, increased usage')
+                    : '');
             out.push({
                 id: id || 'fast-mode',
                 name,
@@ -10475,11 +10564,39 @@ export class AcpSessionView {
         this.sendCommand({ op: 'set_config', config_id: opt.id, value: nextValue });
     }
 
+    _getWorkflowToggleConfigOptions() {
+        const out = [];
+        for (const opt of this.configOptions || []) {
+            if (!opt || typeof opt !== 'object') continue;
+            const id = String(opt.id || '').trim();
+            if (id.toLowerCase() !== 'ultracode') continue;
+            const rawVal = opt.currentValue ?? opt.current_value ?? opt.value;
+            const isBoolean = String(opt.type || '').toLowerCase() === 'boolean' || typeof rawVal === 'boolean';
+            const enabled = typeof rawVal === 'boolean'
+                ? rawVal
+                : ['on', 'true'].includes(String(rawVal || '').trim().toLowerCase());
+            const values = Array.isArray(opt.options) ? opt.options.map(choice => choice?.value ?? choice) : null;
+            const onValue = isBoolean ? true : values ? ['on', 'true'].find(key => values.includes(key)) : 'on';
+            const offValue = isBoolean ? false : values ? ['off', 'false'].find(key => values.includes(key)) : 'off';
+            if (onValue == null || offValue == null) continue;
+            out.push({
+                id,
+                name: this._tr('acp_ultracode_mode', 'Ultracode'),
+                shortName: 'Ultracode',
+                description: this._tr('acp_ultracode_mode_desc', 'Dynamic workflows on every task, at any effort level'),
+                enabled,
+                onValue,
+                offValue,
+            });
+        }
+        return out;
+    }
+
     _onQuickFastModeClick() {
         const opts = this._getSpeedConfigOptions();
         if (!opts.length) return;
         const active = opts.find(o => o.enabled);
-        const target = active || opts.find(o => o.id === 'fast-mode') || opts[0];
+        const target = active || opts.find(o => o.id === 'fast-mode' || o.id === 'fast') || opts[0];
         this._toggleSpeedConfigOption(target, null);
     }
 
@@ -10575,9 +10692,12 @@ export class AcpSessionView {
             this._setOpenSubmenu('');
         }
 
-        // Update Speed / Fast mode toggle rows in place (e.g. Codex fast-mode / ultrafast-mode).
+        // Update Speed / Fast mode & Ultracode toggle rows in place.
         if (this.speedMenuWrap) {
-            const speedOpts = this._getSpeedConfigOptions();
+            const speedOpts = [
+                ...this._getSpeedConfigOptions(),
+                ...this._getWorkflowToggleConfigOptions(),
+            ];
             this.speedMenuWrap.hidden = !speedOpts.length;
             this.speedMenuWrap.replaceChildren();
             for (const sp of speedOpts) {

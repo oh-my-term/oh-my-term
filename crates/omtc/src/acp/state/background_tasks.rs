@@ -244,8 +244,19 @@ impl SessionState {
         }
         row["state"] = json!(state);
         if state == "started" {
-            row["can_stop"] = json!(task["can_stop"] == true);
-            row["tool_call_id"] = json!(clean_task_id(task.get("tool_call_id")));
+            if let Some(can_stop) = task.get("can_stop").and_then(Value::as_bool) {
+                row["can_stop"] = json!(can_stop);
+            } else if row.get("can_stop").is_none() {
+                row["can_stop"] = json!(false);
+            }
+            if let Some(tcid) = clean_task_id(task.get("tool_call_id")) {
+                row["tool_call_id"] = json!(tcid);
+            } else if row.get("tool_call_id").is_none() {
+                row["tool_call_id"] = Value::Null;
+            }
+            if task.get("native_async").and_then(Value::as_bool) == Some(true) {
+                row["native_async"] = json!(true);
+            }
         } else {
             row["can_stop"] = false.into();
         }
@@ -270,6 +281,12 @@ impl SessionState {
             return Ok(());
         }
         Err("Task unavailable".into())
+    }
+
+    pub(in crate::acp) fn claude_task_is_native_async(&self, id: &str) -> bool {
+        self.claude_tasks
+            .iter()
+            .any(|row| row["id"] == id && row["native_async"] == true)
     }
 
     pub(in crate::acp) fn note_background_activity(&mut self) {

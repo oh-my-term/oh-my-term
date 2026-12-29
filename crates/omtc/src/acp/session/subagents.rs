@@ -13,7 +13,9 @@ impl AcpSession {
             if st.deleted || st.acp_session_id.as_deref() != Some(sid) || sid.is_empty() {
                 return None;
             }
-            if self.agent_id == "codex" {
+            if self.agent_id == "codex"
+                || (self.agent_id == "claude" && st.subagents.iter().any(|row| row["root"] == sid))
+            {
                 return Some(
                     st.subagents
                         .iter()

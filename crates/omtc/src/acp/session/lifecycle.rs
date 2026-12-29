@@ -420,6 +420,7 @@ impl AcpSession {
             .or_else(|| init_val.get("agent_capabilities"));
         let (supports_load, supports_list, supports_fork) = parse_session_capabilities(init_caps);
         let supports_quota = parse_quota_capability(init_caps);
+        let supports_native_subagents = parse_native_subagents_capability(&init_val, init_caps);
         let resumed_prompt_caps = parse_prompt_capabilities(&init_val, init_caps);
         let resumed_agent_info = init_val
             .get("agentInfo")
@@ -434,6 +435,12 @@ impl AcpSession {
             .and_then(Value::as_str)
             .unwrap_or(&self.agent_name)
             .to_string();
+        let resumed_legacy_adapter = detect_legacy_claude_adapter(
+            &self.agent_id,
+            &resumed_agent_name,
+            &resumed_agent_version,
+            supports_quota,
+        );
 
         let resumed_meta: Value;
         let mut codex_forked_for_provider = false;
@@ -758,12 +765,14 @@ impl AcpSession {
                 st.supports_list_sessions = supports_list;
                 st.supports_fork_session = supports_fork;
                 st.supports_quota_status = supports_quota;
+                st.supports_native_subagents = supports_native_subagents;
+                st.legacy_adapter = resumed_legacy_adapter.clone();
                 if resumed_prompt_caps.is_some() {
                     st.prompt_capabilities = resumed_prompt_caps.clone();
                 }
                 st.acp_session_id = Some(active_sid.clone());
                 st.last_activity_ms = now_ms();
-                let ready_ev = json!({
+                let mut ready_ev = json!({
                     "type": "session_ready",
                     "agent_id": self.agent_id,
                     "agent_name": resumed_agent_name,
@@ -787,6 +796,9 @@ impl AcpSession {
                         "fork_session": supports_fork,
                     },
                 });
+                if let Some(ref legacy) = resumed_legacy_adapter {
+                    ready_ev["legacy_adapter"] = legacy.clone();
+                }
                 st.ready_event = Some(ready_ev.clone());
                 st.emit_event(ready_ev);
                 if provider_changed {

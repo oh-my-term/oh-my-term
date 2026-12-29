@@ -35,16 +35,44 @@ pub(crate) struct AcpAgentPublicInfo {
     pub source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub install_hint: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adapter_upgrade_recommended: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub adapter_upgrade_hint: String,
 }
 
 impl AcpAgentDescriptor {
+    /// Returns `true` when this descriptor resolves to a deprecated ACP adapter
+    /// binary/package (e.g. `@zed-industries/claude-code-acp`) that should be
+    /// upgraded to its actively maintained replacement.
+    pub(crate) fn is_legacy_adapter(&self) -> bool {
+        if self.id != "claude" {
+            return false;
+        }
+        Path::new(&self.command)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new("claude-code-acp")))
+            || self
+                .args
+                .iter()
+                .any(|a| a.contains("@zed-industries/claude-code-acp"))
+    }
+
     pub(crate) fn to_public(&self) -> AcpAgentPublicInfo {
+        let upgrade_recommended = self.available && self.is_legacy_adapter();
+        let upgrade_hint = if upgrade_recommended {
+            "npm i -g @agentclientprotocol/claude-agent-acp".to_string()
+        } else {
+            String::new()
+        };
         AcpAgentPublicInfo {
             id: self.id.clone(),
             name: self.name.clone(),
             available: self.available,
             source: self.source.clone(),
             install_hint: self.install_hint.clone(),
+            adapter_upgrade_recommended: upgrade_recommended,
+            adapter_upgrade_hint: upgrade_hint,
         }
     }
 }

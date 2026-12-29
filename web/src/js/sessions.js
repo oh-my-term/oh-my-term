@@ -6083,7 +6083,32 @@
                 }
                 const label = document.createElement('span');
                 label.className = 'ctx-agent-submenu-label';
-                label.textContent = (agent.name || agent.id) + (!agent.available ? ` (${this._sessionT('acp_agent_missing')})` : '');
+                const baseName = agent.name || agent.id;
+                if (!agent.available) {
+                    label.textContent = `${baseName} (${this._sessionT('acp_agent_missing')})`;
+                } else if (agent.adapter_upgrade_recommended) {
+                    label.appendChild(document.createTextNode(baseName));
+                    const upgradeBadge = document.createElement('span');
+                    upgradeBadge.className = 'ctx-agent-submenu-upgrade';
+                    upgradeBadge.textContent = ` (${this._sessionT('acp_agent_upgrade_short')})`;
+                    upgradeBadge.title = agent.adapter_upgrade_hint || '';
+                    upgradeBadge.addEventListener('click', (ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        this.hideContextMenu?.();
+                        this.hideDeviceContextMenu?.();
+                        this.closeNavDropdown?.();
+                        void this._launchAcpAdapterInstallerFromSession?.({
+                            deviceId,
+                            agentId: agent.id,
+                            agentName: baseName,
+                            useMirror: false,
+                        });
+                    });
+                    label.appendChild(upgradeBadge);
+                } else {
+                    label.textContent = baseName;
+                }
                 item.appendChild(label);
                 item.addEventListener('click', () => {
                     this.hideContextMenu?.();

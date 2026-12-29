@@ -70,7 +70,7 @@ impl AcpManager {
             let Ok(raw) = std::fs::read(&path) else {
                 continue;
             };
-            let Ok(rec) = serde_json::from_slice::<PersistedAcpSession>(&raw) else {
+            let Ok(mut rec) = serde_json::from_slice::<PersistedAcpSession>(&raw) else {
                 continue;
             };
             if rec.id.is_empty() || rec.agent_id.is_empty() {
@@ -82,6 +82,13 @@ impl AcpManager {
                     crate::acp::history_archive::persisted_history_archive_path(dir, &rec.id),
                 );
                 continue;
+            }
+            if migrate_legacy_persisted_session(&mut rec) {
+                if let Err(err) = AcpSession::write_record_to_disk(dir, &rec.id, &rec) {
+                    tracing::warn!(sid = %rec.id, %err, "failed to persist one-time migrated ACP session config");
+                } else {
+                    tracing::info!(sid = %rec.id, agent = %rec.agent_id, "auto-migrated legacy Claude ACP session config to claude-agent-acp schema");
+                }
             }
             if let Some(session) = self.build_sleeping_session_from_persisted(rec) {
                 loaded.push(session);

@@ -103,10 +103,7 @@ pub(crate) fn agent_command_with_options(
         // host `claude` only for it. `@agentclientprotocol/claude-agent-acp`
         // bundles its own newer native CLI and fails startup if forced onto an
         // older host `claude` (< minimumClaudeCodeVersion).
-        let is_legacy_claude_code_acp = Path::new(&descriptor.command)
-            .file_stem()
-            .is_some_and(|s| s.eq_ignore_ascii_case(std::ffi::OsStr::new("claude-code-acp")))
-            || descriptor.args.iter().any(|a| a.contains("@zed-industries/claude-code-acp"));
+        let is_legacy_claude_code_acp = descriptor.is_legacy_adapter();
         let executable = "CLAUDE_CODE_EXECUTABLE";
         if is_legacy_claude_code_acp
             && !use_proxy
@@ -904,6 +901,8 @@ struct SessionState {
     supports_list_sessions: bool,
     supports_fork_session: bool,
     supports_quota_status: bool,
+    supports_native_subagents: bool,
+    legacy_adapter: Option<Value>,
     active_goal: Option<AcpGoalState>,
     goal_rev: u64,
     active_turn_goal_rev: u64,
@@ -1599,6 +1598,121 @@ fn thought_level_config_value(options: Option<&Value>) -> Option<&str> {
         .filter(|val| !val.is_empty() && !val.eq_ignore_ascii_case("default"))
 }
 
+/// Resolve a viewer `SetConfig` request against the agent's live `configOptions`
+/// so legacy/migrated config IDs (`thought_level` <-> `effort`, `fast-mode` <-> `fast`)
+/// and boolean vs `"on"`/`"off"` select values interoperate across adapter versions.
+fn resolve_config_option_write(
+    live_options: Option<&Value>,
+    requested_id: &str,
+    requested_value: &Value,
+) -> (String, Value) {
+    let Some(arr) = live_options.and_then(Value::as_array) else {
+        return (requested_id.to_string(), requested_value.clone());
+    };
+    let target = arr
+        .iter()
+        .find(|o| o["id"].as_str() == Some(requested_id))
+        .or_else(|| {
+            if matches!(requested_id, "thought_level" | "effort") {
+                arr.iter().find(|o| {
+                    o["category"] == "thought_level"
+                        || matches!(o["id"].as_str(), Some("effort" | "thought_level"))
+                })
+            } else if matches!(requested_id, "fast-mode" | "fast") {
+                arr.iter().find(|o| {
+                    o["category"] == "speed" || matches!(o["id"].as_str(), Some("fast" | "fast-mode"))
+                })
+            } else {
+                None
+            }
+        });
+    let Some(opt) = target else {
+        return (requested_id.to_string(), requested_value.clone());
+    };
+    let effective_id = opt["id"]
+        .as_str()
+        .unwrap_or(requested_id)
+        .to_string();
+    let is_boolean = opt["type"].as_str() == Some("boolean")
+        || opt
+            .get("currentValue")
+            .or_else(|| opt.get("current_value"))
+            .is_some_and(Value::is_boolean);
+    let effective_val = if is_boolean {
+        match requested_value {
+            Value::Bool(b) => Value::Bool(*b),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "fast" | "enabled" => Value::Bool(true),
+                "off" | "false" | "disabled" => Value::Bool(false),
+                _ => requested_value.clone(),
+            },
+            _ => requested_value.clone(),
+        }
+    } else if let Value::Bool(b) = requested_value {
+        let desired = if *b {
+            &["on", "true", "fast"][..]
+        } else {
+            &["off", "false"][..]
+        };
+        let matched = opt
+            .get("options")
+            .and_then(Value::as_array)
+            .and_then(|choices| {
+                desired.iter().find_map(|cand| {
+                    choices.iter().find_map(|c| {
+                        let v = c.get("value").and_then(Value::as_str)?;
+                        v.eq_ignore_ascii_case(cand).then(|| Value::String(v.to_string()))
+                    })
+                })
+            });
+        matched.unwrap_or_else(|| Value::String(if *b { "on" } else { "off" }.to_string()))
+    } else {
+        requested_value.clone()
+    };
+    (effective_id, effective_val)
+}
+
+/// One-time migration for persisted Claude sessions created under legacy
+/// `@zed-industries/claude-code-acp` (`id: "thought_level"`) so they seamlessly
+/// align with `@agentclientprotocol/claude-agent-acp` (`id: "effort"`,
+/// `category: "thought_level"`). Returns `true` if any field was upgraded.
+fn migrate_legacy_claude_config_options_array(arr: &mut [Value]) -> bool {
+    let has_effort = arr.iter().any(|o| o["id"].as_str() == Some("effort"));
+    if has_effort {
+        return false;
+    }
+    let mut changed = false;
+    for opt in arr.iter_mut() {
+        if opt["id"].as_str() == Some("thought_level") {
+            opt["id"] = Value::String("effort".to_string());
+            if opt["category"].is_null() {
+                opt["category"] = Value::String("thought_level".to_string());
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(in crate::acp) fn migrate_legacy_persisted_session(rec: &mut PersistedAcpSession) -> bool {
+    if !is_claude_agent_id(&rec.agent_id) {
+        return false;
+    }
+    let mut changed = false;
+    if let Some(arr) = rec.latest_config_options.as_mut().and_then(Value::as_array_mut) {
+        changed |= migrate_legacy_claude_config_options_array(arr);
+    }
+    if let Some(arr) = rec
+        .ready_event
+        .as_mut()
+        .and_then(|ev| ev.get_mut("config_options"))
+        .and_then(Value::as_array_mut)
+    {
+        changed |= migrate_legacy_claude_config_options_array(arr);
+    }
+    changed
+}
+
 fn native_permission_observation(mode: Option<&str>) -> NativePermission {
     match mode.filter(|mode| !mode.is_empty()) {
         Some(mode) => NativePermission::Current(truncate_str(mode, 256)),
@@ -2135,6 +2249,44 @@ fn parse_quota_capability(agent_caps: Option<&Value>) -> bool {
         .and_then(|c| c.get("quota"))
         .map(|v| !v.is_null() && *v != Value::Bool(false))
         .unwrap_or(false)
+}
+
+fn parse_native_subagents_capability(init: &Value, agent_caps: Option<&Value>) -> bool {
+    let sess_subagents = agent_caps
+        .and_then(|c| c.get("sessionCapabilities").or_else(|| c.get("session_capabilities")))
+        .and_then(|s| s.get("subagents"))
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let air_subagents = init
+        .pointer("/_meta/jetbrains/air/capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| {
+            caps.iter()
+                .any(|c| c.as_str() == Some("nativeSubagentSessions"))
+        });
+    sess_subagents || air_subagents
+}
+
+fn detect_legacy_claude_adapter(
+    agent_id: &str,
+    reported_name: &str,
+    agent_version: &str,
+    supports_quota: bool,
+) -> Option<Value> {
+    if !is_claude_agent_id(agent_id) {
+        return None;
+    }
+    let name_lower = reported_name.trim().to_ascii_lowercase();
+    let ver = agent_version.trim();
+    let is_legacy = name_lower.contains("claude-code-acp")
+        || (!supports_quota && ver.starts_with("0.16."));
+    if !is_legacy {
+        return None;
+    }
+    Some(json!({
+        "legacy_package": "@zed-industries/claude-code-acp",
+        "recommended_package": "@agentclientprotocol/claude-agent-acp",
+        "agent_version": ver,
+    }))
 }
 
 fn now_ms() -> u64 {

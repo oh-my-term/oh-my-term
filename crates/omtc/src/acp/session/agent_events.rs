@@ -230,11 +230,119 @@ impl AcpSession {
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if self.agent_id == "codex" {
+        if self.agent_id == "codex" || self.agent_id == "claude" {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.child_gen != my_gen || st.route_subagent(&params, update, kind) {
+            if st.child_gen != my_gen {
                 return;
             }
+            if (self.agent_id == "codex" || st.supports_native_subagents)
+                && st.route_subagent(&params, update, kind)
+            {
+                return;
+            }
+        }
+
+        // Native async task lifecycle from `@agentclientprotocol/claude-agent-acp`
+        // (`asyncTasks` AIR capability): map onto the existing Claude background
+        // task tracker so the Tasks panel and `_session/async_task/stop` work
+        // identically without polluting chat history.
+        if self.agent_id == "claude"
+            && matches!(
+                kind,
+                "async_task_spawned" | "async_task_progress" | "async_task_state_update"
+            )
+        {
+            if let Some(task_id) = update
+                .get("asyncTaskId")
+                .or_else(|| update.get("async_task_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            {
+                let raw_state = if kind == "async_task_spawned" {
+                    "started"
+                } else if kind == "async_task_progress" {
+                    "started"
+                } else {
+                    match update
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "running" | "paused" | "started" => "started",
+                        "completed" | "done" => "completed",
+                        "failed" | "error" => "failed",
+                        "stopped" | "cancelled" | "canceled" | "killed" => "stopped",
+                        _ => "",
+                    }
+                };
+                if !raw_state.is_empty() {
+                    let mut mapped = serde_json::Map::new();
+                    mapped.insert("task_id".into(), json!(task_id));
+                    mapped.insert("state".into(), json!(raw_state));
+                    mapped.insert("native_async".into(), json!(true));
+                    if let Some(can_stop) = update.get("canStop").and_then(Value::as_bool) {
+                        mapped.insert("can_stop".into(), json!(can_stop));
+                    } else if kind == "async_task_spawned" {
+                        mapped.insert("can_stop".into(), json!(true));
+                    }
+                    if let Some(desc) = update
+                        .get("description")
+                        .or_else(|| update.get("name"))
+                        .and_then(Value::as_str)
+                    {
+                        mapped.insert("description".into(), json!(desc));
+                    }
+                    if let Some(summary) = update.get("summary").and_then(Value::as_str) {
+                        mapped.insert("summary".into(), json!(summary));
+                    }
+                    if let Some(kind_str) = update
+                        .get("taskType")
+                        .or_else(|| update.get("task_type"))
+                        .and_then(Value::as_str)
+                    {
+                        mapped.insert("kind".into(), json!(kind_str));
+                    }
+                    if let Some(tcid) = update
+                        .get("toolCallId")
+                        .or_else(|| update.get("tool_call_id"))
+                        .and_then(Value::as_str)
+                    {
+                        mapped.insert("tool_call_id".into(), json!(tcid));
+                    }
+                    let mapped_val = Value::Object(mapped);
+                    let (orphaned, edit_cap_event) = {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.child_gen == my_gen
+                            && st.running
+                            && !st.sleeping
+                            && !st.resuming
+                            && !st.deleted
+                            && !st.suppress_replay_updates
+                            && !st.replaying_history
+                            && session_update_matches_locked(&params, &st)
+                        {
+                            let prev_mode = st.edit_last_message_mode();
+                            let perms = st.update_claude_task(my_gen, &mapped_val, task_id, raw_state);
+                            let cap_ev = (st.edit_last_message_mode() != prev_mode)
+                                .then(|| st.edit_capability_event());
+                            (perms, cap_ev)
+                        } else {
+                            (Vec::new(), None)
+                        }
+                    };
+                    if let Some(ev) = edit_cap_event {
+                        self.emit_event(ev);
+                    }
+                    for perm in orphaned {
+                        let _ = perm.tx.send(PermissionDecision::Cancelled);
+                    }
+                }
+            }
+            return;
         }
 
         if self.agent_id == "claude" && let Some(model) = update.pointer("/_meta/omtResponseModel").and_then(Value::as_str) {

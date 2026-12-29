@@ -82,6 +82,21 @@ impl SessionState {
             "active_goal": self.active_goal,
             "state": self.agent_state,
         });
+        if let Some(legacy) = self.legacy_adapter.clone().or_else(|| {
+            (is_claude_agent_id(session.agent_id)
+                && self.sleeping
+                && crate::acp_registry::discover_agents_cached()
+                    .iter()
+                    .any(|a| a.id == "claude" && a.is_legacy_adapter()))
+            .then(|| {
+                json!({
+                    "legacy_package": "@zed-industries/claude-code-acp",
+                    "recommended_package": "@agentclientprotocol/claude-agent-acp",
+                })
+            })
+        }) {
+            begin["legacy_adapter"] = legacy;
+        }
         if !self.claude_tasks.is_empty() {
             begin["background_tasks"] = json!(self.claude_tasks);
         }

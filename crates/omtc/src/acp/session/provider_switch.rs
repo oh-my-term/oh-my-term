@@ -136,6 +136,7 @@ impl AcpSession {
             .or_else(|| init_val.get("agent_capabilities"));
         let (supports_load, supports_list, supports_fork) = parse_session_capabilities(init_caps);
         let supports_quota = parse_quota_capability(init_caps);
+        let supports_native_subagents = parse_native_subagents_capability(&init_val, init_caps);
         let prompt_caps = parse_prompt_capabilities(&init_val, init_caps);
         let agent_info = init_val
             .get("agentInfo")
@@ -150,6 +151,12 @@ impl AcpSession {
             .and_then(Value::as_str)
             .unwrap_or(&self.agent_name)
             .to_string();
+        let legacy_adapter = detect_legacy_claude_adapter(
+            &self.agent_id,
+            &reported_name,
+            &agent_version,
+            supports_quota,
+        );
 
         let current_thought_level = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,7 +323,7 @@ impl AcpSession {
             .unwrap_or_else(|| json!([]));
         let models_obj = open_meta.get("models").cloned();
 
-        let ready_ev = json!({
+        let mut ready_ev = json!({
             "type": "session_ready",
             "agent_id": self.agent_id,
             "agent_name": reported_name,
@@ -340,10 +347,15 @@ impl AcpSession {
                 "fork_session": supports_fork,
             },
         });
+        if let Some(ref legacy) = legacy_adapter {
+            ready_ev["legacy_adapter"] = legacy.clone();
+        }
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.supports_quota_status = supports_quota;
+            st.supports_native_subagents = supports_native_subagents;
+            st.legacy_adapter = legacy_adapter;
             st.commit_respawn_child_caps(RespawnCaps {
                 new_lease: new_lease.take(),
                 new_proxy_env: new_proxy_env.take(),

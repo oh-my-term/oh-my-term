@@ -1302,9 +1302,146 @@ for line in sys.stdin:
         assert_eq!(claude["clientCapabilities"]["fs"]["readTextFile"], json!(false));
         assert_eq!(claude["clientCapabilities"]["fs"]["writeTextFile"], json!(false));
         assert_eq!(claude["clientCapabilities"]["terminal"], json!(false));
+        assert!(claude["clientCapabilities"]["session"]["cursors"].is_object());
+        assert_eq!(
+            claude["clientCapabilities"]["session"]["configOptions"]["boolean"],
+            json!(true)
+        );
+        let air_caps = claude["clientCapabilities"]["_meta"]["jetbrains"]["air"]["capabilities"]
+            .as_array()
+            .expect("claude should advertise AIR capabilities");
+        for cap in ["sessionFailure", "sessionRewind", "nativeSubagentSessions", "asyncTasks"] {
+            assert!(air_caps.contains(&json!(cap)), "missing AIR capability {cap}");
+        }
 
         let codex = AcpSession::initialize_params_for_agent("codex");
         assert_eq!(codex["clientCapabilities"]["fs"]["readTextFile"], json!(false));
         assert_eq!(codex["clientCapabilities"]["fs"]["writeTextFile"], json!(false));
         assert!(codex["clientCapabilities"]["session"]["cursors"].is_object());
+    }
+
+    #[test]
+    fn legacy_claude_persisted_session_auto_migrates_once_and_set_config_aliases_interoperate() {
+        let legacy_opts = json!([
+            {
+                "id": "thought_level",
+                "name": "Thinking level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]
+            }
+        ]);
+        let mut rec = PersistedAcpSession {
+            v: 2,
+            id: "acp-legacy-1".into(),
+            name: "Claude".into(),
+            agent_id: "claude".into(),
+            agent_name: "Claude Code".into(),
+            cwd: "/tmp".into(),
+            provider_id: None,
+            extra_env: HashMap::new(),
+            permission_mode: "ask".into(),
+            mode_sync_pending: false,
+            mode_downgrade_blocked: false,
+            pending_downgrade_mode: None,
+            previous_conversation: None,
+            unprompted_local: false,
+            acp_session_id: Some("claude-sid-1".into()),
+            supports_load_session: true,
+            supports_list_sessions: true,
+            supports_fork_session: true,
+            active_goal: None,
+            goal_rev: 0,
+            keep_alive: false,
+            auto_retry_limit: None,
+            omt_name_pinned: false,
+            explicitly_killed: false,
+            ready_event: Some(json!({
+                "type": "session_ready",
+                "config_options": legacy_opts,
+            })),
+            latest_mode: None,
+            native_modes_seen: false,
+            latest_config_options: Some(legacy_opts),
+            latest_commands: None,
+            latest_plan: None,
+            latest_usage: None,
+            latest_models: None,
+            selected_model_id: None,
+            pending_model_id: None,
+            history_epoch: "ep-1".into(),
+            prompt_capabilities: None,
+            queued_prompts: Vec::new(),
+            unknown_prompts: Vec::new(),
+            dispatching_prompt: None,
+            next_seq: 1,
+            next_turn_id: 1,
+            next_perm_id: 1,
+            next_queue_id: 1,
+            history: Vec::new(),
+        };
+
+        // First migration converts `thought_level` -> `effort` once; second call is a no-op.
+        assert!(migrate_legacy_persisted_session(&mut rec));
+        assert_eq!(rec.latest_config_options.as_ref().unwrap()[0]["id"], json!("effort"));
+        assert_eq!(rec.latest_config_options.as_ref().unwrap()[0]["category"], json!("thought_level"));
+        assert_eq!(rec.latest_config_options.as_ref().unwrap()[0]["currentValue"], json!("high"));
+        assert_eq!(
+            rec.ready_event.as_ref().unwrap()["config_options"][0]["id"],
+            json!("effort")
+        );
+        assert!(!migrate_legacy_persisted_session(&mut rec));
+
+        // SetConfig alias & boolean/select coercion works in both directions.
+        let new_live = json!([
+            { "id": "effort", "category": "thought_level", "type": "select", "currentValue": "medium" },
+            { "id": "fast", "category": "speed", "type": "boolean", "currentValue": false },
+            { "id": "ultracode", "category": "model_config", "type": "boolean", "currentValue": false }
+        ]);
+        assert_eq!(
+            resolve_config_option_write(Some(&new_live), "thought_level", &json!("high")),
+            ("effort".into(), json!("high"))
+        );
+        assert_eq!(
+            resolve_config_option_write(Some(&new_live), "fast-mode", &json!("on")),
+            ("fast".into(), json!(true))
+        );
+        let old_live = json!([
+            { "id": "thought_level", "category": "thought_level", "type": "select", "currentValue": "high" },
+            { "id": "fast-mode", "category": "speed", "type": "select", "currentValue": "off", "options": [{"value":"off"},{"value":"fast"}] }
+        ]);
+        assert_eq!(
+            resolve_config_option_write(Some(&old_live), "effort", &json!("max")),
+            ("thought_level".into(), json!("max"))
+        );
+        assert_eq!(
+            resolve_config_option_write(Some(&old_live), "fast", &json!(true)),
+            ("fast-mode".into(), json!("fast"))
+        );
+
+        // Legacy adapter detection for discovery & initialize handshake.
+        let legacy_desc = crate::acp_registry::AcpAgentDescriptor {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            command: "/usr/local/bin/claude-code-acp".into(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            available: true,
+            source: "native".into(),
+            install_hint: String::new(),
+        };
+        assert!(legacy_desc.is_legacy_adapter());
+        assert!(legacy_desc.to_public().adapter_upgrade_recommended);
+        assert!(legacy_desc.to_public().adapter_upgrade_hint.contains("@agentclientprotocol/claude-agent-acp"));
+
+        let new_desc = crate::acp_registry::AcpAgentDescriptor {
+            command: "/usr/local/bin/claude-agent-acp".into(),
+            ..legacy_desc.clone()
+        };
+        assert!(!new_desc.is_legacy_adapter());
+        assert!(!new_desc.to_public().adapter_upgrade_recommended);
+
+        assert!(detect_legacy_claude_adapter("claude", "@zed-industries/claude-code-acp", "0.16.2", false).is_some());
+        assert!(detect_legacy_claude_adapter("claude", "@agentclientprotocol/claude-agent-acp", "0.120.1", true).is_none());
     }

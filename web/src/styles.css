@@ -17974,8 +17974,30 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     white-space: nowrap;
 }
 .ctx-agent-submenu-item.is-unavailable {
-    opacity: 0.48;
-    cursor: not-allowed;
+    opacity: 0.65;
+    cursor: pointer;
+}
+.ctx-agent-submenu-upgrade {
+    color: var(--omt-danger, #ef4444);
+    font-weight: 600;
+    cursor: pointer;
+}
+.ctx-agent-submenu-upgrade:hover {
+    text-decoration: underline;
+}
+.acp-legacy-adapter-bar {
+    flex-wrap: wrap;
+    gap: 8px 12px;
+}
+.acp-legacy-adapter-text {
+    flex: 1 1 240px;
+    line-height: 1.45;
+}
+.acp-legacy-adapter-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
 }
 .acp-perm-badge {
     display: inline-flex;

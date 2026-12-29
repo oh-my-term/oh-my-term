@@ -1864,4 +1864,87 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             host.remove();
         }
     });
+
+    it('renders Claude 0.120.1 effort/fast/ultracode options and dismissible legacy adapter attach banner', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const sent = [];
+        const installCalls = [];
+        window.__omtSkippedLegacyAdapterSessions?.clear?.();
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-claude-upgrade-1',
+            session: { id: 'acp-claude-upgrade-1', name: 'Claude', agent_id: 'claude', agent_name: 'Claude Code' },
+            sendCommand: (cmd) => sent.push(cmd),
+            installAdapter: (opts) => installCalls.push(opts),
+            t: (_k, fb) => fb || _k,
+        });
+        try {
+            // 1. On attach (`snapshot_begin`) with legacy_adapter, show upgrade bar with Skip for now.
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 0,
+                event: {
+                    type: 'snapshot_begin',
+                    after_seq: 0,
+                    first_seq: 1,
+                    latest_seq: 0,
+                    agent_id: 'claude',
+                    agent_name: 'Claude Code',
+                    state: 'idle',
+                    legacy_adapter: {
+                        legacy_package: '@zed-industries/claude-code-acp',
+                        recommended_package: '@agentclientprotocol/claude-agent-acp',
+                        agent_version: '0.16.2',
+                    },
+                },
+            }) + '\n');
+            const bar = host.querySelector('.acp-legacy-adapter-bar');
+            expect(bar).toBeTruthy();
+            expect(bar.hidden).toBe(false);
+            bar.querySelector('.acp-restart-btn.primary')?.click();
+            expect(installCalls).toEqual([{ useMirror: false }]);
+
+            // Clicking Skip hides banner for this session across re-attach.
+            bar.querySelector('.acp-legacy-adapter-skip')?.click();
+            expect(bar.hidden).toBe(true);
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 1,
+                event: {
+                    type: 'session_ready',
+                    agent_id: 'claude',
+                    agent_name: '@zed-industries/claude-code-acp',
+                    agent_version: '0.16.2',
+                },
+            }) + '\n');
+            expect(bar.hidden).toBe(true);
+
+            // 2. Claude 0.120.1 configOptions: effort + fast (boolean) + ultracode (boolean).
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 2,
+                event: {
+                    type: 'config_update',
+                    config_options: [
+                        { id: 'effort', name: 'Effort', category: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'default', name: 'Default' }, { value: 'high', name: 'High' }] },
+                        { id: 'fast', name: 'Fast mode', category: 'speed', type: 'boolean', currentValue: false },
+                        { id: 'ultracode', name: 'Ultracode', category: 'model_config', type: 'boolean', currentValue: true },
+                    ],
+                },
+            }) + '\n');
+            const thought = view._getThoughtLevelSummary();
+            expect(thought?.id).toBe('effort');
+            expect(thought?.current).toBe('high');
+            const speed = view._getSpeedConfigOptions();
+            expect(speed.map((o) => o.id)).toEqual(['fast']);
+            const workflows = view._getWorkflowToggleConfigOptions();
+            expect(workflows.map((o) => ({ id: o.id, enabled: o.enabled }))).toEqual([{ id: 'ultracode', enabled: true }]);
+            view._onQuickFastModeClick();
+            expect(sent.at(-1)).toEqual({ op: 'set_config', config_id: 'fast', value: true });
+        } finally {
+            view.destroy();
+            host.remove();
+            window.__omtSkippedLegacyAdapterSessions?.clear?.();
+        }
+    });
 });
