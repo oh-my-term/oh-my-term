@@ -2525,6 +2525,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_ultrafast_short: { en: 'Ultrafast', zh: '极速' },
         acp_ultracode_mode: { en: 'Ultracode', zh: 'Ultracode 动态工作流' },
         acp_ultracode_mode_desc: { en: 'Dynamic workflows on every task, at any effort level', zh: '全任务启用动态工作流（任意思考深度可用）' },
+        acp_provider_add_action: { en: 'Add model provider…', zh: '添加模型服务…' },
         acp_speed_on: { en: 'On', zh: '已开启' },
         acp_speed_off: { en: 'Off', zh: '已关闭' },
         acp_fast_slash_desc: { en: 'Toggle Fast mode (on / off)', zh: '切换快速模式（on / off）' },

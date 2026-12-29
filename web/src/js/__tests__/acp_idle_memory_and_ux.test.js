@@ -1947,4 +1947,30 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             window.__omtSkippedLegacyAdapterSessions?.clear?.();
         }
     });
+
+    it('always shows Add model provider action in provider submenu even with zero configured providers', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const onAdd = vi.fn();
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-add-prov-1',
+            session: { id: 'acp-add-prov-1', name: 'Claude', agent_id: 'claude', agent_name: 'Claude Code', device_id: 'dev-1' },
+            availableProviders: [],
+            openAddProvider: onAdd,
+            sendCommand: () => true,
+            t: (_k, fb) => fb || _k,
+        });
+        try {
+            view.modelCtxBtn.click();
+            expect(view._providerSubmenuItem.hidden).toBe(false);
+            const addBtn = view.providerOptions.querySelector('[data-provider-add="1"]');
+            expect(addBtn).toBeTruthy();
+            expect(addBtn.textContent).toContain('Add model provider');
+            addBtn.click();
+            expect(onAdd).toHaveBeenCalledTimes(1);
+        } finally {
+            view.destroy();
+            host.remove();
+        }
+    });
 });

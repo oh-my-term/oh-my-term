@@ -17999,6 +17999,15 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
     align-items: center;
     gap: 6px;
 }
+.acp-provider-add-divider {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--omt-border);
+}
+.acp-provider-add-opt {
+    color: var(--omt-accent, #10a37f);
+    font-weight: 500;
+}
 .acp-perm-badge {
     display: inline-flex;
     align-items: center;

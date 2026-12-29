@@ -3036,7 +3036,7 @@
         };
     }
 
-    showDeviceSettingsModal(deviceId) {
+    showDeviceSettingsModal(deviceId, modalOpts = {}) {
         this.hideDeviceContextMenu();
         const d = (this.allDevices || []).find(x => x.id === deviceId);
         if (!d) return;
@@ -3055,7 +3055,10 @@
             : this._shellInfo?.profile?.direct;
         const canDeleteDevice = !settingsLocalProfile || !!this._directDeviceProfileId(d);
         const sections = this._deviceSettingsSections(d);
-        const firstSectionId = sections[0]?.id || 'p2p';
+        const requestedTab = String(modalOpts?.initialTab || '').trim();
+        const firstSectionId = (requestedTab && sections.some(s => s.id === requestedTab))
+            ? requestedTab
+            : (sections[0]?.id || 'p2p');
         const sectionLabel = this.escHtml(this._deviceT('device_settings_section_label'));
         const navHtml = sections.map(s =>
             `<button type="button" class="device-settings-nav-btn${s.id === firstSectionId ? ' active' : ''}" data-ds-tab="${s.id}">${this.escHtml(this._deviceT(s.labelKey))}</button>`
@@ -3677,6 +3680,8 @@
                         markDirty,
                         registerSaveHandler: (fn) => saveHandlers.set('llm_provider', fn),
                         deviceInfo: d,
+                        openAddProvider: Boolean(modalOpts?.openAddProvider),
+                        agentId: String(modalOpts?.agentId || '').trim(),
                     });
                 }
             }
@@ -5307,13 +5312,16 @@
             addBtn.dataset.dsLlmAdd = '1';
             addBtn.textContent = `+ ${tr('ds_llm_add')}`;
             addBtn.disabled = state.unsupported;
-            addBtn.addEventListener('click', () => {
+            const startNewProviderEditor = () => {
+                const defaultProtocol = String(opts.agentId || '').trim().toLowerCase().startsWith('claude')
+                    ? 'anthropic'
+                    : 'openai';
                 state.migrating = false;
                 state.editing = {
                     isNew: true,
                     id: '',
                     name: '',
-                    protocol: 'openai',
+                    protocol: defaultProtocol,
                     base_url: '',
                     api_key: '',
                     api_key_masked: '',
@@ -5322,7 +5330,9 @@
                     testResult: null,
                 };
                 render();
-            });
+            };
+
+            addBtn.addEventListener('click', startNewProviderEditor);
 
             const migrateBtn = document.createElement('button');
             migrateBtn.type = 'button';
@@ -6256,6 +6266,7 @@
             container.appendChild(form);
         };
 
+        let autoOpenedAdd = false;
         const loadProviders = () => {
             if (typeof this.listDeviceLlmProvidersDetail !== 'function') {
                 state.loading = false;
@@ -6275,8 +6286,30 @@
                 state.unsupported = false;
                 state.error = '';
                 state.errorKind = '';
+                if (opts.openAddProvider && !autoOpenedAdd && !state.editing) {
+                    autoOpenedAdd = true;
+                    const defaultProtocol = String(opts.agentId || '').trim().toLowerCase().startsWith('claude')
+                        ? 'anthropic'
+                        : 'openai';
+                    state.migrating = false;
+                    state.editing = {
+                        isNew: true,
+                        id: '',
+                        name: '',
+                        protocol: defaultProtocol,
+                        base_url: '',
+                        api_key: '',
+                        api_key_masked: '',
+                        has_api_key: false,
+                        models: [makeEmptyModel()],
+                        testResult: null,
+                    };
+                }
                 render();
                 refreshAgentDefaultDropdowns();
+                if (autoOpenedAdd && state.editing?.isNew) {
+                    container.querySelector('.ds-llm-form')?.scrollIntoView?.({ block: 'nearest' });
+                }
             }).catch((err) => {
                 const msg = String(err?.message || err || '');
                 state.loading = false;

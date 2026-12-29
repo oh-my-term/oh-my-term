@@ -5246,6 +5246,13 @@
                 onLiveState: (state, code) => this._cacheAgentState?.(sessionId, state, code),
                 availableProviders: deviceProviders,
                 openCodexHandoff: (view, id, name) => this._openCodexHandoff(view, id, name),
+                openAddProvider: acpSession?.device_id
+                    ? () => this.showDeviceSettingsModal?.(acpSession.device_id, {
+                        initialTab: 'agent',
+                        openAddProvider: true,
+                        agentId: acpSession.agent_id || '',
+                    })
+                    : null,
                 openResetTerminal: acpSession?.device_id
                     ? ({ agentId, command, sessionName } = {}) => {
                         const cmdText = String(command || '').trim();

@@ -1679,6 +1679,10 @@ function makeMenuIconSvg(doc, kind, size = 14) {
                 { tag: 'rect', x: '3', y: '14', width: '18', height: '6', rx: '2' },
                 { d: 'M7 7h.01M7 17h.01' },
             ], size);
+        case 'plus':
+            return makeSvgIcon(doc, '0 0 24 24', [
+                { d: 'M12 5v14M5 12h14' },
+            ], size);
         case 'pin':
             return makeSvgIcon(doc, '0 0 24 24', [
                 { d: 'M8 3h8l-1.2 6.5 2.7 2.7V14H6.5v-1.8l2.7-2.7Z' },
@@ -2053,6 +2057,7 @@ export class AcpSessionView {
         this.listFiles = typeof options.listFiles === 'function' ? options.listFiles : null;
         this.openAgentResources = options.openAgentResources;
         this.openCodexHandoff = options.openCodexHandoff;
+        this.openAddProvider = typeof options.openAddProvider === 'function' ? options.openAddProvider : null;
         this.openResetTerminal = typeof options.openResetTerminal === 'function' ? options.openResetTerminal : null;
         this.registerTaskPopup = options.registerTaskPopup;
         this.repairAdapter = options.repairAdapter || null;
@@ -10733,9 +10738,10 @@ export class AcpSessionView {
         if (this.providerId && !providers.some(p => p.id === this.providerId)) {
             providers.unshift({ id: this.providerId, name: this.providerId });
         }
-        this._providerSubmenuItem.hidden = !providers.length;
+        const canAddProvider = Boolean(this.openAddProvider) && !this.isFrozen();
+        this._providerSubmenuItem.hidden = !providers.length && !canAddProvider;
         this.providerOptions.replaceChildren();
-        if (providers.length) {
+        if (providers.length || canAddProvider) {
             const allProviders = [
                 { id: '', name: this._tr('acp_provider_default', 'Default (device environment)') },
                 ...providers,
@@ -10746,7 +10752,7 @@ export class AcpSessionView {
                 provVal.textContent = activeProv?.name || this.providerId || this._tr('acp_provider_default', 'Default');
                 provVal.title = provVal.textContent;
             }
-            if (busy) {
+            if (busy && providers.length) {
                 this.providerOptions.appendChild(this._node('div', 'acp-provider-busy-note',
                     this._tr('acp_provider_busy_hint', 'Finish or stop the current turn before switching provider.')));
             }
@@ -10776,6 +10782,22 @@ export class AcpSessionView {
                     opt.insertBefore(this._node('span', 'acp-provider-model-hint', prov.default_model), checkEl);
                 }
                 this.providerOptions.appendChild(opt);
+            }
+            if (canAddProvider) {
+                this.providerOptions.appendChild(this._node('div', 'acp-provider-add-divider'));
+                const addOpt = this._buildMenuOption({
+                    label: this._tr('acp_provider_add_action', 'Add model provider…'),
+                    iconKind: 'plus',
+                    active: false,
+                    role: 'menuitem',
+                    className: 'acp-mode-option acp-provider-opt acp-provider-add-opt',
+                    onSelect: () => {
+                        this._closePopup();
+                        this.openAddProvider?.();
+                    },
+                });
+                addOpt.dataset.providerAdd = '1';
+                this.providerOptions.appendChild(addOpt);
             }
         } else if (this._openSubmenuKey === 'provider') {
             this._setOpenSubmenu('');
