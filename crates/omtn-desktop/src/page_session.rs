@@ -1,17 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::omtn_agent;
 pub use crate::omtn_page_session_core::{
-    allows_page_session_url, build_bridge_init_script, constant_time_eq, generate_nonce,
-    guess_mime_from_filename, now_ms, sanitize_download_filename, sanitize_page_id,
-    sanitize_partition, sha256_hex, url_origin, validate_page_url, InjectedScriptInfo,
-    PageBounds, PageDownloadRecord, PageSessionSummary, ScriptAuditEntry,
-    DEFAULT_ACTION_TIMEOUT_MS, MAX_ACTION_TIMEOUT_MS, MAX_DOWNLOAD_READ_BYTES,
+    allows_page_session_navigation_url, build_bridge_init_script, constant_time_eq, generate_nonce, guess_mime_from_filename, now_ms,
+    sanitize_download_filename, sanitize_page_id, sanitize_partition, sha256_hex, url_origin,
+    validate_page_url, InjectedScriptInfo, PageBounds, PageDownloadRecord, PageSessionSummary,
+    ScriptAuditEntry, DEFAULT_ACTION_TIMEOUT_MS, MAX_ACTION_TIMEOUT_MS, MAX_DOWNLOAD_READ_BYTES,
     MAX_INJECTED_SCRIPTS_PER_PAGE, MAX_INJECT_SCRIPT_BYTES, MAX_PAGES_PER_WINDOW,
     MAX_REPORT_PAYLOAD_BYTES, MAX_UPLOAD_FILE_BYTES,
 };
+
+static PAGE_POPUP_SEQ: AtomicU64 = AtomicU64::new(1);
 use sha2::{Digest, Sha256};
 use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::oneshot;
@@ -43,6 +45,8 @@ struct PageEntry {
     script_audit: Vec<ScriptAuditEntry>,
     downloads: Vec<PageDownloadRecord>,
     pending_download_dest: HashMap<String, std::path::PathBuf>,
+    download_dir: std::path::PathBuf,
+    popup_labels: Vec<String>,
 }
 
 #[derive(Default)]
@@ -172,6 +176,230 @@ fn page_download_dir(
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
     Ok(dir)
+}
+
+fn is_temp_download_filename(name: &str) -> bool {
+    name.starts_with('.')
+        || name.ends_with(".crdownload")
+        || name.ends_with(".download")
+        || name.ends_with(".part")
+        || name.ends_with(".tmp")
+}
+
+fn resolve_finished_download_path(
+    explicit_path: Option<std::path::PathBuf>,
+    url: &str,
+    pending: &mut HashMap<String, std::path::PathBuf>,
+    download_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    // Always remove any exact-URL entry first so completed downloads never leak.
+    let pending_exact = pending.remove(url);
+    if let Some(p) = explicit_path.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
+    }
+    if let Some(p) = pending_exact {
+        return Some(p);
+    }
+    // HTTP 302 redirects can cause `Requested` and `Finished` URLs to differ;
+    // when exactly one download is in-flight for this page session, match it.
+    if pending.len() == 1 {
+        if let Some(only_key) = pending.keys().next().cloned() {
+            if let Some(p) = pending.remove(&only_key) {
+                return Some(p);
+            }
+        }
+    }
+    // Last-resort fallback: newest completed non-temp file in `download_dir`.
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(download_dir) {
+        for item in entries.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_temp_download_filename(name) {
+                continue;
+            }
+            if let Ok(meta) = item.metadata() {
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                    best = Some((mtime, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn list_downloads_merging_disk(
+    in_memory: &[PageDownloadRecord],
+    download_dir: &std::path::Path,
+) -> Vec<PageDownloadRecord> {
+    let mut out = in_memory.to_vec();
+    let mut seen: HashSet<String> = out.iter().map(|r| r.path.clone()).collect();
+    let mut disk_extras: Vec<(u64, PageDownloadRecord)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(download_dir) {
+        for item in entries.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(filename) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_temp_download_filename(filename) {
+                continue;
+            }
+            let path_str = path.to_string_lossy().to_string();
+            if seen.contains(&path_str) {
+                continue;
+            }
+            seen.insert(path_str.clone());
+            let meta = item.metadata().ok();
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime_ms = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_else(now_ms);
+            disk_extras.push((
+                mtime_ms,
+                PageDownloadRecord {
+                    id: format!("disk_{}", sanitize_download_filename(filename)),
+                    filename: filename.to_string(),
+                    path: path_str,
+                    url: String::new(),
+                    size_bytes,
+                    success: true,
+                    completed_at_ms: mtime_ms,
+                },
+            ));
+        }
+    }
+    disk_extras.sort_by_key(|(ts, _)| *ts);
+    for (_, rec) in disk_extras {
+        out.push(rec);
+    }
+    if out.len() > 50 {
+        let excess = out.len() - 50;
+        out.drain(0..excess);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_page_download_event(
+    app: &tauri::AppHandle,
+    state: &Arc<PageSessionState>,
+    download_dir: &std::path::Path,
+    child_label: &str,
+    parent_label: &str,
+    page_id: &str,
+    popup_ctx: Option<(&str, &Arc<AtomicBool>)>,
+    event: tauri::webview::DownloadEvent<'_>,
+) -> bool {
+    match event {
+        tauri::webview::DownloadEvent::Requested { url, destination } => {
+            if let Some((_, started_flag)) = popup_ctx {
+                started_flag.store(true, Ordering::Relaxed);
+            }
+            let raw_name = destination
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_else(|| {
+                    url.path_segments()
+                        .and_then(|mut s| s.next_back())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("download.bin")
+                });
+            let safe_name = sanitize_download_filename(raw_name);
+            let mut target = download_dir.join(&safe_name);
+            if target.exists() {
+                target = download_dir.join(format!("{}-{}", now_ms(), safe_name));
+            }
+            *destination = target.clone();
+            if let Some(entry) = state.entries.lock().unwrap().get_mut(child_label) {
+                entry.pending_download_dest.insert(url.to_string(), target.clone());
+            }
+            crate::emit_to_window(
+                app,
+                parent_label,
+                "omt-page-event",
+                serde_json::json!({
+                    "page_id": page_id,
+                    "kind": "download_started",
+                    "payload": {
+                        "filename": safe_name,
+                        "path": target.to_string_lossy().to_string(),
+                        "url": url.to_string(),
+                        "started_at_ms": now_ms(),
+                    },
+                }),
+            );
+            true
+        }
+        tauri::webview::DownloadEvent::Finished { url, path, success } => {
+            let resolved = {
+                let mut entries = state.entries.lock().unwrap();
+                entries.get_mut(child_label).and_then(|e| {
+                    resolve_finished_download_path(
+                        path,
+                        url.as_str(),
+                        &mut e.pending_download_dest,
+                        download_dir,
+                    )
+                })
+            };
+            if let Some(final_path) = resolved {
+                let filename = final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("download.bin")
+                    .to_string();
+                let size_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+                let rec = PageDownloadRecord {
+                    id: format!("dl_{}_{}", now_ms(), &generate_nonce()[..8]),
+                    filename,
+                    path: final_path.to_string_lossy().to_string(),
+                    url: url.to_string(),
+                    size_bytes,
+                    success,
+                    completed_at_ms: now_ms(),
+                };
+                if let Some(entry) = state.entries.lock().unwrap().get_mut(child_label) {
+                    entry.downloads.retain(|existing| existing.path != rec.path);
+                    entry.downloads.push(rec.clone());
+                    if entry.downloads.len() > 50 {
+                        entry.downloads.remove(0);
+                    }
+                }
+                crate::emit_to_window(
+                    app,
+                    parent_label,
+                    "omt-page-event",
+                    serde_json::json!({
+                        "page_id": page_id,
+                        "kind": "download_finished",
+                        "payload": rec,
+                    }),
+                );
+            }
+            // Auto-destroy hidden helper popup windows once their download finishes.
+            if let Some((popup_label, _)) = popup_ctx {
+                if let Some(entry) = state.entries.lock().unwrap().get_mut(child_label) {
+                    entry.popup_labels.retain(|l| l != popup_label);
+                }
+                if let Some(popup_win) = app.get_webview_window(popup_label) {
+                    let _ = popup_win.destroy();
+                }
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 pub fn page_session_user_agent() -> &'static str {
@@ -729,6 +957,14 @@ pub async fn page_session_open(
     let dl_child_label = child_label.clone();
     let dl_parent_label = parent_label.clone();
     let dl_page_id = page_id.clone();
+    let dl_dir_main = download_dir.clone();
+
+    let nw_app = window.app_handle().clone();
+    let nw_state = Arc::clone(&state);
+    let nw_child_label = child_label.clone();
+    let nw_parent_label = parent_label.clone();
+    let nw_page_id = page_id.clone();
+    let nw_download_dir = download_dir.clone();
 
     let is_visible = bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0;
     // Keep a full desktop viewport even when opened hidden (`visible: false`)
@@ -759,81 +995,134 @@ pub async fn page_session_open(
     .position(init_x, init_y)
     .user_agent(page_session_user_agent())
     .initialization_script(&init_script)
-    .on_navigation(|target_url| allows_page_session_url(target_url))
-    .on_download(move |wv, event| {
-            match event {
-                tauri::webview::DownloadEvent::Requested { url, destination } => {
-                    let raw_name = destination
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_else(|| {
-                            url.path_segments()
-                                .and_then(|mut s| s.next_back())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("download.bin")
-                        });
-                    let safe_name = sanitize_download_filename(raw_name);
-                    let mut target = download_dir.join(&safe_name);
-                    if target.exists() {
-                        target = download_dir.join(format!("{}-{}", now_ms(), safe_name));
-                    }
-                    *destination = target.clone();
-                    if let Some(entry) = dl_state.entries.lock().unwrap().get_mut(&dl_child_label) {
-                        entry.pending_download_dest.insert(url.to_string(), target);
-                    }
-                    true
+    .on_navigation(|target_url| allows_page_session_navigation_url(target_url))
+    .on_new_window(move |target_url, features| {
+        // Sites like Google Gemini trigger `<generated-file>` ZIP / Export
+        // downloads via `window.open(...)` or `<a target="_blank">`. Without
+        // `on_new_window`, wry's macOS WKUIDelegate returns nil and silently
+        // drops the download before any network request is made.
+        if !allows_page_session_navigation_url(&target_url) {
+            return tauri::webview::NewWindowResponse::Deny;
+        }
+        let seq = PAGE_POPUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let popup_label = format!("{nw_child_label}-pop-{seq}");
+        let popup_started_download = Arc::new(AtomicBool::new(false));
+        let Ok(blank_url) = "about:blank".parse::<Url>() else {
+            return tauri::webview::NewWindowResponse::Deny;
+        };
+
+        let pop_dl_state = Arc::clone(&nw_state);
+        let pop_dl_dir = nw_download_dir.clone();
+        let pop_dl_child = nw_child_label.clone();
+        let pop_dl_parent = nw_parent_label.clone();
+        let pop_dl_page = nw_page_id.clone();
+        let pop_dl_label = popup_label.clone();
+        let pop_dl_started = Arc::clone(&popup_started_download);
+
+        let pop_load_state = Arc::clone(&nw_state);
+        let pop_load_child = nw_child_label.clone();
+        let pop_load_started = Arc::clone(&popup_started_download);
+
+        let pop_win_builder = WebviewWindowBuilder::new(
+            &nw_app,
+            &popup_label,
+            WebviewUrl::External(blank_url),
+        )
+        .window_features(features)
+        .title(target_url.host_str().unwrap_or("Page Popup"))
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .user_agent(page_session_user_agent())
+        .on_navigation(|u| allows_page_session_navigation_url(u))
+        .on_download(move |wv, event| {
+            handle_page_download_event(
+                wv.app_handle(),
+                &pop_dl_state,
+                &pop_dl_dir,
+                &pop_dl_child,
+                &pop_dl_parent,
+                &pop_dl_page,
+                Some((&pop_dl_label, &pop_dl_started)),
+                event,
+            )
+        })
+        .on_page_load(move |win, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                && !pop_load_started.load(Ordering::Relaxed)
+                && payload.url().as_str() != "about:blank"
+            {
+                // Legitimate interactive popup (e.g. OAuth sign-in) finished
+                // loading an HTML page instead of starting a download: reveal
+                // it when the parent Page Session is visible.
+                let parent_visible = pop_load_state
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&pop_load_child)
+                    .map(|e| e.visible)
+                    .unwrap_or(false);
+                if parent_visible {
+                    let _ = win.set_skip_taskbar(false);
+                    let _ = win.show();
+                    let _ = win.set_focus();
                 }
-                tauri::webview::DownloadEvent::Finished { url, path, success } => {
-                    // Always remove the pending destination entry even when Tauri supplies `path`,
-                    // otherwise completed downloads leak in `pending_download_dest` forever.
-                    let pending_dest = dl_state
-                        .entries
-                        .lock()
-                        .unwrap()
-                        .get_mut(&dl_child_label)
-                        .and_then(|e| e.pending_download_dest.remove(url.as_str()));
-                    let resolved = path
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .or(pending_dest);
-                    let Some(final_path) = resolved else {
-                        return true;
-                    };
-                    let filename = final_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("download.bin")
-                        .to_string();
-                    let size_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-                    let rec = PageDownloadRecord {
-                        id: format!("dl_{}_{}", now_ms(), &generate_nonce()[..8]),
-                        filename,
-                        path: final_path.to_string_lossy().to_string(),
-                        url: url.to_string(),
-                        size_bytes,
-                        success,
-                        completed_at_ms: now_ms(),
-                    };
-                    if let Some(entry) = dl_state.entries.lock().unwrap().get_mut(&dl_child_label) {
-                        entry.downloads.push(rec.clone());
-                        if entry.downloads.len() > 50 {
-                            entry.downloads.remove(0);
-                        }
-                    }
-                    crate::emit_to_window(
-                        wv.app_handle(),
-                        &dl_parent_label,
-                        "omt-page-event",
-                        serde_json::json!({
-                            "page_id": dl_page_id,
-                            "kind": "download_finished",
-                            "payload": rec,
-                        }),
-                    );
-                    true
-                }
-                _ => true,
             }
         });
+
+        match pop_win_builder.build() {
+            Ok(popup_win) => {
+                if let Some(entry) = nw_state.entries.lock().unwrap().get_mut(&nw_child_label) {
+                    entry.popup_labels.push(popup_label.clone());
+                }
+                let cleanup_state = Arc::clone(&nw_state);
+                let cleanup_child = nw_child_label.clone();
+                let cleanup_label = popup_label.clone();
+                popup_win.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
+                        if let Some(entry) = cleanup_state.entries.lock().unwrap().get_mut(&cleanup_child) {
+                            entry.popup_labels.retain(|l| l != &cleanup_label);
+                        }
+                    }
+                });
+                // Reap stray hidden popups that never started a download and
+                // never became visible (e.g. cancelled two-step `window.open('')`).
+                let ttl_app = nw_app.clone();
+                let ttl_state = Arc::clone(&nw_state);
+                let ttl_child = nw_child_label.clone();
+                let ttl_label = popup_label.clone();
+                let ttl_started = Arc::clone(&popup_started_download);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    if ttl_started.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(win) = ttl_app.get_webview_window(&ttl_label) {
+                        if !win.is_visible().unwrap_or(false) {
+                            if let Some(entry) = ttl_state.entries.lock().unwrap().get_mut(&ttl_child) {
+                                entry.popup_labels.retain(|l| l != &ttl_label);
+                            }
+                            let _ = win.destroy();
+                        }
+                    }
+                });
+                tauri::webview::NewWindowResponse::Create { window: popup_win }
+            }
+            Err(_) => tauri::webview::NewWindowResponse::Deny,
+        }
+    })
+    .on_download(move |wv, event| {
+        handle_page_download_event(
+            wv.app_handle(),
+            &dl_state,
+            &dl_dir_main,
+            &dl_child_label,
+            &dl_parent_label,
+            &dl_page_id,
+            None,
+            event,
+        )
+    });
 
     #[cfg(target_os = "macos")]
     let ephemeral_dir_to_cleanup: Option<std::path::PathBuf> = {
@@ -954,6 +1243,8 @@ pub async fn page_session_open(
                 script_audit: Vec::new(),
                 downloads: Vec::new(),
                 pending_download_dest: HashMap::new(),
+                download_dir,
+                popup_labels: Vec::new(),
             },
         );
     }
@@ -1835,7 +2126,7 @@ pub async fn page_session_downloads(
     let Some(entry) = entries.get(&child_label) else {
         return Err("page session entry missing".to_string());
     };
-    Ok(entry.downloads.clone())
+    Ok(list_downloads_merging_disk(&entry.downloads, &entry.download_dir))
 }
 
 #[tauri::command]
@@ -1858,11 +2149,9 @@ pub async fn page_session_read_download(
         let Some(entry) = entries.get(&child_label) else {
             return Err("page session entry missing".to_string());
         };
-        entry
-            .downloads
-            .iter()
+        list_downloads_merging_disk(&entry.downloads, &entry.download_dir)
+            .into_iter()
             .find(|d| d.id == download_id || d.filename == download_id)
-            .cloned()
             .ok_or_else(|| format!("download `{download_id}` not found on this page session"))?
     };
     let cap = max_bytes
@@ -2166,6 +2455,13 @@ fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label:
         let _ = win.destroy();
     } else if let Some(wv) = app.get_webview(label) {
         let _ = wv.close();
+    }
+    if let Some(ref entry) = removed {
+        for popup_label in &entry.popup_labels {
+            if let Some(popup_win) = app.get_webview_window(popup_label) {
+                let _ = popup_win.destroy();
+            }
+        }
     }
     if let Some(dir) = removed.and_then(|e| e.ephemeral_dir) {
         let _ = std::fs::remove_dir_all(dir);
@@ -2558,5 +2854,48 @@ mod tests {
         let idx_waiting = compute_fn.find("detectWaitingForUser()").unwrap();
         let idx_approval = compute_fn.find("findApprovalPrompt()").unwrap();
         assert!(idx_blocker < idx_approval && idx_waiting < idx_approval);
+    }
+
+    #[test]
+    fn navigation_url_allowlist_permits_safe_blob_and_data_downloads_only() {
+        assert!(allows_page_session_navigation_url(&Url::parse("https://gemini.google.com/app").unwrap()));
+        assert!(allows_page_session_navigation_url(&Url::parse("https://contribution.usercontent.google.com/download?id=1").unwrap()));
+        assert!(allows_page_session_navigation_url(&Url::parse("blob:https://gemini.google.com/550e8400-e29b-41d4-a716-446655440000").unwrap()));
+        assert!(allows_page_session_navigation_url(&Url::parse("data:application/zip;base64,UEsFBg==").unwrap()));
+        assert!(allows_page_session_navigation_url(&Url::parse("about:blank").unwrap()));
+        assert!(!allows_page_session_navigation_url(&Url::parse("file:///etc/passwd").unwrap()));
+        assert!(!allows_page_session_navigation_url(&Url::parse("https://tauri.localhost/terminal.html").unwrap()));
+        assert!(!allows_page_session_navigation_url(&Url::parse("blob:https://tauri.localhost/550e8400-e29b-41d4-a716-446655440000").unwrap()));
+        assert!(!allows_page_session_navigation_url(&Url::parse("javascript:alert(1)").unwrap()));
+    }
+
+    #[test]
+    fn finished_download_path_handles_redirects_and_disk_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dragon-ball-10x-lossless-perf.zip");
+        std::fs::write(&target, b"PK\x03\x04dummy-zip").unwrap();
+        std::fs::write(dir.path().join(".in-progress.crdownload"), b"partial").unwrap();
+
+        // Redirected URL (Requested URL != Finished URL) still resolves single in-flight target.
+        let mut pending = HashMap::new();
+        pending.insert("https://gemini.google.com/download/start".to_string(), target.clone());
+        let resolved = resolve_finished_download_path(
+            None,
+            "https://contribution.usercontent.google.com/signed-file.zip",
+            &mut pending,
+            dir.path(),
+        );
+        assert_eq!(resolved, Some(target.clone()));
+        assert!(pending.is_empty());
+
+        // Disk merge surfaces existing non-temp files even if in-memory list was cleared.
+        let merged = list_downloads_merging_disk(&[], dir.path());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].filename, "dragon-ball-10x-lossless-perf.zip");
+        assert_eq!(merged[0].size_bytes, 13);
+
+        // Deduplicates when already present in memory.
+        let merged_again = list_downloads_merging_disk(&merged, dir.path());
+        assert_eq!(merged_again.len(), 1);
     }
 }

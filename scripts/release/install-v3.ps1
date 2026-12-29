@@ -660,6 +660,7 @@ try {
             }
         }
         $DirectDerpJson = ''
+        $DirectTsMode = if ($env:OMT_TAILSCALE_MODE) { $env:OMT_TAILSCALE_MODE.Trim().ToLowerInvariant() } else { '' }
         if (-not [string]::IsNullOrWhiteSpace($env:OMT_DERP_URL)) {
             $RawDerp = $env:OMT_DERP_URL.Trim()
             if ($RawDerp -match '[\x00-\x1F\x7F"\\]') {
@@ -677,6 +678,8 @@ try {
             if ($DerpEntries.Count -gt 0) {
                 $DirectDerpJson = '[' + ($DerpEntries -join ',') + ']'
             }
+        } elseif ($DirectTsMode -eq 'official') {
+            $DirectDerpJson = 'off'
         }
         if (-not (Test-Path $ConfFile)) {
             $Lines = @(

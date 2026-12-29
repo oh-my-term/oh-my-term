@@ -568,6 +568,7 @@ if [ "$OMT_DIRECT" = "1" ]; then
         esac
     fi
     DIRECT_DERP_JSON=""
+    DIRECT_TS_MODE="$(printf '%s' "${OMT_TAILSCALE_MODE:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t')"
     if [ -n "${OMT_DERP_URL:-}" ]; then
         case "$OMT_DERP_URL" in
             *$'\n'*|*$'\r'*|*[[:cntrl:]]*|*\"*|*\\*) die "OMT_DERP_URL contains invalid characters" ;;
@@ -591,6 +592,8 @@ if [ "$OMT_DIRECT" = "1" ]; then
         done
         IFS="$_old_ifs"
         [ -n "$_derp_items" ] && DIRECT_DERP_JSON="[$_derp_items]"
+    elif [ "$DIRECT_TS_MODE" = "official" ]; then
+        DIRECT_DERP_JSON="off"
     fi
     if [ ! -f "$CONF_FILE" ]; then
         umask 077
@@ -731,6 +734,23 @@ done
 export PATH="$INSTALL_DIR:$PATH"
 
 if [ "$OMT_DIRECT" = "1" ]; then
+    if [ "${DIRECT_TS_MODE:-}" = "official" ]; then
+        if command -v tailscale >/dev/null 2>&1; then
+            TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+            if [ -n "$TS_IP" ]; then
+                info "Tailscale official account detected ($TS_IP) — omtn can connect directly over your tailnet."
+            else
+                info "Tailscale is installed but not signed in yet. Run 'sudo tailscale up' (or sign in via the Tailscale app) to enable official P2P & relay."
+            fi
+        else
+            if [ "$OS" = "darwin" ]; then
+                info "Official Tailscale mode selected: install Tailscale (App Store or 'brew install --cask tailscale') and sign in with the same account as your client."
+            else
+                info "Official Tailscale mode selected: install via 'curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up', using the same account as your client."
+            fi
+        fi
+        info "Switch network profile anytime with: '$CLIENT tailscale use official | custom --derp <url> | trial'"
+    fi
     if [ "$autostart_result" = "0" ]; then
         # Startup is asynchronous. Wait briefly for the actual listener port.
         for attempt in 1 2 3 4 5; do
