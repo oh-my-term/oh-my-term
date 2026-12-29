@@ -10410,23 +10410,57 @@ export class AcpSessionView {
             return;
         }
         const agentId = String(ev?.agent_id || this.agentId || '').trim().toLowerCase();
-        if (agentId !== 'claude') {
-            this._updateLegacyAdapterBanner(null);
-            return;
-        }
         const name = String(ev?.agent_name || this.agentName || '').trim().toLowerCase();
         const ver = String(ev?.agent_version || this.agentVersion || '').trim();
-        if (name.includes('claude-code-acp') || /^0\.16\./.test(ver)) {
-            this._updateLegacyAdapterBanner({
-                legacy_package: '@zed-industries/claude-code-acp',
-                recommended_package: '@agentclientprotocol/claude-agent-acp',
-                agent_version: ver,
-            });
+        if (agentId === 'claude') {
+            if (name.includes('claude-code-acp') || /^0\.16\./.test(ver)) {
+                this._updateLegacyAdapterBanner({
+                    agent_id: 'claude',
+                    legacy_package: '@zed-industries/claude-code-acp',
+                    recommended_package: '@agentclientprotocol/claude-agent-acp',
+                    agent_version: ver,
+                });
+                return;
+            }
+            if (name.includes('claude-agent-acp') || (ver && !/^0\.16\./.test(ver))) {
+                this._updateLegacyAdapterBanner(null);
+            }
             return;
         }
-        if (name.includes('claude-agent-acp') || (ver && !/^0\.16\./.test(ver))) {
-            this._updateLegacyAdapterBanner(null);
+        if (agentId === 'codex') {
+            const major = Number((ver.match(/^v?(\d+)\./) || [])[1]);
+            if (Number.isFinite(major) && major < 2) {
+                this._updateLegacyAdapterBanner({
+                    agent_id: 'codex',
+                    legacy_package: '@agentclientprotocol/codex-acp',
+                    recommended_package: '@agentclientprotocol/codex-acp',
+                    agent_version: ver,
+                });
+                return;
+            }
+            if (Number.isFinite(major) && major >= 2) {
+                this._updateLegacyAdapterBanner(null);
+            }
+            return;
         }
+        if (agentId === 'pi') {
+            const m = ver.match(/^v?(\d+)\.(\d+)\.(\d+)/);
+            const oldPi = m && (Number(m[1]) === 0 && (Number(m[2]) < 1 || (Number(m[2]) === 1 && Number(m[3]) < 9)));
+            if (name === 'pi-acp' || oldPi) {
+                this._updateLegacyAdapterBanner({
+                    agent_id: 'pi',
+                    legacy_package: name === 'pi-acp' ? 'pi-acp' : '@openma/pi-acp',
+                    recommended_package: '@openma/pi-acp',
+                    agent_version: ver,
+                });
+                return;
+            }
+            if (ver && !oldPi && name !== 'pi-acp') {
+                this._updateLegacyAdapterBanner(null);
+            }
+            return;
+        }
+        this._updateLegacyAdapterBanner(null);
     }
 
     _updateLegacyAdapterBanner(info) {
@@ -10439,12 +10473,17 @@ export class AcpSessionView {
             return;
         }
         const pkg = String(this._legacyAdapterInfo.legacy_package || '@zed-industries/claude-code-acp');
+        const ver = String(this._legacyAdapterInfo.agent_version || '').trim();
+        const pkgDisplay = ver ? `${pkg}@${ver}` : pkg;
         const recommended = String(this._legacyAdapterInfo.recommended_package || '@agentclientprotocol/claude-agent-acp');
+        const agentLabel = this.agentId === 'codex'
+            ? 'Codex'
+            : (this.agentId === 'pi' ? 'Pi' : 'Claude');
         this.legacyAdapterBar.replaceChildren();
         const msg = this._node('span', 'acp-legacy-adapter-text', this._tr(
             'acp_legacy_adapter_banner',
-            'Deprecated Claude ACP adapter ({pkg}) detected. Upgrade to {recommended} for native quota tracking, Fast mode, in-place rewind, and live subagents.',
-            { pkg, recommended },
+            'Outdated {agent} ACP adapter ({pkg}) detected. Upgrade to {recommended} for fuller native capabilities (quota tracking, rewind, async tasks, and live subagents).',
+            { agent: agentLabel, pkg: pkgDisplay, recommended },
         ));
         const actions = this._node('div', 'acp-legacy-adapter-actions');
         if (typeof this.installAdapter === 'function') {

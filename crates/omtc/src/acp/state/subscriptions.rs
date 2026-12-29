@@ -83,17 +83,23 @@ impl SessionState {
             "state": self.agent_state,
         });
         if let Some(legacy) = self.legacy_adapter.clone().or_else(|| {
-            (is_claude_agent_id(session.agent_id)
-                && self.sleeping
-                && crate::acp_registry::discover_agents_cached()
-                    .iter()
-                    .any(|a| a.id == "claude" && a.is_legacy_adapter()))
-            .then(|| {
-                json!({
-                    "legacy_package": "@zed-industries/claude-code-acp",
-                    "recommended_package": "@agentclientprotocol/claude-agent-acp",
+            self.sleeping
+                .then(|| {
+                    crate::acp_registry::discover_agents_cached()
+                        .into_iter()
+                        .find(|a| a.id == session.agent_id && a.available)
+                        .and_then(|a| {
+                            a.legacy_adapter_metadata().map(|(legacy_pkg, recommended_pkg, ver)| {
+                                json!({
+                                    "agent_id": a.id,
+                                    "legacy_package": legacy_pkg,
+                                    "recommended_package": recommended_pkg,
+                                    "agent_version": ver,
+                                })
+                            })
+                        })
                 })
-            })
+                .flatten()
         }) {
             begin["legacy_adapter"] = legacy;
         }

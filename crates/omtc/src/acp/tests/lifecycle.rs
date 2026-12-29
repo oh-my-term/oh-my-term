@@ -1454,4 +1454,9 @@ for line in sys.stdin:
 
         assert!(detect_legacy_claude_adapter("claude", "@zed-industries/claude-code-acp", "0.16.2", false).is_some());
         assert!(detect_legacy_claude_adapter("claude", "@agentclientprotocol/claude-agent-acp", "0.120.1", true).is_none());
+        assert!(detect_legacy_claude_adapter("codex", "@agentclientprotocol/codex-acp", "1.4.0", false).is_some());
+        assert!(detect_legacy_claude_adapter("codex", "@agentclientprotocol/codex-acp", "2.18.0", true).is_none());
+        assert!(detect_legacy_claude_adapter("pi", "pi-acp", "0.0.36", false).is_some());
+        assert!(detect_legacy_claude_adapter("pi", "@openma/pi-acp", "0.1.7", false).is_some());
+        assert!(detect_legacy_claude_adapter("pi", "@openma/pi-acp", "0.1.9", false).is_none());
     }
