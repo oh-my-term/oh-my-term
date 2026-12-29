@@ -308,5 +308,28 @@ describe('Files touch long-press (gitea #10)', () => {
             expect(menuHasContent()).toBe(true);
         });
     });
+
+    it('shows the full wrappable filename header in the context menu and clamps coordinates', () => {
+        const app = loadApp();
+        const longName = 'super_long_archive_report_2026_12_30_final_verified_build_output.tar.gz';
+        app._currentFileItems['/tmp/' + longName] = { name: longName, is_dir: false, size: 1024 };
+        app.showFileContextMenu({ clientX: -10, clientY: -5, preventDefault() {}, stopPropagation() {} }, '/tmp/' + longName);
+        const menu = document.getElementById('fileContextMenu');
+        const header = menu.querySelector('.ctx-file-header .ctx-file-name');
+        expect(header).toBeTruthy();
+        expect(header.textContent).toBe(longName);
+        expect(parseInt(menu.style.left, 10)).toBeGreaterThanOrEqual(4);
+        expect(parseInt(menu.style.top, 10)).toBeGreaterThanOrEqual(4);
+    });
+
+    it('marks long filenames for smaller 2-line rendering while leaving short names normal', () => {
+        const app = loadApp();
+        expect(app._fileNameVisualLen('ai')).toBe(2);
+        expect(app._fileNameVisualLen('very_long_filename_here.txt')).toBeGreaterThanOrEqual(18);
+        expect(app._fileNameVisualLen('中文长文件名测试报告文档.pdf')).toBeGreaterThanOrEqual(18);
+        expect(css).toContain('-webkit-line-clamp: 2');
+        expect(css).toContain('.fi-name.is-long-name');
+        expect(css).toContain('.ctx-file-header');
+    });
 });
 });

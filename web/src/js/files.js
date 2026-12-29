@@ -1384,10 +1384,17 @@
                     + '</span>'
                 : '';
 
+            const nameVisualLen = this._fileNameVisualLen(item.name);
+            const nameClasses = [
+                'fi-name',
+                nameVisualLen >= 18 ? 'is-long-name' : '',
+                nameVisualLen >= 30 ? 'is-very-long-name' : '',
+            ].filter(Boolean).join(' ');
+
             html += '<div class="file-item ' + kindClass + ' ' + extraClasses + '" data-act="file-item" data-kind="' + clickKind + '" data-path="' + this.escAttr(fullPath) + '">' +
                 checkHtml +
                 this._fileIconHtml(actsAsDir, item) +
-                '<span class="fi-name">' + this.escHtml(item.name) + '</span>' +
+                '<span class="' + nameClasses + '" title="' + this.escAttr(item.name) + '">' + this.escHtml(item.name) + '</span>' +
                 '<span class="fi-size">' + size + '</span>' +
                 '<span class="fi-time" title="' + this.escAttr(timeTitle) + '">' + time + '</span>' +
                 '</div>';
@@ -1396,6 +1403,15 @@
         list.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
         this._renderFilesBulkBar();
         if (revealName) list.querySelector('.file-item.is-revealed')?.scrollIntoView?.({ block: 'center' });
+    }
+
+    _fileNameVisualLen(name) {
+        const s = String(name || '');
+        let w = 0;
+        for (let i = 0; i < s.length; i++) {
+            w += s.charCodeAt(i) > 0x7f ? 1.8 : 1;
+        }
+        return w;
     }
 
     _ensureFilesBulkBar() {
@@ -2223,20 +2239,27 @@
             + this._fileMenuIconSvg(iconKind)
             + '<span class="ctx-item-label">' + this._fileTHtml(labelKey) + '</span></div>';
 
+        const baseName = this._fileBaseName(path) || path;
         let html = '';
+        if (baseName) {
+            html += '<div class="ctx-file-header" title="' + this.escAttr(baseName) + '">'
+                + '<span class="ctx-file-name">' + this.escHtml(baseName) + '</span>'
+                + '</div><div class="ctx-sep"></div>';
+        }
+        let primaryHtml = '';
         if (brokenLink) {
-            html += '';
+            primaryHtml += '';
         } else if (isDir) {
-            html += ctxRow('file-ctx-open-dir', 'open', 'files_open');
+            primaryHtml += ctxRow('file-ctx-open-dir', 'open', 'files_open');
         } else {
             const viewerKind = this._viewerKindForName(this._fileBaseName(path));
-            html += ctxRow('file-ctx-view', 'view', 'files_view');
+            primaryHtml += ctxRow('file-ctx-view', 'view', 'files_view');
             if (viewerKind !== 'media' && viewerKind !== 'pdf') {
-                html += ctxRow('file-ctx-edit', 'edit', 'files_edit');
+                primaryHtml += ctxRow('file-ctx-edit', 'edit', 'files_edit');
             }
-            html += ctxRow('file-ctx-download', 'download', 'files_download');
+            primaryHtml += ctxRow('file-ctx-download', 'download', 'files_download');
         }
-        if (html) html += '<div class="ctx-sep"></div>';
+        if (primaryHtml) html += primaryHtml + '<div class="ctx-sep"></div>';
         html += ctxRow('file-ctx-multiselect', 'multiselect', 'files_multi_select');
         html += ctxRow('file-ctx-rename', 'rename', 'files_rename');
         html += ctxRow('file-ctx-copy', 'copy', 'files_copy_to');
@@ -2270,6 +2293,8 @@
         const menuH = menu.offsetHeight;
         if (x + menuW > window.innerWidth) x = window.innerWidth - menuW - 4;
         if (y + menuH > window.innerHeight) y = window.innerHeight - menuH - 4;
+        if (x < 4) x = 4;
+        if (y < 4) y = 4;
         menu.style.left = x + 'px';
         menu.style.top = y + 'px';
 

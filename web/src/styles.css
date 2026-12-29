@@ -1788,7 +1788,7 @@ svg[stroke="currentColor"] {
             background: var(--omt-bg);
         }
         /* The mounted Files instance root must fill the panel body. */
-        .files-panel-body .files-instance { flex: 1; min-height: 0; padding: 8px; }
+        .files-panel-body .files-instance { flex: 1; min-height: 0; padding: 6px; }
         body.theme-light .files-panel {
             background: var(--omt-surface-raised);
             border-color: var(--omt-border-strong);
@@ -5092,10 +5092,13 @@ svg[stroke="currentColor"] {
         }
         body.omt-layout-mobile:not(.omt-split-active) .acp-header,
         body.omt-layout-mobile:not(.omt-split-active) .acp-stream-wrap,
-        body.omt-layout-mobile:not(.omt-split-active) .acp-composer,
-        body.omt-layout-mobile:not(.omt-split-active) #filesView {
+        body.omt-layout-mobile:not(.omt-split-active) .acp-composer {
             padding-left: calc(12px + var(--omt-safe-left, 0px));
             padding-right: calc(12px + var(--omt-safe-right, 0px));
+        }
+        body.omt-layout-mobile:not(.omt-split-active) #filesView {
+            padding-left: calc(4px + var(--omt-safe-left, 0px)) !important;
+            padding-right: calc(4px + var(--omt-safe-right, 0px)) !important;
         }
         body.omt-layout-mobile:not(.omt-split-active) #terminal > .term-instance {
             padding-left: var(--omt-safe-left, 0px);
@@ -8057,6 +8060,7 @@ svg[stroke="currentColor"] {
             border: 1px solid var(--omt-border-soft);
             border-radius: 4px;
             padding: 4px 0;
+            max-width: min(280px, calc(100vw - 16px));
             box-shadow: 0 4px 14px color-mix(in srgb, var(--omt-overlay) 55%, transparent), 0 1px 4px color-mix(in srgb, var(--omt-overlay) 45%, transparent);
             animation: omt-menu-in 0.12s ease-out;
         }
@@ -8180,7 +8184,25 @@ svg[stroke="currentColor"] {
             line-height: 10px;
             box-shadow: 0 0 0 1px var(--omt-border);
         }
-        .file-item .fi-name { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--omt-text); }
+        .file-item .fi-name {
+            flex: 1;
+            min-width: 0;
+            font-size: 13px;
+            line-height: 1.32;
+            display: -webkit-box;
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 2;
+            line-clamp: 2;
+            overflow: hidden;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            color: var(--omt-text);
+        }
+        .file-item .fi-name.is-very-long-name {
+            font-size: 11.5px;
+            line-height: 1.26;
+        }
         .file-item.is-dir .fi-icon, .file-item.is-dir .fi-name { color: var(--omt-info); }
         .file-item.is-broken-link .fi-name,
         .file-item.is-broken-link .fi-icon { color: var(--omt-warm); }
@@ -8193,6 +8215,26 @@ svg[stroke="currentColor"] {
         .file-item .fi-actions button.fi-del:hover { background: var(--omt-danger-bg); }
 
         /* File context menu */
+        :is(#fileContextMenu, [data-file-id="fileContextMenu"]) .ctx-file-header {
+            padding: 7px 14px 6px;
+            font-size: 12px;
+            font-weight: 600;
+            line-height: 1.4;
+            color: var(--omt-text);
+            white-space: normal;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            user-select: text;
+            -webkit-user-select: text;
+            max-height: 120px;
+            overflow-y: auto;
+        }
+        :is(#fileContextMenu, [data-file-id="fileContextMenu"]) .ctx-file-name {
+            display: block;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
         :is(#fileContextMenu, [data-file-id="fileContextMenu"]) .ctx-item,
         :is(#fileDriveMenu, [data-file-id="fileDriveMenu"]) .ctx-item {
             display: flex; align-items: center; gap: 8px; padding: 6px 14px; cursor: pointer;
@@ -12989,9 +13031,30 @@ body.theme-light #fileFilterInput {
 .file-item .fi-archive, .file-item.is-broken-link .fi-icon-base { color: var(--omt-warm); }
 .file-item :is(.fi-size, .fi-time) { font-variant-numeric: tabular-nums; }
 @container file-list (max-width: 430px) {
-    .file-list-header, .file-item { padding-inline: 5px; gap: 5px; }
-    .file-list-header ~ .file-item .fi-name { font-size: 12px; }
-    .file-item :is(.fi-size, .fi-time) { font-size: 11px; }
+    .file-list-header, .file-item {
+        --files-size-column: clamp(38px, 13%, 52px);
+        --files-time-column: clamp(58px, 19%, 74px);
+        grid-template-columns: 24px minmax(0, 1fr) var(--files-size-column) var(--files-time-column);
+        padding-inline: 4px;
+        gap: 5px;
+    }
+    .is-multiselect .file-list-header,
+    .is-multiselect .file-item {
+        grid-template-columns: 20px 24px minmax(0, 1fr) var(--files-size-column) var(--files-time-column);
+    }
+    .file-item .fi-icon-wrap { width: 24px; }
+    .file-item .fi-icon-base { height: 24px; border-radius: 6px; }
+    .file-item .fi-folder svg { width: 19px; height: 19px; }
+    .file-list-header ~ .file-item .fi-name { font-size: 12.5px; line-height: 1.3; }
+    .file-list-header ~ .file-item .fi-name.is-long-name { font-size: 11px; line-height: 1.24; }
+    .file-item .fi-size { font-size: 10.5px; }
+    .file-item .fi-time { font-size: 10px; line-height: 11.5px; }
+}
+@container file-window (max-width: 480px) {
+    .files-panel-body .files-instance { padding: 4px; }
+    :is(#fileList, [data-file-id="fileList"]) { padding: 2px; border-radius: 8px; }
+    :is(#fileToolbar, [data-file-id="fileToolbar"]) { gap: 4px !important; margin-bottom: 6px !important; }
+    .file-breadcrumb-bar { padding: 4px 6px 4px 8px; }
 }
 .file-editor-toolbar {
     display: flex;
@@ -13084,6 +13147,10 @@ body :is(#fileEditorToolbar, [data-file-id="fileEditorToolbar"]) .header-btn[dat
     font-family: var(--omt-ui-font);
     font-size: 13px;
     font-weight: 500;
+}
+.file-item .fi-name.is-very-long-name {
+    font-size: 11.5px;
+    line-height: 1.26;
 }
 .file-item .fi-size { font-size: 11.5px; color: var(--omt-subtle); }
 :is(#fileList, [data-file-id="fileList"]) .file-item .fi-time {
@@ -13270,7 +13337,17 @@ body.theme-light .agent-settings-intro h3 {
         padding: 16px;
     }
     #filesView {
-        padding: 10px !important;
+        padding: 4px 4px !important;
+        gap: 6px;
+    }
+    #filesView > div:first-child,
+    #filesView > .files-instance > div:first-child {
+        padding: 4px 6px 4px 8px;
+        border-radius: 8px;
+    }
+    #filesView :is(#fileList, [data-file-id="fileList"]) {
+        padding: 2px;
+        border-radius: 8px;
     }
 }
 
