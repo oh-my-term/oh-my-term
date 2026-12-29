@@ -2018,4 +2018,118 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             host.remove();
         }
     });
+
+    it('shows restart-session banner when updated adapter is already installed on disk and preserves it across snapshot replay', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const sent = [];
+        window.__omtSkippedLegacyAdapterSessions?.clear?.();
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-codex-restart-1',
+            session: { id: 'acp-codex-restart-1', name: 'Codex', agent_id: 'codex', agent_name: 'Codex' },
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+            installAdapter: vi.fn(),
+        });
+        try {
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 0,
+                event: {
+                    type: 'snapshot_begin',
+                    after_seq: 0,
+                    first_seq: 1,
+                    latest_seq: 1,
+                    agent_id: 'codex',
+                    agent_name: 'Codex',
+                    state: 'ready',
+                    legacy_adapter: {
+                        agent_id: 'codex',
+                        legacy_package: '@agentclientprotocol/codex-acp',
+                        recommended_package: '@agentclientprotocol/codex-acp',
+                        agent_version: '0.16.0',
+                        installed_ready: true,
+                    },
+                },
+            }) + '\n' + JSON.stringify({
+                v: 1,
+                seq: 0,
+                event: {
+                    type: 'session_ready',
+                    agent_id: 'codex',
+                    agent_name: 'codex-acp',
+                    agent_version: '0.16.0',
+                },
+            }) + '\n' + JSON.stringify({
+                v: 1,
+                seq: 0,
+                event: { type: 'snapshot_end', latest_seq: 1 },
+            }) + '\n');
+
+            const bar = host.querySelector('.acp-legacy-adapter-bar');
+            expect(bar.hidden).toBe(false);
+            expect(bar.textContent).toContain('already installed');
+            const restartBtn = bar.querySelector('.acp-restart-btn.primary');
+            expect(restartBtn?.textContent).toContain('Restart session');
+            restartBtn.click();
+            expect(sent.at(-1)).toEqual({ op: 'restart_adapter' });
+            expect(bar.querySelector('.acp-restart-btn.primary')?.disabled).toBe(true);
+
+            // Live session_ready from upgraded adapter clears the banner.
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 2,
+                event: {
+                    type: 'session_ready',
+                    agent_id: 'codex',
+                    agent_name: 'codex-acp',
+                    agent_version: '2.18.0',
+                },
+            }) + '\n');
+            expect(bar.hidden).toBe(true);
+        } finally {
+            view.destroy();
+            host.remove();
+            window.__omtSkippedLegacyAdapterSessions?.clear?.();
+        }
+    });
+
+    it('ignores omitted historical available_commands and triggers history sync on manual retry when remote paging is inactive', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-history-retry-1',
+            session: { id: 'acp-history-retry-1', name: 'Claude', agent_id: 'claude', agent_name: 'Claude Code' },
+            sendCommand: () => true,
+            t: (_k, fb) => fb || _k,
+        });
+        try {
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 0,
+                event: {
+                    type: 'available_commands',
+                    commands: [{ name: 'rename', description: 'Rename session' }],
+                },
+            }) + '\n' + JSON.stringify({
+                v: 1,
+                seq: 5,
+                event: {
+                    type: 'available_commands',
+                    commands_omitted: true,
+                },
+            }) + '\n');
+            expect(view.commands).toEqual([{ name: 'rename', description: 'Rename session' }]);
+
+            // Simulate non-remote fallback + manual Retry click -> triggers scheduleHistorySync(0).
+            const syncSpy = vi.spyOn(view, 'scheduleHistorySync').mockImplementation(() => {});
+            view._history.remote = false;
+            view._pageError = 'history_unavailable';
+            view._loadOlder(true);
+            expect(syncSpy).toHaveBeenCalledWith(0);
+            expect(view._pageError).toBe(false);
+        } finally {
+            view.destroy();
+            host.remove();
+        }
+    });
 });

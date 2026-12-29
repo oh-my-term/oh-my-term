@@ -1910,6 +1910,7 @@
         create = false,
         mode = '',
         onStateChange = null,
+        onRestartAdapter = null,
     }) {
         const target = () => this._deviceViewerTarget?.(deviceId, this.allDevices) || this._deviceViewerTarget?.(deviceId, this.devices);
         const device = target();
@@ -2052,6 +2053,7 @@
                             create,
                             mode,
                             onStateChange,
+                            onRestartAdapter,
                         });
                     },
                     onCancel: () => {
@@ -2094,7 +2096,7 @@
                 if (data.state === 'cancelled') {
                     setVisualState('cancelled');
                     status.textContent = this.t('acp_install_bar_cancelled', { name: agentName });
-                    action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror: effectiveMirror, registry: effectiveRegistry, create, mode, onStateChange }));
+                    action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror: effectiveMirror, registry: effectiveRegistry, create, mode, onStateChange, onRestartAdapter }));
                     addSwitchMirrorAction();
                     return;
                 }
@@ -2121,8 +2123,16 @@
                     const live = target();
                     if (live && live.profileId === device.profileId) await this._requestDeviceCatalog(live, null).catch(() => {});
                     if (isAdapterUpgrade) {
-                        action('acp_adapter_upgrade_continue', () => panel.remove(), { primary: true });
-                        action('acp_install_create_now', () => this.openNewSessionDialog(deviceId, { sessionKind: 'acp', agentId }));
+                        if (typeof onRestartAdapter === 'function') {
+                            action('acp_adapter_restart_now', () => {
+                                panel.remove();
+                                onRestartAdapter();
+                            }, { primary: true });
+                            action('acp_adapter_upgrade_continue', () => panel.remove());
+                        } else {
+                            action('acp_adapter_upgrade_continue', () => panel.remove(), { primary: true });
+                            action('acp_install_create_now', () => this.openNewSessionDialog(deviceId, { sessionKind: 'acp', agentId }));
+                        }
                     } else {
                         action('acp_install_create_now', () => this.openNewSessionDialog(deviceId, { sessionKind: 'acp', agentId }));
                     }
@@ -2134,7 +2144,7 @@
             setVisualState('failed');
             status.textContent = e.message;
             this.showToast?.(e.message, 'error');
-            action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror: effectiveMirror, registry: effectiveRegistry, create, mode, onStateChange }));
+            action('retry', () => this._installOnDevice({ deviceId, agentId, agentName, host, adapter, mirror: effectiveMirror, registry: effectiveRegistry, create, mode, onStateChange, onRestartAdapter }));
             addSwitchMirrorAction();
         } finally {
             jobs.delete(key);
@@ -2227,6 +2237,7 @@
         cwd = '',
         fromLegacyBanner = false,
         onStateChange = null,
+        onRestartAdapter = null,
     }) {
         if (upgradePi && agentId !== 'pi') return;
         const explicitReg = String(registry || '').trim();
@@ -2248,6 +2259,7 @@
                 registry: effectiveRegistry,
                 mode: fromLegacyBanner ? 'adapter_upgrade' : '',
                 onStateChange,
+                onRestartAdapter,
             });
         }
         const sessionName = this.t('acp_install_session_name', { name: agentName || agentId || 'Agent' });

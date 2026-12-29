@@ -23,11 +23,13 @@ impl AcpSession {
         resume_history: bool,
         sync_request_id: Option<&str>,
     ) {
-        // Discover available providers outside the session state lock to avoid blocking
-        // state transitions on filesystem reads.
+        // Discover available providers and on-disk adapter status outside the session
+        // state lock to avoid blocking state transitions on filesystem reads.
         let available_providers =
             crate::llm_proxy::discover_public_providers_for_agent(&self.agent_id);
-        let paged = history_page_size > 0;
+        let disk_agent = crate::acp_registry::discover_agents_cached()
+            .into_iter()
+            .find(|a| a.id == self.agent_id && a.available);
         let (sub_tx, mut sub_rx) = mpsc::channel::<Arc<Vec<u8>>>(SUBSCRIBER_QUEUE_CAP);
         let (history_tx, mut history_rx) = mpsc::channel::<Arc<Vec<u8>>>(2);
         let resync_needed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -43,7 +45,8 @@ impl AcpSession {
                 sync_request_id,
             },
             available_providers,
-            |writer, snapshot| {
+            disk_agent.as_ref(),
+            |writer, snapshot, effective_history_page_size| {
                 let ViewerReplay {
                     replay,
                     settle,
@@ -55,6 +58,7 @@ impl AcpSession {
                 let pump_resync = resync_needed.clone();
                 let pump_sid = self.id.clone();
                 let pump_writer = writer.clone();
+                let paged = effective_history_page_size > 0;
                 let resume = resume.map(|(epoch, cursor)| (Arc::downgrade(self), epoch, cursor));
                 let handle = tokio::spawn(async move {
                     // abort() returns before an in-flight send finishes. Serialize replacements.
@@ -83,7 +87,7 @@ impl AcpSession {
                                     &pump_resync,
                                     cursor,
                                     latest_seq,
-                                    history_page_size,
+                                    effective_history_page_size,
                                 ) else {
                                     return;
                                 };
@@ -134,6 +138,7 @@ impl AcpSession {
                     viewer_tx: viewer_tx.clone(),
                     sub_tx,
                     history_tx: paged.then_some(history_tx),
+                    history_page_size: effective_history_page_size,
                     resync_needed,
                     abort_handle: handle.abort_handle(),
                 }

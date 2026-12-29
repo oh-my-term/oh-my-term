@@ -496,6 +496,12 @@ impl AcpSession {
                         .await;
                 });
             }
+            ViewerCommand::RestartAdapter => {
+                let session = self.clone();
+                tokio::spawn(async move {
+                    session.restart_adapter().await;
+                });
+            }
             ViewerCommand::HistoryPage {
                 history_epoch,
                 request_id,

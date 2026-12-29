@@ -817,4 +817,74 @@ impl AcpSession {
             }
         }
     }
+
+    pub(in crate::acp) async fn restart_adapter(self: &Arc<Self>) {
+        let _mode_guard = self.mode_lock.lock().await;
+        let check = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.running {
+                return;
+            }
+            if st.turn_active || st.autonomous_turn_active || st.codex_thread_active {
+                Err("Cannot restart adapter while a turn is active. Wait for or cancel the current turn first.".to_string())
+            } else if !((st.supports_load_session && st.acp_session_id.is_some()) || st.sleeping) {
+                Err("This agent does not support session/load resume; start a new session to use the updated adapter.".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(msg) = check {
+            self.emit_event(json!({
+                "type": "turn_error",
+                "message": msg,
+            }));
+            return;
+        }
+        let resume_guard = self.resume_lock.lock().await;
+        crate::acp_registry::invalidate_discovery_cache();
+        let (was_sleeping, revoked_lease, killed_gen) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.running {
+                return;
+            }
+            if st.turn_active || st.autonomous_turn_active || st.codex_thread_active {
+                st.emit_event(json!({
+                    "type": "turn_error",
+                    "message": "Cannot restart adapter while a turn is active. Wait for or cancel the current turn first.",
+                }));
+                return;
+            }
+            let was_sleeping = st.sleeping;
+            st.sleeping = true;
+            st.pid = 0;
+            st.child_gen = st.child_gen.saturating_add(1);
+            st.agent_state = "resuming".into();
+            (was_sleeping, st.active_lease.take(), st.child_gen)
+        };
+        if let Some((proxy, tok)) = revoked_lease {
+            proxy.revoke_token(&tok);
+        }
+        if !was_sleeping {
+            self.terminate_child_process(Some(killed_gen)).await;
+        }
+        self.set_agent_state("resuming");
+        let wake_res = self
+            .ensure_awake_locked(&_mode_guard, &resume_guard, None, None)
+            .await;
+        drop(resume_guard);
+        match wake_res {
+            Ok(_) => {
+                self.set_agent_state("ready");
+                self.drain_next_queued_prompt();
+            }
+            Err(err) => {
+                self.emit_event(json!({
+                    "type": "turn_error",
+                    "message": format!("Failed to restart agent with updated adapter: {err}"),
+                }));
+                self.set_agent_state("sleeping");
+                let _ = self.persist_to_disk();
+            }
+        }
+    }
 }

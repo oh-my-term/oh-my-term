@@ -6005,7 +6005,14 @@ export class AcpSessionView {
             this._pageJob.maxPages = Math.max(this._pageJob.maxPages, maxPages);
             return this._pageJob.promise;
         }
-        if (this.inSnapshot || this._destroyed || !this._history.hasOlder) return;
+        if (this.inSnapshot || this._destroyed) return;
+        if (manual && (!this._history.remote || this._pageError === 'history_unavailable')) {
+            this._pageError = false;
+            this._renderHistoryButton();
+            this.scheduleHistorySync(0);
+            return;
+        }
+        if (!this._history.hasOlder) return;
         const before = this._history.first;
         if (!manual && this._history.missingBefore === before) return;
         const job = {
@@ -6328,8 +6335,11 @@ export class AcpSessionView {
             }
             if (ev.agent_id && ev.agent_id !== this.agentId) this._setComposerAgent(ev.agent_id);
             if (ev.agent_name) this.agentName = ev.agent_name;
+            this._snapshotHasAuthoritativeLegacy = !fromCache && Object.prototype.hasOwnProperty.call(ev, 'legacy_adapter');
             if (ev.legacy_adapter && typeof ev.legacy_adapter === 'object') {
                 this._updateLegacyAdapterBanner(ev.legacy_adapter);
+            } else if (this._snapshotHasAuthoritativeLegacy) {
+                this._updateLegacyAdapterBanner(null);
             }
             if (ev.acp_session_id) this.acpSessionId = ev.acp_session_id;
             if (ev.cwd && ev.cwd !== this.cwd) {
@@ -6621,7 +6631,10 @@ export class AcpSessionView {
                 if (ev.agent_id && ev.agent_id !== this.agentId) this._setComposerAgent(ev.agent_id);
                 if (ev.agent_name) this.agentName = ev.agent_name;
                 if (ev.agent_version) this.agentVersion = ev.agent_version;
-                this._syncLegacyAdapterFromReady(ev);
+                if (!this.inSnapshot) this._adapterRestarting = false;
+                if (!(this.inSnapshot && this._snapshotHasAuthoritativeLegacy)) {
+                    this._syncLegacyAdapterFromReady(ev);
+                }
                 if (ev.acp_session_id) this.acpSessionId = ev.acp_session_id;
                 if (typeof ev.session_name === 'string' && ev.session_name.trim()) {
                     this.onSessionNameChanged?.(ev.session_name.trim());
@@ -6789,6 +6802,7 @@ export class AcpSessionView {
                 break;
 
             case 'available_commands':
+                if (ev.commands_omitted) break;
                 this._setCommands(ev.commands);
                 if (Array.isArray(ev.commands) && ev.commands.some(c => {
                     const n = String(c?.name || '').replace(/^\//, '').toLowerCase();
@@ -6988,6 +7002,10 @@ export class AcpSessionView {
                         this._queuedDrafts.delete(ev.client_req_id);
                         this._restoreDraftToComposer(rejectedDraft);
                     }
+                }
+                if (!fromCache && !this.inSnapshot && this._adapterRestarting) {
+                    this._adapterRestarting = false;
+                    this._updateLegacyAdapterBanner(this._legacyAdapterInfo);
                 }
                 break;
             }
@@ -10637,6 +10655,15 @@ export class AcpSessionView {
         }
     }
 
+    restartAdapter() {
+        if (this._destroyed || this.isFrozen() || this._adapterRestarting) return false;
+        this._adapterRestarting = true;
+        if (this._legacyAdapterInfo) {
+            this._updateLegacyAdapterBanner(this._legacyAdapterInfo);
+        }
+        return this.sendCommand({ op: 'restart_adapter' });
+    }
+
     _updateLegacyAdapterBanner(info) {
         this._legacyAdapterInfo = info && typeof info === 'object' ? info : null;
         if (!this.legacyAdapterBar) return;
@@ -10650,18 +10677,40 @@ export class AcpSessionView {
         const ver = String(this._legacyAdapterInfo.agent_version || '').trim();
         const pkgDisplay = ver ? `${pkg}@${ver}` : pkg;
         const recommended = String(this._legacyAdapterInfo.recommended_package || '@agentclientprotocol/claude-agent-acp');
+        const installedReady = this._legacyAdapterInfo.installed_ready === true;
         const agentLabel = this.agentId === 'codex'
             ? 'Codex'
             : (this.agentId === 'pi' ? 'Pi' : 'Claude');
         this.legacyAdapterBar.replaceChildren();
-        const msg = this._node('span', 'acp-legacy-adapter-text', this._tr(
-            'acp_legacy_adapter_banner',
-            'Outdated {agent} ACP adapter ({pkg}) detected. Upgrade to {recommended} for fuller native capabilities (quota tracking, rewind, async tasks, and live subagents).',
-            { agent: agentLabel, pkg: pkgDisplay, recommended },
-        ));
+        const msg = this._node('span', 'acp-legacy-adapter-text', installedReady
+            ? this._tr(
+                'acp_legacy_adapter_installed_banner',
+                'Updated {agent} ACP adapter ({recommended}) is already installed, while this session is still running the old process ({pkg}). Restart this session to switch over.',
+                { agent: agentLabel, pkg: pkgDisplay, recommended },
+            )
+            : this._tr(
+                'acp_legacy_adapter_banner',
+                'Outdated {agent} ACP adapter ({pkg}) detected. Upgrade to {recommended} for fuller native capabilities (quota tracking, rewind, async tasks, and live subagents).',
+                { agent: agentLabel, pkg: pkgDisplay, recommended },
+            ));
         const actions = this._node('div', 'acp-legacy-adapter-actions');
         let mirrorPickerEl = null;
-        if (typeof this.installAdapter === 'function') {
+        if (installedReady) {
+            const restartBtn = this._node(
+                'button',
+                'acp-restart-btn primary',
+                this._adapterRestarting
+                    ? this._tr('acp_adapter_restarting', 'Restarting session…')
+                    : this._tr('acp_adapter_restart_now', 'Restart session to apply'),
+            );
+            restartBtn.type = 'button';
+            restartBtn.disabled = Boolean(this._adapterRestarting);
+            restartBtn.addEventListener('click', () => {
+                if (this._destroyed || this.isFrozen() || this._adapterRestarting) return;
+                void this.restartAdapter();
+            });
+            actions.append(restartBtn);
+        } else if (typeof this.installAdapter === 'function') {
             const upgradeBtn = this._node('button', 'acp-restart-btn primary', this._tr('acp_legacy_adapter_upgrade', 'Upgrade adapter'));
             upgradeBtn.type = 'button';
             upgradeBtn.addEventListener('click', () => {

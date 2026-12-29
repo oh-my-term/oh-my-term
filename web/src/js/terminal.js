@@ -5316,6 +5316,9 @@
                         onStateChange: fromLegacyBanner
                             ? (state) => acpView?.setLegacyAdapterUpgradeState?.(state)
                             : null,
+                        onRestartAdapter: fromLegacyBanner
+                            ? () => acpView?.restartAdapter?.()
+                            : null,
                         cwd: acpSession.cwd || '',
                     })
                     : null,

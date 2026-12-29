@@ -377,6 +377,19 @@ impl AcpWireEvent {
     }
 
     pub(crate) fn history_summary(self: &Arc<Self>, bytes: usize) -> (Arc<Self>, usize) {
+        if self.event.get("type").and_then(Value::as_str) == Some("available_commands") {
+            let event = Arc::new(Self {
+                v: self.v,
+                seq: self.seq,
+                ts: self.ts,
+                event: json!({
+                    "type": "available_commands",
+                    "commands_omitted": true,
+                }),
+            });
+            let len = event.encode().len();
+            return (event, len);
+        }
         if !self.has_detail() {
             return (self.clone(), bytes);
         }
@@ -650,6 +663,7 @@ enum ViewerCommand {
         #[serde(default)]
         continue_prompt: Option<String>,
     },
+    RestartAdapter,
     Sync {
         #[serde(default)]
         after_seq: u64,
@@ -809,6 +823,7 @@ struct SubscriberEntry {
     viewer_tx: mpsc::Sender<TerminalMessage>,
     sub_tx: mpsc::Sender<Arc<Vec<u8>>>,
     history_tx: Option<mpsc::Sender<Arc<Vec<u8>>>>,
+    history_page_size: usize,
     resync_needed: Arc<std::sync::atomic::AtomicBool>,
     abort_handle: tokio::task::AbortHandle,
 }

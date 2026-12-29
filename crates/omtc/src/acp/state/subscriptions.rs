@@ -7,7 +7,8 @@ impl SessionState {
         viewer_tx: &mpsc::Sender<TerminalMessage>,
         request: ViewerReplayRequest<'_>,
         available_providers: Vec<crate::llm_proxy::LlmProviderPublicInfo>,
-        start_pump: impl FnOnce(Arc<Mutex<()>>, ViewerReplay) -> SubscriberEntry,
+        disk_agent: Option<&crate::acp_registry::AcpAgentDescriptor>,
+        start_pump: impl FnOnce(Arc<Mutex<()>>, ViewerReplay, usize) -> SubscriberEntry,
     ) {
         let ViewerReplayRequest {
             after_seq,
@@ -16,17 +17,24 @@ impl SessionState {
             resume_history,
             sync_request_id,
         } = request;
-        let paged = history_page_size > 0;
         let mut previous_writer = None;
+        let mut previous_history_page_size = 0usize;
         self.subscribers.retain(|existing| {
             if existing.viewer_tx.same_channel(viewer_tx) {
                 previous_writer = Some(existing.writer.clone());
+                previous_history_page_size = existing.history_page_size;
             } else if !existing.viewer_tx.is_closed() {
                 return true;
             }
             existing.abort_handle.abort();
             false
         });
+        let effective_history_page_size = if history_page_size > 0 {
+            history_page_size
+        } else {
+            previous_history_page_size
+        };
+        let paged = effective_history_page_size > 0;
         let writer = previous_writer.unwrap_or_default();
 
         let latest_seq = self.next_seq.saturating_sub(1);
@@ -41,7 +49,11 @@ impl SessionState {
         let history = if resume_from.is_some() {
             Vec::new()
         } else if paged {
-            self.history_window(effective_after_seq, self.next_seq, history_page_size)
+            self.history_window(
+                effective_after_seq,
+                self.next_seq,
+                effective_history_page_size,
+            )
         } else {
             self.history
                 .iter()
@@ -82,27 +94,27 @@ impl SessionState {
             "active_goal": self.active_goal,
             "state": self.agent_state,
         });
-        if let Some(legacy) = self.legacy_adapter.clone().or_else(|| {
-            self.sleeping
-                .then(|| {
-                    crate::acp_registry::discover_agents_cached()
-                        .into_iter()
-                        .find(|a| a.id == session.agent_id && a.available)
-                        .and_then(|a| {
-                            a.legacy_adapter_metadata().map(|(legacy_pkg, recommended_pkg, ver)| {
-                                json!({
-                                    "agent_id": a.id,
-                                    "legacy_package": legacy_pkg,
-                                    "recommended_package": recommended_pkg,
-                                    "agent_version": ver,
-                                })
-                            })
+        let legacy_banner = if self.sleeping {
+            disk_agent.and_then(|a| {
+                a.legacy_adapter_metadata()
+                    .map(|(legacy_pkg, recommended_pkg, ver)| {
+                        json!({
+                            "agent_id": a.id,
+                            "legacy_package": legacy_pkg,
+                            "recommended_package": recommended_pkg,
+                            "agent_version": ver,
                         })
-                })
-                .flatten()
-        }) {
-            begin["legacy_adapter"] = legacy;
-        }
+                    })
+            })
+        } else {
+            self.legacy_adapter.clone().map(|mut legacy| {
+                if disk_agent.is_some_and(|a| !a.is_legacy_adapter()) {
+                    legacy["installed_ready"] = true.into();
+                }
+                legacy
+            })
+        };
+        begin["legacy_adapter"] = legacy_banner.unwrap_or(Value::Null);
         if !self.claude_tasks.is_empty() {
             begin["background_tasks"] = json!(self.claude_tasks);
         }
@@ -212,7 +224,8 @@ impl SessionState {
             latest_seq,
             resume: resume_from.map(|cursor| (self.history_epoch.clone(), cursor)),
         };
-        self.subscribers.push(start_pump(writer, snapshot));
+        self.subscribers
+            .push(start_pump(writer, snapshot, effective_history_page_size));
     }
 
     pub(in crate::acp) fn replay_page(

@@ -1187,9 +1187,16 @@ pub(crate) fn discover_agents_with_config_path(config_path: &Path) -> Vec<AcpAge
     agents
 }
 
-pub(crate) fn refresh_installed_agent(agent: &str, adapter: bool) -> bool {
-    let mut cache = DISCOVERY_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn invalidate_discovery_cache() {
+    let mut cache = DISCOVERY_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *cache = None;
+}
+
+pub(crate) fn refresh_installed_agent(agent: &str, adapter: bool) -> bool {
+    invalidate_discovery_cache();
     let bins: &[&str] = match agent {
         "claude" => &["claude-agent-acp", "claude"],
         "codex" => &["codex-acp", "codex"],

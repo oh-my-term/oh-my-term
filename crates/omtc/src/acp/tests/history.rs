@@ -693,3 +693,98 @@ async fn delta_sync_sends_only_new_events_and_resets_on_epoch_mismatch() {
     tokio::task::yield_now().await;
     assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 }
+
+#[tokio::test]
+async fn resubscribe_preserves_paged_history_and_summarizes_available_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let big_commands: Vec<Value> = (0..120)
+        .map(|i| json!({"name": format!("cmd_{i}"), "description": "d".repeat(260)}))
+        .collect();
+    let mut history = Vec::new();
+    let mut seq = 1u64;
+    for i in 0..10 {
+        history.push(AcpWireEvent {
+            v: 1,
+            seq,
+            ts: 1000 + seq,
+            event: json!({"type": "user_message", "text": format!("user-{i}")}),
+        });
+        seq += 1;
+        history.push(AcpWireEvent {
+            v: 1,
+            seq,
+            ts: 1000 + seq,
+            event: json!({"type": "available_commands", "commands": big_commands}),
+        });
+        seq += 1;
+        history.push(AcpWireEvent {
+            v: 1,
+            seq,
+            ts: 1000 + seq,
+            event: json!({"type": "agent_message_chunk", "text": format!("reply-{i}")}),
+        });
+        seq += 1;
+    }
+    let record = PersistedAcpSession {
+        v: 1,
+        id: "acp-resub-paged".into(),
+        agent_id: "claude".into(),
+        explicitly_killed: true,
+        latest_commands: Some(json!([{"name": "rename", "description": "Rename"}])),
+        history,
+        ..Default::default()
+    };
+    AcpSession::write_record_to_disk(dir.path(), &record.id, &record).unwrap();
+    let mgr = AcpManager::new_with_store_dir(dir.path().to_owned());
+    let (tx, mut rx) = mpsc::channel(8);
+
+    // 1. First subscribe with paging: all 30 events must fit in page 1 because historical
+    //    available_commands (10 * ~34 KB) are summarized to tiny placeholders.
+    mgr.dispatch_input(
+        record.id.clone(),
+        json!({"op": "sync", "history_page_size": 96}).to_string(),
+        tx.clone(),
+    );
+    let page1 = recv_through(&mut rx, "snapshot_end").await;
+    assert_eq!(page1[0]["event"]["history_paged"], true);
+    assert_eq!(page1[0]["event"]["first_seq"], 1);
+    assert_eq!(page1[0]["event"]["latest_seq"], 30);
+    let epoch = page1[0]["event"]["history_epoch"].as_str().unwrap().to_owned();
+    let live_cmds = page1
+        .iter()
+        .find(|e| e["seq"] == 0 && e["event"]["type"] == "available_commands")
+        .expect("latest_commands replay");
+    assert_eq!(live_cmds["event"]["commands"][0]["name"], "rename");
+    let hist_cmds: Vec<_> = page1
+        .iter()
+        .filter(|e| e["seq"] != 0 && e["event"]["type"] == "available_commands")
+        .collect();
+    assert_eq!(hist_cmds.len(), 10);
+    for ev in hist_cmds {
+        assert_eq!(ev["event"]["commands_omitted"], true);
+        assert!(ev["event"].get("commands").is_none());
+    }
+
+    // 2. Re-subscribe with history_page_size = 0 (like acp_resubscribe / snapshot):
+    //    must preserve paged mode and continue answering history_page requests.
+    assert!(mgr.subscribe_and_replay(&record.id, tx.clone(), 0));
+    let resub = recv_through(&mut rx, "snapshot_end").await;
+    assert_eq!(resub[0]["event"]["history_paged"], true);
+
+    mgr.dispatch_input(
+        record.id.clone(),
+        json!({
+            "op": "history_page",
+            "history_epoch": epoch,
+            "before_seq": 15,
+            "limit": 5,
+            "request_id": "after-resub",
+        })
+        .to_string(),
+        tx.clone(),
+    );
+    let reply = recv_event(&mut rx).await;
+    assert_eq!(reply["event"]["type"], "history_page");
+    assert_eq!(reply["event"]["request_id"], "after-resub");
+    assert_eq!(reply["event"]["events"].as_array().unwrap().len(), 5);
+}
