@@ -18,6 +18,7 @@ web/src/js/__tests__/admin_oauth_server_callback.test.js
 web/src/js/__tests__/admin_p2p_settings.test.js
 web/src/js/__tests__/admin_window.test.js
 web/src/js/__tests__/agent/agent_mobile_hidden.test.js
+web/src/js/__tests__/agent/page_session_rebuild.test.js
 web/src/js/__tests__/android_startup_safe_area.test.js
 web/src/js/__tests__/attach_snapshot_refresh_geometry.test.js
 web/src/js/__tests__/auto_snapshot_refresh_after_e2e.test.js
@@ -52,6 +53,7 @@ web/src/js/__tests__/files_dir_picker.test.js
 web/src/js/__tests__/files_filter_per_session.test.js
 web/src/js/__tests__/files_hide_dotfiles.test.js
 web/src/js/__tests__/files_media_preview.test.js
+web/src/js/__tests__/files_media_stream.test.js
 web/src/js/__tests__/files_nav_back.test.js
 web/src/js/__tests__/files_preview_toolbar.test.js
 web/src/js/__tests__/files_symlink_behavior.test.js
