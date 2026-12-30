@@ -142,9 +142,8 @@ describe('per-session download tasks (collapse to the session row)', () => {
     it('the running task refuses to start over an in-flight preview pull and vice versa (session-scope mutex restored)', () => {
         const dl = extractMethod(filesSrc, 'async fileDownload(path) {');
         expect(dl).toMatch(/this\._filePullsBySession\.has\(sessionId\)/);
-        const prev = filesSrc.indexOf('async _loadPreviewBytes(path, name, viewerKind, viewerMime) {');
-        expect(prev).toBeGreaterThan(-1);
-        const prevBlock = filesSrc.slice(prev, prev + 2600);
+        const prevBlock = extractMethod(filesSrc, 'async _loadPreviewBytes(path, name, viewerKind, viewerMime, opts = {}) {');
+        expect(prevBlock).toBeTruthy();
         expect(prevBlock).toMatch(/this\._filePullsBySession\.has\(sid\)/);
         expect(prevBlock).toMatch(/this\._downloadTaskActive\(activeDl\)/);
         // round-3/4: the reverse directions too — preview refuses while an
