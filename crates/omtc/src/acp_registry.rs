@@ -166,7 +166,7 @@ impl AcpAgentDescriptor {
                 })
             }
             "codex" => {
-                if self.source == "native" {
+                if self.source == "native" || self.source == "custom" {
                     if let Some(ver) = read_adapter_package_version(
                         Path::new(&self.command),
                         "@zed-industries/codex-acp",
@@ -203,7 +203,7 @@ impl AcpAgentDescriptor {
                 None
             }
             "pi" => {
-                if self.source == "native" {
+                if self.source == "native" || self.source == "custom" {
                     let stem_is_legacy = Path::new(&self.command)
                         .file_stem()
                         .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new("pi-acp")));
@@ -770,6 +770,35 @@ pub(crate) fn configure_pi_sdk(command: &mut std::process::Command, cwd: &Path) 
     }
 }
 
+fn known_adapter_packages_for_program(program: &str) -> &'static [&'static str] {
+    let stem = Path::new(program)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or(program);
+    if stem.eq_ignore_ascii_case("codex-acp") {
+        &["@agentclientprotocol/codex-acp", "@zed-industries/codex-acp"]
+    } else if stem.eq_ignore_ascii_case("claude-agent-acp") {
+        &["@agentclientprotocol/claude-agent-acp"]
+    } else if stem.eq_ignore_ascii_case("openma-pi-acp") {
+        &["@openma/pi-acp"]
+    } else {
+        &[]
+    }
+}
+
+/// Rank an adapter candidate so that when multiple prefixes on PATH carry the
+/// same npm ACP adapter (for example an outdated copy in `~/.nvm/.../bin`
+/// shadowing a freshly upgraded copy in `~/.npm-global/bin`), discovery and
+/// spawning always select the newest primary-package release.
+fn adapter_candidate_rank(candidate: &Path, packages: &[&str]) -> (bool, Option<(u64, u64, u64)>) {
+    for (idx, pkg) in packages.iter().enumerate() {
+        if let Some(ver) = read_adapter_package_version(candidate, pkg) {
+            return (idx == 0, parse_major_minor_patch(&ver));
+        }
+    }
+    (false, None)
+}
+
 fn find_executable_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
     if program.is_empty() {
         return None;
@@ -799,7 +828,27 @@ fn find_executable_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
     if path.components().count() > 1 {
         return resolve(path.to_owned());
     }
-    std::env::split_paths(path_var).find_map(|dir| resolve(dir.join(program)))
+    let adapter_pkgs = known_adapter_packages_for_program(program);
+    if adapter_pkgs.is_empty() {
+        return std::env::split_paths(path_var).find_map(|dir| resolve(dir.join(program)));
+    }
+    let mut best: Option<(PathBuf, (bool, Option<(u64, u64, u64)>))> = None;
+    let mut seen = HashSet::new();
+    for dir in std::env::split_paths(path_var) {
+        let Some(found) = resolve(dir.join(program)) else {
+            continue;
+        };
+        if !seen.insert(found.clone()) {
+            continue;
+        }
+        let rank = adapter_candidate_rank(&found, adapter_pkgs);
+        match &best {
+            None => best = Some((found, rank)),
+            Some((_, best_rank)) if rank > *best_rank => best = Some((found, rank)),
+            _ => {}
+        }
+    }
+    best.map(|(path, _)| path)
 }
 
 fn bundled_codex_entry_for_adapter(adapter: &Path) -> Option<PathBuf> {
@@ -1632,4 +1681,58 @@ fn bundled_codex_entry_distinguishes_npm_adapter_from_standalone_binary() {
         bundled_codex_entry_for_adapter(&npm_pkg),
         Some(bundled_codex.canonicalize().unwrap_or(bundled_codex))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn find_executable_prefers_newer_adapter_over_earlier_shadowed_copy_and_checks_custom_source() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let make_install = |prefix_name: &str, version: &str| {
+        let prefix = root.join(prefix_name);
+        let pkg_dir = prefix.join("lib/node_modules/@agentclientprotocol/codex-acp");
+        let entry = pkg_dir.join("dist/index.js");
+        let bin_dir = prefix.join("bin");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            format!(r#"{{"name":"@agentclientprotocol/codex-acp","version":"{version}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(&entry, "#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = bin_dir.join("codex-acp");
+        symlink(&entry, &bin).unwrap();
+        (bin_dir, bin)
+    };
+
+    let (old_dir, old_bin) = make_install("nvm", "2.15.0");
+    let (new_dir, new_bin) = make_install("npm-global", "2.18.0");
+    let path_var = std::env::join_paths([&old_dir, &new_dir]).unwrap();
+
+    // Even though `nvm/bin` appears before `npm-global/bin`, the newer 2.18.0 wins.
+    assert_eq!(find_executable_in_path("codex-acp", &path_var), Some(new_bin.clone()));
+
+    // Custom acp-agents.json descriptors must still report legacy vs current accurately.
+    let custom_old = AcpAgentDescriptor {
+        id: "codex".into(),
+        name: "Codex".into(),
+        command: old_bin.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env: HashMap::new(),
+        available: true,
+        source: "custom".into(),
+        install_hint: String::new(),
+    };
+    assert!(custom_old.is_legacy_adapter());
+
+    let custom_new = AcpAgentDescriptor {
+        command: new_bin.to_string_lossy().into_owned(),
+        ..custom_old
+    };
+    assert!(!custom_new.is_legacy_adapter());
 }

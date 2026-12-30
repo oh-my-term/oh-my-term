@@ -2633,4 +2633,48 @@ describe('ACP local drafts and state', () => {
             vi.useRealTimers();
         }
     });
+
+    it('resets _adapterRestarting on agent_status ready/sleeping and non-cache snapshot_begin so restart button never stays stuck', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const sent = [];
+        const v = new AcpSessionView(host, {
+            sessionId: 'd~restart-reset',
+            historyCache: null,
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+        });
+        const legacy = {
+            agent_id: 'codex',
+            legacy_package: '@agentclientprotocol/codex-acp',
+            recommended_package: '@agentclientprotocol/codex-acp',
+            agent_version: '2.15.0',
+            installed_ready: true,
+        };
+        v.handleWireEvent({ v: 1, seq: 1, ts: 1, event: { type: 'snapshot_begin', agent_id: 'codex', state: 'ready', legacy_adapter: legacy } });
+        v.handleWireEvent({ v: 1, seq: 2, ts: 2, event: { type: 'snapshot_end' } });
+
+        const btn1 = v.legacyAdapterBar.querySelector('.acp-restart-btn');
+        expect(btn1).not.toBeNull();
+        expect(btn1.disabled).toBe(false);
+        btn1.click();
+        expect(sent).toEqual([{ op: 'restart_adapter' }]);
+        expect(v._adapterRestarting).toBe(true);
+        expect(v.legacyAdapterBar.querySelector('.acp-restart-btn').disabled).toBe(true);
+
+        // Returning to ready via agent_status clears the restarting lock
+        v.handleWireEvent({ v: 1, seq: 3, ts: 3, event: { type: 'agent_status', state: 'ready' } });
+        expect(v._adapterRestarting).toBe(false);
+        expect(v.legacyAdapterBar.querySelector('.acp-restart-btn').disabled).toBe(false);
+
+        // Non-cache snapshot_begin also clears the restarting lock
+        v.legacyAdapterBar.querySelector('.acp-restart-btn').click();
+        expect(v._adapterRestarting).toBe(true);
+        v.handleWireEvent({ v: 1, seq: 4, ts: 4, event: { type: 'snapshot_begin', agent_id: 'codex', state: 'ready', legacy_adapter: legacy } });
+        v.handleWireEvent({ v: 1, seq: 5, ts: 5, event: { type: 'snapshot_end' } });
+        expect(v._adapterRestarting).toBe(false);
+        expect(v.legacyAdapterBar.querySelector('.acp-restart-btn').disabled).toBe(false);
+
+        v.destroy();
+        host.remove();
+    });
 });

@@ -6335,6 +6335,9 @@ export class AcpSessionView {
             }
             if (ev.agent_id && ev.agent_id !== this.agentId) this._setComposerAgent(ev.agent_id);
             if (ev.agent_name) this.agentName = ev.agent_name;
+            if (!fromCache && this._adapterRestarting) {
+                this._adapterRestarting = false;
+            }
             this._snapshotHasAuthoritativeLegacy = !fromCache && Object.prototype.hasOwnProperty.call(ev, 'legacy_adapter');
             if (ev.legacy_adapter && typeof ev.legacy_adapter === 'object') {
                 this._updateLegacyAdapterBanner(ev.legacy_adapter);
@@ -6714,6 +6717,12 @@ export class AcpSessionView {
                         } else {
                             this._clearTransientStateProbe();
                             this._transientProbeAttempt = 0;
+                            if (this._adapterRestarting && ['ready', 'idle', 'sleeping', 'error', 'exited'].includes(ev.state)) {
+                                this._adapterRestarting = false;
+                                if (this._legacyAdapterInfo) {
+                                    this._updateLegacyAdapterBanner(this._legacyAdapterInfo);
+                                }
+                            }
                         }
                     }
                 }
