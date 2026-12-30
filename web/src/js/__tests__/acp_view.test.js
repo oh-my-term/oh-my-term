@@ -1996,8 +1996,14 @@ describe('AcpSessionView interactive lifecycle', () => {
             });
             expect(document.querySelector('#terminalSelectionViewFiles')?.textContent).toBe('view_in_files_count:2');
             document.querySelector('#terminalSelectionCopyPath').click();
+            const copyPathSub = document.querySelector('#terminalSelectionCopySubmenu');
+            expect(copyPathSub).not.toBeNull();
+            expect([...copyPathSub.querySelectorAll('[data-copy-item]')].map(el => el.textContent))
+                .toEqual(['~/.config/a.ini', '~/.config/b.ini']);
+            copyPathSub.querySelector('[data-copy-all]').click();
             expect(copied.at(-1)).toBe('~/.config/a.ini\n~/.config/b.ini');
         } finally {
+            document.querySelector('#terminalSelectionCopySubmenu')?.remove();
             document.querySelector('#terminalSelectionMenu')?.remove();
             window.__omtShellBridge = prevBridge;
             delete window.__omtAcpView;

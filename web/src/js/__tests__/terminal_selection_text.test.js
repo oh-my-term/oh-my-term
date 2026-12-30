@@ -360,6 +360,10 @@ describe('the real selection module in the shared terminal menu', () => {
         window.__omtShellBridge = { writeClipboardText: async (_win, _info, { text }) => copied.push(text) };
         app._showTerminalSelectionOverlay(entry, { x: 0, y: 0 });
         document.getElementById('terminalSelectionCopyLink').click();
+        const copySub = document.getElementById('terminalSelectionCopySubmenu');
+        expect(copySub).not.toBeNull();
+        expect([...copySub.querySelectorAll('[data-copy-item]')].map(el => el.textContent)).toEqual([first, second]);
+        copySub.querySelector('[data-copy-all]').click();
         expect(copied).toEqual([`${first}\n${second}`]);
     });
     it('opens a partially selected OSC 8 label and copies only that label fragment', async () => {
