@@ -8599,14 +8599,17 @@ svg[stroke="currentColor"] {
         .file-video-scrubber {
             position: relative;
             flex: 1;
-            height: 22px;
+            height: 24px;
             display: flex;
             align-items: center;
+            cursor: pointer;
+            touch-action: none;
+            user-select: none;
         }
         .file-video-track {
             position: relative;
             width: 100%;
-            height: 5px;
+            height: 6px;
             border-radius: 999px;
             background: var(--omt-border-soft);
             overflow: hidden;
@@ -8628,14 +8631,36 @@ svg[stroke="currentColor"] {
             width: 0%;
             background: var(--omt-accent);
         }
-        .file-video-seek {
+        .file-video-thumb {
+            position: absolute;
+            top: 50%;
+            left: 0%;
+            width: 14px;
+            height: 14px;
+            border-radius: 999px;
+            background: var(--omt-accent);
+            border: 2px solid var(--omt-surface);
+            box-shadow: 0 1px 4px color-mix(in srgb, var(--omt-overlay) 55%, transparent);
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            z-index: 1;
+            transition: transform 100ms ease, box-shadow 100ms ease;
+        }
+        .file-video-scrubber:hover .file-video-thumb,
+        .file-video-scrubber.is-scrubbing .file-video-thumb {
+            transform: translate(-50%, -50%) scale(1.22);
+            box-shadow: 0 0 0 3px var(--omt-focus-color), 0 1px 4px color-mix(in srgb, var(--omt-overlay) 55%, transparent);
+        }
+        input[type="range"].file-video-seek:not([hidden]) {
             position: absolute;
             inset: 0;
             width: 100%;
             height: 100%;
             margin: 0;
             opacity: 0;
+            background: transparent;
             cursor: pointer;
+            pointer-events: none;
             -webkit-appearance: none;
             appearance: none;
         }
@@ -11957,6 +11982,22 @@ body.theme-light .split-expanded-layer > .split-pane {
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+}
+.device-info-upgrade-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.device-info-upgrade-actions-slot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+}
+.device-info-upgrade-actions-slot[hidden] {
+    display: none;
 }
 .device-item.device-located {
     background: color-mix(in srgb, var(--omt-accent) 14%, transparent);

@@ -3395,11 +3395,12 @@
             + '  <div class="file-video-controls" data-file-video-controls>'
             + '    <div class="file-video-progress-row">'
             + '      <span class="file-video-time" data-video-time-cur>0:00</span>'
-            + '      <div class="file-video-scrubber">'
+            + '      <div class="file-video-scrubber" data-video-scrubber>'
             + '        <div class="file-video-track">'
             + '          <div class="file-video-buffered" data-video-buffered></div>'
             + '          <div class="file-video-played" data-video-played></div>'
             + '        </div>'
+            + '        <div class="file-video-thumb" data-video-thumb aria-hidden="true"></div>'
             + '        <input type="range" class="file-video-seek" data-video-seek min="0" max="1000" step="1" value="0" aria-label="' + this.escAttr(t('files_video_seek', 'Seek timeline')) + '">'
             + '      </div>'
             + '      <span class="file-video-time" data-video-time-dur>0:00</span>'
@@ -3431,8 +3432,10 @@
         const stage = viewEl.querySelector('[data-file-video-stage]');
         const video = viewEl.querySelector('video.file-media-preview');
         const hudEl = viewEl.querySelector('[data-file-video-hud]');
+        const scrubberEl = viewEl.querySelector('[data-video-scrubber]');
         const seekInput = viewEl.querySelector('[data-video-seek]');
         const playedBar = viewEl.querySelector('[data-video-played]');
+        const thumbEl = viewEl.querySelector('[data-video-thumb]');
         const bufferedBar = viewEl.querySelector('[data-video-buffered]');
         const curTimeEl = viewEl.querySelector('[data-video-time-cur]');
         const durTimeEl = viewEl.querySelector('[data-video-time-dur]');
@@ -3526,6 +3529,7 @@
             if (durTimeEl) durTimeEl.textContent = this._formatMediaTime(dur);
             const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
             if (playedBar) playedBar.style.width = pct.toFixed(2) + '%';
+            if (thumbEl) thumbEl.style.left = pct.toFixed(2) + '%';
             if (seekInput && !scrubbing) seekInput.value = String(Math.round(pct * 10));
             if (bufferedBar && dur > 0 && video.buffered && video.buffered.length > 0) {
                 try {
@@ -3677,23 +3681,71 @@
             }, { once: true });
         }
 
-        if (seekInput) {
-            const startScrub = () => { scrubbing = true; };
-            const endScrub = () => { scrubbing = false; syncProgressUi(); };
-            seekInput.addEventListener('pointerdown', startScrub);
-            seekInput.addEventListener('touchstart', startScrub, { passive: true });
-            seekInput.addEventListener('pointerup', endScrub);
-            seekInput.addEventListener('touchend', endScrub);
-            seekInput.addEventListener('change', endScrub);
-            seekInput.addEventListener('input', () => {
-                const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-                const frac = Math.max(0, Math.min(1, Number(seekInput.value) / 1000));
-                if (dur > 0) {
-                    const target = frac * dur;
-                    try { video.currentTime = target; } catch (e) {}
-                    if (curTimeEl) curTimeEl.textContent = this._formatMediaTime(target);
+        const applyScrubFraction = (frac) => {
+            if (!Number.isFinite(frac)) return;
+            const clamped = Math.max(0, Math.min(1, frac));
+            const pctStr = (clamped * 100).toFixed(2) + '%';
+            if (playedBar) playedBar.style.width = pctStr;
+            if (thumbEl) thumbEl.style.left = pctStr;
+            if (seekInput) seekInput.value = String(Math.round(clamped * 1000));
+            const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+            if (dur > 0) {
+                const target = clamped * dur;
+                try { video.currentTime = target; } catch (e) {}
+                if (curTimeEl) curTimeEl.textContent = this._formatMediaTime(target);
+            }
+        };
+        if (scrubberEl) {
+            let activeScrubPointerId = null;
+            const fractionFromClientX = (clientX) => {
+                const rect = scrubberEl.getBoundingClientRect();
+                if (!rect || rect.width <= 0) return null;
+                return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+            };
+            const finishScrub = (ev) => {
+                if (!scrubbing) return;
+                if (activeScrubPointerId !== null && ev?.pointerId !== undefined && ev.pointerId !== activeScrubPointerId) return;
+                scrubbing = false;
+                scrubberEl.classList.remove('is-scrubbing');
+                if (activeScrubPointerId !== null) {
+                    try { scrubberEl.releasePointerCapture?.(activeScrubPointerId); } catch (e) {}
+                    activeScrubPointerId = null;
                 }
-                if (playedBar) playedBar.style.width = (frac * 100).toFixed(2) + '%';
+                syncProgressUi();
+            };
+            scrubberEl.addEventListener('pointerdown', (ev) => {
+                if (ev.button !== undefined && ev.button !== 0) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                scrubbing = true;
+                activeScrubPointerId = ev.pointerId ?? null;
+                scrubberEl.classList.add('is-scrubbing');
+                if (activeScrubPointerId !== null) {
+                    try { scrubberEl.setPointerCapture?.(activeScrubPointerId); } catch (e) {}
+                }
+                const frac = fractionFromClientX(ev.clientX);
+                if (frac !== null) applyScrubFraction(frac);
+            });
+            scrubberEl.addEventListener('pointermove', (ev) => {
+                if (!scrubbing) return;
+                if (activeScrubPointerId !== null && ev.pointerId !== activeScrubPointerId) return;
+                const frac = fractionFromClientX(ev.clientX);
+                if (frac !== null) applyScrubFraction(frac);
+            });
+            scrubberEl.addEventListener('pointerup', finishScrub);
+            scrubberEl.addEventListener('pointercancel', finishScrub);
+            scrubberEl.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                const frac = fractionFromClientX(ev.clientX);
+                if (frac !== null) applyScrubFraction(frac);
+            });
+        }
+        if (seekInput) {
+            seekInput.addEventListener('input', () => {
+                applyScrubFraction(Number(seekInput.value) / 1000);
+            });
+            seekInput.addEventListener('change', () => {
+                syncProgressUi();
             });
         }
         if (volInput) {

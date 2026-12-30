@@ -616,6 +616,24 @@ describe('device maintenance', () => {
 
         const devBox = modal.querySelector('[data-device-upgrade-dev]');
         expect(devBox).not.toBeNull();
+        const actionsSlot = modal.querySelector('[data-device-upgrade-actions-slot]');
+        const versionLine = modal.querySelector('[data-device-version-line]');
+        const upgradeActions = modal.querySelector('[data-device-upgrade-actions]');
+        expect(versionLine.contains(upgradeActions)).toBe(true);
+        expect(actionsSlot.hidden).toBe(true);
+
+        // Expanding dev options relocates upgrade/restart buttons directly below the form.
+        devBox.open = true;
+        devBox.dispatchEvent(new window.Event('toggle'));
+        expect(actionsSlot.hidden).toBe(false);
+        expect(actionsSlot.contains(upgradeActions)).toBe(true);
+
+        // Collapsing dev options restores them inline next to the version text.
+        devBox.open = false;
+        devBox.dispatchEvent(new window.Event('toggle'));
+        expect(actionsSlot.hidden).toBe(true);
+        expect(versionLine.contains(upgradeActions)).toBe(true);
+
         const select = devBox.querySelector('[data-device-upgrade-mirror]');
         const customInput = devBox.querySelector('[data-device-upgrade-mirror-custom]');
         const verInput = devBox.querySelector('[data-device-upgrade-version]');

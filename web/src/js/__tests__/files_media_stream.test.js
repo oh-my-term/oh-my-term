@@ -191,4 +191,43 @@ describe('Streaming media preview (omt-media://) & backward-compatible fallback'
         });
         expect(app._fetchFileBytes).toHaveBeenCalledTimes(1);
     });
+
+    it('renders a draggable thumb on the video scrubber and seeks on direct click or pointer drag', () => {
+        const app = createApp();
+        const viewEl = document.getElementById('fileViewContent');
+        app._mountVideoPlayer(viewEl, { src: 'blob:demo', name: 'demo.mp4', mime: 'video/mp4', isStream: false });
+
+        const video = viewEl.querySelector('video.file-media-preview');
+        const scrubber = viewEl.querySelector('[data-video-scrubber]');
+        const thumb = viewEl.querySelector('[data-video-thumb]');
+        const played = viewEl.querySelector('[data-video-played]');
+        const seekInput = viewEl.querySelector('[data-video-seek]');
+        expect(scrubber).toBeTruthy();
+        expect(thumb).toBeTruthy();
+
+        Object.defineProperty(video, 'duration', { configurable: true, value: 120 });
+        scrubber.getBoundingClientRect = () => ({ left: 100, right: 300, width: 200, top: 0, bottom: 24, height: 24 });
+
+        // Direct click at 50% (clientX = 200) seeks to 60s and updates played bar + thumb.
+        scrubber.dispatchEvent(new MouseEvent('click', { clientX: 200, bubbles: true }));
+        expect(video.currentTime).toBeCloseTo(60, 2);
+        expect(parseFloat(played.style.width)).toBe(50);
+        expect(parseFloat(thumb.style.left)).toBe(50);
+        expect(seekInput.value).toBe('500');
+
+        // Pointer drag from 25% (150) to 75% (250) moves thumb and currentTime live.
+        const downEv = new MouseEvent('pointerdown', { clientX: 150, button: 0, bubbles: true, cancelable: true });
+        scrubber.dispatchEvent(downEv);
+        expect(scrubber.classList.contains('is-scrubbing')).toBe(true);
+        expect(video.currentTime).toBeCloseTo(30, 2);
+        expect(parseFloat(thumb.style.left)).toBe(25);
+
+        const moveEv = new MouseEvent('pointermove', { clientX: 250, bubbles: true });
+        scrubber.dispatchEvent(moveEv);
+        expect(video.currentTime).toBeCloseTo(90, 2);
+        expect(parseFloat(thumb.style.left)).toBe(75);
+
+        scrubber.dispatchEvent(new MouseEvent('pointerup', { clientX: 250, bubbles: true }));
+        expect(scrubber.classList.contains('is-scrubbing')).toBe(false);
+    });
 });

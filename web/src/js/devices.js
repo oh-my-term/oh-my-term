@@ -2618,7 +2618,7 @@
         document.getElementById('deviceInfoModal')?.remove();
         const vm = this._buildDeviceInfoViewModel(d);
         const devUpgradeHtml = this._renderDeviceUpgradeDevOptions(vm.canUpgradeOmtc);
-        const versionRowHtml = `<div class="device-info-row" data-device-info-version-row><dt>${this.escHtml(this._deviceT('device_detail_version'))}</dt><dd class="device-info-version-val"><div class="device-info-version-line"><span data-device-info-version>${this.escHtml(vm.versionText)}</span><button type="button" class="modal-btn device-info-upgrade-btn" data-device-upgrade-omtc${vm.canUpgradeOmtc ? '' : ' disabled'} title="${this.escAttr(vm.upgradeBtnTitle)}">${this.escHtml(this._deviceT('device_upgrade_omtc'))}</button><button type="button" class="modal-btn device-info-upgrade-btn" data-device-restart hidden>${this.escHtml(this._deviceT('device_restart'))}</button></div>${devUpgradeHtml}<div data-device-holder-note class="device-info-upgrade-status" hidden></div><div class="device-info-upgrade-status" data-device-upgrade-status role="status" hidden></div></dd></div>`;
+        const versionRowHtml = `<div class="device-info-row" data-device-info-version-row><dt>${this.escHtml(this._deviceT('device_detail_version'))}</dt><dd class="device-info-version-val"><div class="device-info-version-line" data-device-version-line><span data-device-info-version>${this.escHtml(vm.versionText)}</span><span class="device-info-upgrade-actions" data-device-upgrade-actions><button type="button" class="modal-btn device-info-upgrade-btn" data-device-upgrade-omtc${vm.canUpgradeOmtc ? '' : ' disabled'} title="${this.escAttr(vm.upgradeBtnTitle)}">${this.escHtml(this._deviceT('device_upgrade_omtc'))}</button><button type="button" class="modal-btn device-info-upgrade-btn" data-device-restart hidden>${this.escHtml(this._deviceT('device_restart'))}</button></span></div>${devUpgradeHtml}<div class="device-info-upgrade-actions-slot" data-device-upgrade-actions-slot hidden></div><div data-device-holder-note class="device-info-upgrade-status" hidden></div><div class="device-info-upgrade-status" data-device-upgrade-status role="status" hidden></div></dd></div>`;
         const rowsHtml = vm.staticRowsHtml + versionRowHtml;
 
         const overlay = document.createElement('div');
@@ -2681,6 +2681,24 @@
                 customInput.hidden = !isCustom;
                 if (isCustom) customInput.focus?.();
             });
+        }
+        const devDetails = overlay.querySelector('[data-device-upgrade-dev]');
+        const upgradeActionsEl = overlay.querySelector('[data-device-upgrade-actions]');
+        const versionLineEl = overlay.querySelector('[data-device-version-line]');
+        const actionsSlotEl = overlay.querySelector('[data-device-upgrade-actions-slot]');
+        const syncUpgradeActionsPlacement = () => {
+            if (!devDetails || !upgradeActionsEl || !versionLineEl || !actionsSlotEl) return;
+            if (devDetails.open) {
+                actionsSlotEl.appendChild(upgradeActionsEl);
+                actionsSlotEl.hidden = false;
+            } else {
+                versionLineEl.appendChild(upgradeActionsEl);
+                actionsSlotEl.hidden = true;
+            }
+        };
+        if (devDetails) {
+            devDetails.addEventListener('toggle', syncUpgradeActionsPlacement);
+            syncUpgradeActionsPlacement();
         }
         window.__omtDropdowns?.mountOmtDropdownsIn?.(overlay);
         overlay.querySelector('[data-device-info-close]')?.focus?.({ preventScroll: true });
