@@ -647,4 +647,82 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
         tplOverlay.remove();
         tplCapsule.remove();
     });
+
+    it('gates Page Session YOLO toggle to supported scenes (Gemini/ChatGPT/Claude) across toolbar, context menu, and create modal', () => {
+        const app = new PageMixin();
+        app._shellInfo = { desktop_shell: true, page_sessions: true };
+        app._pageT = (k) => k;
+        app.terminals = {};
+        app.sessions = [];
+        app._pageSessionsById = new Map();
+        app._pageNativeOpen = new Set();
+        app._pageLastBounds = new Map();
+        app._schedulePageBoundsSync = vi.fn();
+
+        // 1. Scene detection & _pageSupportsYolo rules.
+        expect(app._pageSupportsYolo('https://github.com/oh-my-term/oh-my-term')).toBe(false);
+        expect(app._pageSupportsYolo('https://gemini.google.com/app')).toBe(true);
+        expect(app._pageSupportsYolo('https://chatgpt.com/')).toBe(true);
+        expect(app._pageSupportsYolo('https://claude.ai/new')).toBe(true);
+        expect(app._pageSupportsYolo({ url: 'https://github.com/', yolo: false })).toBe(false);
+        // Active YOLO or explicit rules stay visible so the user can manage/disable them.
+        expect(app._pageSupportsYolo({ url: 'https://github.com/', yolo: true })).toBe(true);
+        expect(app._pageSupportsYolo({ url: 'https://github.com/', yolo: false, rules: { click: 'allow' } })).toBe(true);
+
+        // 2. Toolbar inline YOLO button toggles visibility with URL scene.
+        const rec = {
+            id: 'page_gh_1',
+            title: 'GitHub',
+            url: 'https://github.com/oh-my-term/oh-my-term',
+            preset: 'custom',
+            yolo: false,
+            displayMode: 'docked',
+        };
+        app._pageSessionsById.set(rec.id, rec);
+        const entry = app._createPageTerminalEntry(rec.id);
+        expect(entry.pageView.inlineYoloBtn.hidden).toBe(true);
+
+        // Context menu on GitHub omits toggle-yolo.
+        const menu = document.createElement('div');
+        menu.id = 'contextMenu';
+        document.body.appendChild(menu);
+        app.showPageContextMenu(rec.id, 10, 10, null);
+        expect(menu.querySelector('[data-page-act="toggle-yolo"]')).toBeNull();
+
+        // Navigating to Gemini reveals toolbar YOLO and context-menu toggle-yolo.
+        rec.url = 'https://gemini.google.com/app';
+        rec.preset = app._detectPageSceneFromUrl(rec.url);
+        app._updatePageViewChrome(rec.id);
+        expect(entry.pageView.inlineYoloBtn.hidden).toBe(false);
+
+        app.showPageContextMenu(rec.id, 10, 10, null);
+        expect(menu.querySelector('[data-page-act="toggle-yolo"]')).not.toBeNull();
+        menu.remove();
+
+        // 3. Create Page Session dialog hides YOLO checkbox for ordinary sites and reveals it for Gemini.
+        app._getPageGroupSuggestions = () => [];
+        app.openNewPageSessionDialog();
+        const dialogBody = document.querySelector('.page-create-body');
+        expect(dialogBody).not.toBeNull();
+        const urlInput = dialogBody.querySelector('input[type="url"]');
+        const yoloRow = dialogBody.querySelector('.page-yolo-checkbox');
+        const yoloInput = yoloRow.querySelector('input[type="checkbox"]');
+
+        // Default preset is Gemini -> YOLO option visible.
+        expect(yoloRow.hidden).toBe(false);
+        yoloInput.checked = true;
+
+        // Typing an ordinary URL hides and unchecks YOLO.
+        urlInput.value = 'https://github.com/oh-my-term/oh-my-term';
+        urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+        expect(yoloRow.hidden).toBe(true);
+        expect(yoloInput.checked).toBe(false);
+
+        // Switching back to Gemini reveals YOLO again.
+        urlInput.value = 'https://gemini.google.com/app';
+        urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+        expect(yoloRow.hidden).toBe(false);
+
+        dialogBody.closest('.modal-overlay, .page-create-window')?.remove();
+    });
 });

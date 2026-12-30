@@ -1794,6 +1794,152 @@
         view[key] = count;
     }
 
+    _splitEmptyTracks(view, key) {
+        const count = view[key];
+        const posField = key === 'columns' ? 'col' : 'row';
+        const spanField = key === 'columns' ? 'width' : 'height';
+        const occupied = new Set();
+        for (const pane of view.panes.values()) {
+            if (pane.minimized) continue;
+            const start = pane[posField];
+            const span = Math.max(1, pane[spanField] || 1);
+            for (let i = start; i < start + span; i += 1) {
+                occupied.add(i);
+            }
+        }
+        const empty = [];
+        for (let i = 0; i < count; i += 1) {
+            if (!occupied.has(i)) empty.push(i);
+        }
+        return empty;
+    }
+
+    _splitRemoveTracks(view, key, indicesToRemove) {
+        const dropSet = new Set(indicesToRemove);
+        const dropSorted = Array.from(dropSet).sort((a, b) => a - b);
+        if (!dropSorted.length) return;
+        const field = key === 'columns' ? 'columnWeights' : 'rowWeights';
+        const posField = key === 'columns' ? 'col' : 'row';
+        const nextCount = view[key] - dropSorted.length;
+        const retained = view[field].filter((_, idx) => !dropSet.has(idx));
+        const total = retained.reduce((sum, w) => sum + w, 0) || nextCount;
+        view[field] = retained.map(w => w * nextCount / total);
+        view[key] = nextCount;
+        for (const pane of view.panes.values()) {
+            if (pane.minimized) continue;
+            let shift = 0;
+            for (const removedIdx of dropSorted) {
+                if (removedIdx < pane[posField]) shift += 1;
+            }
+            if (shift > 0) pane[posField] -= shift;
+        }
+    }
+
+    _splitPickEmptyTracks(view, key, emptyTracks, dropCount) {
+        return new Promise((resolve) => {
+            const isRow = key === 'rows';
+            const single = dropCount === 1;
+            const overlay = document.createElement('div');
+            overlay.className = 'modal-overlay';
+            overlay.style.display = 'flex';
+            const card = document.createElement('div');
+            card.className = 'modal-content split-empty-track-modal';
+            card.setAttribute('role', 'dialog');
+            card.setAttribute('aria-modal', 'true');
+
+            const title = document.createElement('h3');
+            title.textContent = this.t(isRow ? 'split_layout_pick_empty_rows_title' : 'split_layout_pick_empty_cols_title');
+            const desc = document.createElement('p');
+            desc.className = 'modal-desc';
+            desc.textContent = this.t(
+                isRow ? 'split_layout_pick_empty_rows_desc' : 'split_layout_pick_empty_cols_desc',
+                { count: dropCount },
+            );
+
+            // Default-select the bottom-most / right-most `dropCount` empty tracks.
+            const selected = new Set(emptyTracks.slice(-dropCount));
+            const list = document.createElement('div');
+            list.className = 'split-empty-track-list';
+            const inputs = [];
+            const confirmBtn = document.createElement('button');
+            confirmBtn.type = 'button';
+            confirmBtn.className = 'modal-btn primary';
+            confirmBtn.textContent = this.t('split_layout_shrink');
+
+            const syncState = () => {
+                confirmBtn.disabled = selected.size !== dropCount;
+            };
+
+            const radioName = 'omtSplitEmptyTrack_' + Date.now().toString(36);
+            for (const trackIdx of emptyTracks) {
+                const label = document.createElement('label');
+                label.className = 'split-empty-track-option';
+                const input = document.createElement('input');
+                input.type = single ? 'radio' : 'checkbox';
+                if (single) input.name = radioName;
+                input.value = String(trackIdx);
+                input.checked = selected.has(trackIdx);
+                input.addEventListener('change', () => {
+                    if (single) {
+                        selected.clear();
+                        if (input.checked) selected.add(trackIdx);
+                    } else if (input.checked) {
+                        selected.add(trackIdx);
+                    } else {
+                        selected.delete(trackIdx);
+                    }
+                    syncState();
+                });
+                const text = document.createElement('span');
+                text.textContent = this.t(
+                    isRow ? 'split_layout_empty_row_item' : 'split_layout_empty_col_item',
+                    { index: trackIdx + 1 },
+                );
+                label.append(input, text);
+                list.appendChild(label);
+                inputs.push(input);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'modal-actions';
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'modal-btn';
+            cancelBtn.textContent = this.t('cancel');
+            actions.append(cancelBtn, confirmBtn);
+            card.append(title, desc, list, actions);
+            overlay.appendChild(card);
+
+            let settled = false;
+            const finish = (result) => {
+                if (settled) return;
+                settled = true;
+                unreg();
+                untrap();
+                overlay.remove();
+                resolve(result);
+            };
+            const unreg = typeof this._registerPopupEscape === 'function'
+                ? this._registerPopupEscape(overlay, () => finish(null))
+                : () => {};
+            const untrap = typeof this._trapModalFocus === 'function'
+                ? this._trapModalFocus(overlay)
+                : () => {};
+            cancelBtn.addEventListener('click', () => finish(null));
+            overlay.addEventListener('click', (ev) => {
+                if (ev.target === overlay) finish(null);
+            });
+            confirmBtn.addEventListener('click', () => {
+                if (selected.size !== dropCount) return;
+                finish(Array.from(selected).sort((a, b) => a - b));
+            });
+
+            syncState();
+            document.body.appendChild(overlay);
+            confirmBtn.focus?.({ preventScroll: true });
+        });
+    }
+
     async _splitResizeGrid(view, key, next, select) {
         const current = view[key];
         select.value = String(current);
@@ -1807,6 +1953,33 @@
         }
         if (view.createSlot || view.cellPick) {
             this.showToast(this.t('split_layout_finish_placement'));
+            return;
+        }
+        const dropCount = current - next;
+        const emptyTracks = this._splitEmptyTracks(view, key);
+        if (emptyTracks.length >= dropCount) {
+            view.cancelPaneDrag?.();
+            view.cancelDividerDrag?.();
+            this._splitCloseControlPopup();
+            let chosen = emptyTracks;
+            if (emptyTracks.length > dropCount) {
+                view.gridConfirmOpen = true;
+                try {
+                    chosen = await this._splitPickEmptyTracks(view, key, emptyTracks, dropCount);
+                } finally {
+                    view.gridConfirmOpen = false;
+                }
+                if (!chosen || chosen.length !== dropCount || this._splitView !== view) return;
+                if (view.createSlot || view.cellPick) return;
+                // Re-verify chosen tracks are still empty in case panes changed while modal was open.
+                const freshEmpty = new Set(this._splitEmptyTracks(view, key));
+                if (chosen.some((idx) => !freshEmpty.has(idx))) return;
+            }
+            if (view.sessionSlot) this._splitSetSessionsOpen(view, false);
+            this._splitRemoveTracks(view, key, chosen);
+            select.value = String(next);
+            this._splitSyncGridSelects(view.selects, view.geometry);
+            this._splitRenderGrid();
             return;
         }
         const columns = key === 'columns' ? next : view.columns;

@@ -842,6 +842,98 @@ describe('Split View startup restoration', () => {
     expect(app._splitRenderGrid).toHaveBeenCalledOnce();
   });
 
+  it('auto-drops an exact empty row or column without prompting and preserves pane spans', async () => {
+    const placed = (sid, col, row, width = 1, height = 1) => ({
+      sid, col, row, width, height, header: document.createElement('header'),
+    });
+    // 4x3 -> 4x2 with Row 3 (index 2) completely empty and Col 0 spanning height 2.
+    const tall = placed('tall', 0, 0, 1, 2);
+    const r0c1 = placed('r0c1', 1, 0);
+    const r0c2 = placed('r0c2', 2, 0);
+    const r0c3 = placed('r0c3', 3, 0);
+    const r1c1 = placed('r1c1', 1, 1);
+    const r1c2 = placed('r1c2', 2, 1);
+    const view = {
+      columns: 4, rows: 3, geometry: { columns: 4, rows: 3 },
+      columnWeights: [1, 1, 1, 1], rowWeights: [1, 1, 1],
+      panes: new Map([tall, r0c1, r0c2, r0c3, r1c1, r1c2].map(p => [p.sid, p])),
+    };
+    const app = setupSplit({
+      _splitView: view,
+      showConfirm: vi.fn(),
+      _splitSyncGridSelects: vi.fn(),
+      _splitRenderGrid: vi.fn(),
+    });
+    const rowSelect = { value: '2' };
+    await app._splitResizeGrid(view, 'rows', 2, rowSelect);
+
+    expect(app.showConfirm).not.toHaveBeenCalled();
+    expect(rowSelect.value).toBe('2');
+    expect(view.rows).toBe(2);
+    expect(view.rowWeights).toEqual([1, 1]);
+    expect(tall).toMatchObject({ col: 0, row: 0, width: 1, height: 2 });
+    expect(r1c2).toMatchObject({ col: 2, row: 1, width: 1, height: 1 });
+    expect(app._splitRenderGrid).toHaveBeenCalledOnce();
+
+    // 2x3 -> 1x3 with Col 0 completely empty: drops Col 0 and shifts Col 1 panes to Col 0.
+    const rightTop = placed('rt', 1, 0);
+    const rightBottom = placed('rb', 1, 2);
+    const colView = {
+      columns: 2, rows: 3, geometry: { columns: 2, rows: 3 },
+      columnWeights: [0.5, 1.5], rowWeights: [1, 1, 1],
+      panes: new Map([rightTop, rightBottom].map(p => [p.sid, p])),
+    };
+    app._splitView = colView;
+    const colSelect = { value: '1' };
+    await app._splitResizeGrid(colView, 'columns', 1, colSelect);
+
+    expect(app.showConfirm).not.toHaveBeenCalled();
+    expect(colSelect.value).toBe('1');
+    expect(colView.columns).toBe(1);
+    expect(colView.columnWeights).toEqual([1]);
+    expect(rightTop).toMatchObject({ col: 0, row: 0, width: 1, height: 1 });
+    expect(rightBottom).toMatchObject({ col: 0, row: 2, width: 1, height: 1 });
+  });
+
+  it('prompts the user to pick which empty row to drop when multiple empty rows exist', async () => {
+    const mid = { sid: 'mid', col: 1, row: 1, width: 1, height: 1, header: document.createElement('header') };
+    const view = {
+      columns: 4, rows: 3, geometry: { columns: 4, rows: 3 },
+      columnWeights: [1, 1, 1, 1], rowWeights: [1, 1, 1],
+      panes: new Map([[mid.sid, mid]]),
+    };
+    const app = setupSplit({
+      _splitView: view,
+      t: (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key),
+      showConfirm: vi.fn(),
+      _splitSyncGridSelects: vi.fn(),
+      _splitRenderGrid: vi.fn(),
+    });
+    const select = { value: '2' };
+    const pending = app._splitResizeGrid(view, 'rows', 2, select);
+
+    const modal = document.querySelector('.split-empty-track-modal');
+    expect(modal).not.toBeNull();
+    const radios = Array.from(modal.querySelectorAll('input[type="radio"]'));
+    expect(radios.map(r => r.value)).toEqual(['0', '2']);
+    // Bottom-most empty row (index 2) is pre-selected by default.
+    expect(radios[0].checked).toBe(false);
+    expect(radios[1].checked).toBe(true);
+
+    // User chooses Row 1 (index 0) and confirms.
+    radios[0].checked = true;
+    radios[0].dispatchEvent(new Event('change', { bubbles: true }));
+    modal.querySelector('.modal-btn.primary').click();
+    await pending;
+
+    expect(app.showConfirm).not.toHaveBeenCalled();
+    expect(document.querySelector('.split-empty-track-modal')).toBeNull();
+    expect(select.value).toBe('2');
+    expect(view.rows).toBe(2);
+    expect(mid).toMatchObject({ col: 1, row: 0, width: 1, height: 1 });
+    expect(app._splitRenderGrid).toHaveBeenCalledOnce();
+  });
+
   it('changes only the adjacent tracks and fits only the panes bordering a committed divider', () => {
     const panes = [
       { sid: 'before', col: 0, width: 1 },

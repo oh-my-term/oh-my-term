@@ -298,6 +298,34 @@
         ];
     }
 
+    _detectPageSceneFromUrl(rawUrl) {
+        const s = String(rawUrl || '').trim();
+        if (!s) return 'custom';
+        const normalized = (s.includes('://') || s === 'about:blank') ? s : `https://${s}`;
+        let host = '';
+        try { host = new URL(normalized).hostname.toLowerCase(); } catch (_) { return 'custom'; }
+        if (host === 'gemini.google.com' || host.endsWith('.gemini.google.com')) return 'gemini';
+        if (host === 'chatgpt.com' || host.endsWith('.chatgpt.com') || host === 'chat.openai.com') return 'chatgpt';
+        if (host === 'claude.ai' || host.endsWith('.claude.ai')) return 'claude';
+        return 'custom';
+    }
+
+    _pageSupportsYolo(recOrUrl) {
+        if (typeof recOrUrl === 'string') {
+            return this._detectPageSceneFromUrl(recOrUrl) !== 'custom';
+        }
+        if (!recOrUrl || typeof recOrUrl !== 'object') return false;
+        // Always expose the toggle if YOLO is already active so the user can turn it off.
+        if (recOrUrl.yolo === true) return true;
+        // Custom approval rules explicitly configured on this page session opt into YOLO UI.
+        const rules = recOrUrl.rules;
+        if (rules && typeof rules === 'object' && Object.keys(rules).length > 0) return true;
+        if (recOrUrl.url) {
+            return this._detectPageSceneFromUrl(recOrUrl.url) !== 'custom';
+        }
+        return ['gemini', 'chatgpt', 'claude'].includes(String(recOrUrl.preset || ''));
+    }
+
     _pageSessionsSupported() {
         return Boolean(
             this._shellInfo?.page_sessions === true
@@ -656,6 +684,7 @@
         if (!isDownloadEvent && typeof payload.url === 'string' && payload.url.trim()
             && payload.url !== 'about:blank' && payload.url !== rec.url) {
             rec.url = String(payload.url).trim();
+            rec.preset = this._detectPageSceneFromUrl(rec.url);
             changed = true;
         }
         if (kind !== 'turn_done' && kind !== 'dom_idle') {
@@ -1518,12 +1547,13 @@
         });
         urlForm.appendChild(urlInput);
 
-        // Compact YOLO toggle shown on the bar ONLY outside Split View (Split View's
-        // pane header already displays the YOLO toggle, avoiding duplication).
+        // Compact YOLO toggle shown ONLY when the page matches a supported scene
+        // (e.g. Gemini / ChatGPT / Claude, or explicit approval rules / active YOLO).
         const inlineYoloBtn = document.createElement('button');
         inlineYoloBtn.type = 'button';
         inlineYoloBtn.className = 'page-yolo-btn page-bar-inline-yolo acp-perm-badge acp-yolo-badge' + (rec?.yolo ? ' is-active is-yolo' : ' is-off');
         inlineYoloBtn.title = this._pageT('page_yolo_tooltip');
+        inlineYoloBtn.hidden = !this._pageSupportsYolo(rec);
         inlineYoloBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
             const cur = this._getPageSessionRec(sessionId);
@@ -1818,22 +1848,26 @@
         const count = Number(rec.auto_approved_count) || 0;
         if (pv.inlineYoloBtn) {
             const btn = pv.inlineYoloBtn;
+            const supportsYolo = this._pageSupportsYolo(rec);
+            btn.hidden = !supportsYolo;
             btn.classList.toggle('is-active', !!rec.yolo);
             btn.classList.toggle('is-yolo', !!rec.yolo);
             btn.classList.toggle('is-off', !rec.yolo);
             btn.setAttribute('aria-pressed', String(!!rec.yolo));
             btn.textContent = '';
-            const yoloLabel = document.createElement('span');
-            yoloLabel.className = 'page-yolo-label';
-            yoloLabel.textContent = rec.yolo
-                ? 'YOLO'
-                : (typeof this.t === 'function' ? this.t('acp_perm_short_ask') : 'Ask');
-            btn.appendChild(yoloLabel);
-            if (rec.yolo && count > 0) {
-                const badge = document.createElement('span');
-                badge.className = 'page-yolo-count';
-                badge.textContent = String(count);
-                btn.appendChild(badge);
+            if (supportsYolo) {
+                const yoloLabel = document.createElement('span');
+                yoloLabel.className = 'page-yolo-label';
+                yoloLabel.textContent = rec.yolo
+                    ? 'YOLO'
+                    : (typeof this.t === 'function' ? this.t('acp_perm_short_ask') : 'Ask');
+                btn.appendChild(yoloLabel);
+                if (rec.yolo && count > 0) {
+                    const badge = document.createElement('span');
+                    badge.className = 'page-yolo-count';
+                    badge.textContent = String(count);
+                    btn.appendChild(badge);
+                }
             }
         }
         if (pv.fontBtn) {
@@ -2073,6 +2107,7 @@
         if (!raw) return;
         const normalized = (raw.includes('://') || raw === 'about:blank') ? raw : `https://${raw}`;
         rec.url = normalized;
+        rec.preset = this._detectPageSceneFromUrl(normalized);
         rec.updated_at = new Date().toISOString();
         this._saveLocalPageSessions();
         this._syncPageRowInSessions(rec);
@@ -2594,6 +2629,16 @@
         yoloText.textContent = this._pageT('page_yolo_enable_label');
         yoloRow.append(yoloInput, yoloText);
         body.appendChild(yoloRow);
+        const syncCreateYoloVisibility = () => {
+            const supported = this._pageSupportsYolo(urlInput.value);
+            yoloRow.hidden = !supported;
+            if (!supported) yoloInput.checked = false;
+        };
+        urlInput.addEventListener('input', syncCreateYoloVisibility);
+        for (const b of presetBtns) {
+            b.addEventListener('click', syncCreateYoloVisibility);
+        }
+        syncCreateYoloVisibility();
 
         const actions = document.createElement('div');
         actions.className = 'modal-actions';
@@ -2938,7 +2983,9 @@
         if (this._shellInfo?.desktop_shell === true) {
             html += `<div class="ctx-item" data-page-act="open-standalone">${esc(this._pageT('page_popout_window'))}</div>`;
         }
-        html += `<div class="ctx-item" data-page-act="toggle-yolo">${esc(rec.yolo ? this._pageT('page_yolo_off') : this._pageT('page_yolo_on'))}</div>`;
+        if (this._pageSupportsYolo(rec)) {
+            html += `<div class="ctx-item" data-page-act="toggle-yolo">${esc(rec.yolo ? this._pageT('page_yolo_off') : this._pageT('page_yolo_on'))}</div>`;
+        }
         html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-page-act="move-group" aria-haspopup="menu" aria-expanded="false">${esc(this._pageT('session_context_move_to_group'))}<span aria-hidden="true">›</span></button>`;
         if (this._agentEnabled?.()) {
             html += `<div class="ctx-item" data-page-act="grant-osan">${esc(this._pageT('osan_grant_menu_entry'))}</div>`;

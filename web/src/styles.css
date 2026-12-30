@@ -12015,6 +12015,32 @@ body.theme-light .split-expanded-layer > .split-pane {
 .device-info-upgrade-actions-slot[hidden] {
     display: none;
 }
+.split-empty-track-modal {
+    max-width: 360px;
+}
+.split-empty-track-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 12px 0 16px;
+}
+.split-empty-track-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-surface-raised);
+    color: var(--omt-text);
+    font-size: 13px;
+    cursor: pointer;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+.split-empty-track-option:hover {
+    border-color: var(--omt-border-strong);
+    background: var(--omt-surface-hover);
+}
 .device-item.device-located {
     background: color-mix(in srgb, var(--omt-accent) 14%, transparent);
     box-shadow: inset 3px 0 var(--omt-accent);
