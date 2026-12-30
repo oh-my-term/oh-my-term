@@ -691,6 +691,29 @@ fn require_business_window(window: &tauri::Webview) -> Result<(), String> {
 /// - Includes the built-in Human Intervention Probe (state machine: idle -> pending_intervention -> resolved),
 ///   DOM idle detector (`page_dom_idle`), error capture (`page_error`), structured DOM tree snapshotter
 ///   (with Shadow DOM piercing + `intervention_score` + `since` diff), and hard-coded YOLO safety boundaries.
+/// Compute the macOS AppKit `NSRect` (global Cocoa points, origin bottom-left,
+/// +Y upward) for a docked Page Session child window inside its parent window's
+/// `contentView` screen rect.
+///
+/// Computing directly from the parent `NSWindow`'s `contentView` screen rect
+/// avoids `tao`'s `LogicalPosition` scale-factor round-trip, which drifts when
+/// a child window was parked off-screen or when the parent sits on a secondary
+/// display (including displays below the primary monitor with negative Cocoa Y)
+/// or across mixed-DPI monitors.
+#[allow(dead_code)]
+fn compute_macos_docked_ns_rect(
+    content_origin_x: f64,
+    content_origin_y: f64,
+    content_height: f64,
+    bounds: &PageBounds,
+) -> (f64, f64, f64, f64) {
+    let x = content_origin_x + bounds.x.max(0.0);
+    let w = bounds.width.max(1.0);
+    let h = bounds.height.max(1.0);
+    let y = content_origin_y + content_height - bounds.y.max(0.0) - h;
+    (x, y, w, h)
+}
+
 fn compute_overlay_screen_pos(
     app: &tauri::AppHandle,
     parent_label: &str,
@@ -969,19 +992,22 @@ fn detach_page_window_from_parent(child_win: &tauri::WebviewWindow) {
 fn detach_page_window_from_parent(_child_win: &tauri::WebviewWindow) {}
 
 #[cfg(target_os = "macos")]
-fn attach_page_window_to_parent(
+fn apply_macos_docked_frame_and_attach(
     app: &tauri::AppHandle,
     parent_label: &str,
     child_win: &tauri::WebviewWindow,
+    bounds: &PageBounds,
 ) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSWindow, NSWindowOrderingMode};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     let Some(parent_win) = app.get_webview_window(parent_label) else {
         let _ = park_page_window_background(child_win);
         return;
     };
     let child_clone = child_win.clone();
+    let bounds_owned = bounds.clone();
     let _ = child_win.with_webview(move |_| {
         let (Ok(raw_parent), Ok(raw_child)) = (parent_win.ns_window(), child_clone.ns_window())
         else {
@@ -1003,9 +1029,23 @@ fn attach_page_window_to_parent(
             }
             return;
         }
+        let content_rect = if let Some(cv) = parent_ns.contentView() {
+            let win_rect = cv.convertRect_toView(cv.bounds(), None);
+            parent_ns.convertRectToScreen(win_rect)
+        } else {
+            parent_ns.frame()
+        };
+        let (x, y, w, h) = compute_macos_docked_ns_rect(
+            content_rect.origin.x,
+            content_rect.origin.y,
+            content_rect.size.height,
+            &bounds_owned,
+        );
+        let target_rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
         configure_macos_window_role_ns(child_ns, false);
         child_ns.setIgnoresMouseEvents(false);
         child_ns.setAlphaValue(1.0);
+        child_ns.setFrame_display(target_rect, true);
         let already_attached = child_ns
             .parentWindow()
             .map(|cur| std::ptr::eq(&*cur as *const NSWindow, parent_ptr))
@@ -1087,26 +1127,29 @@ fn apply_bounds(
                 let _ = child_win.set_resizable(false);
                 let _ = child_win.set_skip_taskbar(true);
             }
-            let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
-            child_win
-                .set_position(LogicalPosition::new(abs_x, abs_y))
-                .map_err(|e| format!("set_position failed: {e}"))?;
-            child_win
-                .set_size(LogicalSize::new(
-                    bounds.width.max(1.0),
-                    bounds.height.max(1.0),
-                ))
-                .map_err(|e| format!("set_size failed: {e}"))?;
             #[cfg(target_os = "macos")]
             {
-                // Never call `child_win.show()` (`orderFront:`) for docked macOS
-                // windows: `addChildWindow_ordered(Above)` orders the child window
-                // strictly relative to the parent's z-order and Space without ever
-                // floating above other apps or detaching from a Fullscreen parent.
-                attach_page_window_to_parent(app, parent_label, child_win);
+                // On macOS, compute the exact AppKit NSRect from `parent_ns`'s
+                // `contentView` screen rect and apply frame + mouse hit-testing +
+                // alpha + `addChildWindow_ordered(Above)` atomically on the main
+                // thread. Never call `child_win.show()` (`orderFront:`) or split
+                // `set_position`/`set_size` via `tao`'s `LogicalPosition`, which
+                // can drift across displays or leave a parked window onscreen
+                // with `ignoresMouseEvents = true`.
+                apply_macos_docked_frame_and_attach(app, parent_label, child_win, bounds);
             }
             #[cfg(not(target_os = "macos"))]
             {
+                let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
+                child_win
+                    .set_position(LogicalPosition::new(abs_x, abs_y))
+                    .map_err(|e| format!("set_position failed: {e}"))?;
+                child_win
+                    .set_size(LogicalSize::new(
+                        bounds.width.max(1.0),
+                        bounds.height.max(1.0),
+                    ))
+                    .map_err(|e| format!("set_size failed: {e}"))?;
                 restore_page_window_foreground(child_win);
                 let _ = child_win.unminimize();
                 child_win.show().map_err(|e| format!("show failed: {e}"))?;
@@ -1115,33 +1158,6 @@ fn apply_bounds(
                 let _ = child_win.set_focus();
             }
             Ok(())
-        }
-    }
-}
-
-/// Re-apply docked bounds/attachment for visible docked Page Sessions owned by
-/// `parent_label` (e.g. after the parent window regains focus or returns from
-/// minimize / macOS Fullscreen Space transitions).
-pub fn reconcile_window_pages(app: &tauri::AppHandle, parent_label: &str) {
-    if parent_label.starts_with("page-") {
-        return;
-    }
-    let state = app.state::<Arc<PageSessionState>>();
-    let targets: Vec<(String, PageBounds)> = {
-        let entries = state.entries.lock().unwrap();
-        entries
-            .values()
-            .filter(|e| e.parent_window == parent_label && !e.standalone && e.visible)
-            .map(|e| {
-                let mut b = e.last_bounds.clone();
-                b.focus = false;
-                (e.webview_label.clone(), b)
-            })
-            .collect()
-    };
-    for (child_label, bounds) in targets {
-        if let Some(child_win) = app.get_webview_window(&child_label) {
-            let _ = apply_bounds(app, parent_label, &child_win, &bounds, Some(false));
         }
     }
 }
@@ -1817,6 +1833,17 @@ pub async fn page_session_open(
     // `WebviewWindowBuilder::build()` with a duplicate label.
     let open_lock = state.open_lock_for(&child_label);
     let _open_guard = open_lock.lock().await;
+
+    // Enforce single-window ownership when a window opens or displays a page
+    // visibly: if another business window previously owned a native child
+    // WebView for the same `page_id`, tear down the stale foreign child so
+    // two windows never hold competing native windows for the same Page Session.
+    if bounds.visible && bounds.width >= 4.0 && bounds.height >= 4.0 {
+        let stale_foreign = take_foreign_owner_labels_for_page(&state, &parent_label, &page_id);
+        for foreign_label in stale_foreign {
+            remove_child_webview(window.app_handle(), &state, &foreign_label);
+        }
+    }
 
     if let Some(existing_win) = window.app_handle().get_webview_window(&child_label) {
         let prev_standalone = state.entries.lock().unwrap().get(&child_label).map(|e| e.standalone);
@@ -3358,7 +3385,29 @@ fn remove_child_webview(app: &tauri::AppHandle, state: &PageSessionState, label:
     }
 }
 
+/// Remove and return any native child WebView labels for `page_id` currently
+/// registered under a different `parent_window` than `new_owner`.
+fn take_foreign_owner_labels_for_page(
+    state: &PageSessionState,
+    new_owner: &str,
+    page_id: &str,
+) -> Vec<String> {
+    let mut idx = state.by_owner_and_page.lock().unwrap();
+    let foreign_keys: Vec<(String, String)> = idx
+        .keys()
+        .filter(|(owner, pid)| pid == page_id && owner != new_owner)
+        .cloned()
+        .collect();
+    foreign_keys
+        .into_iter()
+        .filter_map(|k| idx.remove(&k))
+        .collect()
+}
+
 pub fn sync_docked_children_for_parent(app: &tauri::AppHandle, parent_window: &str) {
+    if parent_window.starts_with("page-") {
+        return;
+    }
     let Some(state) = app.try_state::<Arc<PageSessionState>>() else {
         return;
     };
@@ -3374,13 +3423,20 @@ pub fn sync_docked_children_for_parent(app: &tauri::AppHandle, parent_window: &s
                     && e.last_bounds.width >= 4.0
                     && e.last_bounds.height >= 4.0
             })
-            .map(|e| (e.webview_label.clone(), e.last_bounds.clone()))
+            .map(|e| {
+                let mut b = e.last_bounds.clone();
+                b.focus = false;
+                (e.webview_label.clone(), b)
+            })
             .collect()
     };
     for (child_label, bounds) in docked {
         if let Some(child_win) = app.get_webview_window(&child_label) {
-            let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_window, &bounds);
-            let _ = child_win.set_position(LogicalPosition::new(abs_x, abs_y));
+            // Always route through `apply_bounds` (never bare `set_position`) so
+            // frame size, mouse hit-testing (`ignoresMouseEvents = false`), alpha,
+            // and parent attachment are restored atomically — or the child is
+            // cleanly parked if the parent is hidden/minimized.
+            let _ = apply_bounds(app, parent_window, &child_win, &bounds, Some(false));
         }
     }
 }
@@ -4071,6 +4127,86 @@ mod tests {
         assert_eq!(
             plan_page_window_action(&standalone, false, true, false),
             PageWindowAction::ShowStandalone { focus: true }
+        );
+    }
+
+    #[test]
+    fn macos_docked_ns_rect_matches_primary_and_secondary_below_display_coords() {
+        // Primary display 2560x1440 (CG y=0..1440, Cocoa y=0..1440):
+        // Parent "Personal" at CG (50, 192) size 2330x1222 => Cocoa origin (50, 26).
+        let pane = PageBounds {
+            x: 469.0,
+            y: 709.0,
+            width: 450.0,
+            height: 504.0,
+            visible: true,
+            standalone: false,
+            focus: false,
+        };
+        let (x, y, w, h) = compute_macos_docked_ns_rect(50.0, 26.0, 1222.0, &pane);
+        assert_eq!((x, y, w, h), (519.0, 35.0, 450.0, 504.0));
+        // Convert back to CG top-left (1440 - (y + h)):
+        assert_eq!(1440.0 - (y + h), 901.0);
+
+        // Secondary display 1440x900 positioned below primary at CG (608, 1440)
+        // => Cocoa y spans -900..0 (negative Cocoa origin.y).
+        let pane2 = PageBounds {
+            x: 10.0,
+            y: 50.0,
+            width: 450.0,
+            height: 504.0,
+            visible: true,
+            standalone: false,
+            focus: false,
+        };
+        let (x2, y2, w2, h2) = compute_macos_docked_ns_rect(608.0, -900.0, 900.0, &pane2);
+        assert_eq!((x2, y2, w2, h2), (618.0, -554.0, 450.0, 504.0));
+        // CG top-left = 1440 - (-554 + 504) = 1490 = 1440 + 50.
+        assert_eq!(1440.0 - (y2 + h2), 1490.0);
+    }
+
+    #[test]
+    fn take_foreign_owner_labels_for_page_evicts_other_windows_only() {
+        let state = PageSessionState::new();
+        let label_a1 = make_child_webview_label("main", "page_shared");
+        let label_a2 = make_child_webview_label("main", "page_other");
+        let label_b1 = make_child_webview_label("terminal-2", "page_shared");
+        {
+            let mut idx = state.by_owner_and_page.lock().unwrap();
+            idx.insert(("main".to_string(), "page_shared".to_string()), label_a1.clone());
+            idx.insert(("main".to_string(), "page_other".to_string()), label_a2.clone());
+            idx.insert(("terminal-2".to_string(), "page_shared".to_string()), label_b1.clone());
+        }
+        let evicted = take_foreign_owner_labels_for_page(&state, "terminal-2", "page_shared");
+        assert_eq!(evicted, vec![label_a1]);
+
+        let idx = state.by_owner_and_page.lock().unwrap();
+        assert!(!idx.contains_key(&("main".to_string(), "page_shared".to_string())));
+        assert_eq!(
+            idx.get(&("main".to_string(), "page_other".to_string())),
+            Some(&label_a2)
+        );
+        assert_eq!(
+            idx.get(&("terminal-2".to_string(), "page_shared".to_string())),
+            Some(&label_b1)
+        );
+    }
+
+    #[test]
+    fn sync_docked_children_routes_through_apply_bounds_not_bare_set_position() {
+        let src = include_str!("page_session.rs");
+        let body = src
+            .split("pub fn sync_docked_children_for_parent(")
+            .nth(1)
+            .and_then(|tail| tail.split("\npub fn close_window_pages(").next())
+            .expect("sync_docked_children_for_parent must exist");
+        assert!(
+            body.contains("apply_bounds("),
+            "sync_docked_children_for_parent must call apply_bounds to restore size, mouse hit-testing, and attachment:\n{body}"
+        );
+        assert!(
+            !body.contains(".set_position("),
+            "sync_docked_children_for_parent must not call bare set_position (which pulls parked ignoresMouseEvents windows onscreen):\n{body}"
         );
     }
 }

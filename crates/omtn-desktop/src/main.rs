@@ -9767,15 +9767,6 @@ fn main() {
         .manage(GlobalShortcutState::default())
         .register_asynchronous_uri_scheme_protocol("omt-media", media_stream::handle_protocol)
         .on_window_event(|window, event| {
-            // Re-sync docked Page Session windows when a parent window regains
-            // focus or resizes (e.g. after returning from minimize or a macOS
-            // Fullscreen Space transition).
-            if matches!(
-                event,
-                tauri::WindowEvent::Focused(true) | tauri::WindowEvent::Resized(_)
-            ) {
-                page_session::reconcile_window_pages(window.app_handle(), window.label());
-            }
             // Closing the confirmation window without deciding = denial —
             // never leave the gated command parked until timeout (issue #128).
             if let tauri::WindowEvent::Destroyed = event {
@@ -10331,12 +10322,13 @@ fn main() {
             if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
                 mac_window_state::window_moved_or_resized(window);
             }
-            #[cfg(target_os = "macos")]
-            if matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
-                page_session::sync_docked_children_for_parent(window.app_handle(), window.label());
-            }
-            #[cfg(not(target_os = "macos"))]
-            if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+            if matches!(
+                event,
+                WindowEvent::Focused(true)
+                    | WindowEvent::Moved(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+            ) {
                 page_session::sync_docked_children_for_parent(window.app_handle(), window.label());
             }
             // Windows can be recreated with a reused label ("terminal-2"), so

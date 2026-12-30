@@ -725,4 +725,160 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
 
         dialogBody.closest('.modal-overlay, .page-create-window')?.remove();
     });
+
+    it('serializes overlapping bounds syncs, retries on transient errors, clears stuck backdrops, and forces resync on focus', async () => {
+        const app = new PageMixin();
+        app._shellInfo = { desktop_shell: true, page_sessions: true };
+        app._pageSessionsSupported = () => true;
+        app._pageT = (k) => k;
+        app.terminals = {};
+        app.sessions = [];
+        app._pageSessionsById = new Map([['page_race_1', {
+            id: 'page_race_1',
+            name: 'GitHub',
+            url: 'https://github.com/oh-my-term/oh-my-term/issues/11',
+            preset: 'custom',
+            yolo: false,
+            state: 'idle',
+            background: false,
+        }]]);
+        app._pageNativeOpen = new Set(['page_race_1']);
+        app._pageLastBounds = new Map();
+
+        const entry = app._createPageTerminalEntry('page_race_1');
+        const vp = entry.pageView.viewport;
+        let currentRect = { left: 9, top: 100, width: 450, height: 309, right: 459, bottom: 409 };
+        vp.getBoundingClientRect = () => currentRect;
+        document.elementFromPoint = () => vp;
+
+        // 1. Overlapping syncs: first sync is slow (450x309); while in flight the pane
+        // resizes to 450x504 and triggers a second sync. Single-flight serialization must
+        // deliver 450x309 THEN 450x504 strictly in order (never overwriting 504 with 309).
+        const applied = [];
+        let releaseFirst;
+        let callNum = 0;
+        app._pageInvoke = vi.fn(async (cmd, args) => {
+            if (cmd !== 'page_session_set_bounds') return { ok: true };
+            const n = ++callNum;
+            if (n === 1) {
+                await new Promise((r) => { releaseFirst = r; });
+            }
+            applied.push({ width: args.bounds.width, height: args.bounds.height, visible: args.bounds.visible });
+            return { ok: true };
+        });
+
+        const sync1 = app._syncPageSessionsBounds();
+        // Wait a microtask so sync1 enters page_session_set_bounds with 450x309.
+        await Promise.resolve();
+        currentRect = { left: 469, top: 100, width: 450, height: 504, right: 919, bottom: 604 };
+        const sync2 = app._syncPageSessionsBounds();
+        releaseFirst();
+        await Promise.all([sync1, sync2]);
+
+        expect(applied).toEqual([
+            { width: 450, height: 309, visible: true },
+            { width: 450, height: 504, visible: true },
+        ]);
+        expect(app._pageLastBounds.get('page_race_1')).toMatchObject({ width: 450, height: 504, visible: true });
+
+        // 2. Stuck backdrop self-healing: even on a dedupe hit (same bounds), a visible
+        // unoccluded viewport must clear any leftover frozen backdrop image.
+        entry.pageView.backdropImg.hidden = false;
+        await app._syncPageSessionsBounds();
+        expect(entry.pageView.backdropImg.hidden).toBe(true);
+        expect(applied).toHaveLength(2); // deduped IPC call
+
+        // 3. Forced resync (e.g. window focus / Space return) bypasses dedupe.
+        await app._syncPageSessionsBounds({ force: true });
+        expect(applied).toHaveLength(3);
+
+        // 4. Transient set_bounds failure does NOT poison _pageLastBounds; next sync retries.
+        currentRect = { left: 469, top: 100, width: 450, height: 600, right: 919, bottom: 700 };
+        let failOnce = true;
+        app._pageInvoke = vi.fn(async (cmd, args) => {
+            if (cmd === 'page_session_set_bounds' && failOnce) {
+                failOnce = false;
+                throw new Error('transient ipc failure');
+            }
+            if (cmd === 'page_session_set_bounds') {
+                applied.push({ width: args.bounds.width, height: args.bounds.height, visible: args.bounds.visible });
+            }
+            return { ok: true };
+        });
+        await app._syncPageSessionsBounds();
+        expect(app._pageLastBounds.has('page_race_1')).toBe(false);
+        await app._syncPageSessionsBounds();
+        expect(app._pageLastBounds.get('page_race_1')).toMatchObject({ width: 450, height: 600 });
+        expect(applied[applied.length - 1]).toEqual({ width: 450, height: 600, visible: true });
+    });
+
+    it('targets focused window for multi-window handoff and clears foreign window state on ownership claim', async () => {
+        const winA = new PageMixin();
+        const winB = new PageMixin();
+        const agent = new PageMixin();
+        for (const w of [winA, winB, agent]) {
+            w._shellInfo = { desktop_shell: true, page_sessions: true };
+            w._pageT = (k) => k;
+            w.terminals = {};
+            w.sessions = [];
+            w._pageSessionsById = new Map();
+            w._pageNativeOpen = new Set();
+            w._pageLastBounds = new Map();
+            w._isAgentOnlyWindow = () => w === agent;
+        }
+        winA._pageWindowId = 'win_A';
+        winB._pageWindowId = 'win_B';
+        winA._splitView = { panes: new Map() };
+        winB._splitView = { panes: new Map() };
+
+        // WinB is focused and writes heartbeat; WinA (unfocused) must not clobber it.
+        const hasFocusSpy = vi.spyOn(document, 'hasFocus');
+        hasFocusSpy.mockReturnValue(true);
+        winB._writeMainWindowPageHeartbeat();
+        hasFocusSpy.mockReturnValue(false);
+        winA._writeMainWindowPageHeartbeat();
+        const hb = JSON.parse(localStorage.getItem(winA._pageHandoffKeys().heartbeat));
+        expect(hb.window_id).toBe('win_B');
+        expect(hb.focused).toBe(true);
+
+        // Handoff request targets win_B: win_A must decline during the 400ms grace window.
+        localStorage.setItem(winA._pageHandoffKeys().request, JSON.stringify({
+            id: 'hoff_target_1',
+            type: 'open_in_main',
+            session_id: 'page_multi_1',
+            target_window_id: 'win_B',
+            open_in_split: true,
+            focus: true,
+            requested_at: Date.now(),
+        }));
+        winA.showPageSession = vi.fn(async () => ({ ok: true, display_mode: 'split_pane' }));
+        winB.showPageSession = vi.fn(async () => ({ ok: true, display_mode: 'split_pane' }));
+
+        expect(await winA._consumePendingPageHandoff()).toBe(false);
+        expect(winA.showPageSession).not.toHaveBeenCalled();
+
+        expect(await winB._consumePendingPageHandoff()).toBe(true);
+        expect(winB.showPageSession).toHaveBeenCalledOnce();
+        // Shared request key was cleared upon claim so win_A never double-mounts.
+        expect(localStorage.getItem(winA._pageHandoffKeys().request)).toBeNull();
+
+        // Ownership claim from win_B cleans up win_A's stale native handle, backdrop, and split pane.
+        const removed = [];
+        winA._pageNativeOpen.add('page_multi_1');
+        winA._pageLastBounds.set('page_multi_1', { x: 0, y: 0, width: 450, height: 309, visible: true });
+        winA.terminals.page_multi_1 = {
+            isPage: true,
+            pageView: { backdropImg: Object.assign(document.createElement('img'), { hidden: false, src: 'data:image/jpeg;base64,AA' }) },
+        };
+        winA._splitViewForSession = (sid) => (sid === 'page_multi_1' ? winA._splitView : null);
+        winA._splitRemovePane = (sid) => removed.push(sid);
+
+        winA._handleForeignPageOwnershipClaim('page_multi_1', 'win_B');
+        expect(winA._pageNativeOpen.has('page_multi_1')).toBe(false);
+        expect(winA._pageLastBounds.has('page_multi_1')).toBe(false);
+        expect(winA.terminals.page_multi_1.pageView.backdropImg.hidden).toBe(true);
+        expect(removed).toEqual(['page_multi_1']);
+
+        hasFocusSpy.mockRestore();
+    });
 });

@@ -84,17 +84,82 @@
         }
     }
 
-    _writeMainWindowPageHeartbeat() {
+    _writeMainWindowPageHeartbeat({ force = false } = {}) {
         if (this._isAgentOnlyWindow()) return;
         const keys = this._pageHandoffKeys();
         this._pageWindowId ||= ('win_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6));
+        const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+            ? Boolean(document.hasFocus())
+            : true;
         try {
+            if (!force && !focused) {
+                const prevRaw = localStorage.getItem(keys.heartbeat);
+                const prev = prevRaw ? JSON.parse(prevRaw) : null;
+                if (prev
+                    && prev.window_id
+                    && prev.window_id !== this._pageWindowId
+                    && prev.focused === true
+                    && typeof prev.ts === 'number'
+                    && (Date.now() - prev.ts) < 10000) {
+                    return;
+                }
+            }
             localStorage.setItem(keys.heartbeat, JSON.stringify({
                 window_id: this._pageWindowId,
                 ts: Date.now(),
                 has_split: Boolean(this._splitView),
+                focused,
             }));
         } catch (_) { /* ignore */ }
+    }
+
+    _readLiveMainWindowHeartbeat() {
+        const keys = this._pageHandoffKeys();
+        try {
+            const raw = localStorage.getItem(keys.heartbeat);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed.ts !== 'number') return null;
+            if (parsed.window_id && parsed.window_id === this._pageWindowId) return null;
+            if ((Date.now() - parsed.ts) >= 10000) return null;
+            return parsed;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    _hasLiveMainWindowForPageHandoff() {
+        return Boolean(this._readLiveMainWindowHeartbeat());
+    }
+
+    _broadcastPageOwnershipClaim(sessionId) {
+        if (!sessionId || this._isAgentOnlyWindow()) return;
+        this._pageWindowId ||= ('win_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6));
+        try {
+            this._pageHandoffChannel?.postMessage?.({
+                kind: 'claim_page',
+                page_id: sessionId,
+                owner_window_id: this._pageWindowId,
+            });
+        } catch (_) { /* ignore */ }
+    }
+
+    _handleForeignPageOwnershipClaim(sessionId, ownerWindowId) {
+        if (!sessionId || !ownerWindowId || ownerWindowId === this._pageWindowId) return;
+        // Another window now owns the single native child WebView for this page_id.
+        // Drop local native tracking (Rust already destroyed our stale child if visible)
+        // and clear any stale backdrop so we never display a frozen ghost pane.
+        this._pageNativeOpen?.delete(sessionId);
+        this._pageLastBounds?.delete(sessionId);
+        this._pageStandaloneOpen?.delete(sessionId);
+        const entry = this.terminals?.[sessionId];
+        if (entry?.pageView?.backdropImg) {
+            entry.pageView.backdropImg.hidden = true;
+            entry.pageView.backdropImg.removeAttribute('src');
+        }
+        if (this._splitViewForSession?.(sessionId)) {
+            this._splitRemovePane?.(sessionId);
+        }
     }
 
     _clearMainWindowPageHeartbeat() {
@@ -107,20 +172,6 @@
                 localStorage.removeItem(keys.heartbeat);
             }
         } catch (_) { /* ignore */ }
-    }
-
-    _hasLiveMainWindowForPageHandoff() {
-        const keys = this._pageHandoffKeys();
-        try {
-            const raw = localStorage.getItem(keys.heartbeat);
-            if (!raw) return false;
-            const parsed = JSON.parse(raw);
-            if (!parsed || typeof parsed.ts !== 'number') return false;
-            if (parsed.window_id && parsed.window_id === this._pageWindowId) return false;
-            return (Date.now() - parsed.ts) < 10000;
-        } catch (_) {
-            return false;
-        }
     }
 
     _writePageHandoffAck(ack) {
@@ -147,7 +198,14 @@
         }
         if (!req || req.type !== 'open_in_main' || !req.id || !req.session_id) return false;
         // Ignore stale handoff requests older than 15 seconds.
-        if (typeof req.requested_at === 'number' && (Date.now() - req.requested_at) > 15000) return false;
+        const ageMs = typeof req.requested_at === 'number' ? (Date.now() - req.requested_at) : 0;
+        if (ageMs > 15000) return false;
+        // Prefer the targeted (focused) main window so sibling windows on other
+        // screens don't race to mount the same Page Session; non-target windows
+        // only fall back after a 400ms grace period if the target didn't claim it.
+        if (req.target_window_id && this._pageWindowId && req.target_window_id !== this._pageWindowId && ageMs < 400) {
+            return false;
+        }
         this._consumedPageHandoffIds ||= new Set();
         if (this._consumedPageHandoffIds.has(req.id)) return false;
         this._consumedPageHandoffIds.add(req.id);
@@ -155,6 +213,13 @@
             const oldest = this._consumedPageHandoffIds.values().next().value;
             this._consumedPageHandoffIds.delete(oldest);
         }
+        // Clear the shared request key immediately upon claiming so no second
+        // main window consumes the same handoff.
+        try {
+            const curRaw = localStorage.getItem(keys.request);
+            const cur = curRaw ? JSON.parse(curRaw) : null;
+            if (cur && cur.id === req.id) localStorage.removeItem(keys.request);
+        } catch (_) { /* ignore */ }
 
         // Pull latest session record written by the requesting window before mounting.
         this._syncLocalPageSessionsFromStorage();
@@ -193,7 +258,8 @@
     }
 
     async _requestMainWindowPageHandoff(sessionId, { openInSplit = true, focus = true, timeoutMs = 1200 } = {}) {
-        if (!this._hasLiveMainWindowForPageHandoff()) {
+        const liveMain = this._readLiveMainWindowHeartbeat();
+        if (!liveMain) {
             return { handedOff: false, reason: 'no_main_window' };
         }
         const keys = this._pageHandoffKeys();
@@ -202,6 +268,7 @@
             id: reqId,
             type: 'open_in_main',
             session_id: sessionId,
+            target_window_id: liveMain.window_id || null,
             open_in_split: !!openInSplit,
             focus: !!focus,
             requested_at: Date.now(),
@@ -582,6 +649,8 @@
                     const msg = ev?.data;
                     if (msg?.kind === 'request') {
                         void this._consumePendingPageHandoff();
+                    } else if (msg?.kind === 'claim_page' && msg.page_id && msg.owner_window_id) {
+                        this._handleForeignPageOwnershipClaim(msg.page_id, msg.owner_window_id);
                     } else if (msg?.kind === 'page_event' && msg.page_id && msg.event_kind) {
                         this._handleRelayedPageEvent(msg);
                     }
@@ -628,12 +697,20 @@
 
         if (typeof window !== 'undefined') {
             const onViewportChange = () => this._schedulePageBoundsSync();
+            const onWindowFocus = () => {
+                if (!this._isAgentOnlyWindow()) this._writeMainWindowPageHeartbeat({ force: true });
+                this._schedulePageBoundsSync({ force: true });
+            };
+            const onVisibilityChange = () => {
+                this._schedulePageBoundsSync({ force: !document.hidden });
+            };
             window.addEventListener('resize', onViewportChange);
+            window.addEventListener('focus', onWindowFocus);
             window.addEventListener('orientationchange', onViewportChange);
             window.addEventListener('omt:android-insets', onViewportChange);
             window.visualViewport?.addEventListener?.('resize', onViewportChange);
             window.visualViewport?.addEventListener?.('scroll', onViewportChange);
-            document.addEventListener('visibilitychange', onViewportChange);
+            document.addEventListener('visibilitychange', onVisibilityChange);
             if (typeof MutationObserver !== 'undefined' && document.body) {
                 this._pageOcclusionObserver = new MutationObserver(() => {
                     if (this._pageNativeOpen && this._pageNativeOpen.size > 0) {
@@ -1194,8 +1271,9 @@
 
         if (mountedInUi) {
             rec.display_mode = displayMode;
+            this._broadcastPageOwnershipClaim(sessionId);
             if (this._pageSessionsSupported()) {
-                await this._syncPageSessionsBounds({ focusSessionId: focus ? sessionId : null });
+                await this._syncPageSessionsBounds({ focusSessionId: focus ? sessionId : null, force: true });
                 // Schedule one post-layout sync so freshly mounted Split View cells settle
                 // into their exact bounds instead of ejecting to a standalone window when
                 // a transient overlay/animation hasn't finished tearing down yet.
@@ -1999,14 +2077,17 @@
         return false;
     }
 
-    _schedulePageBoundsSync() {
+    _schedulePageBoundsSync({ force = false } = {}) {
+        if (force) this._pageBoundsScheduledForce = true;
         if (this._pageBoundsRaf) return;
         const raf = typeof requestAnimationFrame === 'function'
             ? requestAnimationFrame
             : (fn) => setTimeout(fn, 16);
         this._pageBoundsRaf = raf(() => {
             this._pageBoundsRaf = 0;
-            void this._syncPageSessionsBounds();
+            const doForce = Boolean(this._pageBoundsScheduledForce);
+            this._pageBoundsScheduledForce = false;
+            void this._syncPageSessionsBounds({ force: doForce });
         });
     }
 
@@ -2035,10 +2116,42 @@
         return false;
     }
 
-    async _syncPageSessionsBounds({ focusSessionId = null } = {}) {
+    async _syncPageSessionsBounds({ focusSessionId = null, force = false } = {}) {
         if (!this._pageSessionsSupported()) return;
+        // Single-flight serialization: prevent overlapping async IPC calls from
+        // landing out of order on macOS (e.g. an older 450x309 set_bounds arriving
+        // after a newer 450x504 set_bounds while `_pageLastBounds` already cached
+        // 450x504, freezing the native child at stale bounds forever).
+        if (this._pageBoundsSyncInFlight) {
+            this._pageBoundsSyncPending = true;
+            if (focusSessionId) this._pageBoundsSyncPendingFocus = focusSessionId;
+            if (force) this._pageBoundsSyncPendingForce = true;
+            return await this._pageBoundsSyncInFlight;
+        }
+        const runPass = async (initialFocus, initialForce) => {
+            let nextFocus = initialFocus;
+            let nextForce = initialForce;
+            for (let pass = 0; pass < 8; pass++) {
+                this._pageBoundsSyncPending = false;
+                this._pageBoundsSyncPendingFocus = null;
+                this._pageBoundsSyncPendingForce = false;
+                await this._runPageBoundsSyncPass({ focusSessionId: nextFocus, force: nextForce });
+                if (!this._pageBoundsSyncPending) break;
+                nextFocus = this._pageBoundsSyncPendingFocus;
+                nextForce = Boolean(this._pageBoundsSyncPendingForce);
+            }
+        };
+        const p = runPass(focusSessionId, force).finally(() => {
+            if (this._pageBoundsSyncInFlight === p) {
+                this._pageBoundsSyncInFlight = null;
+            }
+        });
+        this._pageBoundsSyncInFlight = p;
+        return await p;
+    }
+
+    async _runPageBoundsSyncPass({ focusSessionId = null, force = false } = {}) {
         this._pageBoundsSyncSeq = (this._pageBoundsSyncSeq || 0) + 1;
-        const mySeq = this._pageBoundsSyncSeq;
         const pageIds = new Set([
             ...Array.from(this._pageNativeOpen || []),
             ...Object.keys(this.terminals || {}).filter(sid => this.terminals[sid]?.isPage),
@@ -2063,12 +2176,14 @@
             }
             if (!this._pageNativeOpen?.has(sid)) {
                 if (bounds.visible) {
+                    this._broadcastPageOwnershipClaim(sid);
                     await this._ensureNativePageOpen(sid, bounds);
                 }
                 continue;
             }
             const prev = this._pageLastBounds?.get(sid);
-            if (prev
+            if (!force
+                && prev
                 && prev.visible === bounds.visible
                 && !bounds.focus
                 && (!bounds.visible || (
@@ -2077,6 +2192,11 @@
                     && Math.abs(prev.width - bounds.width) <= 1
                     && Math.abs(prev.height - bounds.height) <= 1
                 ))) {
+                // Even on a dedupe cache hit, never leave a stale frozen backdrop
+                // visible over an unoccluded live viewport.
+                if (bounds.visible && entry?.pageView?.backdropImg && !entry.pageView.backdropImg.hidden) {
+                    entry.pageView.backdropImg.hidden = true;
+                }
                 continue;
             }
             // Transitioning from live visible -> hidden because of an overlapping popup/menu:
@@ -2084,16 +2204,24 @@
             // visibly in place behind the popup instead of disappearing into a blank panel.
             if (prev?.visible && !bounds.visible && vp && entry?.el?.style?.display !== 'none') {
                 await this._capturePageBackdrop(sid, entry);
-                if (mySeq !== this._pageBoundsSyncSeq) return;
                 if (!this._isPageViewportOccluded(vp)) {
                     if (entry?.pageView?.backdropImg) entry.pageView.backdropImg.hidden = true;
+                    this._pageBoundsSyncPending = true;
                     continue;
                 }
             }
-            this._pageLastBounds.set(sid, bounds);
             try {
                 await this._pageInvoke('page_session_set_bounds', { pageId: sid, bounds });
-            } catch (_) { /* ignore transient close races */ }
+                // Only commit `_pageLastBounds` AFTER native `apply_bounds` succeeds
+                // so a transient failure is always retried on the next sync tick.
+                this._pageLastBounds.set(sid, bounds);
+            } catch (err) {
+                this._pageLastBounds.delete(sid);
+                const msg = String((err && err.message) || err || '');
+                if (/not open in this window|webview window not found/i.test(msg)) {
+                    this._pageNativeOpen?.delete(sid);
+                }
+            }
             if (bounds.visible && entry?.pageView?.backdropImg) {
                 entry.pageView.backdropImg.hidden = true;
             }
