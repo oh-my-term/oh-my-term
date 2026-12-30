@@ -69,14 +69,11 @@ POLICY_DIRECTIVES = (
     "font-src 'self' data:; "
     # omtn only: the omts host is user-configured, so WebSocket/fetch to any
     # TLS endpoint must stay possible (origin A keeps plain 'self').
-    # http://ipc.localhost is Tauri's WebView2 IPC endpoint — blocking it
-    # killed every first-wave invoke after a reload (the postMessage
-    # fallback needs a beat to probe), which surfaced as a flash-onboarding
-    # and, worst case, a healthy omta hot-swap being watchdog-quarantined
-    # before notifyOmtaReady could run (2026-09-08 omtn-win). Not a real
-    # network host: browsers without the WebView2 IPC registration cannot
-    # reach it, and the nginx header CSP (origin A) stays stricter anyway.
-    "connect-src 'self' https: wss: http://ipc.localhost; "
+    # http://ipc.localhost is Tauri's WebView2 IPC endpoint and ipc: is
+    # Tauri's macOS WKWebView / Linux WebKitGTK binary IPC custom protocol —
+    # blocking either forces Tauri to fall back to JSON postMessage and kills
+    # raw binary InvokeBody::Raw transfers. Neither is a real network host.
+    "connect-src 'self' https: wss: http://ipc.localhost ipc:; "
     # Agent workers use data URLs inside an opaque frame whose CSP denies
     # network and module loading. Ordinary omta workers may still use blobs.
     "worker-src 'self' blob: data:; "

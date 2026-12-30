@@ -527,10 +527,28 @@ fn decode_raw_save_frame(buf: &[u8]) -> Result<(String, &[u8]), String> {
     Ok((handle, &buf[2 + handle_len..]))
 }
 
+/// Defensive decoder for when Tauri falls back from the `ipc://` custom protocol
+/// to `window.ipc.postMessage`, which JSON-serializes a `Uint8Array` into an
+/// array of byte integers `[0, 5, ...]`.
+fn decode_json_byte_array_frame(arr: &[serde_json::Value]) -> Result<(String, Vec<u8>), String> {
+    let mut raw = Vec::with_capacity(arr.len());
+    for v in arr {
+        let b = v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| "malformed json byte array save chunk".to_string())?;
+        raw.push(b);
+    }
+    let (handle, payload) = decode_raw_save_frame(&raw)?;
+    Ok((handle, payload.to_vec()))
+}
+
 /// Decode a `save_file_write` IPC payload.
 /// - Raw binary path (zero Base64 / zero JSON): either `x-save-handle` header
 ///   with raw body bytes, OR self-contained `[u16 BE handle_len][handle][bytes]`.
-/// - Legacy JSON path (older omta): `{ handle, chunkB64 }` (or `chunk_b64`).
+/// - Fallback JSON byte-array path: if Tauri's `postMessage` fallback serialized
+///   a raw `Uint8Array` frame into `[u8, ...]`.
+/// - Legacy JSON path (older omta / mobile): `{ handle, chunkB64 }` (or `chunk_b64`).
 fn decode_write_request<'a>(
     request: &'a tauri::ipc::Request<'a>,
 ) -> Result<DecodedWrite<'a>, String> {
@@ -549,6 +567,10 @@ fn decode_write_request<'a>(
             }
             let (handle, bytes) = decode_raw_save_frame(buf.as_slice())?;
             Ok(DecodedWrite::Borrowed { handle, bytes })
+        }
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(arr)) => {
+            let (handle, bytes) = decode_json_byte_array_frame(arr)?;
+            Ok(DecodedWrite::Owned { handle, bytes })
         }
         tauri::ipc::InvokeBody::Json(val) => {
             let handle = val
@@ -2109,5 +2131,11 @@ mod tests {
         assert!(decode_raw_save_frame(&[0, 0]).is_err());
         assert!(decode_raw_save_frame(&[0, 10, b'a', b'b']).is_err());
         assert!(decode_raw_save_frame(&[0, 2, 0xff, 0xfe]).is_err());
+
+        // Defensive JSON byte-array fallback (Tauri postMessage serialization of Uint8Array).
+        let arr: Vec<serde_json::Value> = frame.iter().map(|&b| serde_json::json!(b)).collect();
+        let (jh, jb) = super::decode_json_byte_array_frame(&arr).unwrap();
+        assert_eq!(jh, "sf-42");
+        assert_eq!(jb, payload);
     }
 }

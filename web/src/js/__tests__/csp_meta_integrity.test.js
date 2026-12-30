@@ -159,6 +159,7 @@ describe('assembled-page CSP meta (omtn local load)', () => {
         // flash-onboarding). Browsers without the IPC registration can't
         // resolve it, so this is not a real network allowance.
         expect(connectSrc).toContain('http://ipc.localhost');
+        expect(connectSrc).toContain('ipc:');
     });
 
     // The shell narrows connect-src at load time by rewriting the meta in

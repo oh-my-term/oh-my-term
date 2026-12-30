@@ -398,7 +398,11 @@ pub fn mobile_shell_info() -> ShellInfo {
         official_mirror_auto: true,
         files_save: cfg!(target_os = "android"),
         files_save_as: false,
-        files_save_raw: cfg!(target_os = "android"),
+        // Tauri v2 hardcodes `canUseCustomProtocol = osName !== 'android'` because
+        // Android WebView cannot read fetch POST bodies, so `invoke` always goes
+        // over `postMessage` JSON where Base64 (1.33x) beats Uint8Array's JSON
+        // integer-array serialization (3.5x). Keep raw binary IPC desktop-only.
+        files_save_raw: false,
         // gitea #19 Phase 3: direct peer transfer on mobile. Store builds
         // additionally gate the UI on the billing entitlement (web paywall);
         // direct/sideload builds expose no billing capability and are

@@ -118,6 +118,33 @@ impl<'a> DecodedWrite<'a> {
     }
 }
 
+fn decode_raw_save_frame(buf: &[u8]) -> Result<(String, &[u8]), String> {
+    if buf.len() < 2 {
+        return Err("malformed raw save chunk: missing handle length".to_string());
+    }
+    let handle_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if handle_len == 0 || buf.len() < 2 + handle_len {
+        return Err("malformed raw save chunk: invalid handle framing".to_string());
+    }
+    let handle = std::str::from_utf8(&buf[2..2 + handle_len])
+        .map_err(|_| "malformed raw save chunk: invalid handle utf-8".to_string())?
+        .to_string();
+    Ok((handle, &buf[2 + handle_len..]))
+}
+
+fn decode_json_byte_array_frame(arr: &[serde_json::Value]) -> Result<(String, Vec<u8>), String> {
+    let mut raw = Vec::with_capacity(arr.len());
+    for v in arr {
+        let b = v
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| "malformed json byte array save chunk".to_string())?;
+        raw.push(b);
+    }
+    let (handle, payload) = decode_raw_save_frame(&raw)?;
+    Ok((handle, payload.to_vec()))
+}
+
 fn decode_write_request<'a>(
     request: &'a tauri::ipc::Request<'a>,
 ) -> Result<DecodedWrite<'a>, String> {
@@ -134,20 +161,12 @@ fn decode_write_request<'a>(
                     bytes: buf.as_slice(),
                 });
             }
-            if buf.len() < 2 {
-                return Err("malformed raw save chunk: missing handle length".to_string());
-            }
-            let handle_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-            if handle_len == 0 || buf.len() < 2 + handle_len {
-                return Err("malformed raw save chunk: invalid handle framing".to_string());
-            }
-            let handle = std::str::from_utf8(&buf[2..2 + handle_len])
-                .map_err(|_| "malformed raw save chunk: invalid handle utf-8".to_string())?
-                .to_string();
-            Ok(DecodedWrite::Borrowed {
-                handle,
-                bytes: &buf[2 + handle_len..],
-            })
+            let (handle, bytes) = decode_raw_save_frame(buf.as_slice())?;
+            Ok(DecodedWrite::Borrowed { handle, bytes })
+        }
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(arr)) => {
+            let (handle, bytes) = decode_json_byte_array_frame(arr)?;
+            Ok(DecodedWrite::Owned { handle, bytes })
         }
         tauri::ipc::InvokeBody::Json(val) => {
             let handle = val

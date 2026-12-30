@@ -327,6 +327,67 @@ describe('chunked fileDownload', () => {
         expect(app._downloadTasks.get('sess-1').terminalState).toBe('done');
     });
 
+    it('never sends raw Uint8Array on mobile_shell (Android Tauri postMessage) and preserves streamed resume on disconnect', async () => {
+        const app = fileApp();
+        // Even if an older Android shell mistakenly advertised files_save_raw: true,
+        // mobile_shell must force Base64 JSON because Tauri Android uses postMessage.
+        app._shellInfo = { mobile_shell: true, desktop_shell: false, files_save: true, files_save_raw: true };
+        expect(app._saveFileRawSupported()).toBe(false);
+        app._showFileSavedModal = vi.fn();
+
+        const writes = [];
+        const invoke = vi.fn(async (cmd, payload) => {
+            if (cmd === 'save_file_begin') return 'sf-android-1';
+            if (cmd === 'save_file_write') {
+                expect(payload).not.toBeInstanceOf(Uint8Array);
+                expect(payload.handle).toBe('sf-android-1');
+                expect(typeof payload.chunkB64).toBe('string');
+                writes.push(payload.chunkB64);
+                return null;
+            }
+            if (cmd === 'save_file_commit') return 'Download/video.mp4';
+            return null;
+        });
+        app._shellDownloadInvoke = () => invoke;
+
+        await app.fileDownload('/tmp/video.mp4');
+        const start = app.sentFrames[0];
+        const chunk = 256 * 1024;
+        app._downloadStartCallbacks[start.xfer]({
+            transferId: start.xfer,
+            totalSize: chunk * 4,
+            totalChunks: 4,
+            name: 'video.mp4',
+            error: '',
+            windowBytes: 8 * 1024 * 1024,
+        });
+        for (let i = 0; i < 2; i++) {
+            app._downloadChunkCallbacks[start.xfer]({
+                transferId: start.xfer,
+                chunkIdx: i,
+                isFinal: false,
+                data: new Uint8Array(chunk).fill(i + 1),
+            });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        expect(writes.length).toBeGreaterThanOrEqual(1);
+
+        // Simulate disconnect mid-download -> Resume button must be offered with flushedBytes.
+        app._abortPendingTransferOnDisconnect('sess-1', 'network drop');
+        await app._runDownloadTask.mock.results[0].value;
+        const failed = app._downloadTasks.get('sess-1');
+        expect(failed.terminalState).toBe('error');
+        expect(failed.partial).toMatchObject({ streamed: true, saveHandle: 'sf-android-1', receivedBytes: chunk * 2 });
+        expect(app.lastProgressHandle.error).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.objectContaining({
+                actions: expect.arrayContaining([
+                    expect.objectContaining({ attr: 'data-progress-resume' }),
+                ]),
+            }),
+        );
+    });
+
     it('throttles speed display updates to ~800ms and patches the file-window download bar in place without rebuilding buttons', async () => {
         const app = fileApp();
         const root = document.createElement('div');

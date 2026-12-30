@@ -6164,7 +6164,11 @@
     }
 
     _saveFileRawSupported() {
-        return !!(this._shellInfo && this._shellInfo.files_save_raw === true);
+        return !!(
+            this._shellInfo
+            && this._shellInfo.files_save_raw === true
+            && this._shellInfo.mobile_shell !== true
+        );
     }
 
     // Build a single `[u16 BE handle_len][handle utf-8][chunks...]` raw IPC

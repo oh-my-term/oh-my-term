@@ -54,7 +54,7 @@ CONTRACT = {
     # THE runtime pin target: omtn_shell::pin_entry_csp_connect_src strips
     # exactly the bare scheme wildcards from this directive. If this set
     # changes, the pin (and its unit tests) must change in the same commit.
-    'connect-src': {"'self'", 'https:', 'wss:', 'http://ipc.localhost'},
+    'connect-src': {"'self'", 'https:', 'wss:', 'http://ipc.localhost', 'ipc:'},
     'worker-src': {"'self'", 'blob:', 'data:'},
     'base-uri': {"'self'"},
     # issue #16 W4-06. No page relies on a real form submission, so a
