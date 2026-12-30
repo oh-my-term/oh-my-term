@@ -229,9 +229,95 @@ describe('terminal selection link menu behavior', () => {
         const choices = Array.from(document.querySelectorAll('.terminal-link-choice'), choice => choice.textContent);
         expect(choices).toEqual([first, second]);
         app._hideTerminalSelectionLinkChooser();
-        showMenu().querySelector('#terminalSelectionCopyLink').click();
+        const copyTrigger = showMenu().querySelector('#terminalSelectionCopyLink');
+        expect(copyTrigger.classList.contains('ctx-submenu-trigger')).toBe(true);
+        copyTrigger.click();
+        const sub = document.getElementById('terminalSelectionCopySubmenu');
+        expect(sub).not.toBeNull();
+        const individualItems = [...sub.querySelectorAll('[data-copy-item]')].map(el => el.textContent);
+        expect(individualItems).toEqual([first, second]);
+        sub.querySelector('[data-copy-all]').click();
         expect(window.__omtShellBridge.writeClipboardText)
             .toHaveBeenCalledWith(window, expect.anything(), { text: first + '\n' + second });
+        expect(document.getElementById('terminalSelectionCopySubmenu')).toBeNull();
+
+        // Picking a single item in the submenu copies only that link
+        window.__omtShellBridge.writeClipboardText.mockClear();
+        showMenu().querySelector('#terminalSelectionCopyLink').click();
+        document.querySelectorAll('#terminalSelectionCopySubmenu [data-copy-item]')[1].click();
+        expect(window.__omtShellBridge.writeClipboardText)
+            .toHaveBeenCalledWith(window, expect.anything(), { text: second });
+    });
+
+    it('splits open link into Page Session and system browser when Page Sessions are supported', () => {
+        const first = 'https://example.com/a';
+        const second = 'https://example.com/b';
+        app._shellInfo = { page_sessions: true };
+        app.createPageSession = vi.fn(async () => ({ id: 'page_1' }));
+
+        normalText = foldedText = first;
+        const menu = showMenu();
+        const pageBtn = menu.querySelector('#terminalSelectionOpenLinkInPage');
+        const browserBtn = menu.querySelector('#terminalSelectionOpenLink');
+        expect(pageBtn).not.toBeNull();
+        expect(browserBtn).not.toBeNull();
+        pageBtn.click();
+        expect(app.createPageSession).toHaveBeenCalledWith({ url: first, open: true });
+        expect(opened).toEqual([]);
+
+        // Multiple links: Page Session button opens chooser targeting Page Session
+        app.createPageSession.mockClear();
+        normalText = foldedText = first + '\n' + second;
+        linkRows = [{ text: first }, { text: second }];
+        const multiMenu = showMenu();
+        multiMenu.querySelector('#terminalSelectionOpenLinkInPage').click();
+        const choices = [...document.querySelectorAll('.terminal-link-choice')];
+        expect(choices.map(c => c.textContent)).toEqual([first, second]);
+        choices[1].click();
+        expect(app.createPageSession).toHaveBeenCalledWith({ url: second, open: true });
+    });
+
+    it('expands multi-path copy into a submenu with copy-all and per-path items in ACP menu', async () => {
+        const p1 = '/tmp/alpha.txt';
+        const p2 = '/tmp/beta.txt';
+        app._shellInfo = { page_sessions: true };
+        app.createPageSession = vi.fn(async () => ({ id: 'page_2' }));
+        app._probeAcpFilePathExists = vi.fn(async () => true);
+        app._previewAcpPath = (p) => p;
+        app._parentDirOfAcpPath = () => '/tmp';
+        app._extractAcpFilePathCandidates = () => [
+            { path: p1, rawPath: p1, line: null, endLine: null },
+            { path: p2, rawPath: p2, line: null, endLine: null },
+        ];
+        app._showAcpSelectionMenu(
+            'acp-1',
+            `see ${p1} and ${p2} https://example.com/x`,
+            40,
+            40,
+            {
+                desktop: true,
+                fileCandidates: [
+                    { path: p1, rawPath: p1, line: null, endLine: null, explicit: true },
+                    { path: p2, rawPath: p2, line: null, endLine: null, explicit: true },
+                ],
+            },
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const menu = document.getElementById('terminalSelectionMenu');
+        expect(menu.querySelector('#terminalSelectionOpenLinkInPage')).not.toBeNull();
+        expect(menu.querySelector('#terminalSelectionOpenLink')).not.toBeNull();
+        const copyPath = menu.querySelector('#terminalSelectionCopyPath');
+        expect(copyPath.classList.contains('ctx-submenu-trigger')).toBe(true);
+        copyPath.click();
+
+        const sub = document.getElementById('terminalSelectionCopySubmenu');
+        expect(sub).not.toBeNull();
+        expect([...sub.querySelectorAll('[data-copy-item]')].map(el => el.textContent)).toEqual([p1, p2]);
+        sub.querySelectorAll('[data-copy-item]')[0].click();
+        expect(window.__omtShellBridge.writeClipboardText)
+            .toHaveBeenCalledWith(window, expect.anything(), { text: p1 });
     });
 
     it('uses the complete touched URL instead of also offering the selected fragment', () => {

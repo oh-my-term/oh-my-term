@@ -2501,6 +2501,22 @@
                 };
                 menu.querySelector('#terminalSelectionCopy').hidden = isOnlyLink(text);
             }
+            if (this._canOpenLinkInPageSession()) {
+                const openInPage = document.createElement('div');
+                openInPage.className = 'ctx-item';
+                openInPage.id = 'terminalSelectionOpenLinkInPage';
+                openInPage.setAttribute('role', 'button');
+                openInPage.tabIndex = 0;
+                if (url) {
+                    openInPage.textContent = this._terminalT('open_link_page_preview', { preview: linkPreview });
+                    openInPage.title = url;
+                    openInPage.setAttribute('aria-label', this._terminalT('open_link_page_full', { url }));
+                } else {
+                    openInPage.textContent = this._terminalT('open_links_page_count', { count: urls.length });
+                    openInPage.setAttribute('aria-label', this._terminalT('open_links_page_count', { count: urls.length }));
+                }
+                menu.querySelector('#terminalSelectionCancel').before(openInPage);
+            }
             const openLink = document.createElement('div');
             openLink.className = 'ctx-item';
             openLink.id = 'terminalSelectionOpenLink';
@@ -2694,6 +2710,25 @@
         menu.querySelector('#terminalSelectionCopy').onclick = () => {
             this._copyTerminalSelection(entry);
         };
+        const openInPage = menu.querySelector('#terminalSelectionOpenLinkInPage');
+        if (openInPage) {
+            const activatePage = () => {
+                if (urls.length === 1) {
+                    this._hideTerminalSelectionOverlay();
+                    this._openTerminalSelectionUrlInPageSession(urls[0]);
+                    return;
+                }
+                const sessionId = entry.sessionId;
+                this._hideTerminalSelectionOverlay();
+                this._showTerminalSelectionLinkChooser(sessionId, urls, { target: 'page' });
+            };
+            openInPage.onclick = activatePage;
+            openInPage.onkeydown = (event) => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                activatePage();
+            };
+        }
         const openLink = menu.querySelector('#terminalSelectionOpenLink');
         if (openLink) {
             const activate = () => {
@@ -2704,7 +2739,7 @@
                 }
                 const sessionId = entry.sessionId;
                 this._hideTerminalSelectionOverlay();
-                this._showTerminalSelectionLinkChooser(sessionId, urls);
+                this._showTerminalSelectionLinkChooser(sessionId, urls, { target: 'browser' });
             };
             openLink.onclick = activate;
             openLink.onkeydown = (event) => {
@@ -2718,8 +2753,7 @@
             // The recognized URL(s) are extracted tokens, not pasted text —
             // no paste-safety mixed-script gate applies (same trust level as
             // opening them).
-            const activateCopy = () => {
-                const value = urls.join('\n');
+            const writeCopied = (value) => {
                 this._hideTerminalSelectionOverlay();
                 const bridge = window.__omtShellBridge;
                 try {
@@ -2731,12 +2765,20 @@
                     this.showToast(this._terminalT('open_link_failed'));
                 }
             };
-            copyLink.onclick = activateCopy;
-            copyLink.onkeydown = (event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return;
-                event.preventDefault();
-                activateCopy();
-            };
+            if (urls.length > 1) {
+                this._wireTerminalSelectionCopySubmenuTrigger(copyLink, urls, {
+                    parentMenu: menu,
+                    onCopy: writeCopied,
+                });
+            } else {
+                const activateCopy = () => writeCopied(urls[0]);
+                copyLink.onclick = activateCopy;
+                copyLink.onkeydown = (event) => {
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    activateCopy();
+                };
+            }
         }
         const cancel = () => this._hideTerminalSelectionOverlay();
         menu.querySelector('#terminalSelectionCancel').onclick = cancel;
@@ -2764,7 +2806,9 @@
             if (desktop && e.type === 'contextmenu' && entry._desktopContextMenuSuppressor) return;
             // Handles belong to the selection UI: touching one is not an
             // outside tap (the handle's own drag handlers take over).
+            const copySub = document.getElementById('terminalSelectionCopySubmenu');
             if (!menu.contains(e.target)
+                && !(copySub && copySub.contains(e.target))
                 && !(e.target && e.target.closest && e.target.closest('.term-sel-handle'))) {
                 if (e.type === 'contextmenu') {
                     dismiss();
@@ -2816,6 +2860,184 @@
         else setTimeout(bindCloser, 0);
     }
 
+    _canOpenLinkInPageSession() {
+        const supported = typeof this._pageSessionsSupported === 'function'
+            ? this._pageSessionsSupported()
+            : Boolean(this._shellInfo?.page_sessions === true);
+        return Boolean(supported && typeof this.createPageSession === 'function');
+    }
+
+    _openTerminalSelectionUrlInPageSession(url) {
+        const runtime = window.__omtTerminalRuntime;
+        const host = runtime && typeof runtime.terminalHttpUrlHost === 'function'
+            ? runtime.terminalHttpUrlHost(url)
+            : '';
+        if (!host) return;
+        if (typeof this.createPageSession !== 'function') {
+            this._openTerminalSelectionUrl(url);
+            return;
+        }
+        try {
+            Promise.resolve(this.createPageSession({ url, open: true }))
+                .catch(() => this.showToast?.(this._terminalT('open_link_failed')));
+        } catch (_) {
+            this.showToast?.(this._terminalT('open_link_failed'));
+        }
+    }
+
+    _hideTerminalSelectionCopySubmenu() {
+        if (this._terminalSelectionCopySubmenuTimer) {
+            clearTimeout(this._terminalSelectionCopySubmenuTimer);
+            this._terminalSelectionCopySubmenuTimer = null;
+        }
+        const existing = document.getElementById('terminalSelectionCopySubmenu');
+        if (existing) {
+            if (existing._trigger && existing._trigger.isConnected) {
+                existing._trigger.setAttribute('aria-expanded', 'false');
+            }
+            existing.remove();
+        }
+    }
+
+    _showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu } = {}) {
+        if (!triggerEl || !Array.isArray(items) || !items.length || typeof onCopy !== 'function') return null;
+        this._hideTerminalSelectionCopySubmenu();
+        const sub = document.createElement('div');
+        sub.id = 'terminalSelectionCopySubmenu';
+        sub.className = 'ctx-submenu term-sel-copy-submenu';
+        sub.setAttribute('role', 'menu');
+        sub._trigger = triggerEl;
+
+        const allBtn = document.createElement('button');
+        allBtn.type = 'button';
+        allBtn.className = 'ctx-item term-sel-copy-all';
+        allBtn.setAttribute('role', 'menuitem');
+        allBtn.setAttribute('data-copy-all', '1');
+        const allText = this._terminalT('copy_all_count', { count: items.length });
+        allBtn.textContent = allText !== 'copy_all_count' ? allText : `Copy all (${items.length})`;
+        allBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this._hideTerminalSelectionCopySubmenu();
+            onCopy(items.join('\n'));
+        });
+        sub.appendChild(allBtn);
+
+        const sep = document.createElement('div');
+        sep.className = 'ctx-sep';
+        sub.appendChild(sep);
+
+        items.forEach((raw, idx) => {
+            const val = String(raw ?? '');
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'ctx-item term-sel-copy-one';
+            btn.setAttribute('role', 'menuitem');
+            btn.setAttribute('data-copy-item', '1');
+            btn.setAttribute('data-copy-index', String(idx));
+            btn.title = val;
+            const span = document.createElement('span');
+            span.className = 'term-sel-copy-one-text';
+            span.textContent = val;
+            btn.appendChild(span);
+            btn.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                this._hideTerminalSelectionCopySubmenu();
+                onCopy(val);
+            });
+            sub.appendChild(btn);
+        });
+
+        sub.addEventListener('mouseenter', () => {
+            if (this._terminalSelectionCopySubmenuTimer) {
+                clearTimeout(this._terminalSelectionCopySubmenuTimer);
+                this._terminalSelectionCopySubmenuTimer = null;
+            }
+        });
+        sub.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape' || ev.key === 'ArrowLeft') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                this._hideTerminalSelectionCopySubmenu();
+                triggerEl.focus?.();
+            }
+        });
+
+        document.body.appendChild(sub);
+        triggerEl.setAttribute('aria-expanded', 'true');
+
+        const rect = triggerEl.getBoundingClientRect?.() || { left: 12, right: 180, top: 12, bottom: 40 };
+        const subW = sub.offsetWidth || 240;
+        const subH = sub.offsetHeight || 160;
+        const vw = window.innerWidth || 1024;
+        const vh = window.innerHeight || 768;
+        let left = rect.right + 4;
+        if (left + subW > vw - 6) {
+            const flipLeft = rect.left - subW - 4;
+            left = flipLeft >= 6 ? flipLeft : Math.max(6, vw - subW - 6);
+        }
+        let top = rect.top - 4;
+        if (top + subH > vh - 6) {
+            top = Math.max(6, vh - subH - 6);
+        }
+        sub.style.left = Math.round(left) + 'px';
+        sub.style.top = Math.round(top) + 'px';
+
+        if (parentMenu && !parentMenu._copySubmenuHoverWired) {
+            parentMenu._copySubmenuHoverWired = true;
+            parentMenu.addEventListener('mouseover', (ev) => {
+                const item = ev.target?.closest?.('.ctx-item');
+                if (!item || item.classList.contains('ctx-submenu-trigger')) return;
+                if (this._terminalSelectionCopySubmenuTimer) clearTimeout(this._terminalSelectionCopySubmenuTimer);
+                this._terminalSelectionCopySubmenuTimer = setTimeout(() => {
+                    this._hideTerminalSelectionCopySubmenu();
+                }, 120);
+            });
+        }
+        return sub;
+    }
+
+    _wireTerminalSelectionCopySubmenuTrigger(triggerEl, items, { onCopy, parentMenu } = {}) {
+        if (!triggerEl) return;
+        triggerEl.classList.add('ctx-submenu-trigger');
+        triggerEl.setAttribute('aria-haspopup', 'menu');
+        triggerEl.setAttribute('aria-expanded', 'false');
+        if (!triggerEl.querySelector('.ctx-submenu-arrow')) {
+            const arrow = document.createElement('span');
+            arrow.className = 'ctx-submenu-arrow';
+            arrow.setAttribute('aria-hidden', 'true');
+            arrow.textContent = '›';
+            triggerEl.appendChild(arrow);
+        }
+        const openSub = () => {
+            if (this._terminalSelectionCopySubmenuTimer) {
+                clearTimeout(this._terminalSelectionCopySubmenuTimer);
+                this._terminalSelectionCopySubmenuTimer = null;
+            }
+            this._showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu });
+        };
+        triggerEl.addEventListener('mouseenter', openSub);
+        triggerEl.onclick = (ev) => {
+            ev?.preventDefault?.();
+            ev?.stopPropagation?.();
+            const existing = document.getElementById('terminalSelectionCopySubmenu');
+            if (existing && existing._trigger === triggerEl) {
+                this._hideTerminalSelectionCopySubmenu();
+                return;
+            }
+            openSub();
+        };
+        triggerEl.onkeydown = (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'ArrowRight') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const sub = this._showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu });
+                sub?.querySelector('[data-copy-all]')?.focus?.();
+            }
+        };
+    }
+
     _openTerminalSelectionUrl(url) {
         const runtime = window.__omtTerminalRuntime;
         const host = runtime && typeof runtime.terminalHttpUrlHost === 'function'
@@ -2840,8 +3062,9 @@
         }
     }
 
-    _showTerminalSelectionLinkChooser(sessionId, urls) {
+    _showTerminalSelectionLinkChooser(sessionId, urls, { target = 'browser' } = {}) {
         this._hideTerminalSelectionLinkChooser();
+        const isPage = target === 'page';
         const overlay = document.createElement('div');
         overlay.className = 'modal-overlay terminal-link-chooser-overlay';
         overlay.setAttribute('data-terminal-link-chooser', '1');
@@ -2858,7 +3081,7 @@
         title.textContent = this._terminalT('choose_link_title');
         const hint = document.createElement('p');
         hint.className = 'terminal-link-chooser-hint';
-        hint.textContent = this._terminalT('choose_link_hint');
+        hint.textContent = this._terminalT(isPage ? 'choose_link_hint_page' : 'choose_link_hint');
         const list = document.createElement('div');
         list.className = 'terminal-link-chooser-list';
         const actions = document.createElement('div');
@@ -2879,12 +3102,13 @@
             button.className = 'terminal-link-choice';
             button.textContent = url;
             button.title = url;
-            button.setAttribute('aria-label', this._terminalT('open_link_full', { url }));
+            button.setAttribute('aria-label', this._terminalT(isPage ? 'open_link_page_full' : 'open_link_full', { url }));
             button.onclick = () => {
                 if (opened) return;
                 opened = true;
                 close();
-                this._openTerminalSelectionUrl(url);
+                if (isPage) this._openTerminalSelectionUrlInPageSession(url);
+                else this._openTerminalSelectionUrl(url);
             };
             list.appendChild(button);
         });
@@ -3468,6 +3692,7 @@
         // menu and the per-entry snapshot WITHOUT clearing the xterm selection
         // — unlike clear, it also never sweeps other sessions.
         this._disarmSelectionUnfreeze();
+        this._hideTerminalSelectionCopySubmenu();
         this._hideTerminalSelectionLinkChooser();
         const closer = this._terminalSelectionOverlayCloser;
         if (closer) {
@@ -6651,6 +6876,7 @@
         );
 
         const closeMenu = () => {
+            this._hideTerminalSelectionCopySubmenu();
             if (menu._cleanup) menu._cleanup();
             menu.remove();
         };
@@ -6701,6 +6927,34 @@
                 const isOnlyLink = fromPoint || (!/\s/.test(text) && (this._terminalSelectionLinkKey?.(text) ?? text) === target);
                 menu.querySelector('#terminalSelectionCopy').hidden = isOnlyLink;
             }
+            if (this._canOpenLinkInPageSession()) {
+                const openInPage = document.createElement('div');
+                openInPage.className = 'ctx-item';
+                openInPage.id = 'terminalSelectionOpenLinkInPage';
+                openInPage.setAttribute('role', 'button');
+                openInPage.tabIndex = 0;
+                if (url) {
+                    openInPage.textContent = this._terminalT('open_link_page_preview', { preview: linkPreview });
+                    openInPage.title = url;
+                    openInPage.setAttribute('aria-label', this._terminalT('open_link_page_full', { url }));
+                } else {
+                    openInPage.textContent = this._terminalT('open_links_page_count', { count: urls.length });
+                    openInPage.setAttribute('aria-label', this._terminalT('open_links_page_count', { count: urls.length }));
+                }
+                const activateOpenPage = () => {
+                    closeMenu();
+                    if (urls.length === 1) {
+                        this._openTerminalSelectionUrlInPageSession(urls[0]);
+                    } else {
+                        this._showTerminalSelectionLinkChooser(sessionId, urls, { target: 'page' });
+                    }
+                };
+                openInPage.onclick = activateOpenPage;
+                openInPage.onkeydown = (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateOpenPage(); }
+                };
+                menu.querySelector('#terminalSelectionCancel').before(openInPage);
+            }
             const openLink = document.createElement('div');
             openLink.className = 'ctx-item';
             openLink.id = 'terminalSelectionOpenLink';
@@ -6719,7 +6973,7 @@
                 if (urls.length === 1) {
                     this._openTerminalSelectionUrl(urls[0]);
                 } else {
-                    this._showTerminalSelectionLinkChooser(sessionId, urls);
+                    this._showTerminalSelectionLinkChooser(sessionId, urls, { target: 'browser' });
                 }
             };
             openLink.onclick = activateOpen;
@@ -6736,15 +6990,19 @@
                 copyLink.textContent = this._terminalT('copy_link_preview', { preview: linkPreview });
                 copyLink.title = url;
                 copyLink.setAttribute('aria-label', this._terminalT('copy_link_full', { url }));
+                const activateCopyLink = () => copyValue(url);
+                copyLink.onclick = activateCopyLink;
+                copyLink.onkeydown = (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateCopyLink(); }
+                };
             } else {
                 copyLink.textContent = this._terminalT('copy_links_count', { count: urls.length });
                 copyLink.setAttribute('aria-label', this._terminalT('copy_links_count', { count: urls.length }));
+                this._wireTerminalSelectionCopySubmenuTrigger(copyLink, urls, {
+                    parentMenu: menu,
+                    onCopy: copyValue,
+                });
             }
-            const activateCopyLink = () => copyValue(urls.join('\n'));
-            copyLink.onclick = activateCopyLink;
-            copyLink.onkeydown = (e) => {
-                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateCopyLink(); }
-            };
 
             menu.querySelector('#terminalSelectionCancel').before(openLink);
             menu.querySelector('#terminalSelectionCancel').before(copyLink);
@@ -6902,12 +7160,17 @@
                         this._showAcpFilePathChooser(sessionId, confirmedFiles);
                     },
                 );
+                const pathList = confirmedFiles.map(f => f.path);
                 const copyPaths = makeMenuItem(
                     'terminalSelectionCopyPath',
                     this._terminalT('copy_paths_count', { count: confirmedFiles.length }),
-                    confirmedFiles.map(f => f.path).join('\n'),
-                    () => copyValue(confirmedFiles.map(f => f.path).join('\n')),
+                    pathList.join('\n'),
+                    () => {},
                 );
+                this._wireTerminalSelectionCopySubmenuTrigger(copyPaths, pathList, {
+                    parentMenu: menu,
+                    onCopy: copyValue,
+                });
                 cancelBtn?.before(viewInFiles);
                 cancelBtn?.before(copyPaths);
             }
@@ -6950,7 +7213,8 @@
         };
 
         const outsideCloser = (e) => {
-            if (!menu.contains(e.target)) closeMenu();
+            const copySub = document.getElementById('terminalSelectionCopySubmenu');
+            if (!menu.contains(e.target) && !(copySub && copySub.contains(e.target))) closeMenu();
         };
         const escCloser = (e) => {
             if (e.key === 'Escape') closeMenu();

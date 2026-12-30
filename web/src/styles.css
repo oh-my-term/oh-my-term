@@ -4481,6 +4481,33 @@ svg[stroke="currentColor"] {
         }
         .term-sel-menu .ctx-item { overflow-wrap: anywhere; }
         .term-sel-menu .ctx-item:hover { background: var(--omt-surface-hover); }
+        .term-sel-copy-submenu {
+            z-index: 10020;
+            min-width: 196px;
+            max-width: min(380px, calc(100vw - 16px));
+            max-height: min(280px, calc(100vh - 24px));
+            overflow-y: auto;
+        }
+        .term-sel-copy-submenu .ctx-item {
+            width: 100%;
+            box-sizing: border-box;
+            text-align: left;
+            background: transparent;
+            border: 0;
+        }
+        .term-sel-copy-submenu .term-sel-copy-all {
+            font-weight: 600;
+            color: var(--omt-accent);
+        }
+        .term-sel-copy-submenu .term-sel-copy-one-text {
+            display: block;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-family: var(--term-font-family, monospace);
+            font-size: 12px;
+        }
         .terminal-link-chooser-overlay { z-index: 10020; }
         .terminal-link-chooser {
             width: min(520px, calc(100vw - 24px));
