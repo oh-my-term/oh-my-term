@@ -9767,6 +9767,15 @@ fn main() {
         .manage(GlobalShortcutState::default())
         .register_asynchronous_uri_scheme_protocol("omt-media", media_stream::handle_protocol)
         .on_window_event(|window, event| {
+            // Re-sync docked Page Session windows when a parent window regains
+            // focus or resizes (e.g. after returning from minimize or a macOS
+            // Fullscreen Space transition).
+            if matches!(
+                event,
+                tauri::WindowEvent::Focused(true) | tauri::WindowEvent::Resized(_)
+            ) {
+                page_session::reconcile_window_pages(window.app_handle(), window.label());
+            }
             // Closing the confirmation window without deciding = denial —
             // never leave the gated command parked until timeout (issue #128).
             if let tauri::WindowEvent::Destroyed = event {

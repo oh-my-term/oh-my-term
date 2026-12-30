@@ -774,15 +774,120 @@ fn configure_macos_page_webview_unthrottled(child_win: &tauri::WebviewWindow) {
 #[cfg(not(all(target_os = "macos", not(feature = "app-store"))))]
 fn configure_macos_page_webview_unthrottled(_child_win: &tauri::WebviewWindow) {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageWindowAction {
+    ParkBackground,
+    ShowStandalone { focus: bool },
+    AttachDocked { focus: bool },
+}
+
+fn plan_page_window_action(
+    bounds: &PageBounds,
+    parent_visible: bool,
+    parent_minimized: bool,
+    parent_focused: bool,
+) -> PageWindowAction {
+    if !bounds.visible || bounds.width < 4.0 || bounds.height < 4.0 {
+        return PageWindowAction::ParkBackground;
+    }
+    if bounds.standalone {
+        return PageWindowAction::ShowStandalone { focus: true };
+    }
+    if !parent_visible || parent_minimized {
+        return PageWindowAction::ParkBackground;
+    }
+    PageWindowAction::AttachDocked {
+        focus: bounds.focus && parent_focused,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_window_role_ns(ns_win: &objc2_app_kit::NSWindow, standalone: bool) {
+    use objc2_app_kit::{NSWindowCollectionBehavior, NSWindowTabbingMode};
+
+    if standalone {
+        ns_win.setExcludedFromWindowsMenu(false);
+        ns_win.setCollectionBehavior(NSWindowCollectionBehavior::Default);
+        ns_win.setHasShadow(true);
+    } else {
+        // Keep docked and background-parked Page Session windows invisible to
+        // Mission Control, App Exposé, Stage Manager, Cmd+`, and the Window menu,
+        // while allowing them to accompany a macOS Fullscreen parent Space.
+        ns_win.setExcludedFromWindowsMenu(true);
+        ns_win.setTabbingMode(NSWindowTabbingMode::Disallowed);
+        ns_win.setHasShadow(false);
+        ns_win.setCollectionBehavior(
+            NSWindowCollectionBehavior::Transient
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_page_window_role(child_win: &tauri::WebviewWindow, standalone: bool) {
+    use objc2_app_kit::NSWindow;
+
+    let win_clone = child_win.clone();
+    let _ = child_win.with_webview(move |_| {
+        let Ok(raw_win) = win_clone.ns_window() else {
+            return;
+        };
+        let ns_win_ptr = raw_win.cast::<NSWindow>();
+        if ns_win_ptr.is_null() {
+            return;
+        }
+        // SAFETY: executing on the AppKit main thread via `with_webview`, and
+        // `win_clone` keeps the `NSWindow` alive for the duration of this closure.
+        let ns_win: &NSWindow = unsafe { &*ns_win_ptr };
+        configure_macos_window_role_ns(ns_win, standalone);
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_macos_page_window_role(_child_win: &tauri::WebviewWindow, _standalone: bool) {}
+
+#[cfg(target_os = "macos")]
+fn park_ns_window_offscreen(ns_win: &objc2_app_kit::NSWindow, mtm: objc2::MainThreadMarker) {
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::{NSPoint, NSRect};
+
+    if let Some(parent_ns) = ns_win.parentWindow() {
+        parent_ns.removeChildWindow(ns_win);
+    }
+    configure_macos_window_role_ns(ns_win, false);
+    let screens = NSScreen::screens(mtm);
+    let mut max_x: f64 = 1440.0;
+    for screen in screens.iter() {
+        let vf = screen.visibleFrame();
+        let right = vf.origin.x + vf.size.width;
+        if right.is_finite() && right > max_x {
+            max_x = right;
+        }
+    }
+    let mut frame: NSRect = ns_win.frame();
+    if frame.size.width < 320.0 {
+        frame.size.width = 1280.0;
+    }
+    if frame.size.height < 200.0 {
+        frame.size.height = 800.0;
+    }
+    frame.origin = NSPoint::new(max_x + 10_000.0, 0.0);
+    ns_win.setIgnoresMouseEvents(true);
+    ns_win.setAlphaValue(1.0);
+    ns_win.setFrame_display(frame, false);
+    ns_win.orderBack(None);
+}
+
 /// Park a background (`visible: false`) Page Session window without killing WebKit's
 /// active rendering pipeline on macOS: place it 10,000pt past the rightmost screen,
-/// disable shadows and mouse hit-testing (`ignoresMouseEvents = true`), and order it
-/// to the back (`orderBack:`) without stealing focus.
+/// mark it transient/excluded from window lists & Exposé, disable shadows and mouse
+/// hit-testing (`ignoresMouseEvents = true`), and order it to the back (`orderBack:`)
+/// without stealing focus.
 #[cfg(target_os = "macos")]
 fn park_page_window_background(child_win: &tauri::WebviewWindow) -> Result<(), String> {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSScreen, NSWindow};
-    use objc2_foundation::{NSPoint, NSRect};
+    use objc2_app_kit::NSWindow;
 
     let win_clone = child_win.clone();
     child_win
@@ -800,33 +905,10 @@ fn park_page_window_background(child_win: &tauri::WebviewWindow) -> Result<(), S
                 let _ = win_clone.hide();
                 return;
             }
-            let screens = NSScreen::screens(mtm);
-            let mut max_x: f64 = 1440.0;
-            for screen in screens.iter() {
-                let vf = screen.visibleFrame();
-                let right = vf.origin.x + vf.size.width;
-                if right.is_finite() && right > max_x {
-                    max_x = right;
-                }
-            }
             // SAFETY: executing on the AppKit main thread via `with_webview`, and
             // `win_clone` keeps the `NSWindow` alive for the duration of this closure.
-            unsafe {
-                let ns_win: &NSWindow = &*ns_win_ptr;
-                let mut frame: NSRect = ns_win.frame();
-                if frame.size.width < 320.0 {
-                    frame.size.width = 1280.0;
-                }
-                if frame.size.height < 200.0 {
-                    frame.size.height = 800.0;
-                }
-                frame.origin = NSPoint::new(max_x + 10_000.0, 0.0);
-                ns_win.setIgnoresMouseEvents(true);
-                ns_win.setHasShadow(false);
-                ns_win.setAlphaValue(1.0);
-                ns_win.setFrame_display(frame, false);
-                ns_win.orderBack(None);
-            }
+            let ns_win: &NSWindow = unsafe { &*ns_win_ptr };
+            park_ns_window_offscreen(ns_win, mtm);
         })
         .map_err(|e| format!("background park failed: {e}"))?;
     Ok(())
@@ -850,11 +932,11 @@ fn restore_page_window_foreground(child_win: &tauri::WebviewWindow) {
         if ns_win_ptr.is_null() {
             return;
         }
-        unsafe {
-            let ns_win: &NSWindow = &*ns_win_ptr;
-            ns_win.setIgnoresMouseEvents(false);
-            ns_win.setAlphaValue(1.0);
-        }
+        // SAFETY: executing on the AppKit main thread via `with_webview`, and
+        // `win_clone` keeps the `NSWindow` alive for the duration of this closure.
+        let ns_win: &NSWindow = unsafe { &*ns_win_ptr };
+        ns_win.setIgnoresMouseEvents(false);
+        ns_win.setAlphaValue(1.0);
     });
 }
 
@@ -874,11 +956,11 @@ fn detach_page_window_from_parent(child_win: &tauri::WebviewWindow) {
         if child_ptr.is_null() {
             return;
         }
-        unsafe {
-            let child_ns: &NSWindow = &*child_ptr;
-            if let Some(parent_ns) = child_ns.parentWindow() {
-                parent_ns.removeChildWindow(child_ns);
-            }
+        // SAFETY: executing on the AppKit main thread via `with_webview`, and
+        // `win_clone` keeps the `NSWindow` alive for the duration of this closure.
+        let child_ns: &NSWindow = unsafe { &*child_ptr };
+        if let Some(parent_ns) = child_ns.parentWindow() {
+            parent_ns.removeChildWindow(child_ns);
         }
     });
 }
@@ -892,9 +974,11 @@ fn attach_page_window_to_parent(
     parent_label: &str,
     child_win: &tauri::WebviewWindow,
 ) {
+    use objc2::MainThreadMarker;
     use objc2_app_kit::{NSWindow, NSWindowOrderingMode};
 
     let Some(parent_win) = app.get_webview_window(parent_label) else {
+        let _ = park_page_window_background(child_win);
         return;
     };
     let child_clone = child_win.clone();
@@ -908,30 +992,41 @@ fn attach_page_window_to_parent(
         if parent_ptr.is_null() || child_ptr.is_null() || std::ptr::eq(parent_ptr, child_ptr) {
             return;
         }
-        unsafe {
-            let parent_ns: &NSWindow = &*parent_ptr;
-            let child_ns: &NSWindow = &*child_ptr;
-            let already_attached = child_ns
-                .parentWindow()
-                .map(|cur| std::ptr::eq(&*cur as *const NSWindow, parent_ptr))
-                .unwrap_or(false);
-            if !already_attached {
-                if let Some(old_parent) = child_ns.parentWindow() {
-                    old_parent.removeChildWindow(child_ns);
-                }
+        // SAFETY: executing on the AppKit main thread via `with_webview`, and both
+        // `parent_win` and `child_clone` keep their `NSWindow` alive for this closure.
+        let (parent_ns, child_ns) = unsafe { (&*parent_ptr, &*child_ptr) };
+        if !parent_ns.isVisible() || parent_ns.isMiniaturized() {
+            if let Some(mtm) = MainThreadMarker::new() {
+                park_ns_window_offscreen(child_ns, mtm);
+            } else {
+                let _ = child_clone.hide();
+            }
+            return;
+        }
+        configure_macos_window_role_ns(child_ns, false);
+        child_ns.setIgnoresMouseEvents(false);
+        child_ns.setAlphaValue(1.0);
+        let already_attached = child_ns
+            .parentWindow()
+            .map(|cur| std::ptr::eq(&*cur as *const NSWindow, parent_ptr))
+            .unwrap_or(false);
+        if !already_attached {
+            if let Some(old_parent) = child_ns.parentWindow() {
+                old_parent.removeChildWindow(child_ns);
+            }
+            // Remove any prior off-screen Space ordering (e.g. from `park_ns_window_offscreen`)
+            // synchronously before attaching so WindowServer always moves the child into
+            // `parent_ns`'s current Space (including macOS Fullscreen Spaces).
+            child_ns.orderOut(None);
+            unsafe {
                 parent_ns.addChildWindow_ordered(child_ns, NSWindowOrderingMode::Above);
             }
-            child_ns.setHasShadow(false);
+        } else {
+            // Already attached to `parent_ns`: ensure it stays ordered strictly above
+            // `parent_ns` (never `orderFront:`, which would float it over other apps).
+            child_ns.orderWindow_relativeTo(NSWindowOrderingMode::Above, parent_ns.windowNumber());
         }
     });
-}
-
-#[cfg(not(target_os = "macos"))]
-fn attach_page_window_to_parent(
-    _app: &tauri::AppHandle,
-    _parent_label: &str,
-    _child_win: &tauri::WebviewWindow,
-) {
 }
 
 fn apply_bounds(
@@ -941,40 +1036,114 @@ fn apply_bounds(
     bounds: &PageBounds,
     prev_standalone: Option<bool>,
 ) -> Result<(), String> {
-    if !bounds.visible || bounds.width < 4.0 || bounds.height < 4.0 {
-        detach_page_window_from_parent(child_win);
-        park_page_window_background(child_win)?;
-        return Ok(());
+    let (parent_visible, parent_minimized, parent_focused) = app
+        .get_window(parent_label)
+        .map(|p| {
+            (
+                p.is_visible().unwrap_or(true),
+                p.is_minimized().unwrap_or(false),
+                p.is_focused().unwrap_or(false),
+            )
+        })
+        .unwrap_or((false, false, false));
+
+    match plan_page_window_action(bounds, parent_visible, parent_minimized, parent_focused) {
+        PageWindowAction::ParkBackground => {
+            detach_page_window_from_parent(child_win);
+            park_page_window_background(child_win)?;
+            Ok(())
+        }
+        PageWindowAction::ShowStandalone { focus } => {
+            detach_page_window_from_parent(child_win);
+            restore_page_window_foreground(child_win);
+            configure_macos_page_window_role(child_win, true);
+            if prev_standalone != Some(true) {
+                let _ = child_win.set_decorations(true);
+                let _ = child_win.set_shadow(true);
+                let _ = child_win.set_resizable(true);
+                let _ = child_win.set_skip_taskbar(false);
+            }
+            let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
+            child_win
+                .set_position(LogicalPosition::new(abs_x, abs_y))
+                .map_err(|e| format!("set_position failed: {e}"))?;
+            child_win
+                .set_size(LogicalSize::new(
+                    bounds.width.max(1.0),
+                    bounds.height.max(1.0),
+                ))
+                .map_err(|e| format!("set_size failed: {e}"))?;
+            let _ = child_win.unminimize();
+            child_win.show().map_err(|e| format!("show failed: {e}"))?;
+            if focus {
+                let _ = child_win.set_focus();
+            }
+            Ok(())
+        }
+        PageWindowAction::AttachDocked { focus } => {
+            if prev_standalone != Some(false) {
+                let _ = child_win.set_decorations(false);
+                let _ = child_win.set_shadow(false);
+                let _ = child_win.set_resizable(false);
+                let _ = child_win.set_skip_taskbar(true);
+            }
+            let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
+            child_win
+                .set_position(LogicalPosition::new(abs_x, abs_y))
+                .map_err(|e| format!("set_position failed: {e}"))?;
+            child_win
+                .set_size(LogicalSize::new(
+                    bounds.width.max(1.0),
+                    bounds.height.max(1.0),
+                ))
+                .map_err(|e| format!("set_size failed: {e}"))?;
+            #[cfg(target_os = "macos")]
+            {
+                // Never call `child_win.show()` (`orderFront:`) for docked macOS
+                // windows: `addChildWindow_ordered(Above)` orders the child window
+                // strictly relative to the parent's z-order and Space without ever
+                // floating above other apps or detaching from a Fullscreen parent.
+                attach_page_window_to_parent(app, parent_label, child_win);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                restore_page_window_foreground(child_win);
+                let _ = child_win.unminimize();
+                child_win.show().map_err(|e| format!("show failed: {e}"))?;
+            }
+            if focus {
+                let _ = child_win.set_focus();
+            }
+            Ok(())
+        }
     }
-    if bounds.standalone {
-        detach_page_window_from_parent(child_win);
+}
+
+/// Re-apply docked bounds/attachment for visible docked Page Sessions owned by
+/// `parent_label` (e.g. after the parent window regains focus or returns from
+/// minimize / macOS Fullscreen Space transitions).
+pub fn reconcile_window_pages(app: &tauri::AppHandle, parent_label: &str) {
+    if parent_label.starts_with("page-") {
+        return;
     }
-    restore_page_window_foreground(child_win);
-    if prev_standalone != Some(bounds.standalone) {
-        let _ = child_win.set_decorations(bounds.standalone);
-        let _ = child_win.set_shadow(bounds.standalone);
-        let _ = child_win.set_resizable(bounds.standalone);
-        let _ = child_win.set_skip_taskbar(!bounds.standalone);
+    let state = app.state::<Arc<PageSessionState>>();
+    let targets: Vec<(String, PageBounds)> = {
+        let entries = state.entries.lock().unwrap();
+        entries
+            .values()
+            .filter(|e| e.parent_window == parent_label && !e.standalone && e.visible)
+            .map(|e| {
+                let mut b = e.last_bounds.clone();
+                b.focus = false;
+                (e.webview_label.clone(), b)
+            })
+            .collect()
+    };
+    for (child_label, bounds) in targets {
+        if let Some(child_win) = app.get_webview_window(&child_label) {
+            let _ = apply_bounds(app, parent_label, &child_win, &bounds, Some(false));
+        }
     }
-    let (abs_x, abs_y) = compute_overlay_screen_pos(app, parent_label, bounds);
-    child_win
-        .set_position(LogicalPosition::new(abs_x, abs_y))
-        .map_err(|e| format!("set_position failed: {e}"))?;
-    child_win
-        .set_size(LogicalSize::new(
-            bounds.width.max(1.0),
-            bounds.height.max(1.0),
-        ))
-        .map_err(|e| format!("set_size failed: {e}"))?;
-    let _ = child_win.unminimize();
-    child_win.show().map_err(|e| format!("show failed: {e}"))?;
-    if !bounds.standalone {
-        attach_page_window_to_parent(app, parent_label, child_win);
-    }
-    if bounds.standalone || bounds.focus {
-        let _ = child_win.set_focus();
-    }
-    Ok(())
 }
 
 /// Evaluate user JS directly through native `webview.eval(...)` (WKWebView
@@ -1122,6 +1291,20 @@ fn build_page_webview_window(
     // bash, etc.) to fail with `"current webview is not a WebviewWindow"`.
     // Hosting each Page Session in its own dedicated `WebviewWindow` keeps the
     // parent window a clean single-webview `WebviewWindow` forever.
+    // On macOS, never show/focus a docked child window detached during `build()`;
+    // `apply_bounds` attaches it via `addChildWindow_ordered(Above)` after setting
+    // docked NSWindow collection behavior so it never flashes over other apps.
+    let builder_visible = if cfg!(target_os = "macos") && !spec.bounds.standalone {
+        false
+    } else {
+        spec.initial_visible
+    };
+    let builder_focused = if cfg!(target_os = "macos") && !spec.bounds.standalone {
+        false
+    } else {
+        spec.initial_focused
+    };
+
     let mut builder = WebviewWindowBuilder::new(
         app,
         spec.child_label,
@@ -1132,8 +1315,8 @@ fn build_page_webview_window(
     .shadow(spec.bounds.standalone)
     .skip_taskbar(!spec.bounds.standalone)
     .resizable(spec.bounds.standalone)
-    .visible(spec.initial_visible)
-    .focused(spec.initial_focused)
+    .visible(builder_visible)
+    .focused(builder_focused)
     .inner_size(init_w, init_h)
     .position(init_x, init_y)
     .user_agent(page_session_user_agent())
@@ -1314,6 +1497,11 @@ fn build_page_webview_window(
     // screen-locked Page Sessions keep `document.hidden === false` and finish
     // heavy SPA hydration instead of stalling at `readyState: "loading"`.
     configure_macos_page_webview_unthrottled(&child);
+    // Configure macOS NSWindow collection behavior & Window menu exclusion right
+    // after creation so docked / background-parked windows never appear as
+    // standalone small windows in Mission Control, App Exposé, Cmd+`, or over
+    // another Space.
+    configure_macos_page_window_role(&child, spec.bounds.standalone);
 
     // If a user clicks the window close button on a standalone decorated Page Session
     // window, demote it cleanly to background mode instead of killing the live session.
@@ -1754,17 +1942,13 @@ pub async fn page_session_open(
         },
     )?;
 
-    if !is_visible {
-        detach_page_window_from_parent(&child);
-        let _ = park_page_window_background(&child);
-    } else {
-        if !bounds.standalone {
-            attach_page_window_to_parent(window.app_handle(), &parent_label, &child);
-        }
-        if bounds.standalone || bounds.focus {
-            let _ = child.set_focus();
-        }
-    }
+    apply_bounds(
+        window.app_handle(),
+        &parent_label,
+        &child,
+        &bounds,
+        Some(bounds.standalone),
+    )?;
 
     let summary = PageSessionSummary {
         page_id: page_id.clone(),
@@ -3839,5 +4023,54 @@ mod tests {
         let remaining = state.take_popup_labels(&label);
         assert_eq!(remaining, vec![format!("{label}-pop-2")]);
         assert!(state.take_popup_labels(&label).is_empty());
+    }
+
+    #[test]
+    fn docked_window_presentation_plan_guards_visibility_and_focus() {
+        let visible_docked = PageBounds {
+            x: 200.0,
+            y: 120.0,
+            width: 450.0,
+            height: 504.0,
+            visible: true,
+            standalone: false,
+            focus: true,
+        };
+        assert_eq!(
+            plan_page_window_action(&visible_docked, true, false, true),
+            PageWindowAction::AttachDocked { focus: true }
+        );
+        // Never steal focus from another app when the parent window is unfocused.
+        assert_eq!(
+            plan_page_window_action(&visible_docked, true, false, false),
+            PageWindowAction::AttachDocked { focus: false }
+        );
+        // Never pop out a docked child when the parent is hidden or minimized.
+        assert_eq!(
+            plan_page_window_action(&visible_docked, false, false, false),
+            PageWindowAction::ParkBackground
+        );
+        assert_eq!(
+            plan_page_window_action(&visible_docked, true, true, false),
+            PageWindowAction::ParkBackground
+        );
+
+        let hidden_docked = PageBounds {
+            visible: false,
+            ..visible_docked.clone()
+        };
+        assert_eq!(
+            plan_page_window_action(&hidden_docked, true, false, true),
+            PageWindowAction::ParkBackground
+        );
+
+        let standalone = PageBounds {
+            standalone: true,
+            ..visible_docked
+        };
+        assert_eq!(
+            plan_page_window_action(&standalone, false, true, false),
+            PageWindowAction::ShowStandalone { focus: true }
+        );
     }
 }
