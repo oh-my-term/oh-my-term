@@ -875,10 +875,29 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
         const tplMenu = overlay.querySelector('[data-ds-llm-tpl-menu]');
         const tplSearch = overlay.querySelector('[data-ds-llm-tpl-search]');
         expect(tplMenu.hidden).toBe(true);
+        expect(tplSearch.closest('.omt-cb')?.contains(tplMenu)).toBe(true);
         tplSearch.value = 'deepseek';
         tplSearch.dispatchEvent(new Event('input', { bubbles: true }));
         expect(tplMenu.hidden).toBe(false);
         expect(tplMenu.querySelectorAll('[data-ds-llm-tpl-option]').length).toBeGreaterThan(0);
+
+        // Terminal CLI shortcut switches agent type and provider and copies the generated command.
+        const cliCmdEl = overlay.querySelector('[data-ds-cli-cmd]');
+        expect(cliCmdEl?.textContent).toBe('omtc agent claude -p ds');
+        overlay.querySelector('[data-ds-cli-agent="codex"]').click();
+        expect(cliCmdEl?.textContent).toBe('omtc agent codex -p ds');
+        const cliProvSel = overlay.querySelector('[data-ds-cli-provider]');
+        cliProvSel.value = 'glm';
+        cliProvSel.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(cliCmdEl?.textContent).toBe('omtc agent codex -p glm');
+        const copiedTexts = [];
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: async (txt) => { copiedTexts.push(txt); } },
+        });
+        overlay.querySelector('[data-ds-copy-llm-cmd]').click();
+        await Promise.resolve();
+        expect(copiedTexts).toEqual(['omtc agent codex -p glm']);
 
         // Token count defaults to K (x1024): 262144 -> 256; toggling unit switches to raw tokens 262144.
         let tokUnitBtn = overlay.querySelector('[data-ds-llm-tok-unit]');

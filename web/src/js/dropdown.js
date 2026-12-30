@@ -261,6 +261,407 @@
         observer.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['selected', 'disabled'] });
     }
 
+    function createCombobox(options = {}) {
+        const mode = options.mode === 'freestyle' ? 'freestyle' : 'exact';
+        const allowClear = options.allowClear !== false;
+        const autoMatchOnBlur = options.autoMatchOnBlur !== false;
+        const fillLabel = options.fillLabel !== undefined ? Boolean(options.fillLabel) : (mode === 'exact');
+        const portal = Boolean(options.portal);
+        const placement = options.placement || 'auto';
+        const emptyText = options.emptyText || 'No matching options';
+        const customFilter = typeof options.filter === 'function' ? options.filter : null;
+
+        let candidates = [];
+        const normalizeCandidate = (raw) => {
+            if (raw && typeof raw === 'object') {
+                const value = String(raw.value ?? '');
+                const label = raw.label !== undefined && raw.label !== null ? String(raw.label) : value;
+                return {
+                    ...raw,
+                    value,
+                    label,
+                    meta: raw.meta !== undefined && raw.meta !== null ? String(raw.meta) : '',
+                    keywords: raw.keywords !== undefined && raw.keywords !== null ? String(raw.keywords) : '',
+                    disabled: Boolean(raw.disabled),
+                };
+            }
+            const s = String(raw ?? '');
+            return { value: s, label: s, meta: '', keywords: '', disabled: false };
+        };
+        const loadCandidates = (list) => {
+            candidates = Array.isArray(list) ? list.map(normalizeCandidate) : [];
+        };
+        loadCandidates(options.candidates);
+
+        const el = document.createElement('div');
+        el.className = 'omt-cb' + (options.className ? ` ${options.className}` : '');
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.autocomplete = 'off';
+        input.className = 'omt-cb-input' + (options.inputClassName ? ` ${options.inputClassName}` : '');
+        input.setAttribute('role', 'combobox');
+        input.setAttribute('aria-autocomplete', 'list');
+        input.setAttribute('aria-expanded', 'false');
+        if (options.placeholder) input.placeholder = String(options.placeholder);
+        if (options.ariaLabel) input.setAttribute('aria-label', String(options.ariaLabel));
+        if (options.disabled) input.disabled = true;
+        if (options.inputDataset && typeof options.inputDataset === 'object') {
+            for (const [k, v] of Object.entries(options.inputDataset)) {
+                input.dataset[k] = String(v);
+            }
+        }
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'omt-cb-toggle' + (options.toggleClassName ? ` ${options.toggleClassName}` : '');
+        toggleBtn.tabIndex = -1;
+        toggleBtn.setAttribute('aria-haspopup', 'listbox');
+        toggleBtn.setAttribute('aria-expanded', 'false');
+        toggleBtn.setAttribute('aria-label', options.ariaLabel || 'Toggle options');
+        toggleBtn.textContent = '▾';
+        if (options.disabled) toggleBtn.disabled = true;
+        if (options.toggleDataset && typeof options.toggleDataset === 'object') {
+            for (const [k, v] of Object.entries(options.toggleDataset)) {
+                toggleBtn.dataset[k] = String(v);
+            }
+        }
+
+        const menu = document.createElement('div');
+        menu.className = 'omt-dd-menu omt-cb-menu' + (portal ? ' omt-cb-portal' : '');
+        menu.setAttribute('role', 'listbox');
+        menu.hidden = true;
+        if (options.menuDataset && typeof options.menuDataset === 'object') {
+            for (const [k, v] of Object.entries(options.menuDataset)) {
+                menu.dataset[k] = String(v);
+            }
+        }
+
+        el.append(input, toggleBtn);
+        if (!portal) el.appendChild(menu);
+
+        let committedValue = '';
+        let committedLabel = '';
+        let isOpen = false;
+        let escRelease = null;
+        let activeIdx = -1;
+        let visibleMatches = [];
+
+        const findExactMatch = (rawText) => {
+            const q = String(rawText ?? '').trim().toLowerCase();
+            if (!q) return null;
+            return candidates.find((c) => !c.disabled && (
+                c.value.toLowerCase() === q || c.label.toLowerCase() === q
+            )) || null;
+        };
+
+        const matchesCandidate = (c, query) => {
+            if (customFilter) return Boolean(customFilter(c, query));
+            const needle = String(query ?? '').trim().toLowerCase();
+            if (!needle) return true;
+            const hay = `${c.label} ${c.value} ${c.meta} ${c.keywords}`.toLowerCase();
+            return hay.includes(needle);
+        };
+
+        const syncHighlight = () => {
+            const items = menu.querySelectorAll('.omt-cb-item');
+            items.forEach((node, idx) => {
+                const active = idx === activeIdx;
+                node.classList.toggle('omt-dd-item-active', active);
+                node.setAttribute('aria-selected', String(active || node.classList.contains('omt-dd-item-selected')));
+                if (active && typeof node.scrollIntoView === 'function') {
+                    node.scrollIntoView({ block: 'nearest' });
+                }
+            });
+        };
+
+        const positionComboboxMenu = () => {
+            if (portal) {
+                if (!menu.isConnected) document.body.appendChild(menu);
+                const rect = el.getBoundingClientRect();
+                if (rect && rect.width > 0) {
+                    menu.style.width = Math.round(rect.width) + 'px';
+                    menu.style.minWidth = Math.round(rect.width) + 'px';
+                }
+                menu.classList.toggle('omt-dd-menu-modal', Boolean(el.closest('.modal-overlay')));
+                menu.classList.toggle('omt-dd-menu-agent-modal', Boolean(el.closest('.agent-modal-host')));
+                if (el.closest('.omt-debug-console, .omt-debug-panel')) {
+                    menu.style.zIndex = '2147483647';
+                }
+                placeMenu(menu, el, { placement, maxHeight: MENU_MAX_HEIGHT });
+                return;
+            }
+            const rect = el.getBoundingClientRect();
+            const vh = window.visualViewport?.height || window.innerHeight || 800;
+            const below = Math.max(0, vh - rect.bottom - 8);
+            const above = Math.max(0, rect.top - 8);
+            const need = Math.min(menu.scrollHeight || 220, MENU_MAX_HEIGHT);
+            const openUp = placement === 'above'
+                ? (above >= need || above >= below)
+                : (placement !== 'below' && below < need && above > below);
+            menu.classList.toggle('omt-cb-opens-up', openUp);
+            menu.style.maxHeight = Math.min(MENU_MAX_HEIGHT, Math.max(100, openUp ? above : below)) + 'px';
+        };
+
+        const close = ({ restoreExact = false } = {}) => {
+            if (!isOpen) return;
+            isOpen = false;
+            menu.hidden = true;
+            delete menu.dataset.open;
+            if (portal && menu.isConnected) menu.remove();
+            input.setAttribute('aria-expanded', 'false');
+            toggleBtn.setAttribute('aria-expanded', 'false');
+            if (escRelease) {
+                const fn = escRelease;
+                escRelease = null;
+                fn();
+            }
+            if (restoreExact && mode === 'exact') {
+                const raw = input.value;
+                if (!raw.trim() && allowClear) {
+                    const changed = committedValue !== '';
+                    committedValue = '';
+                    committedLabel = '';
+                    input.value = '';
+                    if (changed) options.onChange?.('', null);
+                } else {
+                    const exact = autoMatchOnBlur ? findExactMatch(raw) : null;
+                    if (exact) {
+                        commitCandidate(exact, { fireSelect: true, closeMenu: false });
+                    } else {
+                        input.value = committedLabel;
+                    }
+                }
+            }
+        };
+
+        const commitCandidate = (cand, { fireSelect = true, closeMenu = true } = {}) => {
+            if (!cand || cand.disabled) return;
+            committedValue = cand.value;
+            committedLabel = fillLabel ? cand.label : cand.value;
+            input.value = committedLabel;
+            if (closeMenu) close({ restoreExact: false });
+            if (fireSelect) options.onSelect?.(cand);
+            options.onChange?.(committedValue, cand);
+        };
+
+        const renderMenu = (query) => {
+            menu.textContent = '';
+            visibleMatches = candidates.filter((c) => matchesCandidate(c, query));
+            activeIdx = -1;
+            if (!visibleMatches.length) {
+                const empty = document.createElement('div');
+                empty.className = 'omt-cb-empty';
+                empty.textContent = emptyText;
+                menu.appendChild(empty);
+                return;
+            }
+            visibleMatches.forEach((cand, idx) => {
+                const item = document.createElement('button');
+                item.type = 'button';
+                const isSelected = committedValue !== '' && cand.value === committedValue;
+                item.className = 'omt-dd-item omt-cb-item' + (isSelected ? ' omt-dd-item-selected' : '');
+                item.setAttribute('role', 'option');
+                item.setAttribute('aria-selected', String(isSelected));
+                if (cand.disabled) {
+                    item.disabled = true;
+                    item.setAttribute('aria-disabled', 'true');
+                }
+                item.dataset.value = cand.value;
+                if (options.optionDatasetKey) {
+                    item.dataset[options.optionDatasetKey] = cand.value;
+                }
+                const lbl = document.createElement('span');
+                lbl.className = 'omt-cb-item-label';
+                lbl.textContent = cand.label;
+                item.appendChild(lbl);
+                if (cand.meta) {
+                    const meta = document.createElement('span');
+                    meta.className = 'omt-cb-item-meta';
+                    meta.textContent = cand.meta;
+                    item.appendChild(meta);
+                }
+                item.addEventListener('mousedown', (ev) => {
+                    ev.preventDefault();
+                });
+                item.addEventListener('mouseenter', () => {
+                    if (cand.disabled) return;
+                    activeIdx = idx;
+                    syncHighlight();
+                });
+                item.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    commitCandidate(cand, { fireSelect: true, closeMenu: true });
+                });
+                menu.appendChild(item);
+            });
+        };
+
+        const open = (filterQuery) => {
+            if (input.disabled) return;
+            closeAll(menu);
+            const q = filterQuery !== undefined ? filterQuery : '';
+            renderMenu(q);
+            isOpen = true;
+            menu.hidden = false;
+            menu.dataset.open = '1';
+            menu._omtDdBtn = el;
+            input.setAttribute('aria-expanded', 'true');
+            toggleBtn.setAttribute('aria-expanded', 'true');
+            positionComboboxMenu();
+            if (!escRelease && popupRegistrar) {
+                escRelease = popupRegistrar(menu, () => {
+                    close({ restoreExact: true });
+                    input.focus();
+                });
+            }
+        };
+
+        const setValue = (val, { silent = true } = {}) => {
+            const str = String(val ?? '');
+            const match = candidates.find((c) => c.value === str) || null;
+            if (mode === 'exact') {
+                committedValue = match ? match.value : '';
+                committedLabel = match ? (fillLabel ? match.label : match.value) : '';
+                input.value = committedLabel;
+            } else {
+                committedValue = str;
+                committedLabel = match && fillLabel ? match.label : str;
+                input.value = committedLabel;
+            }
+            if (!silent) options.onChange?.(committedValue, match);
+        };
+
+        if (options.value !== undefined && options.value !== null && options.value !== '') {
+            setValue(options.value, { silent: true });
+        }
+
+        const moveActive = (delta) => {
+            if (!visibleMatches.length) return;
+            let next = activeIdx;
+            for (let step = 0; step < visibleMatches.length; step += 1) {
+                next = next === -1
+                    ? (delta > 0 ? 0 : visibleMatches.length - 1)
+                    : (next + delta + visibleMatches.length) % visibleMatches.length;
+                if (!visibleMatches[next].disabled) {
+                    activeIdx = next;
+                    syncHighlight();
+                    return;
+                }
+            }
+        };
+
+        input.addEventListener('focus', () => {
+            // When focusing with the already-committed exact label, show all
+            // candidates so the user can browse without clearing first.
+            const showAll = mode === 'exact' && input.value === committedLabel;
+            open(showAll ? '' : input.value);
+        });
+        input.addEventListener('input', () => {
+            const val = input.value;
+            if (mode === 'freestyle') {
+                committedValue = val;
+                committedLabel = val;
+                options.onChange?.(val, findExactMatch(val));
+            }
+            open(val);
+        });
+        input.addEventListener('keydown', (ev) => {
+            if (ev.key === 'ArrowDown') {
+                ev.preventDefault();
+                if (!isOpen) open(mode === 'exact' && input.value === committedLabel ? '' : input.value);
+                moveActive(1);
+            } else if (ev.key === 'ArrowUp') {
+                ev.preventDefault();
+                if (!isOpen) open(mode === 'exact' && input.value === committedLabel ? '' : input.value);
+                moveActive(-1);
+            } else if (ev.key === 'Enter') {
+                if (!isOpen) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (activeIdx >= 0 && visibleMatches[activeIdx] && !visibleMatches[activeIdx].disabled) {
+                    commitCandidate(visibleMatches[activeIdx], { fireSelect: true, closeMenu: true });
+                } else if (mode === 'exact') {
+                    const firstEnabled = visibleMatches.find((c) => !c.disabled);
+                    if (firstEnabled) commitCandidate(firstEnabled, { fireSelect: true, closeMenu: true });
+                    else close({ restoreExact: true });
+                } else {
+                    close({ restoreExact: false });
+                }
+            } else if (ev.key === 'Escape') {
+                if (!isOpen) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                close({ restoreExact: true });
+            } else if (ev.key === 'Tab') {
+                close({ restoreExact: true });
+            }
+        });
+        input.addEventListener('blur', () => {
+            if (!isOpen) {
+                if (mode === 'exact' && input.value !== committedLabel) {
+                    const exact = autoMatchOnBlur ? findExactMatch(input.value) : null;
+                    if (exact) commitCandidate(exact, { fireSelect: true, closeMenu: false });
+                    else input.value = committedLabel;
+                }
+                return;
+            }
+            setTimeout(() => {
+                if (!el.contains(document.activeElement) && !menu.contains(document.activeElement)) {
+                    close({ restoreExact: true });
+                }
+            }, 0);
+        });
+
+        toggleBtn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+        });
+        toggleBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (isOpen) {
+                close({ restoreExact: true });
+            } else {
+                input.focus();
+                open('');
+            }
+        });
+
+        const onOutsideClick = (ev) => {
+            if (!isOpen) return;
+            if (!el.isConnected) {
+                destroy();
+                return;
+            }
+            if (el.contains(ev.target) || menu.contains(ev.target)) return;
+            close({ restoreExact: true });
+        };
+        document.addEventListener('click', onOutsideClick, true);
+
+        const destroy = () => {
+            close({ restoreExact: false });
+            document.removeEventListener('click', onOutsideClick, true);
+        };
+
+        return {
+            el,
+            input,
+            toggleBtn,
+            menu,
+            mode,
+            getValue: () => (mode === 'freestyle' ? input.value : committedValue),
+            setValue,
+            setCandidates(nextList) {
+                loadCandidates(nextList);
+                if (isOpen) renderMenu(mode === 'exact' && input.value === committedLabel ? '' : input.value);
+            },
+            open,
+            close: () => close({ restoreExact: true }),
+            destroy,
+        };
+    }
+
     function mountOmtDropdownsIn(root) {
         const scope = root || document;
         scope.querySelectorAll('select.omt-dd:not(.omt-dd-native)').forEach(enhance);
@@ -270,7 +671,7 @@
     }
 
     document.addEventListener('click', (event) => {
-        if (event.target.closest && event.target.closest('.omt-dd-btn, .omt-dd-menu')) return;
+        if (event.target.closest && event.target.closest('.omt-dd-btn, .omt-dd-menu, .omt-cb')) return;
         closeAll();
     }, true);
     // Popup-ESC router integration: when omta injects a registrar
@@ -313,6 +714,7 @@
 
     window.__omtDropdowns = {
         mountOmtDropdownsIn,
+        createCombobox,
         placeMenu,
         closeAll,
         // omta injects the app's popup-ESC registration here; the menu then

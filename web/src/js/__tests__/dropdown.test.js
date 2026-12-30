@@ -163,4 +163,91 @@ describe('omt styled dropdown', () => {
         host.dispatchEvent(new window.Event('scroll', { bubbles: false }));
         expect(doc.querySelector('.omt-dd-menu')).toBeFalsy();
     });
+
+    it('createCombobox(exact) filters candidates live, aligns menu inside .omt-cb, and reverts unmatched input on close', () => {
+        const window = makeDom();
+        const doc = window.document;
+        const host = doc.getElementById('host');
+        const selected = [];
+        const changed = [];
+        const cb = window.__omtDropdowns.createCombobox({
+            mode: 'exact',
+            placeholder: 'Pick template',
+            emptyText: 'No match',
+            candidates: [
+                { value: 'deepseek', label: 'DeepSeek', meta: 'OpenAI · deepseek-v4.1-flash', keywords: 'ds' },
+                { value: 'zhipu', label: '智谱 (bigmodel.cn)', meta: 'Anthropic · glm-5.3', keywords: 'glm' },
+                { value: 'kimi', label: 'Kimi', meta: 'OpenAI · kimi-k2' },
+            ],
+            onSelect: (c) => selected.push(c.value),
+            onChange: (val) => changed.push(val),
+        });
+        host.appendChild(cb.el);
+
+        // Menu is anchored directly inside .omt-cb (aligned with input box, not outer label row).
+        expect(cb.el.contains(cb.menu)).toBe(true);
+        expect(cb.menu.hidden).toBe(true);
+
+        // Typing filters candidates across label/meta/keywords.
+        cb.input.value = 'glm';
+        cb.input.dispatchEvent(new window.Event('input', { bubbles: true }));
+        expect(cb.menu.hidden).toBe(false);
+        const items = [...cb.menu.querySelectorAll('.omt-cb-item')];
+        expect(items.map((el) => el.dataset.value)).toEqual(['zhipu']);
+
+        // Clicking commits exact candidate.
+        items[0].click();
+        expect(cb.getValue()).toBe('zhipu');
+        expect(cb.input.value).toBe('智谱 (bigmodel.cn)');
+        expect(selected).toEqual(['zhipu']);
+        expect(cb.menu.hidden).toBe(true);
+
+        // Typing garbage and closing restores the last committed exact label.
+        cb.input.value = 'non-existent-provider';
+        cb.input.dispatchEvent(new window.Event('input', { bubbles: true }));
+        expect(cb.menu.querySelector('.omt-cb-empty')?.textContent).toBe('No match');
+        cb.close();
+        expect(cb.getValue()).toBe('zhipu');
+        expect(cb.input.value).toBe('智谱 (bigmodel.cn)');
+        expect(changed[changed.length - 1]).toBe('zhipu');
+        cb.destroy();
+    });
+
+    it('createCombobox(freestyle) treats candidates as filterable hints while preserving arbitrary user input', () => {
+        const window = makeDom();
+        const doc = window.document;
+        const host = doc.getElementById('host');
+        const changes = [];
+        const cb = window.__omtDropdowns.createCombobox({
+            mode: 'freestyle',
+            candidates: [
+                { value: 'gpt-6.1-sol', label: 'gpt-6.1-sol', meta: 'OpenAI' },
+                { value: 'claude-opus-4-6', label: 'claude-opus-4-6', meta: 'Anthropic' },
+            ],
+            onChange: (val, match) => changes.push({ val, matched: Boolean(match) }),
+        });
+        host.appendChild(cb.el);
+
+        // Freestyle typing updates value immediately and filters hints.
+        cb.input.value = 'my-custom-model-v9';
+        cb.input.dispatchEvent(new window.Event('input', { bubbles: true }));
+        expect(cb.getValue()).toBe('my-custom-model-v9');
+        expect(changes[changes.length - 1]).toEqual({ val: 'my-custom-model-v9', matched: false });
+
+        // Pressing Enter with no highlighted candidate keeps user's custom text and closes menu.
+        cb.input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        expect(cb.menu.hidden).toBe(true);
+        expect(cb.getValue()).toBe('my-custom-model-v9');
+        expect(cb.input.value).toBe('my-custom-model-v9');
+
+        // Filtering and picking a hint fills it cleanly.
+        cb.input.value = 'opus';
+        cb.input.dispatchEvent(new window.Event('input', { bubbles: true }));
+        const items = [...cb.menu.querySelectorAll('.omt-cb-item')];
+        expect(items.map((el) => el.dataset.value)).toEqual(['claude-opus-4-6']);
+        items[0].click();
+        expect(cb.getValue()).toBe('claude-opus-4-6');
+        expect(changes[changes.length - 1]).toEqual({ val: 'claude-opus-4-6', matched: true });
+        cb.destroy();
+    });
 });

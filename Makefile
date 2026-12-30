@@ -429,6 +429,7 @@ blocks=re.findall(r'<script[^>]*>(.*?)</script>',h,re.DOTALL); \
 check: lint-js
 	@node --test crates/omtc/src/acp/tests/claude_turns.test.mjs
 	@node scripts/check-agent-contract.mjs
+	@node scripts/check-ui-theme-guard.mjs
 	# issue #16 W7-01: omts reads the client address from X-Real-IP behind a
 	# trusted proxy, so every proxy_pass in the nginx examples must set it.
 	# The checker is a gate, so its own behaviour is pinned first.

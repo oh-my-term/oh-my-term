@@ -6,8 +6,10 @@ const WEB_SRC = path.resolve(__dirname, '../..');
 const read = (rel) => fs.readFileSync(path.join(WEB_SRC, rel), 'utf8');
 
 describe('AGENTS.md UI guard — no raw native controls or unstyled submenus', () => {
-    it('styles.css provides themed appearance:none baseline for checkbox, radio, range, and select', () => {
+    it('styles.css provides themed appearance:none baseline for inputs, textareas, number spinners, checkbox, radio, range, and select', () => {
         const css = read('styles.css');
+        expect(css).toMatch(/:where\(\s*input:not\(\[type="checkbox"\]\)[\s\S]*?textarea:not\(\[hidden\]\)\s*\)\s*\{[^}]*appearance:\s*none[^}]*border:\s*1px solid var\(--omt-border\)/s);
+        expect(css).toMatch(/input\[type="number"\][^{]*::-webkit-inner-spin-button[^{]*\{[^}]*-webkit-appearance:\s*none/s);
         expect(css).toMatch(/input\[type="checkbox"\][^{]*\{[^}]*appearance:\s*none/s);
         expect(css).toMatch(/input\[type="radio"\][^{]*\{[^}]*appearance:\s*none/s);
         expect(css).toMatch(/input\[type="range"\][^{]*\{[^}]*appearance:\s*none/s);
@@ -15,13 +17,40 @@ describe('AGENTS.md UI guard — no raw native controls or unstyled submenus', (
         expect(css).toMatch(/button\.ctx-item\s*\{[^}]*border:\s*0[^}]*background:\s*transparent/s);
     });
 
-    it('body.html has no unenhanced <select> without omt-dd class', () => {
-        const html = read('body.html').replace(/<!--[\s\S]*?-->/g, '');
-        const selects = [...html.matchAll(/<select\b[^>]*>/gi)].map(m => m[0]);
-        expect(selects.length).toBeGreaterThan(0);
-        for (const tag of selects) {
-            expect(tag, `Unenhanced native <select> in body.html: ${tag}`).toMatch(/\bclass="[^"]*\bomt-dd\b/);
+    it('all HTML and JS files in web/src have no unenhanced <select> without omt-dd class', () => {
+        const walk = (dir, out = []) => {
+            for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, ent.name);
+                if (ent.isDirectory()) {
+                    if (ent.name === '__tests__' || ent.name === 'vendor') continue;
+                    walk(p, out);
+                } else if (/\.(html|js|mjs)$/.test(ent.name) && ent.name !== 'proto_gen.js') {
+                    out.push(p);
+                }
+            }
+            return out;
+        };
+        let totalSelects = 0;
+        for (const file of walk(WEB_SRC)) {
+            const rel = path.relative(WEB_SRC, file);
+            const cleaned = fs.readFileSync(file, 'utf8').replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+            const lines = cleaned.split('\n');
+            lines.forEach((line, idx) => {
+                const t = line.trim();
+                if (t.startsWith('//') || t.startsWith('*')) return;
+                const code = line.replace(/\/\/.*$/, '');
+                for (const m of code.matchAll(/<select\b[^>]*>/gi)) {
+                    totalSelects += 1;
+                    expect(m[0], `Unenhanced native <select> in ${rel}:${idx + 1}: ${m[0]}`).toMatch(/\bomt-dd\b/);
+                }
+                if (/createElement\(\s*['"]select['"]\s*\)/.test(code)) {
+                    totalSelects += 1;
+                    const snippet = lines.slice(idx, idx + 10).join('\n');
+                    expect(snippet, `createElement('select') missing omt-dd in ${rel}:${idx + 1}`).toMatch(/\bomt-dd\b/);
+                }
+            });
         }
+        expect(totalSelects).toBeGreaterThan(0);
     });
 
     it('context submenus use .ctx-submenu instead of mismatched .omt-dd-menu', () => {

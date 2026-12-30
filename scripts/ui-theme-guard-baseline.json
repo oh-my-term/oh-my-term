@@ -1,0 +1,11 @@
+{
+  "_note": "Ratchet baseline for scripts/check-ui-theme-guard.mjs — counts may only decrease. Never add hardcoded colors; use var(--omt-*) tokens.",
+  "maxHardcodedColorCountByFile": {
+    "js/agent_panel.js": 1,
+    "js/ephemeral_shell.js": 4,
+    "js/i18n.js": 2,
+    "js/settings.js": 4,
+    "js/utils.js": 1,
+    "styles.css": 114
+  }
+}

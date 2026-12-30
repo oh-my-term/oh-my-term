@@ -16167,6 +16167,54 @@ body.theme-light #addClientModal .setup-target-tabs {
     font-weight: 600;
     color: var(--omt-text);
 }
+.ds-acp-provider-guide-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.ds-acp-provider-agent-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+.ds-acp-provider-agent-pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--omt-border);
+    background: var(--omt-surface);
+    color: var(--omt-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.ds-acp-provider-agent-pill:hover {
+    border-color: var(--omt-border-strong);
+    color: var(--omt-text);
+    background: var(--omt-surface-hover);
+}
+.ds-acp-provider-agent-pill.is-active {
+    background: var(--omt-accent-soft);
+    border-color: var(--omt-accent);
+    color: var(--omt-accent);
+    font-weight: 600;
+}
+.ds-acp-provider-guide-prov-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+.ds-acp-provider-guide-prov-wrap[hidden] { display: none; }
+.ds-acp-provider-guide-prov-wrap .omt-dd-btn {
+    min-height: 26px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+    border-radius: 6px;
+}
 .ds-acp-provider-copy-btn {
     padding: 2px 8px;
     font-size: 11px;
@@ -18598,6 +18646,144 @@ body:not(.omt-split-active, .omt-toolbar-bottom) #terminal > .omt-acp-session-ho
 button {
     font-family: inherit;
     color: inherit;
+}
+:where(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([hidden]),
+    textarea:not([hidden])
+) {
+    appearance: none;
+    -webkit-appearance: none;
+    box-sizing: border-box;
+    background: var(--omt-input-bg, var(--omt-surface));
+    color: var(--omt-text);
+    border: 1px solid var(--omt-border);
+    border-radius: 7px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+:where(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([hidden]),
+    textarea:not([hidden])
+)::placeholder {
+    color: var(--omt-subtle, var(--omt-muted));
+}
+:where(
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="hidden"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([hidden]),
+    textarea:not([hidden])
+):focus {
+    border-color: var(--omt-accent);
+    box-shadow: 0 0 0 2px var(--omt-focus-color);
+}
+:where(input[type="number"])::-webkit-outer-spin-button,
+:where(input[type="number"])::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+:where(input[type="number"]) {
+    -moz-appearance: textfield;
+}
+/* Unified searchable Combobox (dropdown.js#createCombobox) */
+.omt-cb {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+}
+.omt-cb-input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 6px 28px 6px 10px;
+    font-size: 12.5px;
+    background: var(--omt-input-bg, var(--omt-surface));
+    color: var(--omt-text);
+    border: 1px solid var(--omt-border);
+    border-radius: 7px;
+    outline: none;
+}
+.omt-cb-input:focus {
+    border-color: var(--omt-accent);
+    box-shadow: 0 0 0 2px var(--omt-focus-color);
+}
+.omt-cb-toggle {
+    position: absolute;
+    right: 3px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--omt-subtle);
+    font-size: 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 120ms ease, color 120ms ease;
+}
+.omt-cb-toggle:hover:not(:disabled) {
+    color: var(--omt-text);
+    background: var(--omt-surface-hover);
+}
+.omt-cb-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% + 4px);
+    min-width: 0;
+    max-width: none;
+    z-index: 70;
+    box-sizing: border-box;
+    animation: omt-menu-in 0.12s ease-out;
+}
+.omt-cb-menu.omt-cb-opens-up {
+    top: auto;
+    bottom: calc(100% + 4px);
+}
+.omt-cb-menu.omt-cb-portal {
+    position: fixed;
+}
+.omt-cb-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    box-sizing: border-box;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    font-family: inherit;
+    font-size: 12.5px;
+}
+.omt-cb-item::before {
+    content: none !important;
+}
+.omt-cb-item-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.omt-cb-item-meta {
+    flex: 0 1 auto;
+    max-width: 52%;
+    font-size: 10.5px;
+    color: var(--omt-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.omt-cb-empty {
+    padding: 7px 10px;
+    font-size: 12px;
+    color: var(--omt-muted);
 }
 input[type="checkbox"]:not(.st-switch input):not([hidden]),
 input[type="radio"]:not([hidden]) {
@@ -22279,17 +22465,22 @@ select:not([hidden]) {
 .ds-llm-tok-wrap input {
     flex: 1 1 auto;
     min-width: 0;
-    border-top-right-radius: 0 !important;
-    border-bottom-right-radius: 0 !important;
+    border-radius: 6px 0 0 6px !important;
     border-right: 0 !important;
+    background: var(--omt-input-bg);
+    color: var(--omt-text);
+    border: 1px solid var(--omt-border);
+}
+.ds-llm-tok-wrap input:focus {
+    border-color: var(--omt-accent);
+    z-index: 1;
 }
 .ds-llm-tok-unit-btn {
     flex: 0 0 auto;
-    padding: 0 7px;
+    padding: 0 8px;
     min-width: 34px;
     border: 1px solid var(--omt-border);
-    border-top-right-radius: 5px;
-    border-bottom-right-radius: 5px;
+    border-radius: 0 6px 6px 0;
     background: var(--omt-surface-raised);
     color: var(--omt-muted);
     font-size: 11px;
@@ -22300,6 +22491,13 @@ select:not([hidden]) {
 .ds-llm-tok-unit-btn:hover {
     color: var(--omt-accent);
     border-color: var(--omt-accent);
+}
+.ds-llm-field .omt-dd-btn {
+    min-height: 28px;
+    padding: 4px 8px;
+    font-size: 12px;
+    border-radius: 6px;
+    width: 100%;
 }
 .ds-llm-multi-opt:hover {
     background: var(--omt-surface-hover);

@@ -2682,6 +2682,7 @@
                 if (isCustom) customInput.focus?.();
             });
         }
+        window.__omtDropdowns?.mountOmtDropdownsIn?.(overlay);
         overlay.querySelector('[data-device-info-close]')?.focus?.({ preventScroll: true });
         void this._refreshDeviceLiveInfo(d.id, { force: true, passive: true }).then(() => {
             if (overlay.isConnected && !pollState.action) void this._upgradeDeviceOmtcFromModal(d.id, overlay, pollState, 'inspect');
@@ -2735,7 +2736,7 @@
             <div class="device-upgrade-dev-body">
                 <label class="device-upgrade-dev-field">
                     <span>${this.escHtml(this._deviceT('device_upgrade_mirror_label'))}</span>
-                    <select class="device-upgrade-dev-select" data-device-upgrade-mirror${dis}>${optionsHtml}</select>
+                    <select class="omt-dd device-upgrade-dev-select" data-device-upgrade-mirror${dis}>${optionsHtml}</select>
                 </label>
                 <input type="url" class="device-upgrade-dev-input" data-device-upgrade-mirror-custom hidden${dis} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${this.escAttr(this._deviceT('device_upgrade_mirror_placeholder'))}" aria-label="${this.escAttr(this._deviceT('device_upgrade_mirror_custom'))}">
                 <label class="device-upgrade-dev-field">
@@ -3367,7 +3368,34 @@
         for (const s of (this.sessions || [])) {
             if (s?.device_id === deviceId && s?.cwd) addRecentCwd(s.cwd);
         }
-        const llmCliExample = 'omtc agent claude -p my-provider';
+        const CLI_AGENT_CHOICES = [
+            { id: 'claude', label: 'Claude' },
+            { id: 'codex', label: 'Codex' },
+            { id: 'pi', label: 'Pi' },
+            { id: 'opencode', label: 'OpenCode' },
+            { id: 'agy', label: 'Antigravity' },
+            { id: 'qoder', label: 'Qoder' },
+        ];
+        const mapAgentIdToCli = (raw) => {
+            const k = String(raw || '').trim().toLowerCase();
+            if (k === 'claude' || k === 'claude-code') return 'claude';
+            if (k === 'codex') return 'codex';
+            if (k === 'pi') return 'pi';
+            if (k === 'opencode') return 'opencode';
+            if (k === 'agy' || k === 'antigravity') return 'agy';
+            if (k === 'qoder' || k === 'qodercli') return 'qoder';
+            return 'claude';
+        };
+        const initialCliAgent = mapAgentIdToCli(modalOpts?.agentId);
+        const initialCliProvider = (Array.isArray(deviceProviders) && deviceProviders[0]?.id)
+            ? String(deviceProviders[0].id)
+            : 'my-provider';
+        const formatLlmCliCmd = (agent, provId) => {
+            const ag = mapAgentIdToCli(agent);
+            const pid = String(provId || '').trim() || 'my-provider';
+            return `omtc agent ${ag} -p ${pid}`;
+        };
+        const llmCliExample = formatLlmCliCmd(initialCliAgent, initialCliProvider);
         const acpMemStats = this._deviceAcpMemoryStats?.get?.(deviceId) || null;
         const idlePresets = [60, 300, 600, 1800, 3600, 0];
         const idleIsCustom = !idlePresets.includes(acpPolicy.idle_sleep_secs);
@@ -3464,13 +3492,23 @@
             </div>
             <div data-agent-pane="providers" hidden>
                 ${supportsAcpPolicy ? '<div class="ds-llm-providers-panel" data-ds-llm-providers-panel></div>' : ''}
-                <div class="ds-acp-provider-guide">
+                <div class="ds-acp-provider-guide" data-ds-cli-guide>
                     <div class="ds-acp-provider-guide-head">
                         <span>${this.escHtml(this._deviceT('device_settings_acp_provider_guide_title'))}</span>
                         <button type="button" class="modal-btn ds-acp-provider-copy-btn" data-ds-copy-llm-cmd>${this.escHtml(this._deviceT('device_upgrade_omtc_copy_cmd'))}</button>
                     </div>
                     <div class="ds-acp-policy-hint">${this.escHtml(this._deviceT('device_settings_acp_provider_guide_desc'))}</div>
-                    <code class="ds-acp-provider-cmd">${this.escHtml(llmCliExample)}</code>
+                    <div class="ds-acp-provider-guide-controls">
+                        <div class="ds-acp-provider-agent-pills" role="radiogroup" aria-label="${this.escAttr(this._deviceT('device_settings_acp_provider_guide_agent_aria'))}" data-ds-cli-agent-group>
+                            ${CLI_AGENT_CHOICES.map((ch) => `<button type="button" class="ds-acp-provider-agent-pill${ch.id === initialCliAgent ? ' is-active' : ''}" data-ds-cli-agent="${this.escAttr(ch.id)}" aria-pressed="${ch.id === initialCliAgent ? 'true' : 'false'}">${this.escHtml(ch.label)}</button>`).join('')}
+                        </div>
+                        <div class="ds-acp-provider-guide-prov-wrap" data-ds-cli-prov-wrap${(Array.isArray(deviceProviders) && deviceProviders.length) ? '' : ' hidden'}>
+                            <select class="omt-dd" data-ds-cli-provider aria-label="${this.escAttr(this._deviceT('device_settings_acp_provider_guide_prov_aria'))}">
+                                ${(Array.isArray(deviceProviders) ? deviceProviders : []).map((p) => `<option value="${this.escAttr(p.id)}"${p.id === initialCliProvider ? ' selected' : ''}>${this.escHtml(p.name ? `${p.name} (${p.id})` : p.id)}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    <code class="ds-acp-provider-cmd" data-ds-cli-cmd>${this.escHtml(llmCliExample)}</code>
                 </div>
             </div>
             <div data-agent-pane="runtime" hidden>
@@ -3791,6 +3829,9 @@
             activateAgentSubtab(btn.dataset.agentPage);
         }));
 
+        let cliGuideAgent = initialCliAgent;
+        let cliGuideProvider = initialCliProvider;
+        let syncCliGuideProviders = null;
         const activate = (tab) => {
             currentTab = tab;
             overlay.querySelectorAll('[data-ds-tab]').forEach(btn => {
@@ -3828,6 +3869,7 @@
                         deviceInfo: d,
                         openAddProvider: Boolean(modalOpts?.openAddProvider),
                         agentId: String(modalOpts?.agentId || '').trim(),
+                        onProvidersChange: (latestProvs) => syncCliGuideProviders?.(latestProvs),
                     });
                 }
             }
@@ -4140,14 +4182,62 @@
                 markDirty('agent_model', false);
             });
         });
+        const cliGuideCmdEl = overlay.querySelector('[data-ds-cli-cmd]');
+        const cliGuideProvWrap = overlay.querySelector('[data-ds-cli-prov-wrap]');
+        const cliGuideProvSel = overlay.querySelector('[data-ds-cli-provider]');
+        const updateCliGuideCmd = () => {
+            const cmd = formatLlmCliCmd(cliGuideAgent, cliGuideProvider);
+            if (cliGuideCmdEl) cliGuideCmdEl.textContent = cmd;
+            return cmd;
+        };
+        syncCliGuideProviders = (provs) => {
+            const list = Array.isArray(provs) ? provs.filter((p) => p && p.id) : [];
+            if (cliGuideProvSel && cliGuideProvWrap) {
+                cliGuideProvSel.textContent = '';
+                for (const p of list) {
+                    const opt = document.createElement('option');
+                    opt.value = String(p.id);
+                    opt.textContent = p.name && p.name !== p.id ? `${p.name} (${p.id})` : String(p.id);
+                    cliGuideProvSel.appendChild(opt);
+                }
+                cliGuideProvWrap.hidden = list.length === 0;
+                if (list.length > 0) {
+                    const kept = list.some((p) => String(p.id) === cliGuideProvider);
+                    cliGuideProvider = kept ? cliGuideProvider : String(list[0].id);
+                    cliGuideProvSel.value = cliGuideProvider;
+                    window.__omtDropdowns?.mountOmtDropdownsIn?.(cliGuideProvWrap);
+                } else {
+                    cliGuideProvider = 'my-provider';
+                }
+            }
+            updateCliGuideCmd();
+        };
+        overlay.querySelectorAll('[data-ds-cli-agent]').forEach((pill) => {
+            pill.addEventListener('click', () => {
+                cliGuideAgent = mapAgentIdToCli(pill.getAttribute('data-ds-cli-agent'));
+                overlay.querySelectorAll('[data-ds-cli-agent]').forEach((other) => {
+                    const active = other === pill;
+                    other.classList.toggle('is-active', active);
+                    other.setAttribute('aria-pressed', active ? 'true' : 'false');
+                });
+                updateCliGuideCmd();
+            });
+        });
+        if (cliGuideProvSel) {
+            cliGuideProvSel.addEventListener('change', () => {
+                cliGuideProvider = String(cliGuideProvSel.value || '').trim() || 'my-provider';
+                updateCliGuideCmd();
+            });
+        }
         const copyLlmBtn = overlay.querySelector('[data-ds-copy-llm-cmd]');
         if (copyLlmBtn) {
             copyLlmBtn.addEventListener('click', async () => {
+                const cmd = updateCliGuideCmd();
                 try {
                     if (window.__omtShellBridge && typeof window.__omtShellBridge.writeClipboardText === 'function') {
-                        await window.__omtShellBridge.writeClipboardText(window, this._shellInfo, { text: llmCliExample });
+                        await window.__omtShellBridge.writeClipboardText(window, this._shellInfo, { text: cmd });
                     } else if (navigator.clipboard && navigator.clipboard.writeText) {
-                        await navigator.clipboard.writeText(llmCliExample);
+                        await navigator.clipboard.writeText(cmd);
                     }
                     this.showToast?.(this._deviceT('copied'));
                 } catch (_) {
@@ -5404,6 +5494,7 @@
                 }
                 window.__omtDropdowns?.mountOmtDropdownsIn?.(row);
             });
+            opts.onProvidersChange?.(latestProvs);
         };
 
         const makeEmptyModel = () => ({
@@ -5867,7 +5958,7 @@
             const form = document.createElement('div');
             form.className = 'ds-llm-editor';
 
-            // Searchable Provider Template Dropdown (collapsed by default)
+            // Searchable Provider Template Combobox (unified omt-cb control, exact match)
             const templates = this._llmProviderTemplates();
             const tplWrap = document.createElement('div');
             tplWrap.className = 'ds-llm-tpl-section';
@@ -5876,93 +5967,112 @@
             const tplLbl = document.createElement('span');
             tplLbl.className = 'ds-llm-tpl-label';
             tplLbl.textContent = tr('ds_llm_preset_label');
-            const tplInputWrap = document.createElement('div');
-            tplInputWrap.className = 'ds-llm-tpl-input-wrap';
-            const tplSearch = document.createElement('input');
-            tplSearch.type = 'text';
-            tplSearch.autocomplete = 'off';
-            tplSearch.className = 'ds-llm-tpl-search';
-            tplSearch.dataset.dsLlmTplSearch = '1';
-            tplSearch.placeholder = tr('ds_llm_tpl_placeholder');
-            const tplToggle = document.createElement('button');
-            tplToggle.type = 'button';
-            tplToggle.className = 'ds-llm-tpl-toggle';
-            tplToggle.dataset.dsLlmTplToggle = '1';
-            tplToggle.setAttribute('aria-haspopup', 'listbox');
-            tplToggle.setAttribute('aria-expanded', 'false');
-            tplToggle.textContent = '▾';
-            tplInputWrap.append(tplSearch, tplToggle);
-            tplCombo.append(tplLbl, tplInputWrap);
-
-            const tplMenu = document.createElement('div');
-            tplMenu.className = 'ds-llm-tpl-menu';
-            tplMenu.setAttribute('role', 'listbox');
-            tplMenu.dataset.dsLlmTplMenu = '1';
-            tplMenu.hidden = true;
-            const setTplMenuOpen = (open) => {
-                tplMenu.hidden = !open;
-                tplToggle.setAttribute('aria-expanded', String(open));
+            const applyTemplate = (tpl) => {
+                if (!tpl) return;
+                if (ed.isNew) ed.id = tpl.id;
+                ed.name = tpl.name;
+                ed.protocol = tpl.protocol;
+                ed.base_url = tpl.url;
+                ed.models = tpl.models.map(m => ({ ...m, thinking_levels: [...(m.thinking_levels || [])] }));
+                ed.testResult = null;
+                markDirty('llm_provider', true);
+                render();
             };
-            const renderTplOptions = (q = '') => {
-                tplMenu.textContent = '';
-                const needle = q.trim().toLowerCase();
-                let count = 0;
-                for (const tpl of templates) {
-                    const hay = `${tpl.label} ${tpl.name} ${tpl.id} ${tpl.alias || ''}`.toLowerCase();
-                    if (needle && !hay.includes(needle)) continue;
-                    count += 1;
-                    const opt = document.createElement('button');
-                    opt.type = 'button';
-                    opt.className = 'ds-llm-tpl-option';
-                    opt.setAttribute('role', 'option');
-                    opt.dataset.dsLlmTplOption = tpl.id;
-                    const leftTxt = document.createElement('span');
-                    leftTxt.textContent = tpl.label;
-                    const rightTxt = document.createElement('span');
-                    rightTxt.className = 'ds-llm-tpl-option-meta';
-                    rightTxt.textContent = [tpl.protocol === 'anthropic' ? 'Anthropic' : 'OpenAI', tpl.models?.[0]?.id || ''].filter(Boolean).join(' · ');
-                    opt.append(leftTxt, rightTxt);
-                    opt.addEventListener('click', () => {
-                        if (ed.isNew) ed.id = tpl.id;
-                        ed.name = tpl.name;
-                        ed.protocol = tpl.protocol;
-                        ed.base_url = tpl.url;
-                        ed.models = tpl.models.map(m => ({ ...m, thinking_levels: [...(m.thinking_levels || [])] }));
-                        ed.testResult = null;
-                        markDirty('llm_provider', true);
-                        setTplMenuOpen(false);
-                        render();
-                    });
-                    tplMenu.appendChild(opt);
-                }
-                if (count === 0) {
-                    const empty = document.createElement('div');
-                    empty.className = 'ds-acp-policy-hint';
-                    empty.style.padding = '4px 8px';
-                    empty.textContent = tr('ds_llm_tpl_no_match');
-                    tplMenu.appendChild(empty);
-                }
-            };
-            renderTplOptions();
-            tplSearch.addEventListener('focus', () => {
-                renderTplOptions(tplSearch.value);
-                setTplMenuOpen(true);
-            });
-            tplSearch.addEventListener('input', () => {
-                renderTplOptions(tplSearch.value);
-                setTplMenuOpen(true);
-            });
-            tplToggle.addEventListener('click', (ev) => {
-                ev.preventDefault();
-                ev.stopPropagation();
-                if (tplMenu.hidden) {
-                    renderTplOptions(tplSearch.value);
-                    setTplMenuOpen(true);
-                } else {
-                    setTplMenuOpen(false);
-                }
-            });
-            tplWrap.append(tplCombo, tplMenu);
+            const tplCandidates = templates.map((tpl) => ({
+                value: tpl.id,
+                label: tpl.label,
+                meta: [tpl.protocol === 'anthropic' ? 'Anthropic' : 'OpenAI', tpl.models?.[0]?.id || ''].filter(Boolean).join(' · '),
+                keywords: `${tpl.name} ${tpl.id} ${tpl.alias || ''}`,
+                tpl,
+            }));
+            if (window.__omtDropdowns && typeof window.__omtDropdowns.createCombobox === 'function') {
+                const cb = window.__omtDropdowns.createCombobox({
+                    mode: 'exact',
+                    candidates: tplCandidates,
+                    placeholder: tr('ds_llm_tpl_placeholder'),
+                    ariaLabel: tr('ds_llm_preset_label'),
+                    emptyText: tr('ds_llm_tpl_no_match'),
+                    className: 'ds-llm-tpl-input-wrap',
+                    inputClassName: 'ds-llm-tpl-search',
+                    inputDataset: { dsLlmTplSearch: '1' },
+                    toggleDataset: { dsLlmTplToggle: '1' },
+                    menuDataset: { dsLlmTplMenu: '1' },
+                    optionDatasetKey: 'dsLlmTplOption',
+                    onSelect: (cand) => applyTemplate(cand?.tpl),
+                });
+                tplCombo.append(tplLbl, cb.el);
+                tplWrap.appendChild(tplCombo);
+            } else {
+                const tplInputWrap = document.createElement('div');
+                tplInputWrap.className = 'omt-cb ds-llm-tpl-input-wrap';
+                const tplSearch = document.createElement('input');
+                tplSearch.type = 'text';
+                tplSearch.autocomplete = 'off';
+                tplSearch.className = 'omt-cb-input ds-llm-tpl-search';
+                tplSearch.dataset.dsLlmTplSearch = '1';
+                tplSearch.placeholder = tr('ds_llm_tpl_placeholder');
+                const tplToggle = document.createElement('button');
+                tplToggle.type = 'button';
+                tplToggle.className = 'omt-cb-toggle';
+                tplToggle.dataset.dsLlmTplToggle = '1';
+                tplToggle.setAttribute('aria-haspopup', 'listbox');
+                tplToggle.setAttribute('aria-expanded', 'false');
+                tplToggle.textContent = '▾';
+                const tplMenu = document.createElement('div');
+                tplMenu.className = 'omt-dd-menu omt-cb-menu';
+                tplMenu.setAttribute('role', 'listbox');
+                tplMenu.dataset.dsLlmTplMenu = '1';
+                tplMenu.hidden = true;
+                const setTplMenuOpen = (open) => {
+                    tplMenu.hidden = !open;
+                    tplToggle.setAttribute('aria-expanded', String(open));
+                };
+                const renderTplOptions = (q = '') => {
+                    tplMenu.textContent = '';
+                    const needle = q.trim().toLowerCase();
+                    let count = 0;
+                    for (const cand of tplCandidates) {
+                        const hay = `${cand.label} ${cand.keywords} ${cand.meta}`.toLowerCase();
+                        if (needle && !hay.includes(needle)) continue;
+                        count += 1;
+                        const opt = document.createElement('button');
+                        opt.type = 'button';
+                        opt.className = 'omt-dd-item omt-cb-item';
+                        opt.setAttribute('role', 'option');
+                        opt.dataset.dsLlmTplOption = cand.value;
+                        const leftTxt = document.createElement('span');
+                        leftTxt.className = 'omt-cb-item-label';
+                        leftTxt.textContent = cand.label;
+                        const rightTxt = document.createElement('span');
+                        rightTxt.className = 'omt-cb-item-meta';
+                        rightTxt.textContent = cand.meta;
+                        opt.append(leftTxt, rightTxt);
+                        opt.addEventListener('click', () => {
+                            setTplMenuOpen(false);
+                            applyTemplate(cand.tpl);
+                        });
+                        tplMenu.appendChild(opt);
+                    }
+                    if (count === 0) {
+                        const empty = document.createElement('div');
+                        empty.className = 'omt-cb-empty';
+                        empty.textContent = tr('ds_llm_tpl_no_match');
+                        tplMenu.appendChild(empty);
+                    }
+                };
+                renderTplOptions();
+                tplSearch.addEventListener('focus', () => { renderTplOptions(tplSearch.value); setTplMenuOpen(true); });
+                tplSearch.addEventListener('input', () => { renderTplOptions(tplSearch.value); setTplMenuOpen(true); });
+                tplToggle.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (tplMenu.hidden) { renderTplOptions(''); setTplMenuOpen(true); }
+                    else setTplMenuOpen(false);
+                });
+                tplInputWrap.append(tplSearch, tplToggle, tplMenu);
+                tplCombo.append(tplLbl, tplInputWrap);
+                tplWrap.appendChild(tplCombo);
+            }
             form.appendChild(tplWrap);
 
             // Core provider fields
@@ -6005,6 +6115,7 @@
             });
 
             const protoSel = document.createElement('select');
+            protoSel.className = 'omt-dd';
             protoSel.dataset.dsLlmInput = 'protocol';
             for (const [val, key] of [
                 ['openai', 'ds_llm_proto_openai'],
@@ -6184,6 +6295,7 @@
                     if (lv && !levelChoices.includes(lv)) levelChoices.push(lv);
                 }
                 const defThinkSel = document.createElement('select');
+                defThinkSel.className = 'omt-dd';
                 defThinkSel.dataset.dsLlmThinkDefault = '1';
                 const rebuildDefThinkOptions = () => {
                     const active = Array.isArray(m.thinking_levels) ? m.thinking_levels : [];
@@ -6392,6 +6504,7 @@
             footer.append(testBtn, cancelBtn, saveBtn);
             form.appendChild(footer);
             container.appendChild(form);
+            window.__omtDropdowns?.mountOmtDropdownsIn?.(form);
         };
 
         let autoOpenedAdd = false;

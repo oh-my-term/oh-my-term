@@ -9714,7 +9714,7 @@
             return btn;
         };
         const select = document.createElement('select');
-        select.className = 'agent-fold-page';
+        select.className = 'omt-dd agent-fold-page';
         select.setAttribute('aria-label', this._agentT('acp_fold_page'));
         for (let i = 1; i <= pages; i += 1) {
             const opt = document.createElement('option');
@@ -9729,6 +9729,7 @@
             select,
             makeArrow('next', 'acp_fold_next', '›', page + 1),
         );
+        window.__omtDropdowns?.mountOmtDropdownsIn?.(bar);
         return bar;
     }
 
@@ -12698,7 +12699,7 @@
         placeField.appendChild(placeLabel);
         const place = document.createElement('select');
         place.id = 'agentPlacementSelect';
-        place.className = 'agent-select';
+        place.className = 'omt-dd agent-select';
         for (const name of ['dock', 'page', 'window']) {
             if (name === 'window' && !this._agentPlacementAllowed(name)) continue;
             const option = document.createElement('option');
@@ -12708,7 +12709,10 @@
         }
         place.value = this._agentPlacement();
         placeField.appendChild(place);
-        if (!this.isMobile) section.appendChild(placeField);
+        if (!this.isMobile) {
+            section.appendChild(placeField);
+            window.__omtDropdowns?.mountOmtDropdownsIn?.(placeField);
+        }
         place.addEventListener('change', () => {
             const ok = this._agentStorePlacement(place.value);
             status.textContent = this._agentT(ok ? 'agent_place_saved' : 'agent_storage_error');
