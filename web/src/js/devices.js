@@ -5388,6 +5388,17 @@
                 { id: 'anthropic/claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: 1000000, effective_context_window: 400000, max_output_tokens: 64000 },
                 { id: 'openai/gpt-6.1-sol', display_name: 'GPT-6.1 Sol', supports_vision: true, thinking_levels: ['low', 'medium', 'high'], default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },
             ] },
+            { id: 'opencode', label: 'OpenCode', name: 'OpenCode', url: 'https://opencode.ai/inference/anthropic', protocol: 'anthropic', alias: 'opencode zen inference 聚合', models: [
+                { id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6', supports_vision: true, thinking_levels: ['low', 'medium', 'high', 'max'], default_thinking_level: 'medium', context_window: 1000000, effective_context_window: 400000, max_output_tokens: 64000 },
+                { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6', supports_vision: true, thinking_levels: ['low', 'medium', 'high', 'max'], default_thinking_level: 'high', context_window: 1000000, effective_context_window: 400000, max_output_tokens: 64000 },
+                { id: 'deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },
+            ] },
+            { id: 'opencode-go', label: 'OpenCode Go', name: 'OpenCode Go', url: 'https://opencode.ai/inference/go/anthropic', protocol: 'anthropic', alias: 'opencode go zen inference coding', models: [
+                { id: 'deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },
+                { id: 'glm-5.3-flash', display_name: 'GLM-5.3 Flash', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },
+                { id: 'kimi-k3', display_name: 'Kimi K3', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },
+                { id: 'mimo-v2.6-pro', display_name: 'MiMo V2.6 Pro', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },
+            ] },
             { id: 'zhipu', label: '智谱（bigmodel.cn）', name: '智谱', url: 'https://open.bigmodel.cn/api/anthropic', protocol: 'anthropic', alias: 'zhipu 智谱 glm bigmodel', models: [
                 { id: 'glm-5.3-flashx', display_name: 'GLM-5.3 FlashX', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },
                 { id: 'glm-5.3-flash', display_name: 'GLM-5.3 Flash', supports_vision: true, thinking_levels: STD_THINK, default_thinking_level: 'medium', context_window: DEF_CTX, effective_context_window: 200000, max_output_tokens: DEF_OUT },

@@ -1982,6 +1982,17 @@
                 { id: 'openai/gpt-6.1-sol', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
                 { id: 'anthropic/claude-sonnet-5-5', ctx: 200000, out: 64000 },
             ] },
+            { label: 'OpenCode', name: 'OpenCode', keys: 'https://opencode.ai/auth', url: 'https://opencode.ai/inference/anthropic', protocol: 'anthropic', alias: 'opencode zen inference 聚合', models: [
+                { id: 'claude-sonnet-4-6', ctx: 1000000, out: 64000, vision: true },
+                { id: 'claude-opus-4-6', ctx: 1000000, out: 64000, vision: true },
+                { id: 'deepseek-v4.1-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
+            { label: 'OpenCode Go', name: 'OpenCode Go', keys: 'https://opencode.ai/auth', url: 'https://opencode.ai/inference/go/anthropic', protocol: 'anthropic', alias: 'opencode go zen inference coding', models: [
+                { id: 'deepseek-v4.1-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'kimi-k3', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+                { id: 'mimo-v2.6-pro', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
+            ] },
             { label: '智谱（bigmodel.cn）', name: '智谱', keys: 'https://open.bigmodel.cn/usercenter/apikeys', url: 'https://open.bigmodel.cn/api/paas/v4', protocol: 'openai', alias: 'zhipu 智谱 glm bigmodel', models: [
                 { id: 'glm-5.3-flashx', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
                 { id: 'glm-5.3-flash', ctx: DEFAULT_CTX, out: DEFAULT_OUT },
