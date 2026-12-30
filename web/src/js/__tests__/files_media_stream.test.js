@@ -230,4 +230,56 @@ describe('Streaming media preview (omt-media://) & backward-compatible fallback'
         scrubber.dispatchEvent(new MouseEvent('pointerup', { clientX: 250, bubbles: true }));
         expect(scrubber.classList.contains('is-scrubbing')).toBe(false);
     });
+
+    it('boosts to 2x on long-press over stage, restores previous speed on release, and toggles native Tauri screen fullscreen', async () => {
+        vi.useFakeTimers();
+        try {
+            let nativeFs = false;
+            const setFullscreen = vi.fn(async (flag) => { nativeFs = Boolean(flag); });
+            const isFullscreen = vi.fn(async () => nativeFs);
+            const app = createApp({
+                tauri: {
+                    core: { invoke: vi.fn() },
+                    event: { listen: vi.fn() },
+                    window: { getCurrentWindow: () => ({ isFullscreen, setFullscreen }) },
+                },
+            });
+            const viewEl = document.getElementById('fileViewContent');
+            app._mountVideoPlayer(viewEl, { src: 'blob:demo', name: 'demo.mp4', mime: 'video/mp4', isStream: false });
+
+            const video = viewEl.querySelector('video.file-media-preview');
+            const stage = viewEl.querySelector('[data-file-video-stage]');
+            const hud = viewEl.querySelector('[data-file-video-hud]');
+            const speedBtn = viewEl.querySelector('[data-video-act="speed-toggle"]');
+            const fsBtn = viewEl.querySelector('[data-video-fs-btn]');
+            Object.defineProperty(video, 'paused', { configurable: true, value: false });
+            video.playbackRate = 1.25;
+
+            // Long-press >= 320ms boosts playbackRate to 2 and shows sticky HUD.
+            stage.dispatchEvent(new MouseEvent('pointerdown', { clientX: 100, clientY: 100, button: 0, bubbles: true }));
+            vi.advanceTimersByTime(320);
+            expect(video.playbackRate).toBe(2);
+            expect(hud.hidden).toBe(false);
+            expect(hud.textContent).toBe('2× »');
+            expect(speedBtn.textContent).toBe('2×');
+
+            // Releasing restores previous 1.25x speed and suppresses the trailing tap click.
+            stage.dispatchEvent(new MouseEvent('pointerup', { clientX: 100, clientY: 100, bubbles: true }));
+            expect(video.playbackRate).toBe(1.25);
+            expect(hud.hidden).toBe(true);
+            expect(speedBtn.textContent).toBe('1.25×');
+
+            // Entering fullscreen calls Tauri native window setFullscreen(true) for true OS screen fullscreen.
+            fsBtn.click();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(setFullscreen).toHaveBeenCalledWith(true);
+
+            // Exiting fullscreen restores OS window fullscreen back to false.
+            fsBtn.click();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(setFullscreen).toHaveBeenCalledWith(false);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });

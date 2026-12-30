@@ -8704,6 +8704,22 @@ svg[stroke="currentColor"] {
             cursor: pointer;
         }
         .file-video-speed-wrap { position: relative; }
+        .file-video-speed-btn.is-boosted {
+            background: var(--omt-accent-soft);
+            border-color: var(--omt-accent);
+            color: var(--omt-accent);
+            font-weight: 600;
+        }
+        .file-video-hud.is-hold-boost {
+            top: 14px;
+            bottom: auto;
+            transform: translateX(-50%);
+            background: color-mix(in srgb, var(--omt-overlay) 82%, transparent);
+            color: var(--omt-accent);
+            border: 1px solid color-mix(in srgb, var(--omt-accent) 55%, transparent);
+            font-weight: 600;
+            letter-spacing: 0.02em;
+        }
         .file-video-speed-menu {
             position: absolute;
             bottom: calc(100% + 6px);

@@ -3466,12 +3466,21 @@
         const setTrusted = (el, html) => {
             if (el) el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
         };
-        const showHud = (text) => {
+        const showHud = (text, { sticky = false } = {}) => {
             if (!hudEl || !text) return;
             hudEl.textContent = text;
             hudEl.hidden = false;
             clearTimeout(hudTimer);
-            hudTimer = setTimeout(() => { hudEl.hidden = true; }, 750);
+            if (!sticky) {
+                hudTimer = setTimeout(() => { hudEl.hidden = true; }, 750);
+            }
+        };
+        const hideHud = () => {
+            clearTimeout(hudTimer);
+            if (hudEl) {
+                hudEl.hidden = true;
+                hudEl.classList.remove('is-hold-boost');
+            }
         };
         const clampPan = () => {
             if (zoom <= 1) {
@@ -3555,20 +3564,36 @@
             syncProgressUi();
             showHud((delta > 0 ? '+' : '') + delta + 's');
         };
-        const setSpeed = (rate) => {
+        const setSpeed = (rate, { silent = false } = {}) => {
             const next = Number(rate) || 1;
             try { video.playbackRate = next; } catch (e) {}
-            if (speedBtn) speedBtn.textContent = next + '×';
+            if (speedBtn) {
+                speedBtn.textContent = next + '×';
+                speedBtn.classList.toggle('is-boosted', Math.abs(next - 1) > 0.001);
+            }
             speedMenu?.querySelectorAll('[data-video-rate]').forEach((btn) => {
                 btn.classList.toggle('is-active', Number(btn.getAttribute('data-video-rate')) === next);
             });
             if (speedMenu) speedMenu.hidden = true;
-            showHud(next + '×');
+            if (!silent) showHud(next + '×');
         };
+        const getTauriWindow = () => {
+            try {
+                const winApi = window.__TAURI__?.window;
+                if (winApi && typeof winApi.getCurrentWindow === 'function') {
+                    return winApi.getCurrentWindow();
+                }
+            } catch (_) {}
+            return null;
+        };
+        let enteredTauriWindowFs = false;
+        let wasWindowFullscreenBeforeVideo = false;
+        let fsTransitionToken = 0;
         const setFullscreen = (next) => {
             const want = !!next;
             if (want === isFullscreen) return;
             isFullscreen = want;
+            const myToken = ++fsTransitionToken;
             shell.classList.toggle('is-pseudo-fullscreen', isFullscreen);
             shell.classList.remove('is-controls-hidden');
             setTrusted(fsBtn, isFullscreen ? fsExitSvg : fsEnterSvg);
@@ -3578,20 +3603,55 @@
                 : t('files_fullscreen', 'Fullscreen');
             fsBtn?.setAttribute('title', fsLabel);
             fsBtn?.setAttribute('aria-label', fsLabel);
+            const requestDomFullscreen = () => {
+                const reqFs = shell.requestFullscreen || shell.webkitRequestFullscreen;
+                if (typeof reqFs === 'function') {
+                    Promise.resolve(reqFs.call(shell)).catch(() => {});
+                }
+            };
             if (isFullscreen) {
                 if (typeof this._registerPopupEscape === 'function') {
                     unregEsc = this._registerPopupEscape(shell, () => setFullscreen(false));
                 }
-                if (typeof shell.requestFullscreen === 'function') {
-                    Promise.resolve(shell.requestFullscreen()).catch(() => {});
+                const tauriWin = getTauriWindow();
+                if (tauriWin && typeof tauriWin.setFullscreen === 'function') {
+                    Promise.resolve(
+                        typeof tauriWin.isFullscreen === 'function' ? tauriWin.isFullscreen() : false
+                    ).then((alreadyFs) => {
+                        if (myToken !== fsTransitionToken || !isFullscreen) return;
+                        wasWindowFullscreenBeforeVideo = Boolean(alreadyFs);
+                        if (!wasWindowFullscreenBeforeVideo) {
+                            return Promise.resolve(tauriWin.setFullscreen(true)).then(() => {
+                                if (myToken === fsTransitionToken && isFullscreen) {
+                                    enteredTauriWindowFs = true;
+                                } else {
+                                    Promise.resolve(tauriWin.setFullscreen(false)).catch(() => {});
+                                }
+                            });
+                        }
+                    }).catch(() => {
+                        if (myToken === fsTransitionToken && isFullscreen) requestDomFullscreen();
+                    });
+                } else {
+                    requestDomFullscreen();
                 }
             } else {
                 if (unregEsc) {
                     try { unregEsc(); } catch (e) {}
                     unregEsc = null;
                 }
-                if (enteredNativeFs && document.fullscreenElement === shell && typeof document.exitFullscreen === 'function') {
-                    Promise.resolve(document.exitFullscreen()).catch(() => {});
+                if (enteredTauriWindowFs && !wasWindowFullscreenBeforeVideo) {
+                    enteredTauriWindowFs = false;
+                    const tauriWin = getTauriWindow();
+                    if (tauriWin && typeof tauriWin.setFullscreen === 'function') {
+                        Promise.resolve(tauriWin.setFullscreen(false)).catch(() => {});
+                    }
+                }
+                wasWindowFullscreenBeforeVideo = false;
+                const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+                const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+                if (enteredNativeFs && fsEl === shell && typeof exitFs === 'function') {
+                    Promise.resolve(exitFs.call(document)).catch(() => {});
                 }
                 enteredNativeFs = false;
             }
@@ -3599,7 +3659,8 @@
         };
 
         const onFullscreenChange = () => {
-            if (document.fullscreenElement === shell) {
+            const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+            if (fsEl === shell) {
                 enteredNativeFs = true;
                 if (!isFullscreen) setFullscreen(true);
             } else if (enteredNativeFs && isFullscreen) {
@@ -3608,6 +3669,7 @@
             }
         };
         document.addEventListener('fullscreenchange', onFullscreenChange);
+        document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
         const onDocClick = (ev) => {
             if (speedMenu && !speedMenu.hidden && !ev.target.closest?.('.file-video-speed-wrap')) {
@@ -3794,6 +3856,7 @@
         });
 
         // Stage gestures: wheel zoom, pinch-to-zoom, drag-to-pan when zoomed,
+        // long-press (>=320ms) for temporary 2x fast-forward,
         // single tap (play/pause in inline, toggle chrome in fullscreen),
         // double tap left/right (-10s / +10s) or center (toggle 2x zoom).
         let panLast = null;
@@ -3801,6 +3864,37 @@
         let pinching = false;
         let pinchDist0 = 0;
         let pinchZoom0 = 1;
+        let holdTimer = null;
+        let holdActive = false;
+        let holdPointerId = null;
+        let holdStartPos = null;
+        let holdPrevRate = 1;
+        let holdWasPaused = false;
+        let suppressNextStageClick = false;
+        const cancelHoldTimer = () => {
+            if (holdTimer) {
+                clearTimeout(holdTimer);
+                holdTimer = null;
+            }
+        };
+        const endHoldBoost = () => {
+            cancelHoldTimer();
+            holdPointerId = null;
+            holdStartPos = null;
+            if (!holdActive) return;
+            holdActive = false;
+            shell.classList.remove('is-hold-speed');
+            try { video.playbackRate = holdPrevRate; } catch (e) {}
+            if (speedBtn) {
+                speedBtn.textContent = holdPrevRate + '×';
+                speedBtn.classList.toggle('is-boosted', Math.abs(holdPrevRate - 1) > 0.001);
+            }
+            if (holdWasPaused) {
+                try { video.pause?.(); } catch (e) {}
+            }
+            hideHud();
+            syncPlayUi();
+        };
         const pinchDist = (touches) => Math.hypot(
             touches[0].clientX - touches[1].clientX,
             touches[0].clientY - touches[1].clientY,
@@ -3810,15 +3904,47 @@
             zoom = Math.max(1, Math.min(4, zoom * (ev.deltaY < 0 ? 1.15 : 1 / 1.15)));
             applyTransform(true);
         }, { passive: false });
+        stage.addEventListener('contextmenu', (ev) => {
+            if (holdActive || holdTimer) ev.preventDefault();
+        });
         stage.addEventListener('pointerdown', (ev) => {
             if (ev.target.closest?.('button') || pinching) return;
+            if (ev.button !== undefined && ev.button !== 0) return;
             dragMoved = 0;
+            holdPointerId = ev.pointerId ?? null;
+            holdStartPos = { x: ev.clientX, y: ev.clientY };
+            cancelHoldTimer();
+            holdTimer = setTimeout(() => {
+                holdTimer = null;
+                if (pinching || !document.contains(shell)) return;
+                holdActive = true;
+                suppressNextStageClick = true;
+                holdPrevRate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
+                holdWasPaused = Boolean(video.paused && !video.ended);
+                shell.classList.add('is-hold-speed');
+                try { video.playbackRate = 2; } catch (e) {}
+                if (holdWasPaused) {
+                    const p = video.play?.();
+                    if (p && typeof p.catch === 'function') p.catch(() => {});
+                }
+                if (speedBtn) {
+                    speedBtn.textContent = '2×';
+                    speedBtn.classList.add('is-boosted');
+                }
+                if (hudEl) hudEl.classList.add('is-hold-boost');
+                showHud('2× »', { sticky: true });
+                syncPlayUi();
+            }, 320);
             if (zoom <= 1) return;
             panLast = { x: ev.clientX, y: ev.clientY };
             stage.classList.add('dragging');
             try { stage.setPointerCapture(ev.pointerId); } catch (e) {}
         });
         stage.addEventListener('pointermove', (ev) => {
+            if (holdStartPos && holdTimer && (holdPointerId === null || ev.pointerId === holdPointerId)) {
+                const moved = Math.hypot(ev.clientX - holdStartPos.x, ev.clientY - holdStartPos.y);
+                if (moved > 10) cancelHoldTimer();
+            }
             if (!panLast || pinching) return;
             const dx = ev.clientX - panLast.x;
             const dy = ev.clientY - panLast.y;
@@ -3831,11 +3957,14 @@
         const endPan = () => {
             panLast = null;
             stage.classList.remove('dragging');
+            endHoldBoost();
         };
         stage.addEventListener('pointerup', endPan);
         stage.addEventListener('pointercancel', endPan);
+        window.addEventListener('blur', endHoldBoost);
         stage.addEventListener('touchstart', (ev) => {
             if (ev.touches.length !== 2) return;
+            endHoldBoost();
             pinching = true;
             panLast = null;
             pinchDist0 = pinchDist(ev.touches);
@@ -3852,6 +3981,11 @@
         stage.addEventListener('touchcancel', endPinch);
 
         stage.addEventListener('click', (ev) => {
+            if (suppressNextStageClick) {
+                suppressNextStageClick = false;
+                dragMoved = 0;
+                return;
+            }
             if (ev.target.closest?.('button') || dragMoved >= 6) {
                 dragMoved = 0;
                 return;
@@ -3888,9 +4022,12 @@
         syncProgressUi();
 
         state._fileVideoCleanup = () => {
+            endHoldBoost();
             clearTimeout(hudTimer);
             clearTimeout(tapTimer);
+            window.removeEventListener('blur', endHoldBoost);
             document.removeEventListener('fullscreenchange', onFullscreenChange);
+            document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
             document.removeEventListener('click', onDocClick);
             document.removeEventListener('keydown', onKeyDown, true);
             if (isFullscreen) setFullscreen(false);
