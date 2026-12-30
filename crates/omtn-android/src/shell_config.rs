@@ -127,6 +127,8 @@ pub struct ShellInfo {
     /// shell; no OMTN_CONTRACT bump (capability-bit pattern).
     pub files_save: bool,
     pub files_save_as: bool,
+    /// `save_file_write` accepts Tauri v2 raw binary IPC payloads (zero Base64).
+    pub files_save_raw: bool,
     /// Peer transfer is desktop-only in Phase 1 (mobile lands in Phase 3);
     /// the bit stays false until the Android/iOS service ships.
     pub peer_transfer: bool,
@@ -396,6 +398,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         official_mirror_auto: true,
         files_save: cfg!(target_os = "android"),
         files_save_as: false,
+        files_save_raw: cfg!(target_os = "android"),
         // gitea #19 Phase 3: direct peer transfer on mobile. Store builds
         // additionally gate the UI on the billing entitlement (web paywall);
         // direct/sideload builds expose no billing capability and are

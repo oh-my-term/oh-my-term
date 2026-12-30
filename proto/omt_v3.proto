@@ -400,6 +400,11 @@ message FileDownloadStartBody {
   // Optional expected total file size from the prior attempt; if the file
   // changed size on disk, omtc resets resume_offset to 0.
   uint64 expected_size = 4;
+  // Optional sliding-window credit limit in bytes requested by the receiver
+  // (0 = no flow-control limit, legacy behavior). When supported, omtc echoes
+  // the clamped active window in FileDownloadStartRespBody.window_bytes and
+  // pauses sending once `bytes_streamed - acked_bytes >= window_bytes`.
+  uint64 window_bytes  = 5;
 }
 
 message FileDownloadStartRespBody {
@@ -412,6 +417,10 @@ message FileDownloadStartRespBody {
   // Actual starting byte offset honored by omtc (0 when starting fresh or
   // when an older omtc omits this field).
   uint64 resume_offset = 6;
+  // Effective sliding-window size in bytes honored by omtc (0 when disabled
+  // or when an older omtc omits this field; clients MUST NOT send ack frames
+  // unless window_bytes > 0).
+  uint64 window_bytes  = 7;
 }
 
 message FileDownloadChunkBody {
@@ -424,6 +433,11 @@ message FileDownloadChunkBody {
 message FileTransferCancelBody {
   string transfer_id = 1;
   string reason      = 2;   // human-readable reason for logs; not for programmatic dispatch
+  // Optional download sliding-window ack (> 0): when non-zero, advances the
+  // receiver's committed byte watermark instead of cancelling the transfer.
+  // Sent ONLY after omtc advertised window_bytes > 0; rides TYPE_FILE_TRANSFER_CANCEL
+  // so it traverses older omts relays without triggering unknown-MsgType denial.
+  uint64 acked_bytes = 3;
 }
 
 message AuthBody {

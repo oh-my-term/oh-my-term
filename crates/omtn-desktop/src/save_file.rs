@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub struct SaveFileState {
@@ -33,6 +33,10 @@ struct Entry {
     /// staged writes without touching another window's transfer.
     owner_label: String,
     staging_path: PathBuf,
+    /// Open write handle for the staging file while in Writing state: avoids
+    /// `open(append) + close` on every `save_file_write` chunk, and on Unix
+    /// same-FS commits becomes `committed_handle` directly after `rename`.
+    staging_file: Option<Arc<Mutex<std::fs::File>>>,
     name: String,
     /// Carried for shell-shape parity with the Android arm (MediaStore needs
     /// it there); a filesystem placement needs no mime on desktop.
@@ -108,6 +112,7 @@ pub(crate) fn remember_peer_download(
             profile_id: profile_id.to_string(),
             owner_label: owner_label.to_string(),
             staging_path: PathBuf::new(),
+            staging_file: None,
             name: String::new(),
             mime: String::new(),
             committed_path: Some(path),
@@ -365,7 +370,7 @@ fn create_staging_file(base: &std::path::Path) -> Result<(PathBuf, std::fs::File
             n => base.with_extension(format!("part.{n}")),
         };
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -469,13 +474,14 @@ pub async fn save_file_begin(
     let staging_base = dir.join(format!("{}{handle}.part", staging_prefix()));
     // Exclusive create: the path actually created is registered (a collision
     // falls back to `.part.N`, see create_staging_file).
-    let (staging_path, _file) = create_staging_file(&staging_base)?;
+    let (staging_path, staging_file) = create_staging_file(&staging_base)?;
     entries.insert(
         handle.clone(),
         Entry {
             profile_id,
             owner_label: window.label().to_string(),
             staging_path,
+            staging_file: Some(Arc::new(Mutex::new(staging_file))),
             name,
             mime,
             committed_path: None,
@@ -487,29 +493,110 @@ pub async fn save_file_begin(
     Ok(handle)
 }
 
-/// #[tauri::command] — append one base64 chunk (~1 MiB raw from omta).
+enum DecodedWrite<'a> {
+    Borrowed { handle: String, bytes: &'a [u8] },
+    Owned { handle: String, bytes: Vec<u8> },
+}
+
+impl<'a> DecodedWrite<'a> {
+    fn handle(&self) -> &str {
+        match self {
+            Self::Borrowed { handle, .. } | Self::Owned { handle, .. } => handle,
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed { bytes, .. } => bytes,
+            Self::Owned { bytes, .. } => bytes,
+        }
+    }
+}
+
+/// Decode a self-contained `[u16 BE handle_len][handle utf-8][payload]` raw frame.
+fn decode_raw_save_frame(buf: &[u8]) -> Result<(String, &[u8]), String> {
+    if buf.len() < 2 {
+        return Err("malformed raw save chunk: missing handle length".to_string());
+    }
+    let handle_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if handle_len == 0 || buf.len() < 2 + handle_len {
+        return Err("malformed raw save chunk: invalid handle framing".to_string());
+    }
+    let handle = std::str::from_utf8(&buf[2..2 + handle_len])
+        .map_err(|_| "malformed raw save chunk: invalid handle utf-8".to_string())?
+        .to_string();
+    Ok((handle, &buf[2 + handle_len..]))
+}
+
+/// Decode a `save_file_write` IPC payload.
+/// - Raw binary path (zero Base64 / zero JSON): either `x-save-handle` header
+///   with raw body bytes, OR self-contained `[u16 BE handle_len][handle][bytes]`.
+/// - Legacy JSON path (older omta): `{ handle, chunkB64 }` (or `chunk_b64`).
+fn decode_write_request<'a>(
+    request: &'a tauri::ipc::Request<'a>,
+) -> Result<DecodedWrite<'a>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(buf) => {
+            if let Some(hdr) = request
+                .headers()
+                .get("x-save-handle")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(DecodedWrite::Borrowed {
+                    handle: hdr.to_string(),
+                    bytes: buf.as_slice(),
+                });
+            }
+            let (handle, bytes) = decode_raw_save_frame(buf.as_slice())?;
+            Ok(DecodedWrite::Borrowed { handle, bytes })
+        }
+        tauri::ipc::InvokeBody::Json(val) => {
+            let handle = val
+                .get("handle")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing handle".to_string())?
+                .to_string();
+            let chunk_b64 = val
+                .get("chunkB64")
+                .or_else(|| val.get("chunk_b64"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing chunkB64".to_string())?;
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(chunk_b64.as_bytes())
+                .map_err(|e| format!("bad base64 chunk: {e}"))?;
+            Ok(DecodedWrite::Owned { handle, bytes })
+        }
+    }
+}
+
+/// #[tauri::command] — append one chunk to the staged file.
+/// Supports both Tauri v2 raw binary IPC (zero Base64) and legacy Base64 JSON.
 #[tauri::command]
 pub async fn save_file_write(
     state: tauri::State<'_, SaveFileState>,
     window: tauri::WebviewWindow,
-    handle: String,
-    chunk_b64: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
     let profile_id = crate::require_window_profile(&window)?.id;
-    let staging_path = {
+    let payload = decode_write_request(&request)?;
+    let handle = payload.handle();
+    let (staging_path, staging_file) = {
         let entries = state.entries.lock().unwrap();
-        match entries.get(&handle) {
+        match entries.get(handle) {
             Some(Entry {
                 staging_path,
+                staging_file,
                 profile_id: owner,
                 committed_path: None,
                 ..
-            }) if *owner == profile_id => staging_path.clone(),
-            Some(_) if entries
-                .get(&handle)
-                .is_none_or(|e| e.profile_id != profile_id) =>
+            }) if *owner == profile_id => (staging_path.clone(), staging_file.clone()),
+            Some(_)
+                if entries
+                    .get(handle)
+                    .is_none_or(|e| e.profile_id != profile_id) =>
             {
-                return Err("unknown save handle".to_string())
+                return Err("unknown save handle".to_string());
             }
             Some(Entry {
                 committed_path: Some(_),
@@ -518,20 +605,28 @@ pub async fn save_file_write(
             _ => return Err("unknown save handle".to_string()),
         }
     };
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(chunk_b64.as_bytes())
-        .map_err(|e| format!("bad base64 chunk: {e}"))?;
+    let bytes = payload.bytes();
+    if bytes.is_empty() {
+        return Ok(());
+    }
     use std::io::Write;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&staging_path)
-        .and_then(|mut f| f.write_all(&bytes))
-        .map_err(|e| format!("staging write failed: {e}"))
+    if let Some(file_arc) = staging_file {
+        let mut f = file_arc.lock().unwrap();
+        f.write_all(bytes)
+            .map_err(|e| format!("staging write failed: {e}"))
+    } else {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&staging_path)
+            .and_then(|mut f| f.write_all(bytes))
+            .map_err(|e| format!("staging write failed: {e}"))
+    }
 }
 
-/// #[tauri::command] — copy the staged bytes into Downloads (dedupe " (n)")
-/// and drop the staging file. Returns the absolute saved path.
+/// #[tauri::command] — place the staged bytes into Downloads (dedupe " (n)")
+/// and drop the staging file. Prefers atomic same-filesystem `rename` on Unix
+/// (zero-copy) and falls back to streaming copy across mounts / on Windows.
+/// Returns the absolute saved path.
 #[tauri::command]
 pub async fn save_file_commit(
     state: tauri::State<'_, SaveFileState>,
@@ -539,21 +634,21 @@ pub async fn save_file_commit(
     handle: String,
 ) -> Result<String, String> {
     let profile_id = crate::require_window_profile(&window)?.id;
-    let (staging_path, name) = {
-        let entries = state.entries.lock().unwrap();
-        match entries.get(&handle) {
-            Some(Entry {
-                staging_path,
-                name,
-                profile_id: owner,
-                committed_path: None,
-                ..
-            }) if *owner == profile_id => (staging_path.clone(), name.clone()),
-            Some(_) if entries
-                .get(&handle)
-                .is_none_or(|e| e.profile_id != profile_id) =>
-            {
-                return Err("unknown save handle".to_string())
+    let (staging_path, staging_file, name) = {
+        let mut entries = state.entries.lock().unwrap();
+        match entries.get_mut(&handle) {
+            Some(entry) if entry.profile_id == profile_id && entry.committed_path.is_none() => {
+                // On Windows, close the staging handle before copy/remove so
+                // remove_file cannot fail with sharing violation. On Unix,
+                // keep it cloned so a same-FS rename reuses the exact fd.
+                #[cfg(not(unix))]
+                let sf = entry.staging_file.take();
+                #[cfg(unix)]
+                let sf = entry.staging_file.clone();
+                (entry.staging_path.clone(), sf, entry.name.clone())
+            }
+            Some(entry) if entry.profile_id != profile_id => {
+                return Err("unknown save handle".to_string());
             }
             Some(Entry {
                 committed_path: Some(_),
@@ -562,28 +657,64 @@ pub async fn save_file_commit(
             _ => return Err("unknown save handle".to_string()),
         }
     };
+    if let Some(ref file_arc) = staging_file {
+        file_arc
+            .lock()
+            .unwrap()
+            .sync_all()
+            .map_err(|e| format!("cannot flush staging file: {e}"))?;
+    }
     let downloads = dirs::download_dir()
         .or_else(dirs::home_dir)
         .ok_or("cannot resolve the Downloads directory")?;
     let (target, mut target_file) = claim_target(&downloads, &name)?;
-    let copy_result = (|| -> Result<(), String> {
-        let mut staged = std::fs::File::open(&staging_path)
-            .map_err(|e| format!("cannot reopen staging file: {e}"))?;
-        std::io::copy(&mut staged, &mut target_file)
-            .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+
+    #[cfg(unix)]
+    let renamed_handle: Option<std::fs::File> = if let Some(ref file_arc) = staging_file {
+        match std::fs::rename(&staging_path, &target) {
+            Ok(()) => {
+                let cloned = file_arc
+                    .lock()
+                    .unwrap()
+                    .try_clone()
+                    .map_err(|e| format!("cannot clone committed handle: {e}"))?;
+                Some(cloned)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let renamed_handle: Option<std::fs::File> = None;
+
+    let final_handle = if let Some(renamed) = renamed_handle {
+        // Same-FS rename replaced our 0-byte placeholder atomically; drop the
+        // placeholder fd and pin the renamed staging fd (same inode, 0o600).
+        drop(target_file);
+        renamed
+    } else {
+        drop(staging_file);
+        let copy_result = (|| -> Result<(), String> {
+            let mut staged = std::fs::File::open(&staging_path)
+                .map_err(|e| format!("cannot reopen staging file: {e}"))?;
+            std::io::copy(&mut staged, &mut target_file)
+                .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+            target_file
+                .sync_all()
+                .map_err(|e| format!("cannot flush {}: {e}", target.display()))?;
+            Ok(())
+        })();
+        if let Err(e) = copy_result {
+            // Never leave a claimed-but-partial target behind: drop OUR file,
+            // keep the staging bytes (the handle is still Writing, so the page
+            // can retry the commit).
+            let _ = std::fs::remove_file(&target);
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&staging_path);
         target_file
-            .sync_all()
-            .map_err(|e| format!("cannot flush {}: {e}", target.display()))?;
-        Ok(())
-    })();
-    if let Err(e) = copy_result {
-        // Never leave a claimed-but-partial target behind: drop OUR file,
-        // keep the staging bytes (the handle is still Writing, so the page
-        // can retry the commit).
-        let _ = std::fs::remove_file(&target);
-        return Err(e);
-    }
-    let _ = std::fs::remove_file(&staging_path);
+    };
     // r3 (issue #16 W5-07): KEEP the handle we wrote through — while it
     // stays open the committed inode cannot be freed and reused, so the
     // pre-open re-check (`fstat(handle)` vs `stat(path)`) cannot be fooled
@@ -593,10 +724,11 @@ pub async fn save_file_commit(
     // identity check alone cannot see a same-inode in-place rewrite — and
     // stamp the commit time for the bounded-history reaper, which runs now
     // (this commit may itself push older handles out of the window).
-    let committed_stat = committed_stat_of(&target_file);
+    let committed_stat = committed_stat_of(&final_handle);
     if let Some(entry) = state.entries.lock().unwrap().get_mut(&handle) {
+        entry.staging_file = None;
         entry.committed_path = Some(target.clone());
-        entry.committed_handle = Some(target_file);
+        entry.committed_handle = Some(final_handle);
         entry.committed_at = std::time::Instant::now();
         entry.committed_stat = committed_stat;
     }
@@ -660,11 +792,17 @@ pub async fn save_file_commit_as(
     .map_err(|e| format!("save dialog task failed: {e}"))??;
 
     let Some(target) = picked else {
+        let removed = state.entries.lock().unwrap().remove(&handle);
+        drop(removed);
         let _ = std::fs::remove_file(&staging_path);
-        state.entries.lock().unwrap().remove(&handle);
         return Ok(None);
     };
 
+    if let Some(entry) = state.entries.lock().unwrap().get_mut(&handle) {
+        if let Some(sf) = entry.staging_file.take() {
+            let _ = sf.lock().unwrap().sync_all();
+        }
+    }
     let mut target_file = std::fs::File::create(&target)
         .map_err(|e| format!("cannot create {}: {e}", target.display()))?;
     let copy_result = (|| -> Result<(), String> {
@@ -713,7 +851,8 @@ pub async fn save_file_abort(
             _ => None,
         }
     };
-    if let Some(entry) = entry {
+    if let Some(mut entry) = entry {
+        entry.staging_file = None;
         if entry.committed_path.is_none() {
             let _ = std::fs::remove_file(&entry.staging_path);
         }
@@ -1223,7 +1362,8 @@ pub(crate) fn abort_window_handles(state: &SaveFileState, label: &str) {
             .filter_map(|handle| entries.remove(&handle))
             .collect()
     };
-    for entry in removed {
+    for mut entry in removed {
+        entry.staging_file = None;
         let _ = std::fs::remove_file(&entry.staging_path);
     }
 }
@@ -1654,6 +1794,7 @@ mod tests {
                     profile_id: crate::omtn_profiles::DEFAULT_PROFILE_ID.to_string(),
                     owner_label: "test-window".to_string(),
                     staging_path: path.clone(),
+                    staging_file: None,
                     name: format!("shot{i}.png"),
                     mime: String::new(),
                     committed_path: Some(path),
@@ -1939,5 +2080,34 @@ mod tests {
         assert!(sanitize_display_name("CON").is_err());
         assert!(sanitize_display_name("com1.zip").is_err());
         assert!(sanitize_display_name("shot.png").is_ok());
+    }
+
+    #[test]
+    fn decode_raw_save_frame_parses_valid_and_rejects_malformed() {
+        use super::decode_raw_save_frame;
+        let handle = b"sf-42";
+        let payload = b"hello binary world";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(handle.len() as u16).to_be_bytes());
+        frame.extend_from_slice(handle);
+        frame.extend_from_slice(payload);
+
+        let (parsed_handle, parsed_bytes) = decode_raw_save_frame(&frame).unwrap();
+        assert_eq!(parsed_handle, "sf-42");
+        assert_eq!(parsed_bytes, payload);
+
+        // Empty payload is allowed.
+        let mut empty_frame = Vec::new();
+        empty_frame.extend_from_slice(&(handle.len() as u16).to_be_bytes());
+        empty_frame.extend_from_slice(handle);
+        let (h2, b2) = decode_raw_save_frame(&empty_frame).unwrap();
+        assert_eq!(h2, "sf-42");
+        assert!(b2.is_empty());
+
+        // Malformed inputs rejected cleanly.
+        assert!(decode_raw_save_frame(&[]).is_err());
+        assert!(decode_raw_save_frame(&[0, 0]).is_err());
+        assert!(decode_raw_save_frame(&[0, 10, b'a', b'b']).is_err());
+        assert!(decode_raw_save_frame(&[0, 2, 0xff, 0xfe]).is_err());
     }
 }

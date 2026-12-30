@@ -344,6 +344,8 @@
         if (task && this._downloadTaskActive(task)) {
             task.controller.abort();
             if (task.modal) this._collapseDownloadTask(task);
+        } else if (task && task.partial) {
+            this._discardDownloadPartial(task);
         }
         if (this._splitFilePanel(sessionId)) this.closeFilesPanel(sessionId);
         const wasActive = this._activeFilesSessionId === sessionId;
@@ -4952,20 +4954,37 @@
 
         // Compute contiguous prefix from an optional previous partial attempt
         // so we can ask omtc to resume cleanly at a CHUNK_SIZE boundary.
-        const resumeSrc = opts.resume && Array.isArray(opts.resume.chunks) && opts.resume.chunks.length
-            ? opts.resume : null;
+        const streamSink = opts.streamSink || null;
+        const resumeSrc = opts.resume && (
+            (streamSink && opts.resume.streamed && opts.resume.saveHandle && Number(opts.resume.receivedBytes) > 0)
+            || (Array.isArray(opts.resume.chunks) && opts.resume.chunks.length)
+        ) ? opts.resume : null;
         let resumePrefixChunks = [];
         let resumePrefixBytes = 0;
+        let resumePrefixCount = 0;
+        let resumeSaveHandle = null;
         if (resumeSrc && Number(resumeSrc.totalSize) > 0) {
-            for (let i = 0; i < resumeSrc.chunks.length; i++) {
-                const c = resumeSrc.chunks[i];
-                if (!c || !(c instanceof Uint8Array)) break;
-                resumePrefixChunks.push(c);
-                resumePrefixBytes += c.length;
-            }
-            if (resumePrefixBytes >= Number(resumeSrc.totalSize)) {
-                resumePrefixChunks = [];
-                resumePrefixBytes = 0;
+            if (streamSink && resumeSrc.streamed && resumeSrc.saveHandle) {
+                const rb = Number(resumeSrc.receivedBytes || 0);
+                const rc = Number(resumeSrc.receivedCount || 0);
+                if (rb > 0 && rc > 0 && rb < Number(resumeSrc.totalSize)) {
+                    resumePrefixBytes = rb;
+                    resumePrefixCount = rc;
+                    resumeSaveHandle = resumeSrc.saveHandle;
+                }
+            } else if (Array.isArray(resumeSrc.chunks)) {
+                for (let i = 0; i < resumeSrc.chunks.length; i++) {
+                    const c = resumeSrc.chunks[i];
+                    if (!c || !(c instanceof Uint8Array)) break;
+                    resumePrefixChunks.push(c);
+                    resumePrefixBytes += c.length;
+                }
+                resumePrefixCount = resumePrefixChunks.length;
+                if (resumePrefixBytes >= Number(resumeSrc.totalSize)) {
+                    resumePrefixChunks = [];
+                    resumePrefixBytes = 0;
+                    resumePrefixCount = 0;
+                }
             }
         }
 
@@ -4975,8 +4994,43 @@
         let stallTimer = null;
         const pendingChunks = [];
 
+        // Streaming native-bridge writer state (active only when streamSink is provided).
+        let saveHandle = null;
+        let beginPromise = null;
+        let nextFlushIdx = 0;
+        let flushedBytes = 0;
+        let flushedChunks = 0;
+        let bufferedReadyBytes = 0;
+        let activeWindowBytes = 0;
+        let lastAckedBytes = 0;
+        let allChunksReceived = false;
+        let writeRunning = false;
+        let writePromise = null;
+        let flushTimer = null;
+        const abortedHandles = new Set();
+        const minFlushBytes = streamSink ? Number(streamSink.minBatchBytes || 512 * 1024) : 0;
+        const maxFlushBytes = streamSink ? Number(streamSink.maxBatchBytes || 2 * 1024 * 1024) : 0;
+        const abortStagedHandle = (h) => {
+            if (!streamSink || !h || abortedHandles.has(h)) return;
+            abortedHandles.add(h);
+            try { Promise.resolve(streamSink.abort(h)).catch(() => {}); } catch (_) {}
+        };
+
         const buildPartial = () => {
-            if (!startReceived || !totalSize || receivedBytes <= 0 || receivedBytes >= totalSize) return null;
+            if (!startReceived || !totalSize) return null;
+            if (streamSink) {
+                if (!saveHandle || abortedHandles.has(saveHandle) || flushedBytes <= 0 || flushedBytes >= totalSize) return null;
+                return {
+                    streamed: true,
+                    saveHandle,
+                    receivedCount: flushedChunks,
+                    receivedBytes: flushedBytes,
+                    totalSize,
+                    totalChunks,
+                    name,
+                };
+            }
+            if (receivedBytes <= 0 || receivedBytes >= totalSize) return null;
             const prefix = [];
             let bytes = 0;
             for (let i = 0; i < totalChunks; i++) {
@@ -4996,22 +5050,43 @@
             let settled = false;
             let sendCancel = false;
             const onAbort = () => { finish({ error: this._fileT('cancelled'), cancel: true }); };
+            const finalize = (value) => {
+                if (value && value.error && !value.cancel && !value.noResume) {
+                    const partial = buildPartial();
+                    if (partial) {
+                        value = { ...value, partial };
+                    } else if (streamSink && saveHandle) {
+                        abortStagedHandle(saveHandle);
+                    }
+                } else if (value && value.error && streamSink) {
+                    if (saveHandle) {
+                        abortStagedHandle(saveHandle);
+                    } else if (beginPromise) {
+                        beginPromise.then((h) => { if (h) abortStagedHandle(h); }).catch(() => {});
+                    }
+                }
+                resolve(value);
+            };
             const finish = (value) => {
                 if (settled) return;
                 settled = true;
                 if (stallTimer) clearTimeout(stallTimer);
+                if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
                 delete this._downloadStartCallbacks[transferId];
                 delete this._downloadChunkCallbacks[transferId];
                 if (signal) signal.removeEventListener('abort', onAbort);
                 pulls.delete(transferId);
                 if (!pulls.size) this._filePullsBySession.delete(sessionId);
-                if (value && value.error && !value.cancel && !value.noResume) {
-                    const partial = buildPartial();
-                    if (partial) value = { ...value, partial };
-                }
-                resolve(value);
                 if (sendCancel || (value && value.error)) {
                     this._sendTransferCancel(sessionId, transferId, 'cancelled', downloadWs);
+                }
+                // In streaming mode, if a single save_file_write IPC is currently
+                // in flight during an unexpected disconnect, wait for it to settle
+                // before snapping flushedBytes into `partial` (or aborting on cancel).
+                if (streamSink && writePromise && value && value.error) {
+                    writePromise.finally(() => finalize(value));
+                } else {
+                    finalize(value);
                 }
             };
             pulls.set(transferId, { finish, ws: downloadWs, signal });
@@ -5024,6 +5099,91 @@
                         : this._fileT('files_download_start_timeout') });
                 }, STALL_MS);
             };
+            const drainStreamQueue = () => {
+                if (!streamSink || writeRunning || settled) return;
+                if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+                writeRunning = true;
+                writePromise = (async () => {
+                    try {
+                        if (!saveHandle && beginPromise) {
+                            saveHandle = await beginPromise;
+                            beginPromise = null;
+                        }
+                        if (settled || (signal && signal.aborted)) return;
+                        while (!settled && !(signal && signal.aborted)) {
+                            // Gather contiguous ready chunks up to maxFlushBytes.
+                            const batch = [];
+                            let batchBytes = 0;
+                            let scanIdx = nextFlushIdx;
+                            while (scanIdx < totalChunks && chunks[scanIdx] instanceof Uint8Array) {
+                                const c = chunks[scanIdx];
+                                if (batch.length > 0 && batchBytes + c.length > maxFlushBytes) break;
+                                batch.push(c);
+                                batchBytes += c.length;
+                                scanIdx++;
+                            }
+                            if (!batch.length) break;
+                            // Wait for more bytes only if below threshold and not yet done.
+                            if (!allChunksReceived && batchBytes < minFlushBytes && scanIdx < totalChunks) {
+                                break;
+                            }
+                            // Detach chunks from the JS array immediately so GC can reclaim them.
+                            for (let i = nextFlushIdx; i < scanIdx; i++) chunks[i] = null;
+                            nextFlushIdx = scanIdx;
+                            bufferedReadyBytes = Math.max(0, bufferedReadyBytes - batchBytes);
+                            if (batchBytes > 0) {
+                                await streamSink.writeBatch(saveHandle, batch, batchBytes);
+                            }
+                            flushedBytes += batchBytes;
+                            flushedChunks += batch.length;
+                            if (typeof streamSink.onWritten === 'function') {
+                                streamSink.onWritten(flushedBytes, totalSize, allChunksReceived);
+                            }
+                            // Advance omtc sliding window credit once enough bytes are on disk.
+                            if (activeWindowBytes > 0 && typeof this._sendDownloadAck === 'function') {
+                                const ackStep = Math.max(1024 * 1024, Math.floor(activeWindowBytes / 4));
+                                if (flushedBytes - lastAckedBytes >= ackStep || (allChunksReceived && flushedBytes > lastAckedBytes)) {
+                                    lastAckedBytes = flushedBytes;
+                                    this._sendDownloadAck(sessionId, transferId, flushedBytes, downloadWs);
+                                }
+                            }
+                            resetWatchdog();
+                        }
+                        if (!settled && !(signal && signal.aborted) && allChunksReceived && nextFlushIdx === totalChunks) {
+                            if (flushedBytes !== totalSize) {
+                                finish({ error: this._fileT('files_size_mismatch', { got: flushedBytes, expected: totalSize }), noResume: true });
+                                return;
+                            }
+                            finish({ streamed: true, saveHandle, name, totalSize });
+                        }
+                    } catch (err) {
+                        if (!settled) {
+                            finish({ error: (err && err.message) ? err.message : String(err), noResume: true });
+                        }
+                    } finally {
+                        writeRunning = false;
+                        writePromise = null;
+                        // Re-check if more chunks arrived while the last IPC was in flight.
+                        if (!settled && !(signal && signal.aborted) && chunks[nextFlushIdx] instanceof Uint8Array) {
+                            if (allChunksReceived || bufferedReadyBytes >= minFlushBytes) {
+                                drainStreamQueue();
+                            } else if (!flushTimer) {
+                                flushTimer = setTimeout(() => { flushTimer = null; drainStreamQueue(); }, 120);
+                            }
+                        } else if (!settled && !(signal && signal.aborted) && allChunksReceived && nextFlushIdx === totalChunks) {
+                            drainStreamQueue();
+                        }
+                    }
+                })();
+            };
+            const scheduleStreamFlush = () => {
+                if (!streamSink || settled) return;
+                if (allChunksReceived || bufferedReadyBytes >= minFlushBytes) {
+                    drainStreamQueue();
+                } else if (!writeRunning && !flushTimer) {
+                    flushTimer = setTimeout(() => { flushTimer = null; drainStreamQueue(); }, 120);
+                }
+            };
             const processChunk = (chunk) => {
                 if (signal && signal.aborted) {
                     finish({ error: this._fileT('cancelled'), cancel: true });
@@ -5034,6 +5194,7 @@
                 chunks[chunk.chunkIdx] = chunkBytes;
                 received++;
                 receivedBytes += chunkBytes.length;
+                if (streamSink) bufferedReadyBytes += chunkBytes.length;
                 const percent = (received / totalChunks) * 100;
                 if (typeof opts.onProgress === 'function') opts.onProgress(percent, receivedBytes, totalSize);
                 if (chunk.isFinal && received === totalChunks) {
@@ -5042,6 +5203,14 @@
                     // post-await code runs, so a check after `await` would be dead code.
                     if (receivedBytes !== totalSize) {
                         finish({ error: this._fileT('files_size_mismatch', { got: receivedBytes, expected: totalSize }), noResume: true });
+                        return;
+                    }
+                    if (streamSink) {
+                        allChunksReceived = true;
+                        if (typeof streamSink.onAllReceived === 'function') {
+                            streamSink.onAllReceived(flushedBytes, totalSize);
+                        }
+                        scheduleStreamFlush();
                         return;
                     }
                     const bytes = new Uint8Array(receivedBytes);
@@ -5053,10 +5222,12 @@
                     finish({ bytes, name, totalSize });
                     return;
                 }
+                if (streamSink) scheduleStreamFlush();
                 resetWatchdog();
             };
             this._downloadStartCallbacks[transferId] = (resp) => {
                 if (resp && resp.error) {
+                    if (resumeSaveHandle) abortStagedHandle(resumeSaveHandle);
                     finish({ error: resp.error });
                     return;
                 }
@@ -5064,21 +5235,38 @@
                 totalSize = Number(resp.totalSize || 0);
                 totalChunks = resp.totalChunks || 1;
                 name = resp.name || name;
+                activeWindowBytes = Number(resp.windowBytes || 0);
                 const honoredOffset = Number(resp.resumeOffset || 0);
-                if (resumePrefixBytes > 0
+                const canResume = resumePrefixBytes > 0
                     && honoredOffset === resumePrefixBytes
                     && totalSize === Number(resumeSrc.totalSize)
-                    && totalChunks === Number(resumeSrc.totalChunks)) {
-                    for (let i = 0; i < resumePrefixChunks.length; i++) {
-                        chunks[i] = resumePrefixChunks[i];
+                    && totalChunks === Number(resumeSrc.totalChunks);
+                if (canResume) {
+                    if (streamSink && resumeSaveHandle) {
+                        saveHandle = resumeSaveHandle;
+                        nextFlushIdx = resumePrefixCount;
+                        flushedBytes = honoredOffset;
+                        flushedChunks = resumePrefixCount;
+                        lastAckedBytes = honoredOffset;
+                        for (let i = 0; i < resumePrefixCount; i++) chunks[i] = null;
+                    } else {
+                        for (let i = 0; i < resumePrefixChunks.length; i++) {
+                            chunks[i] = resumePrefixChunks[i];
+                        }
                     }
-                    received = resumePrefixChunks.length;
+                    received = resumePrefixCount;
                     receivedBytes = resumePrefixBytes;
                     if (typeof opts.onResumeConfirmed === 'function') opts.onResumeConfirmed(honoredOffset, totalSize);
                     const percent = totalChunks ? (received / totalChunks) * 100 : 0;
                     if (typeof opts.onProgress === 'function') opts.onProgress(percent, receivedBytes, totalSize);
-                } else if (resumePrefixBytes > 0 && typeof opts.onResumeConfirmed === 'function') {
-                    opts.onResumeConfirmed(0, totalSize);
+                } else {
+                    if (resumeSaveHandle) abortStagedHandle(resumeSaveHandle);
+                    if (streamSink) {
+                        beginPromise = Promise.resolve(streamSink.begin(name));
+                    }
+                    if (resumePrefixBytes > 0 && typeof opts.onResumeConfirmed === 'function') {
+                        opts.onResumeConfirmed(0, totalSize);
+                    }
                 }
                 resetWatchdog();
                 // Drain any chunks that arrived before start_resp.
@@ -5092,10 +5280,21 @@
                 processChunk(chunk);
             };
             resetWatchdog();
-            this._sendDownloadStart(sessionId, transferId, path, downloadWs, resumePrefixBytes > 0 ? {
-                offset: resumePrefixBytes,
-                expectedSize: Number(resumeSrc.totalSize),
-            } : undefined);
+            const startOpts = {};
+            if (resumePrefixBytes > 0) {
+                startOpts.offset = resumePrefixBytes;
+                startOpts.expectedSize = Number(resumeSrc.totalSize);
+            }
+            if (streamSink && Number(streamSink.windowBytes) > 0) {
+                startOpts.windowBytes = Number(streamSink.windowBytes);
+            }
+            this._sendDownloadStart(
+                sessionId,
+                transferId,
+                path,
+                downloadWs,
+                Object.keys(startOpts).length ? startOpts : undefined,
+            );
         });
 
         return result;
@@ -5220,6 +5419,9 @@
             task.speedSamples = [{ t: now, b: receivedBytes }];
             task.instantBps = 0;
             task.avgBps = 0;
+            task.displayInstantBps = 0;
+            task.displayAvgBps = 0;
+            task.speedDisplayAt = 0;
             return;
         }
         const samples = task.speedSamples || (task.speedSamples = []);
@@ -5236,10 +5438,22 @@
         task.avgBps = totalDelta / elapsedSec;
         const oldest = samples[0];
         const winSec = oldest ? (now - oldest.t) / 1000 : 0;
-        if (winSec >= 0.15) {
-            task.instantBps = Math.max(0, receivedBytes - oldest.b) / winSec;
-        } else {
-            task.instantBps = task.avgBps;
+        const rawInstant = winSec >= 0.15
+            ? Math.max(0, receivedBytes - oldest.b) / winSec
+            : task.avgBps;
+        // Mild EMA smoothing keeps real-time throughput steady without hiding
+        // genuine speed ramps.
+        task.instantBps = task.instantBps > 0
+            ? (0.35 * rawInstant + 0.65 * task.instantBps)
+            : rawInstant;
+        // Refresh the user-visible speed readout at most once every 800ms
+        // (after the first non-zero sample) so fast links stay readable.
+        const SPEED_DISPLAY_INTERVAL_MS = 800;
+        if ((task.avgBps > 0 || task.instantBps > 0)
+            && (!task.speedDisplayAt || now - task.speedDisplayAt >= SPEED_DISPLAY_INTERVAL_MS)) {
+            task.displayInstantBps = task.instantBps;
+            task.displayAvgBps = task.avgBps;
+            task.speedDisplayAt = now;
         }
     }
 
@@ -5248,10 +5462,12 @@
         const fmt = (bps) => (typeof this._formatSpeed === 'function'
             ? this._formatSpeed(bps)
             : ((bps / (1024 * 1024)).toFixed(2) + ' MB/s'));
-        if (!(task.avgBps > 0 || task.instantBps > 0)) return '';
+        const instant = task.speedDisplayAt ? (task.displayInstantBps || 0) : (task.instantBps || 0);
+        const avg = task.speedDisplayAt ? (task.displayAvgBps || 0) : (task.avgBps || 0);
+        if (!(avg > 0 || instant > 0)) return '';
         return this._fileT('files_download_speed', {
-            instant: fmt(task.instantBps || 0),
-            avg: fmt(task.avgBps || 0),
+            instant: fmt(instant),
+            avg: fmt(avg),
         });
     }
 
@@ -5283,6 +5499,9 @@
             if (!show) {
                 bar.hidden = true;
                 bar.replaceChildren();
+                bar._dlBarTask = null;
+                bar._dlBarMode = null;
+                bar._dlRefs = null;
                 continue;
             }
             const p = this._downloadTaskPresentation(task) || { value: '', percent: 0, tone: 'active' };
@@ -5298,8 +5517,23 @@
                     })
                     : (task.error || this._fileT('files_download_row_error')))
                 : (speedText ? `${p.value} · ${speedText}` : p.value);
+            const mode = isError
+                ? (canResume ? 'err-resume' : 'err')
+                : (task.savePhase === 'committing' ? 'committing' : 'active');
+            const pctWidth = Math.max(0, Math.min(100, p.percent)) + '%';
             bar.hidden = false;
             bar.className = 'files-download-bar tone-' + p.tone;
+
+            // Fast in-place patch: keep buttons & DOM nodes alive across ticks
+            // so rapid progress updates never flicker or swallow user clicks.
+            if (bar._dlBarTask === task && bar._dlBarMode === mode && bar._dlRefs && bar._dlRefs.meta.isConnected) {
+                if (bar._dlRefs.meta.textContent !== detail) bar._dlRefs.meta.textContent = detail;
+                if (bar._dlRefs.fill && bar._dlRefs.fill.style.width !== pctWidth) {
+                    bar._dlRefs.fill.style.width = pctWidth;
+                }
+                continue;
+            }
+
             bar.replaceChildren();
             const main = document.createElement('div');
             main.className = 'files-download-bar-main';
@@ -5311,12 +5545,13 @@
             meta.className = 'files-download-bar-meta';
             meta.textContent = detail;
             main.append(title, meta);
+            let fill = null;
             if (!isError) {
                 const track = document.createElement('div');
                 track.className = 'files-download-bar-track';
-                const fill = document.createElement('div');
+                fill = document.createElement('div');
                 fill.className = 'files-download-bar-fill';
-                fill.style.width = Math.max(0, Math.min(100, p.percent)) + '%';
+                fill.style.width = pctWidth;
                 track.appendChild(fill);
                 main.appendChild(track);
             }
@@ -5344,13 +5579,28 @@
                 }
             }
             bar.append(main, actions);
+            bar._dlBarTask = task;
+            bar._dlBarMode = mode;
+            bar._dlRefs = { title, meta, fill };
+        }
+    }
+
+    _discardDownloadPartial(task) {
+        if (!task || !task.partial) return;
+        const partial = task.partial;
+        task.partial = null;
+        if (partial.streamed && partial.saveHandle) {
+            const invoke = this._fileSaveBridgeInvoke?.();
+            if (invoke) {
+                try { Promise.resolve(invoke('save_file_abort', { handle: partial.saveHandle })).catch(() => {}); } catch (_) {}
+            }
         }
     }
 
     _dismissDownloadTask(task) {
         if (!task || this._downloadTaskActive(task)) return;
         if (task.clearTimer) { clearTimeout(task.clearTimer); task.clearTimer = null; }
-        task.partial = null;
+        this._discardDownloadPartial(task);
         if (task.modal) { task.modal.close(); task.modal = null; }
         if (this._downloadTasks && this._downloadTasks.get(task.sessionId) === task) {
             this._downloadTasks.delete(task.sessionId);
@@ -5381,6 +5631,12 @@
         if (task.clearTimer) { clearTimeout(task.clearTimer); task.clearTimer = null; }
         if (task.modal) { task.modal.close(); task.modal = null; }
         const resumeState = !forceRestart && task.partial ? task.partial : null;
+        if (forceRestart && task.partial) {
+            this._discardDownloadPartial(task);
+        } else {
+            // Ownership of any staged handle transfers into nextTask.resumeFrom.
+            task.partial = null;
+        }
         const bridgeInvoke = this._fileSaveBridgeInvoke();
         const nextTask = {
             sessionId,
@@ -5409,11 +5665,15 @@
             speedSamples: [],
             instantBps: 0,
             avgBps: 0,
+            displayInstantBps: 0,
+            displayAvgBps: 0,
+            speedDisplayAt: 0,
             paintTimer: null,
+            modalPaintTimer: null,
             clearTimer: null,
             lastPaintAt: 0,
+            lastModalPaintAt: 0,
         };
-        task.partial = null;
         this._downloadTasks.set(sessionId, nextTask);
         this._runDownloadTask(nextTask, bridgeInvoke);
     }
@@ -5444,6 +5704,7 @@
             // (a stale reference blocked re-expansion from the row badge).
             onCollapse: () => this._collapseDownloadTask(task),
             onClose: () => {
+                if (task.modalPaintTimer) { clearTimeout(task.modalPaintTimer); task.modalPaintTimer = null; }
                 task.modal = null;
                 if (this._downloadModalSessionId === task.sessionId) this._downloadModalSessionId = null;
             },
@@ -5484,6 +5745,24 @@
         if (!task.modal) return;
         const p = this._downloadTaskPresentation(task);
         if (!p) return;
+        const isTerminal = !!task.terminalState;
+        if (!force && !isTerminal) {
+            const now = Date.now();
+            const MODAL_PAINT_INTERVAL_MS = 150;
+            if (task.modalPaintTimer) return;
+            const elapsed = now - (task.lastModalPaintAt || 0);
+            if (elapsed < MODAL_PAINT_INTERVAL_MS) {
+                task.modalPaintTimer = setTimeout(() => {
+                    task.modalPaintTimer = null;
+                    this._updateDownloadModal(task, true);
+                }, MODAL_PAINT_INTERVAL_MS - elapsed);
+                return;
+            }
+        } else if (task.modalPaintTimer) {
+            clearTimeout(task.modalPaintTimer);
+            task.modalPaintTimer = null;
+        }
+        task.lastModalPaintAt = Date.now();
         if (task.terminalState === 'error') {
             const canResume = !!task.partial;
             const actions = [];
@@ -5621,7 +5900,9 @@
         if (existing && existing.clearTimer) {
             clearTimeout(existing.clearTimer);
             existing.clearTimer = null;
-            existing.partial = null;
+            this._discardDownloadPartial(existing);
+        } else if (existing && existing.partial) {
+            this._discardDownloadPartial(existing);
         }
         // A media/pdf preview still PULLING on this session occupies the
         // same channel (codex round-1 P2: the per-session migration dropped
@@ -5673,14 +5954,31 @@
             speedSamples: [],
             instantBps: 0,
             avgBps: 0,
+            displayInstantBps: 0,
+            displayAvgBps: 0,
+            speedDisplayAt: 0,
             paintTimer: null,
+            modalPaintTimer: null,
             clearTimer: null,
             lastPaintAt: 0,
+            lastModalPaintAt: 0,
         };
         this._downloadTasks.set(sessionId, task);
         // Fire-and-forget: the task drives its own views; fileDownload
         // returns immediately so the app stays fully usable.
         this._runDownloadTask(task, bridgeInvoke);
+    }
+
+    _downloadStreamConfig() {
+        const raw = this._saveFileRawSupported();
+        const mobile = this._shellInfo?.mobile_shell === true;
+        return {
+            minBatchBytes: 512 * 1024,
+            maxBatchBytes: mobile
+                ? (raw ? 2 * 1024 * 1024 : 768 * 1024)
+                : (raw ? 4 * 1024 * 1024 : 2 * 1024 * 1024),
+            windowBytes: mobile ? 8 * 1024 * 1024 : 16 * 1024 * 1024,
+        };
     }
 
     async _runDownloadTask(task, bridgeInvoke) {
@@ -5697,17 +5995,53 @@
                 task.state = 'saving';
                 task.saveTotal = cachedBytes.length;
             } else {
+                const streamCfg = bridgeInvoke ? this._downloadStreamConfig() : null;
+                const streamSink = bridgeInvoke ? {
+                    minBatchBytes: streamCfg.minBatchBytes,
+                    maxBatchBytes: streamCfg.maxBatchBytes,
+                    windowBytes: streamCfg.windowBytes,
+                    begin: (fileName) => bridgeInvoke('save_file_begin', {
+                        name: fileName,
+                        mime: this._saveMimeFor(fileName),
+                    }),
+                    writeBatch: (handle, batch, totalBytes) => this._writeSaveBridgeBatch(bridgeInvoke, handle, batch, totalBytes),
+                    abort: (handle) => bridgeInvoke('save_file_abort', { handle }),
+                    onWritten: (writtenBytes, totalSize, draining) => {
+                        task.savedBytes = writtenBytes;
+                        task.saveTotal = totalSize;
+                        if (draining && task.state === 'saving') {
+                            this._updateDownloadModal(task);
+                            this._paintSessionDownloadRow(task.sessionId);
+                        }
+                    },
+                    onAllReceived: (writtenBytes, totalSize) => {
+                        // Only switch to 'saving' if a tail is still flushing;
+                        // when writes kept up with the network this skips straight
+                        // to save_file_commit without a second 0%→100% loop.
+                        if (writtenBytes < totalSize) {
+                            task.state = 'saving';
+                            task.savedBytes = writtenBytes;
+                            task.saveTotal = totalSize;
+                            this._updateDownloadModal(task, true);
+                            this._paintSessionDownloadRow(task.sessionId, true);
+                        }
+                    },
+                } : null;
                 result = await this._fetchFileBytes(task.path, {
                     sessionId: task.sessionId,
                     ws: task.ws,
                     signal: task.controller.signal,
                     resume: task.resumeFrom || null,
+                    streamSink,
                     onResumeConfirmed: (offset) => {
                         task.attemptStartedAt = Date.now();
                         task.attemptStartBytes = offset;
                         task.speedSamples = [{ t: task.attemptStartedAt, b: offset }];
                         task.instantBps = 0;
                         task.avgBps = 0;
+                        task.displayInstantBps = 0;
+                        task.displayAvgBps = 0;
+                        task.speedDisplayAt = 0;
                     },
                     onTransfer: (transferId) => { task.transferId = transferId; },
                     onProgress: (percent, receivedBytes, totalSize) => {
@@ -5721,6 +6055,9 @@
                 });
             }
             if (task.controller.signal.aborted) {
+                if (result && result.streamed && result.saveHandle && bridgeInvoke) {
+                    try { await bridgeInvoke('save_file_abort', { handle: result.saveHandle }); } catch (_) {}
+                }
                 this._finishDownloadTask(task, 'cancelled');
                 return;
             }
@@ -5733,26 +6070,45 @@
             // a silent no-op inside a WebView (omtn-android WebView has no
             // DownloadListener; oh-my-term#30).
             if (bridgeInvoke) {
-                task.state = 'saving';
-                task.saveTotal = result.bytes.length;
-                this._updateDownloadModal(task, true);
-                this._paintSessionDownloadRow(task.sessionId, true);
-                const saved = await this._saveFileViaBridge(bridgeInvoke, result.bytes, result.name, {
-                    signal: task.controller.signal,
-                    onProgress: (savedBytes) => {
-                        task.savedBytes = savedBytes;
-                        this._updateDownloadModal(task);
-                        this._paintSessionDownloadRow(task.sessionId);
-                    },
-                    onCommitting: () => {
-                        task.savePhase = 'committing';
-                        // The commit IPC has left: cancel can no longer
-                        // revoke it, and its button must not promise it can.
-                        if (task.modal && task.modal.disableCancel) task.modal.disableCancel();
-                        this._updateDownloadModal(task, true);
-                        this._paintSessionDownloadRow(task.sessionId, true);
-                    },
-                });
+                let saved;
+                if (result.streamed && result.saveHandle) {
+                    // Bytes were streamed to disk during download; just commit.
+                    task.state = 'saving';
+                    task.saveTotal = result.totalSize;
+                    task.savedBytes = result.totalSize;
+                    task.savePhase = 'committing';
+                    if (task.modal && task.modal.disableCancel) task.modal.disableCancel();
+                    this._updateDownloadModal(task, true);
+                    this._paintSessionDownloadRow(task.sessionId, true);
+                    try {
+                        const committedPath = await bridgeInvoke('save_file_commit', { handle: result.saveHandle });
+                        saved = { handle: result.saveHandle, path: committedPath };
+                    } catch (commitErr) {
+                        try { await bridgeInvoke('save_file_abort', { handle: result.saveHandle }); } catch (_) {}
+                        throw commitErr;
+                    }
+                } else {
+                    task.state = 'saving';
+                    task.saveTotal = result.bytes.length;
+                    this._updateDownloadModal(task, true);
+                    this._paintSessionDownloadRow(task.sessionId, true);
+                    saved = await this._saveFileViaBridge(bridgeInvoke, result.bytes, result.name, {
+                        signal: task.controller.signal,
+                        onProgress: (savedBytes) => {
+                            task.savedBytes = savedBytes;
+                            this._updateDownloadModal(task);
+                            this._paintSessionDownloadRow(task.sessionId);
+                        },
+                        onCommitting: () => {
+                            task.savePhase = 'committing';
+                            // The commit IPC has left: cancel can no longer
+                            // revoke it, and its button must not promise it can.
+                            if (task.modal && task.modal.disableCancel) task.modal.disableCancel();
+                            this._updateDownloadModal(task, true);
+                            this._paintSessionDownloadRow(task.sessionId, true);
+                        },
+                    });
+                }
                 // NO aborted re-check here: past the commit boundary the
                 // save is irrevocable — a click that raced the commit must
                 // not re-label a SUCCEEDED save as cancelled (codex round-1
@@ -5807,23 +6163,52 @@
         return this._shellDownloadInvoke();
     }
 
-    // begin → write* → commit. 768 KiB chunks keep each IPC payload well
-    // under the sizes ws_proxy/storage already push through the bridge.
-    // Cancel stays live during the native phase: every iteration checks the
-    // flag the progress modal's cancel button sets and rolls the staging
-    // back. Any failure aborts (best-effort) and rethrows so the caller
-    // surfaces the REAL error.
+    _saveFileRawSupported() {
+        return !!(this._shellInfo && this._shellInfo.files_save_raw === true);
+    }
+
+    // Build a single `[u16 BE handle_len][handle utf-8][chunks...]` raw IPC
+    // buffer with one allocation and zero Base64 / JSON overhead.
+    async _writeSaveBridgeBatch(invoke, handle, chunks, totalBytes) {
+        if (!(totalBytes > 0) || !chunks || !chunks.length) return;
+        if (this._saveFileRawSupported()) {
+            const handleBytes = new TextEncoder().encode(String(handle));
+            const frame = new Uint8Array(2 + handleBytes.length + totalBytes);
+            frame[0] = (handleBytes.length >>> 8) & 0xff;
+            frame[1] = handleBytes.length & 0xff;
+            frame.set(handleBytes, 2);
+            let off = 2 + handleBytes.length;
+            for (const c of chunks) {
+                frame.set(c, off);
+                off += c.length;
+            }
+            await invoke('save_file_write', frame);
+            return;
+        }
+        let merged;
+        if (chunks.length === 1) {
+            merged = chunks[0];
+        } else {
+            merged = new Uint8Array(totalBytes);
+            let off = 0;
+            for (const c of chunks) {
+                merged.set(c, off);
+                off += c.length;
+            }
+        }
+        await invoke('save_file_write', { handle, chunkB64: this._bytesToBase64(merged) });
+    }
+
+    // begin → write* → commit. Uses raw binary IPC when the shell advertises
+    // `files_save_raw` (up to 4 MiB desktop / 2 MiB mobile) and falls back to
+    // 768 KiB Base64 JSON on older shells.
     async _saveFileViaBridge(invoke, bytes, name, opts = {}) {
-        // opts.signal: task AbortSignal — checked before every IPC call (the
-        // old global _downloadCancelled flag is gone); opts.onProgress
-        // reports bytes saved after each write; opts.onCommitting fires just
-        // before the uninterruptible final commit; opts.mime overrides the
-        // extension-derived guess (identity exports carry exact types the
-        // media table does not know).
         const signal = opts.signal || null;
         const handle = await invoke('save_file_begin', { name, mime: opts.mime || this._saveMimeFor(name) });
         try {
-            const CHUNK = 768 * 1024;
+            const CHUNK = this._saveFileRawSupported()
+                ? (this._shellInfo?.mobile_shell === true ? 2 * 1024 * 1024 : 4 * 1024 * 1024)
+                : 768 * 1024;
             let saved = 0;
             if (opts.onProgress) opts.onProgress(saved);
             for (let off = 0; off < bytes.length; off += CHUNK) {
@@ -5831,7 +6216,7 @@
                     throw new Error(this._fileT('cancelled'));
                 }
                 const slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
-                await invoke('save_file_write', { handle, chunkB64: this._bytesToBase64(slice) });
+                await this._writeSaveBridgeBatch(invoke, handle, [slice], slice.length);
                 saved += slice.length;
                 if (opts.onProgress) opts.onProgress(saved);
             }
@@ -5935,10 +6320,12 @@
     async _saveFileViaBridgeAs(invoke, bytes, name, opts = {}) {
         const handle = await invoke('save_file_begin', { name, mime: opts.mime || this._saveMimeFor(name) });
         try {
-            const CHUNK = 768 * 1024;
+            const CHUNK = this._saveFileRawSupported()
+                ? (this._shellInfo?.mobile_shell === true ? 2 * 1024 * 1024 : 4 * 1024 * 1024)
+                : 768 * 1024;
             for (let off = 0; off < bytes.length; off += CHUNK) {
                 const slice = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
-                await invoke('save_file_write', { handle, chunkB64: this._bytesToBase64(slice) });
+                await this._writeSaveBridgeBatch(invoke, handle, [slice], slice.length);
             }
             const path = await invoke('save_file_commit_as', { handle });
             if (!path) return { cancelled: true };

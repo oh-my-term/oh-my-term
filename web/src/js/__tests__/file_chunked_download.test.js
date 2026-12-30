@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { fileApp, mockBrowserDownload, driveDownload, downloadSettled } from './helpers/file_transfer.js';
 
 describe('chunked fileDownload', () => {
@@ -157,6 +157,219 @@ describe('chunked fileDownload', () => {
 
         expect(app._downloadTasks.get('sess-1').terminalState).toBe('done');
         expect(click).toHaveBeenCalledOnce();
+        root.remove();
+    });
+
+    it('streams directly to native save_file_write via raw binary IPC, sends window acks, and commits without a second save pass', async () => {
+        const app = fileApp();
+        app._shellInfo = { desktop_shell: true, files_save: true, files_save_raw: true };
+        app._showFileSavedModal = vi.fn();
+        const writes = [];
+        const calls = [];
+        const invoke = vi.fn(async (cmd, payload) => {
+            calls.push(cmd);
+            if (cmd === 'save_file_begin') return 'sf-raw-1';
+            if (cmd === 'save_file_write') {
+                expect(payload).toBeInstanceOf(Uint8Array);
+                const hLen = (payload[0] << 8) | payload[1];
+                const handle = new TextDecoder().decode(payload.subarray(2, 2 + hLen));
+                expect(handle).toBe('sf-raw-1');
+                writes.push(payload.slice(2 + hLen));
+                return null;
+            }
+            if (cmd === 'save_file_commit') return '/Users/me/Downloads/big.bin';
+            return null;
+        });
+        app._shellDownloadInvoke = () => invoke;
+
+        await app.fileDownload('/tmp/big.bin');
+        const start = app.sentFrames[0];
+        expect(start.kind).toBe('start');
+        expect(start.opts.windowBytes).toBe(16 * 1024 * 1024);
+
+        // 6 chunks x 256 KiB = 1.5 MiB with 4 MiB active window (ackStep = 1 MiB).
+        const chunkSize = 256 * 1024;
+        const totalSize = chunkSize * 6;
+        app._downloadStartCallbacks[start.xfer]({
+            transferId: start.xfer,
+            totalSize,
+            totalChunks: 6,
+            name: 'big.bin',
+            error: '',
+            windowBytes: 4 * 1024 * 1024,
+        });
+
+        // Push first 4 chunks (1 MiB) — writer should flush concurrently BEFORE final chunk arrives!
+        for (let i = 0; i < 4; i++) {
+            const buf = new Uint8Array(chunkSize);
+            buf.fill(i + 1);
+            app._downloadChunkCallbacks[start.xfer]({
+                transferId: start.xfer,
+                chunkIdx: i,
+                isFinal: false,
+                data: buf,
+            });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        expect(writes.length).toBeGreaterThanOrEqual(1);
+        const acksMid = app.sentFrames.filter((f) => f.kind === 'ack');
+        expect(acksMid.length).toBeGreaterThanOrEqual(1);
+        expect(acksMid[0].ackedBytes).toBeGreaterThanOrEqual(1024 * 1024);
+
+        // Push remaining 2 chunks (final).
+        for (let i = 4; i < 6; i++) {
+            const buf = new Uint8Array(chunkSize);
+            buf.fill(i + 1);
+            app._downloadChunkCallbacks[start.xfer]({
+                transferId: start.xfer,
+                chunkIdx: i,
+                isFinal: i === 5,
+                data: buf,
+            });
+        }
+        await downloadSettled(app);
+
+        const totalWritten = writes.reduce((sum, b) => sum + b.length, 0);
+        expect(totalWritten).toBe(totalSize);
+        expect(calls[0]).toBe('save_file_begin');
+        expect(calls[calls.length - 1]).toBe('save_file_commit');
+        expect(app._showFileSavedModal).toHaveBeenCalledWith('sf-raw-1', '/Users/me/Downloads/big.bin', 'big.bin', totalSize, 'sess-1');
+    });
+
+    it('falls back to legacy Base64 save_file_write on older omtn without files_save_raw and supports streamed resume', async () => {
+        const app = fileApp();
+        app._shellInfo = { desktop_shell: true, files_save: true, files_save_raw: false };
+        app._showFileSavedModal = vi.fn();
+        const writtenByHandle = new Map();
+        const aborted = [];
+        let seq = 0;
+        const invoke = vi.fn(async (cmd, payload) => {
+            if (cmd === 'save_file_begin') {
+                const h = `sf-b64-${++seq}`;
+                writtenByHandle.set(h, []);
+                return h;
+            }
+            if (cmd === 'save_file_write') {
+                expect(typeof payload.chunkB64).toBe('string');
+                const bin = atob(payload.chunkB64);
+                const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+                writtenByHandle.get(payload.handle).push(bytes);
+                return null;
+            }
+            if (cmd === 'save_file_commit') return `/tmp/${payload.handle}.bin`;
+            if (cmd === 'save_file_abort') {
+                aborted.push(payload.handle);
+                return null;
+            }
+            return null;
+        });
+        app._shellDownloadInvoke = () => invoke;
+
+        // Start a 3-chunk download where chunks 0..1 (512 KiB) flush before disconnect.
+        await app.fileDownload('/tmp/legacy.bin');
+        const firstStart = app.sentFrames[0];
+        const half = 256 * 1024;
+        const totalSize = half * 3;
+        app._downloadStartCallbacks[firstStart.xfer]({
+            transferId: firstStart.xfer,
+            totalSize,
+            totalChunks: 3,
+            name: 'legacy.bin',
+            error: '',
+            windowBytes: 0, // older omtc omits windowBytes -> zero acks sent
+        });
+        for (let i = 0; i < 2; i++) {
+            const b = new Uint8Array(half);
+            b.fill(10 + i);
+            app._downloadChunkCallbacks[firstStart.xfer]({
+                transferId: firstStart.xfer,
+                chunkIdx: i,
+                isFinal: false,
+                data: b,
+            });
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        expect(app.sentFrames.filter((f) => f.kind === 'ack')).toHaveLength(0);
+
+        // Disconnect mid-download -> preserves staged handle in partial.
+        app._abortPendingTransferOnDisconnect('sess-1', 'network drop');
+        await app._runDownloadTask.mock.results[0].value;
+        const failed = app._downloadTasks.get('sess-1');
+        expect(failed.terminalState).toBe('error');
+        expect(failed.partial).toMatchObject({ streamed: true, saveHandle: 'sf-b64-1', receivedBytes: half * 2 });
+        expect(aborted).toHaveLength(0);
+
+        // Resume -> reuses sf-b64-1 without creating a new handle and finishes cleanly.
+        app._resumeDownloadTask(failed, false);
+        const resumeStart = app.sentFrames.filter((f) => f.kind === 'start')[1];
+        expect(resumeStart.opts.offset).toBe(half * 2);
+        app._downloadStartCallbacks[resumeStart.xfer]({
+            transferId: resumeStart.xfer,
+            totalSize,
+            totalChunks: 3,
+            name: 'legacy.bin',
+            error: '',
+            resumeOffset: half * 2,
+        });
+        const tail = new Uint8Array(half);
+        tail.fill(12);
+        app._downloadChunkCallbacks[resumeStart.xfer]({
+            transferId: resumeStart.xfer,
+            chunkIdx: 2,
+            isFinal: true,
+            data: tail,
+        });
+        await app._runDownloadTask.mock.results[1].value;
+
+        expect(seq).toBe(1);
+        const totalBytes = writtenByHandle.get('sf-b64-1').reduce((s, b) => s + b.length, 0);
+        expect(totalBytes).toBe(totalSize);
+        expect(app._downloadTasks.get('sess-1').terminalState).toBe('done');
+    });
+
+    it('throttles speed display updates to ~800ms and patches the file-window download bar in place without rebuilding buttons', async () => {
+        const app = fileApp();
+        const root = document.createElement('div');
+        const dlBar = document.createElement('div');
+        dlBar.id = 'fileDownloadBar';
+        dlBar.hidden = true;
+        root.appendChild(dlBar);
+        document.body.appendChild(root);
+        app._getFilesInstance = (sid) => (sid === 'sess-1' ? { root } : null);
+
+        await app.fileDownload('/tmp/fast.bin');
+        const task = app._downloadTasks.get('sess-1');
+        task.state = 'pulling';
+        task.totalBytes = 100 * 1024 * 1024;
+
+        // First non-zero sample publishes immediately at t=1200ms.
+        app._recordDownloadSpeedSample(task, 0, 1000);
+        app._recordDownloadSpeedSample(task, 2 * 1024 * 1024, 1200);
+        const firstSpeed = app._downloadSpeedText(task);
+        expect(firstSpeed).toContain('MB/s');
+
+        // Rapid ticks inside the 800ms window keep the displayed speed stable.
+        app._recordDownloadSpeedSample(task, 20 * 1024 * 1024, 1400);
+        app._recordDownloadSpeedSample(task, 50 * 1024 * 1024, 1700);
+        expect(app._downloadSpeedText(task)).toBe(firstSpeed);
+
+        // Once >= 800ms elapses (t=2050ms), displayed speed refreshes cleanly.
+        app._recordDownloadSpeedSample(task, 80 * 1024 * 1024, 2050);
+        expect(app._downloadSpeedText(task)).not.toBe(firstSpeed);
+
+        // In-place download bar patch keeps the exact button DOM node alive across ticks.
+        task.receivedBytes = 10 * 1024 * 1024;
+        app._paintFileWindowDownloadBar('sess-1');
+        const restoreBtnBefore = dlBar.querySelector('[data-file-dl-restore]');
+        const cancelBtnBefore = dlBar.querySelector('[data-file-dl-cancel]');
+        task.receivedBytes = 40 * 1024 * 1024;
+        app._paintFileWindowDownloadBar('sess-1');
+        expect(dlBar.querySelector('[data-file-dl-restore]')).toBe(restoreBtnBefore);
+        expect(dlBar.querySelector('[data-file-dl-cancel]')).toBe(cancelBtnBefore);
+        expect(dlBar.querySelector('.files-download-bar-fill').style.width).toBe('40%');
+
+        app._cancelDownloadTask(task);
+        await app._runDownloadTask.mock.results[0].value;
         root.remove();
     });
 });

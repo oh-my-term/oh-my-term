@@ -21,6 +21,73 @@ use tokio::sync::mpsc;
 
 pub const CHUNK_SIZE: usize = 256 * 1024;
 pub const TRANSFER_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+pub const MIN_DOWNLOAD_WINDOW_BYTES: u64 = 1024 * 1024;
+pub const MAX_DOWNLOAD_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+const DOWNLOAD_WINDOW_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Sliding-window backpressure state shared between `DownloadState` and the
+/// blocking download sender thread.
+pub struct DownloadFlowControl {
+    window_bytes: u64,
+    state: Mutex<(u64, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl DownloadFlowControl {
+    fn new(window_bytes: u64, initial_acked: u64) -> Self {
+        Self {
+            window_bytes,
+            state: Mutex::new((initial_acked, false)),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn ack(&self, acked_bytes: u64) {
+        let mut guard = self.state.lock().unwrap();
+        if acked_bytes > guard.0 {
+            guard.0 = acked_bytes;
+            self.cv.notify_all();
+        }
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+
+    /// Block until sending up to `next_end` stays within `acked + window_bytes`,
+    /// or return `false` if cancelled or timed out waiting for receiver acks.
+    fn wait_for_window(&self, next_end: u64, cancelled: &AtomicBool) -> bool {
+        if self.window_bytes == 0 {
+            return !cancelled.load(Ordering::SeqCst);
+        }
+        let mut guard = self.state.lock().unwrap();
+        let deadline = Instant::now() + DOWNLOAD_WINDOW_WAIT_TIMEOUT;
+        while !guard.1
+            && !cancelled.load(Ordering::SeqCst)
+            && next_end > guard.0.saturating_add(self.window_bytes)
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next_guard, wait_res) = self
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap();
+            guard = next_guard;
+            if wait_res.timed_out()
+                && !guard.1
+                && !cancelled.load(Ordering::SeqCst)
+                && next_end > guard.0.saturating_add(self.window_bytes)
+            {
+                return false;
+            }
+        }
+        !guard.1 && !cancelled.load(Ordering::SeqCst)
+    }
+}
 
 /// Per-upload state held in `TransferStore`.
 pub struct UploadState {
@@ -41,7 +108,17 @@ pub struct DownloadState {
     control: Option<Arc<TransferControl>>,
     pub session_id: String,
     pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub flow: Option<Arc<DownloadFlowControl>>,
     pub last_activity: Instant,
+}
+
+impl DownloadState {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(ref flow) = self.flow {
+            flow.cancel();
+        }
+    }
 }
 
 /// Per-omtc-process container for in-flight uploads/downloads keyed by transfer_id.
@@ -292,7 +369,7 @@ impl TransferStore {
                 .is_some_and(|current| Arc::ptr_eq(current, &control))
             {
                 let state = downloads.remove(&control.transfer_id).unwrap();
-                state.cancelled.store(true, Ordering::SeqCst);
+                state.cancel();
             }
         }
         if !pending_sessions.is_empty() {
@@ -313,12 +390,28 @@ impl TransferStore {
                 let drop_it = pending_sessions.iter().any(|sid| sid == &state.session_id)
                     && state.control.as_ref().is_none_or(|c| c.cancelled.load(Ordering::Acquire));
                 if drop_it {
-                    state.cancelled.store(true, Ordering::SeqCst);
+                    state.cancel();
                     false
                 } else {
                     true
                 }
             });
+        }
+    }
+
+    /// Advance the sliding-window credit for an active download transfer.
+    /// Runs directly on the WS ingress path (O(1) lock + Condvar notify) so
+    /// backpressured downloads resume immediately without queueing behind disk I/O.
+    pub fn ack_download(&self, transfer_id: &str, acked_bytes: u64) {
+        if acked_bytes == 0 {
+            return;
+        }
+        let mut downloads = self.downloads.lock().unwrap();
+        if let Some(st) = downloads.get_mut(transfer_id) {
+            st.last_activity = Instant::now();
+            if let Some(ref flow) = st.flow {
+                flow.ack(acked_bytes);
+            }
         }
     }
 
@@ -372,8 +465,7 @@ impl TransferStore {
         let mut dn = self.downloads.lock().unwrap();
         dn.retain(|_, st| {
             if st.session_id == session_id {
-                st.cancelled
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                st.cancel();
                 false
             } else {
                 true
@@ -393,8 +485,7 @@ impl TransferStore {
         drop(up);
         let mut dn = self.downloads.lock().unwrap();
         for (_, st) in dn.drain() {
-            st.cancelled
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            st.cancel();
         }
     }
 
@@ -417,8 +508,7 @@ impl TransferStore {
         let mut dn = self.downloads.lock().unwrap();
         dn.retain(|_, st| {
             if st.last_activity < cutoff {
-                st.cancelled
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                st.cancel();
                 false
             } else {
                 true
@@ -444,8 +534,7 @@ impl TransferStore {
         let mut dn = self.downloads.lock().unwrap();
         dn.retain(|_, st| {
             if st.last_activity < cutoff {
-                st.cancelled
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                st.cancel();
                 false
             } else {
                 true
@@ -858,6 +947,21 @@ pub fn handle_download_start(
         Ok(permit) => permit,
         Err(_) => return start_err(&transfer_id, "too many active downloads"),
     };
+    let effective_window = if body.window_bytes > 0 {
+        body.window_bytes
+            .clamp(MIN_DOWNLOAD_WINDOW_BYTES, MAX_DOWNLOAD_WINDOW_BYTES)
+    } else {
+        0
+    };
+    let flow = if effective_window > 0 {
+        Some(Arc::new(DownloadFlowControl::new(
+            effective_window,
+            resume_offset,
+        )))
+    } else {
+        None
+    };
+
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut downloads = store.downloads.lock().unwrap();
     if downloads.len() >= 4 {
@@ -872,6 +976,7 @@ pub fn handle_download_start(
             control: None,
             session_id: session_id.into(),
             cancelled: cancelled.clone(),
+            flow: flow.clone(),
             last_activity: Instant::now(),
         },
     );
@@ -883,6 +988,7 @@ pub fn handle_download_start(
     let xfer_cl = transfer_id.clone();
     let store_cl = store.clone();
     let cancel_cl = cancelled.clone();
+    let flow_cl = flow;
     let total_size_cl = total_size;
     let sender_task = tokio::task::spawn_blocking(move || {
         let _download_permit = download_permit;
@@ -916,6 +1022,19 @@ pub fn handle_download_start(
             loop {
                 if cancel_cl.load(Ordering::SeqCst) {
                     return;
+                }
+                if let Some(ref flow) = flow_cl {
+                    let next_end = bytes_streamed
+                        .saturating_add(CHUNK_SIZE as u64)
+                        .min(total_size_cl);
+                    if !flow.wait_for_window(next_end, &cancel_cl) {
+                        tracing::info!(
+                            "download {}: stopped while waiting for window credit at {} bytes",
+                            xfer_cl,
+                            bytes_streamed
+                        );
+                        return;
+                    }
                 }
                 let n = match file.read(&mut buf) {
                     Ok(0) => {
@@ -1000,16 +1119,19 @@ pub fn handle_download_start(
         name,
         error: String::new(),
         resume_offset,
+        window_bytes: effective_window,
     }
 }
 
-/// Cancel a transfer by id. Drops state synchronously (download or upload).
-/// For downloads, also flips the cancellation flag so the sender task exits
-/// on its next iteration — but state is gone immediately either way.
-/// For uploads, deletes the `.partial` file.
+/// Cancel a transfer by id, or advance download window credit when
+/// `body.acked_bytes > 0` (sliding-window flow control).
 pub fn handle_cancel(store: &Arc<TransferStore>, body: FileTransferCancelBody) {
+    if body.acked_bytes > 0 {
+        store.ack_download(&body.transfer_id, body.acked_bytes);
+        return;
+    }
     if let Some(st) = store.downloads.lock().unwrap().remove(&body.transfer_id) {
-        st.cancelled.store(true, Ordering::SeqCst);
+        st.cancel();
     }
     if let Some(st) = store.uploads.lock().unwrap().remove(&body.transfer_id) {
         let _ = std::fs::remove_file(&st.partial);
@@ -1024,6 +1146,7 @@ fn start_err(transfer_id: &str, error: &str) -> FileDownloadStartRespBody {
         name: String::new(),
         error: error.into(),
         resume_offset: 0,
+        window_bytes: 0,
     }
 }
 
@@ -1117,6 +1240,7 @@ mod tests {
                 control: None,
                 session_id: "sess-1".into(),
                 cancelled: cancel_a.clone(),
+                flow: None,
                 last_activity: Instant::now(),
             },
         );
@@ -1127,6 +1251,7 @@ mod tests {
                 control: None,
                 session_id: "sess-2".into(),
                 cancelled: cancel_b.clone(),
+                flow: None,
                 last_activity: Instant::now(),
             },
         );
@@ -1845,6 +1970,7 @@ mod tests {
                 FileTransferCancelBody {
                     transfer_id: "xfer-CX".into(),
                     reason: "test".into(),
+                    acked_bytes: 0,
                 },
             );
             let count_after_cancel = store_for_async.download_count();
@@ -2130,6 +2256,7 @@ mod tests {
             FileTransferCancelBody {
                 transfer_id: "worker-0".into(),
                 reason: "test".into(),
+                acked_bytes: 0,
             },
         );
         let (tx, _rx) = mpsc::channel(1);
@@ -2343,6 +2470,7 @@ mod tests {
                     path: path_str,
                     offset: CHUNK_SIZE as u64,
                     expected_size: expected_len,
+                    window_bytes: 0,
                 },
                 tx,
             );
@@ -2384,6 +2512,7 @@ mod tests {
                     path: path_str2,
                     offset: CHUNK_SIZE as u64,
                     expected_size: expected_len + 1,
+                    window_bytes: 0,
                 },
                 tx,
             );
@@ -2399,5 +2528,77 @@ mod tests {
         assert!(resp2.error.is_empty());
         assert_eq!(resp2.resume_offset, 0);
         assert_eq!(first_idx, 0);
+    }
+
+    #[test]
+    fn download_sliding_window_pauses_until_acked_and_completes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("windowed.bin");
+        // 2 MiB = 8 chunks of 256 KiB; window = 1 MiB = 4 chunks.
+        let total = 2 * 1024 * 1024;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let store = Arc::new(TransferStore::new());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store_cl = store.clone();
+        let path_str = path.to_str().unwrap().to_string();
+        let (resp, received) = runtime.block_on(async move {
+            let (tx, mut rx) = mpsc::channel::<DownloadFrame>(16);
+            let resp = handle_download_start(
+                store_cl.clone(),
+                "sess-win",
+                FileDownloadStartBody {
+                    transfer_id: "xfer-win-1".into(),
+                    path: path_str,
+                    offset: 0,
+                    expected_size: 0,
+                    window_bytes: MIN_DOWNLOAD_WINDOW_BYTES,
+                },
+                tx,
+            );
+            assert_eq!(resp.window_bytes, MIN_DOWNLOAD_WINDOW_BYTES);
+            let mut got = Vec::new();
+            for expected_idx in 0..4u32 {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("first window chunks must arrive")
+                    .unwrap();
+                assert_eq!(frame.body.chunk_idx, expected_idx);
+                got.extend_from_slice(&frame.body.data);
+            }
+            // Chunk 4 must NOT arrive before ack advances the window.
+            let stalled =
+                tokio::time::timeout(std::time::Duration::from_millis(120), rx.recv()).await;
+            assert!(
+                stalled.is_err(),
+                "sender must pause once window_bytes is full"
+            );
+
+            // Ack the first 1 MiB via FileTransferCancelBody.acked_bytes (same path as wire).
+            handle_cancel(
+                &store_cl,
+                FileTransferCancelBody {
+                    transfer_id: "xfer-win-1".into(),
+                    reason: String::new(),
+                    acked_bytes: MIN_DOWNLOAD_WINDOW_BYTES,
+                },
+            );
+            for expected_idx in 4..8u32 {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("remaining chunks must arrive after ack")
+                    .unwrap();
+                assert_eq!(frame.body.chunk_idx, expected_idx);
+                assert_eq!(frame.body.is_final, expected_idx == 7);
+                got.extend_from_slice(&frame.body.data);
+            }
+            (resp, got)
+        });
+        assert!(resp.error.is_empty());
+        assert_eq!(received, payload);
     }
 }

@@ -5784,7 +5784,11 @@ pub mod ws {
                         MsgType::TypeFileDownloadStart => omt_common::proto::v3::FileDownloadStartBody::decode(plaintext_body.as_slice()).map_err(|e| e.to_string())?.transfer_id,
                         _ => {
                             let body = omt_common::proto::v3::FileTransferCancelBody::decode(plaintext_body.as_slice()).map_err(|e| e.to_string())?;
-                            transfer_store.request_cancel(&body.transfer_id);
+                            if body.acked_bytes > 0 {
+                                transfer_store.ack_download(&body.transfer_id, body.acked_bytes);
+                            } else {
+                                transfer_store.request_cancel(&body.transfer_id);
+                            }
                             return Ok(None);
                         }
                     };
@@ -7821,7 +7825,7 @@ pub mod ws {
             }
             for id in ["active", "queued-0"] {
                 dispatch_file_request(&client, MsgType::TypeFileTransferCancel, FileTransferCancelBody {
-                    transfer_id: id.into(), reason: "user cancel".into(),
+                    transfer_id: id.into(), reason: "user cancel".into(), acked_bytes: 0,
                 }, &mut seq, connection.token(), &replies).await;
             }
             finish.send(()).unwrap();

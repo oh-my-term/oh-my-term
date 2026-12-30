@@ -30,11 +30,15 @@ export function fileApp() {
         _sendTransferCancel(sid, xfer, reason) {
             this.sentFrames.push({ kind: 'cancel', sid, xfer, reason });
         },
+        _sendDownloadAck(sid, xfer, ackedBytes) {
+            this.sentFrames.push({ kind: 'ack', sid, xfer, ackedBytes });
+        },
     });
     vi.spyOn(app, '_runDownloadTask');
     onTestFinished(() => {
         for (const task of app._downloadTasks?.values() || []) {
             clearTimeout(task.paintTimer);
+            clearTimeout(task.modalPaintTimer);
             clearTimeout(task.clearTimer);
         }
     });

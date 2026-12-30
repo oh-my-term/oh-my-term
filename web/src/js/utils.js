@@ -996,11 +996,11 @@
             <div style="background:var(--omt-surface-raised);border:1px solid var(--omt-border);height:8px;border-radius:4px;overflow:hidden;margin-bottom:8px">
                 <div data-progress-bar style="width:0%;height:100%;background:var(--omt-accent);transition:width 120ms linear"></div>
             </div>
-            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--omt-muted);margin-bottom:6px">
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--omt-muted);margin-bottom:6px;font-variant-numeric:tabular-nums">
                 <span data-progress-status>${this.tHtml('progress_starting')}</span>
                 <span data-progress-amount>${this._formatAmount(0, totalBytes)}</span>
             </div>
-            <div data-progress-speed style="font-size:11.5px;color:var(--omt-subtle);margin:0 0 12px 0;min-height:14px" hidden></div>
+            <div data-progress-speed style="font-size:11.5px;color:var(--omt-subtle);margin:0 0 12px 0;min-height:14px;font-variant-numeric:tabular-nums" hidden></div>
             <div data-progress-actions style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
                 ${onCollapse ? `<button class="modal-btn" data-progress-collapse>${this.tHtml('collapse')}</button>` : ''}
                 <button class="modal-btn" data-progress-cancel>${this.tHtml('cancel')}</button>

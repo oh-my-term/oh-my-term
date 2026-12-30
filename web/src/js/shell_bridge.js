@@ -136,6 +136,7 @@ export function readShellInfo(win = globalThis.window) {
         // reveal, oh-my-term#30).
         files_save: raw.files_save === true,
         files_save_as: raw.files_save_as === true,
+        files_save_raw: raw.files_save_raw === true,
         // omtn↔omtn direct transfer (peer_*, gitea #19).
         peer_transfer: raw.peer_transfer === true,
         peer_local: raw.peer_local === true,

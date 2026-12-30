@@ -64,6 +64,7 @@ fn build_chunked_offline_reply(
                 name: String::new(),
                 error: err,
                 resume_offset: 0,
+                window_bytes: 0,
             };
             let encoded = resp.encode_to_vec();
             let reply = TerminalMessage {
@@ -129,6 +130,7 @@ fn build_chunked_policy_reply(
                 name: String::new(),
                 error: err.to_string(),
                 resume_offset: 0,
+                window_bytes: 0,
             };
             let encoded = resp.encode_to_vec();
             let reply = TerminalMessage {
@@ -1283,6 +1285,7 @@ mod tests {
         let body = FileTransferCancelBody {
             transfer_id: "x".to_string(),
             reason: "user".to_string(),
+            acked_bytes: 0,
         };
         let header = Header {
             sid: "s".to_string(),

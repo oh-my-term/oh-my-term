@@ -99,26 +99,98 @@ pub async fn save_file_begin(
     Ok(handle)
 }
 
-/// #[tauri::command] — append one base64 chunk (~1 MiB raw from omta).
+enum DecodedWrite<'a> {
+    Borrowed { handle: String, bytes: &'a [u8] },
+    Owned { handle: String, bytes: Vec<u8> },
+}
+
+impl<'a> DecodedWrite<'a> {
+    fn handle(&self) -> &str {
+        match self {
+            Self::Borrowed { handle, .. } | Self::Owned { handle, .. } => handle,
+        }
+    }
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed { bytes, .. } => bytes,
+            Self::Owned { bytes, .. } => bytes,
+        }
+    }
+}
+
+fn decode_write_request<'a>(
+    request: &'a tauri::ipc::Request<'a>,
+) -> Result<DecodedWrite<'a>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(buf) => {
+            if let Some(hdr) = request
+                .headers()
+                .get("x-save-handle")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(DecodedWrite::Borrowed {
+                    handle: hdr.to_string(),
+                    bytes: buf.as_slice(),
+                });
+            }
+            if buf.len() < 2 {
+                return Err("malformed raw save chunk: missing handle length".to_string());
+            }
+            let handle_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            if handle_len == 0 || buf.len() < 2 + handle_len {
+                return Err("malformed raw save chunk: invalid handle framing".to_string());
+            }
+            let handle = std::str::from_utf8(&buf[2..2 + handle_len])
+                .map_err(|_| "malformed raw save chunk: invalid handle utf-8".to_string())?
+                .to_string();
+            Ok(DecodedWrite::Borrowed {
+                handle,
+                bytes: &buf[2 + handle_len..],
+            })
+        }
+        tauri::ipc::InvokeBody::Json(val) => {
+            let handle = val
+                .get("handle")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing handle".to_string())?
+                .to_string();
+            let chunk_b64 = val
+                .get("chunkB64")
+                .or_else(|| val.get("chunk_b64"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing chunkB64".to_string())?;
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(chunk_b64.as_bytes())
+                .map_err(|e| format!("bad base64 chunk: {e}"))?;
+            Ok(DecodedWrite::Owned { handle, bytes })
+        }
+    }
+}
+
+/// #[tauri::command] — append one chunk to the pending Downloads row.
+/// Supports both Tauri v2 raw binary IPC (zero Base64) and legacy Base64 JSON.
 #[tauri::command]
 pub async fn save_file_write(
     state: tauri::State<'_, SaveFileState>,
-    handle: String,
-    chunk_b64: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
+    let payload = decode_write_request(&request)?;
+    let handle = payload.handle();
     let sink_handle = {
         let entries = state.entries.lock().unwrap();
-        match entries.get(&handle) {
+        match entries.get(handle) {
             Some(Entry::Writing { sink_handle, .. }) => sink_handle.clone(),
             Some(Entry::Committed { .. }) => return Err("save already committed".to_string()),
             None => return Err("unknown save handle".to_string()),
         }
     };
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(chunk_b64.as_bytes())
-        .map_err(|e| format!("bad base64 chunk: {e}"))?;
-    crate::downloads_sink::write_chunk(&sink_handle, &bytes)
+    let bytes = payload.bytes();
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    crate::downloads_sink::write_chunk(&sink_handle, bytes)
 }
 
 /// #[tauri::command] — publish the pending Downloads row. Returns the
