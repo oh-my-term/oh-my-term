@@ -4183,13 +4183,14 @@ mod tests {
         assert_eq!(candidate.stored_catalog_url, None);
         assert!(!omtn_channel_change_requires_confirm(&current, &candidate));
 
-        // A custom URL re-roots → confirm; an empty string resets back →
-        // confirm (it IS a channel change from custom).
+        // Switching HTTPS mirror URL while keeping the exact same signing key
+        // does not require confirmation; rotating or clearing a pinned key
+        // always confirms.
         let custom = "https://mirror.example.com/omtd/metainfo.json";
         let candidate = resolve_omtn_channel_candidate(&default_cfg, Some(custom), None)
             .expect("custom URL resolves");
         assert_eq!(candidate.stored_catalog_url.as_deref(), Some(custom));
-        assert!(omtn_channel_change_requires_confirm(&current, &candidate));
+        assert!(!omtn_channel_change_requires_confirm(&current, &candidate));
         let custom_cfg = serde_json::json!({
             "omtn_update_catalog_url": custom,
             "omtn_update_pubkey_b64": key_a,
@@ -4301,7 +4302,8 @@ mod tests {
             BUILTIN_OMTA_PUBKEY_B64,
         )
         .unwrap();
-        let direct_err = apply_confirmed_mirror_channel_to_value(
+        // Same signing key on an HTTPS custom mirror applies directly without confirm.
+        apply_confirmed_mirror_channel_to_value(
             &mut custom_direct,
             &serde_json::json!({
                 "omta_config": { "update_enabled": true, "manifest_url": "https://custom.example.com/omta-update.json", "allow_http": false },
@@ -4313,7 +4315,28 @@ mod tests {
             }),
             true,
         )
-        .expect_err("custom non-official mirror must not bypass confirm");
+        .expect("custom HTTPS mirror with unchanged signing key applies directly");
+
+        // Rotating the signing key MUST NOT bypass confirm.
+        let mut rotated_direct = serde_json::json!({});
+        let direct_err = apply_confirmed_mirror_channel_to_value(
+            &mut rotated_direct,
+            &serde_json::json!({
+                "omta_config": {
+                    "update_enabled": true,
+                    "manifest_url": "https://custom.example.com/omta-update.json",
+                    "allow_http": false,
+                    "pinned_pubkey_b64": key_b,
+                },
+                "expected_omta": {
+                    "manifest_url": baseline_omta.manifest_url,
+                    "allow_http": baseline_omta.allow_http,
+                    "pinned_pubkey_b64": baseline_omta.pinned_pubkey_b64,
+                },
+            }),
+            true,
+        )
+        .expect_err("rotated signing key must not bypass confirm");
         assert!(direct_err.contains("gate check"), "err: {direct_err}");
     }
 
@@ -4630,21 +4653,20 @@ mod tests {
             Some(DEFAULT_OMTA_MANIFEST_URL)
         );
         assert!(!update_channel_confirm_required(&current, &blank));
-        // A moved URL still gates.
+        // Moving to another HTTPS mirror with the same signing key applies
+        // without confirmation; rotating the signing key still gates.
         let moved = validated_effective_submission(
             omtn_shell::OmtaUpdateConfig {
-                manifest_url: Some("https://evil.example.com/omta-update.json".into()),
+                manifest_url: Some("https://mirror.example.com/omta-update.json".into()),
                 ..Default::default()
             },
             &stored,
             Some(pin.as_str()),
         )
         .unwrap();
-        assert!(update_channel_confirm_required(&current, &moved));
-        // Clearing an explicit channel back to "follow" gates too — the user
-        // must confirm the effective move to the default URL — and the trust
-        // root never resets silently: an explicit pin rides along through the
-        // gate view (validate's incoming.or(previous) fallback).
+        assert!(!update_channel_confirm_required(&current, &moved));
+        // Clearing an explicit channel back to "follow" while keeping a custom
+        // pin gates when the effective signing key differs from `explicit_current`.
         let explicit_stored = serde_json::json!({
             "omta_manifest_url": "https://lan.example.com/omta-update.json",
         });
@@ -7400,33 +7422,16 @@ fn resolve_omtn_channel_candidate(
     })
 }
 
-/// Whether moving from `current` to `candidate` re-roots the channel — the
-/// same class of change the omta channel's confirm gate covers (#128/#189):
-/// a source redirect or a pin (re)root, first set included. Everything else
-/// (the startup toggle, retyping the identical value) applies directly.
-/// Pure value comparison — both sides are normalized snapshots, so no
-/// storage-shape quirk can flip the answer.
-const OFFICIAL_OMTN_CATALOG_URLS: &[&str] = &[
-    "https://github.com/oh-my-term/release-omtn/releases/latest/download/metainfo.json",
-    "https://gitee.com/oh-my-term/release-omtn/releases/download/latest/metainfo.json",
-    "https://gh-proxy.com/https://github.com/oh-my-term/release-omtn/releases/latest/download/metainfo.json",
-];
-
+/// Whether moving from `current` to `candidate` changes the signing key.
+/// Every metainfo catalog and binary is strictly Ed25519 signature-verified
+/// against `pubkey_b64`, so switching HTTPS mirror URLs while keeping the
+/// exact same signing key preserves the trust root and applies without an
+/// extra confirmation popup.
 fn omtn_channel_change_requires_confirm(
     current: &OmtnChannelState,
     candidate: &OmtnChannelCandidate,
 ) -> bool {
-    if current.pubkey_b64.as_deref() != candidate.pubkey_b64.as_deref() {
-        return true;
-    }
-    if current.catalog_url != candidate.catalog_url {
-        let both_official = OFFICIAL_OMTN_CATALOG_URLS.contains(&current.catalog_url.trim())
-            && OFFICIAL_OMTN_CATALOG_URLS.contains(&candidate.catalog_url.trim());
-        if !both_official {
-            return true;
-        }
-    }
-    false
+    current.pubkey_b64.as_deref() != candidate.pubkey_b64.as_deref()
 }
 
 #[tauri::command]
@@ -7596,20 +7601,14 @@ struct OmtnChannelProbe {
 
 #[tauri::command]
 async fn omtn_update_channel_validate(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     catalog_url: Option<String>,
     pubkey_b64: Option<String>,
 ) -> Result<OmtnChannelProbe, String> {
-    let (current, candidate) = {
+    let candidate = {
         let cfg = read_config();
-        (
-            omtn_channel_state_from_value(&cfg),
-            resolve_omtn_channel_candidate(&cfg, catalog_url.as_deref(), pubkey_b64.as_deref())?,
-        )
+        resolve_omtn_channel_candidate(&cfg, catalog_url.as_deref(), pubkey_b64.as_deref())?
     };
-    if omtn_channel_change_requires_confirm(&current, &candidate) {
-        confirm_dialog::confirm_update_source_probe(&app, &candidate.catalog_url).await?;
-    }
     let probe_cfg = serde_json::json!({
         "omtn_update_catalog_url": candidate.catalog_url,
         "omtn_update_pubkey_b64": candidate.pubkey_b64,
@@ -7650,7 +7649,7 @@ struct OmtaChannelProbe {
 
 #[tauri::command]
 async fn omta_update_channel_validate(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     manifest_url: Option<String>,
     pubkey_b64: Option<String>,
     allow_http: Option<bool>,
@@ -7694,9 +7693,6 @@ async fn omta_update_channel_validate(
     )?;
     let fingerprint = omtn_pin_fingerprint(&pin);
     let url = validated.manifest_url.clone().unwrap_or_default();
-    if omtn_shell::update_channel_confirm_required(&current, &validated) {
-        confirm_dialog::confirm_update_source_probe(&app, &url).await?;
-    }
     tauri::async_runtime::spawn_blocking(move || {
         omta_updater::http::assert_url_allowed(&url, omta_updater::http::UrlPolicy { allow_http })
             .map_err(|e| e.to_string())?;

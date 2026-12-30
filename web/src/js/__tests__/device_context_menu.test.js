@@ -597,4 +597,54 @@ describe('device maintenance', () => {
         expect(document.querySelector('#deviceSearchInput').value).toBe('unrelated');
         expect(prefs.collapsed).toEqual(['']);
     });
+
+    it('exposes mirror source and optional version in developer mode and sends them on upgrade_omtc', async () => {
+        localStorage.removeItem('omt_developer_mode');
+        const { modal: normalModal } = setup();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(normalModal.querySelector('[data-device-upgrade-dev]')).toBeNull();
+        normalModal.remove();
+
+        localStorage.setItem('omt_developer_mode', '1');
+        app._allMirrors = () => [
+            { id: 'builtin:auto', auto: true, label: 'Auto' },
+            { id: 'builtin:github', builtin: true, label: 'GitHub', omtc: 'https://github.com/oh-my-term/release-omtc/releases/latest/download' },
+            { id: 'custom:omtd', builtin: false, label: 'omtd', omtc: 'https://mirror.example.com/share/omtd/dist' },
+        ];
+        const { modal } = setup();
+        await vi.advanceTimersByTimeAsync(0);
+
+        const devBox = modal.querySelector('[data-device-upgrade-dev]');
+        expect(devBox).not.toBeNull();
+        const select = devBox.querySelector('[data-device-upgrade-mirror]');
+        const customInput = devBox.querySelector('[data-device-upgrade-mirror-custom]');
+        const verInput = devBox.querySelector('[data-device-upgrade-version]');
+
+        // Invalid custom URL is blocked client-side before sending
+        select.value = '__custom__';
+        select.dispatchEvent(new window.Event('change'));
+        expect(customInput.hidden).toBe(false);
+        customInput.value = 'http://insecure.example.com/dist';
+        modal.querySelector('[data-device-upgrade-omtc]').click();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app._requestDeviceCatalog.mock.calls.filter(([, op]) => op?.op === 'upgrade_omtc')).toHaveLength(0);
+        expect(modal.querySelector('[data-device-upgrade-status]').classList.contains('is-error')).toBe(true);
+
+        // Selecting a configured mirror + beta version forwards both fields
+        select.value = 'https://mirror.example.com/share/omtd/dist';
+        select.dispatchEvent(new window.Event('change'));
+        expect(customInput.hidden).toBe(true);
+        verInput.value = 'v5.13.3-beta.1';
+        modal.querySelector('[data-device-upgrade-omtc]').click();
+        await vi.advanceTimersByTimeAsync(0);
+
+        const upgradeCalls = app._requestDeviceCatalog.mock.calls.filter(([, op]) => op?.op === 'upgrade_omtc');
+        expect(upgradeCalls).toHaveLength(1);
+        expect(upgradeCalls[0][1]).toEqual({
+            op: 'upgrade_omtc',
+            release_host: 'https://mirror.example.com/share/omtd/dist',
+            version: '5.13.3-beta.1',
+        });
+        localStorage.removeItem('omt_developer_mode');
+    });
 });

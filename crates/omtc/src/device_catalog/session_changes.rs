@@ -135,7 +135,7 @@ pub(super) fn apply(rows: &mut BTreeMap<String, Session>, op: Operation, now: u6
                 row.kill_pending = true;
             }
         }
-        Operation::UpgradeOmtc
+        Operation::UpgradeOmtc { .. }
         | Operation::AgentResources { .. }
         | Operation::ListLlmProvidersDetail
         | Operation::UpsertLlmProvider { .. }

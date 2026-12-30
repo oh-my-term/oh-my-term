@@ -198,26 +198,6 @@ pub(crate) fn system_prefers_chinese() -> bool {
         .is_some_and(|locale| locale.starts_with("zh"))
 }
 
-/// The renderer can request a probe, but a new destination must be
-/// approved before native code makes the request.
-pub async fn confirm_update_source_probe(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
-    let config = if system_prefers_chinese() {
-        DialogConfirm::zh(
-            "验证更新源",
-            format!("允许应用连接到此地址以验证更新源？\n{url}"),
-        )
-    } else {
-        DialogConfirm::en(
-            "Verify update source",
-            format!("Allow the app to connect to this URL to verify the update source?\n{url}"),
-        )
-    };
-    if !confirm(app, config).await? {
-        return Err("update source probe declined".to_string());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

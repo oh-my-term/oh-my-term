@@ -170,7 +170,12 @@ enum Operation {
         #[serde(default)]
         force_refresh: bool,
     },
-    UpgradeOmtc,
+    UpgradeOmtc {
+        #[serde(default)]
+        release_host: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+    },
     AgentResources { request: crate::agent_resources::Request },
     ListLlmProvidersDetail,
     UpsertLlmProvider {
@@ -530,7 +535,15 @@ impl Catalog {
                 ..Default::default()
             });
         }
-        if let Some(Operation::UpgradeOmtc) = operation {
+        if let Some(Operation::UpgradeOmtc {
+            release_host,
+            version,
+        }) = operation
+        {
+            let options = parse_remote_upgrade_options(
+                release_host.as_deref(),
+                version.as_deref(),
+            )?;
             let name_path = self.path.with_file_name("device-name");
             let data_dir = self
                 .path
@@ -539,7 +552,7 @@ impl Catalog {
                 .unwrap_or_else(|| PathBuf::from("."));
             let (upgrade_result, (device_name, device_name_explicit)) =
                 tokio::task::spawn_blocking(move || {
-                    let result = spawn_detached_omtc_upgrade(&data_dir)?;
+                    let result = spawn_detached_omtc_upgrade(&data_dir, &options)?;
                     let device_name = read_device_name_at(&name_path);
                     Ok::<_, String>((result, device_name))
                 })
@@ -1127,7 +1140,7 @@ impl Catalog {
             Some(Operation::CreateDir { .. })
             | Some(Operation::RepairAcpAdapter { .. })
             | Some(Operation::ListAcpSessions { .. })
-            | Some(Operation::UpgradeOmtc)
+            | Some(Operation::UpgradeOmtc { .. })
             | Some(Operation::AgentResources { .. })
             | Some(Operation::ListLlmProvidersDetail)
             | Some(Operation::UpsertLlmProvider { .. })
@@ -1148,7 +1161,7 @@ impl Catalog {
                     | Operation::CreateDir { .. }
                     | Operation::RepairAcpAdapter { .. }
                     | Operation::ListAcpSessions { .. }
-                    | Operation::UpgradeOmtc
+                    | Operation::UpgradeOmtc { .. }
                     | Operation::AgentResources { .. }
                     | Operation::ListLlmProvidersDetail
                     | Operation::UpsertLlmProvider { .. }
@@ -1941,7 +1954,24 @@ mod tests {
     #[test]
     fn upgrade_omtc_operation_parses_and_cooldown_guards_concurrent_triggers() {
         let op: Operation = serde_json::from_str(r#"{"op":"upgrade_omtc"}"#).unwrap();
-        assert!(matches!(op, Operation::UpgradeOmtc));
+        assert!(matches!(
+            op,
+            Operation::UpgradeOmtc {
+                release_host: None,
+                version: None,
+            }
+        ));
+        let op_with_opts: Operation = serde_json::from_str(
+            r#"{"op":"upgrade_omtc","release_host":"https://mirror.example.com/dist","version":"5.13.3-beta.1"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            op_with_opts,
+            Operation::UpgradeOmtc {
+                release_host: Some(_),
+                version: Some(_),
+            }
+        ));
 
         let slot = std::sync::Mutex::new(None);
         let t0 = std::time::Instant::now();

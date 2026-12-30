@@ -1321,6 +1321,7 @@ pub const OFFICIAL_OMTA_MANIFEST_URLS: &[&str] = &[
     "https://gh-proxy.com/https://github.com/oh-my-term/release-omta/releases/latest/download/omta-update.json",
 ];
 
+#[allow(dead_code)]
 pub fn is_official_omta_manifest_url(url: Option<&str>) -> bool {
     match url {
         Some(u) => OFFICIAL_OMTA_MANIFEST_URLS.contains(&u.trim()),
@@ -1328,15 +1329,13 @@ pub fn is_official_omta_manifest_url(url: Option<&str>) -> bool {
     }
 }
 
-/// Issue #189 (N2): whether saving `validated` over `current` must pass the
-/// native confirmation gate. The update channel is a trust anchor — a changed
-/// pin re-roots the signer, a changed manifest URL re-roots the source, and
-/// enabling allow_http downgrades it to plaintext; none of these may move
-/// silently from renderer JS. Disabling allow_http only strictens the channel
-/// and applies directly. Switching/probing strictly between the built-in
-/// official HTTPS mirrors while keeping the exact same `pinned_pubkey_b64`
-/// and `allow_http == false` preserves the identical trust root and applies
-/// without a native prompt so Auto mirror detection works smoothly.
+/// Whether saving `validated` over `current` must pass the native confirmation
+/// gate. Every manifest and bundle is Ed25519 signature-verified against
+/// `pinned_pubkey_b64` before staging or activation, so switching between HTTPS
+/// mirrors while keeping the EXACT same signing key preserves the cryptographic
+/// trust root and applies directly without extra confirmation popups. Only a
+/// signing-key change (first pin, rotation, or unpin) or enabling plaintext HTTP
+/// (`allow_http: false -> true`) requires native confirmation.
 // omtn-android's callers live behind cfg(android/ios); on its host builds
 // (where the workspace clippy gate runs) the function is unreferenced.
 #[allow(dead_code)]
@@ -1349,14 +1348,6 @@ pub fn update_channel_confirm_required(
     }
     if validated.allow_http && !current.allow_http {
         return true;
-    }
-    if validated.manifest_url != current.manifest_url {
-        let both_official = !validated.allow_http
-            && is_official_omta_manifest_url(current.manifest_url.as_deref())
-            && is_official_omta_manifest_url(validated.manifest_url.as_deref());
-        if !both_official {
-            return true;
-        }
     }
     false
 }
@@ -1599,9 +1590,10 @@ mod tests {
         assert!(json.contains("manifest_url"));
     }
 
-    /// Issue #189 (N2): the update-channel gate must fire not only on pin
-    /// changes but on a moved manifest URL or an allow_http enablement —
-    /// both re-root the channel while leaving the pin byte-identical.
+    /// Update-channel confirmation gate: signing-key changes and plaintext-HTTP
+    /// downgrades require confirmation, while switching between HTTPS mirrors
+    /// with the exact same pinned signing key applies silently (integrity is
+    /// enforced by Ed25519 signature verification).
     #[test]
     fn update_channel_confirm_required_covers_url_and_allow_http() {
         let mk = |url: Option<&str>, allow_http: bool, pin: Option<&str>| OmtaUpdateConfigView {
@@ -1613,18 +1605,18 @@ mod tests {
             pubkey_fingerprint: None,
         };
         let cur = mk(Some("https://a.test/m.json"), false, Some("pin"));
-        // Identical channel: no gate (config-save path must not regress).
+        // Identical channel: no gate.
         assert!(!update_channel_confirm_required(
             &cur,
             &mk(Some("https://a.test/m.json"), false, Some("pin"))
         ));
-        // URL moved with identical pin: gate.
-        assert!(update_channel_confirm_required(
+        // HTTPS mirror URL moved with identical signing key: no gate.
+        assert!(!update_channel_confirm_required(
             &cur,
-            &mk(Some("https://evil.test/m.json"), false, Some("pin"))
+            &mk(Some("https://mirror.test/m.json"), false, Some("pin"))
         ));
-        // URL cleared with identical pin: still a channel move: gate.
-        assert!(update_channel_confirm_required(
+        // URL reset to default with identical signing key: no gate.
+        assert!(!update_channel_confirm_required(
             &cur,
             &mk(None, false, Some("pin"))
         ));
@@ -1638,29 +1630,27 @@ mod tests {
             &mk(Some("https://a.test/m.json"), true, Some("pin")),
             &mk(Some("https://a.test/m.json"), false, Some("pin"))
         ));
-        // Pin rotation alone still gates (pre-#189 behavior preserved).
+        // Pin rotation alone still gates.
         assert!(update_channel_confirm_required(
             &cur,
             &mk(Some("https://a.test/m.json"), false, Some("pin2"))
         ));
-        // First-time pin (None -> Some) still gates (#182 preserved).
+        // First-time pin (None -> Some) still gates.
         assert!(update_channel_confirm_required(
             &mk(Some("https://a.test/m.json"), false, None),
             &mk(Some("https://a.test/m.json"), false, Some("pin"))
         ));
-        // Switching between built-in official HTTPS mirrors with the exact
-        // same pin does not re-root trust (supports silent Auto mirror probing).
+        // Switching between official or custom HTTPS mirrors with the exact
+        // same pin does not gate; rotating the pin always gates.
         let gh = mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[0]), false, Some("pin"));
         let gitee = mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[1]), false, Some("pin"));
         let ghproxy = mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[2]), false, Some("pin"));
         assert!(!update_channel_confirm_required(&gh, &gitee));
         assert!(!update_channel_confirm_required(&gh, &ghproxy));
-        // Moving from an official mirror to an arbitrary host still gates.
-        assert!(update_channel_confirm_required(
+        assert!(!update_channel_confirm_required(
             &gh,
-            &mk(Some("https://evil.test/m.json"), false, Some("pin"))
+            &mk(Some("https://mirror.test/m.json"), false, Some("pin"))
         ));
-        // Switching official mirrors while rotating the pin still gates.
         assert!(update_channel_confirm_required(
             &gh,
             &mk(Some(OFFICIAL_OMTA_MANIFEST_URLS[1]), false, Some("pin2"))

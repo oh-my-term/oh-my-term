@@ -2418,13 +2418,12 @@ fn decode_pin_b64(encoded: &str) -> Result<[u8; 32], String> {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[tauri::command]
 async fn omta_update_channel_validate(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     manifest_url: Option<String>,
     pubkey_b64: Option<String>,
     allow_http: Option<bool>,
 ) -> Result<OmtaChannelProbe, String> {
     let current = read_stored_omta_update_config()?;
-    let current_view = omtn_shell::validate_update_config(current.clone(), None, BUILTIN_OMTA_PUBKEY_B64)?;
     let validated = omta_validate_candidate(
         manifest_url.as_deref(),
         pubkey_b64.as_deref(),
@@ -2436,9 +2435,6 @@ async fn omta_update_channel_validate(
         .clone()
         .ok_or("no pin key resolved — enter a pin key")?;
     let url = validated.manifest_url.clone().unwrap_or_default();
-    if omtn_shell::update_channel_confirm_required(&current_view, &validated) {
-        confirm_dialog::confirm_update_source_probe(&app, &url).await?;
-    }
     let allow_http = update_allow_http(
         validated.allow_http,
         cfg!(all(target_os = "android", feature = "billing")),
@@ -5198,7 +5194,8 @@ mod tests {
             Some(pin.as_str()),
         );
         assert!(!update_channel_confirm_required(&current, &noop));
-        // A moved URL still gates.
+        // Moving to another HTTPS mirror with the same signing key applies
+        // without confirmation; rotating the key still gates.
         let moved = validated_gate_view(
             omtn_shell::OmtaUpdateConfig {
                 manifest_url: Some("https://lan.example.com/omta-update.json".into()),
@@ -5207,10 +5204,7 @@ mod tests {
             &omtn_shell::OmtaUpdateConfig::default(),
             Some(pin.as_str()),
         );
-        assert!(update_channel_confirm_required(&current, &moved));
-        // Clearing an explicit channel back to "follow" gates too — the user
-        // must confirm the effective move to the default URL, the gate view
-        // carries that URL (not "none"), and the explicit pin rides along.
+        assert!(!update_channel_confirm_required(&current, &moved));
         let custom_pin =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [5_u8; 32]);
         let explicit_stored = omtn_shell::OmtaUpdateConfig {
@@ -5228,7 +5222,16 @@ mod tests {
             &explicit_stored,
             Some(custom_pin.as_str()),
         );
-        assert!(update_channel_confirm_required(&explicit_current, &cleared));
+        assert!(!update_channel_confirm_required(&explicit_current, &cleared));
+        let rotated = validated_gate_view(
+            omtn_shell::OmtaUpdateConfig {
+                pinned_pubkey_b64: Some(pin.clone()),
+                ..Default::default()
+            },
+            &explicit_stored,
+            Some(custom_pin.as_str()),
+        );
+        assert!(update_channel_confirm_required(&explicit_current, &rotated));
         assert_eq!(
             cleared.manifest_url.as_deref(),
             Some(DEFAULT_OMTA_MANIFEST_URL)

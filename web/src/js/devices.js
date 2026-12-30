@@ -2617,7 +2617,8 @@
         if (!d) return;
         document.getElementById('deviceInfoModal')?.remove();
         const vm = this._buildDeviceInfoViewModel(d);
-        const versionRowHtml = `<div class="device-info-row" data-device-info-version-row><dt>${this.escHtml(this._deviceT('device_detail_version'))}</dt><dd class="device-info-version-val"><div class="device-info-version-line"><span data-device-info-version>${this.escHtml(vm.versionText)}</span><button type="button" class="modal-btn device-info-upgrade-btn" data-device-upgrade-omtc${vm.canUpgradeOmtc ? '' : ' disabled'} title="${this.escAttr(vm.upgradeBtnTitle)}">${this.escHtml(this._deviceT('device_upgrade_omtc'))}</button><button type="button" class="modal-btn device-info-upgrade-btn" data-device-restart hidden>${this.escHtml(this._deviceT('device_restart'))}</button></div><div data-device-holder-note class="device-info-upgrade-status" hidden></div><div class="device-info-upgrade-status" data-device-upgrade-status role="status" hidden></div></dd></div>`;
+        const devUpgradeHtml = this._renderDeviceUpgradeDevOptions(vm.canUpgradeOmtc);
+        const versionRowHtml = `<div class="device-info-row" data-device-info-version-row><dt>${this.escHtml(this._deviceT('device_detail_version'))}</dt><dd class="device-info-version-val"><div class="device-info-version-line"><span data-device-info-version>${this.escHtml(vm.versionText)}</span><button type="button" class="modal-btn device-info-upgrade-btn" data-device-upgrade-omtc${vm.canUpgradeOmtc ? '' : ' disabled'} title="${this.escAttr(vm.upgradeBtnTitle)}">${this.escHtml(this._deviceT('device_upgrade_omtc'))}</button><button type="button" class="modal-btn device-info-upgrade-btn" data-device-restart hidden>${this.escHtml(this._deviceT('device_restart'))}</button></div>${devUpgradeHtml}<div data-device-holder-note class="device-info-upgrade-status" hidden></div><div class="device-info-upgrade-status" data-device-upgrade-status role="status" hidden></div></dd></div>`;
         const rowsHtml = vm.staticRowsHtml + versionRowHtml;
 
         const overlay = document.createElement('div');
@@ -2669,17 +2670,124 @@
                 return;
             }
             if (e.target.closest('[data-device-upgrade-copy]')) {
-                void this._copyOmtcUpgradeCommand();
+                void this._copyOmtcUpgradeCommand(overlay);
             }
         });
+        const mirrorSel = overlay.querySelector('[data-device-upgrade-mirror]');
+        const customInput = overlay.querySelector('[data-device-upgrade-mirror-custom]');
+        if (mirrorSel && customInput) {
+            mirrorSel.addEventListener('change', () => {
+                const isCustom = mirrorSel.value === '__custom__';
+                customInput.hidden = !isCustom;
+                if (isCustom) customInput.focus?.();
+            });
+        }
         overlay.querySelector('[data-device-info-close]')?.focus?.({ preventScroll: true });
         void this._refreshDeviceLiveInfo(d.id, { force: true, passive: true }).then(() => {
             if (overlay.isConnected && !pollState.action) void this._upgradeDeviceOmtcFromModal(d.id, overlay, pollState, 'inspect');
         });
     }
 
-    async _copyOmtcUpgradeCommand() {
-        const cmd = 'omtc upgrade -y';
+    _omtcDevMirrorChoices() {
+        const seen = new Set();
+        const out = [];
+        const push = (label, url) => {
+            const clean = String(url || '').trim().replace(/\/+$/, '');
+            if (!clean || seen.has(clean)) return;
+            seen.add(clean);
+            out.push({ label: label || clean, url: clean });
+        };
+        const all = typeof this._allMirrors === 'function' ? this._allMirrors() : [];
+        for (const m of all) {
+            if (!m || m.auto || !m.omtc) continue;
+            const name = typeof this._mirrorDisplayName === 'function'
+                ? this._mirrorDisplayName(m)
+                : (m.label || m.id);
+            push(name, m.omtc);
+        }
+        if (!out.length) {
+            push('GitHub', 'https://github.com/oh-my-term/release-omtc/releases/latest/download');
+            push('Gitee', 'https://gitee.com/oh-my-term/release-omtc/releases/download/latest');
+            push('gh-proxy', 'https://gh-proxy.com/https://github.com/oh-my-term/release-omtc/releases/latest/download');
+        }
+        const savedSource = typeof this._readOmtcSource === 'function' ? this._readOmtcSource() : '';
+        if (savedSource) push(savedSource, savedSource);
+        return out;
+    }
+
+    _renderDeviceUpgradeDevOptions(canUpgrade) {
+        const devMode = typeof this._developerMode === 'function'
+            ? this._developerMode()
+            : (() => { try { return localStorage.getItem('omt_developer_mode') === '1'; } catch (_) { return false; } })();
+        if (!devMode) return '';
+        const choices = this._omtcDevMirrorChoices();
+        const optionsHtml = [
+            `<option value="">${this.escHtml(this._deviceT('device_upgrade_mirror_default'))}</option>`,
+            ...choices.map((c) => {
+                const text = c.label && c.label !== c.url ? `${c.label} (${c.url})` : c.url;
+                return `<option value="${this.escAttr(c.url)}">${this.escHtml(text)}</option>`;
+            }),
+            `<option value="__custom__">${this.escHtml(this._deviceT('device_upgrade_mirror_custom'))}</option>`,
+        ].join('');
+        const dis = canUpgrade ? '' : ' disabled';
+        return `<details class="device-upgrade-dev" data-device-upgrade-dev>
+            <summary class="device-upgrade-dev-summary">${this.escHtml(this._deviceT('device_upgrade_dev_options'))}</summary>
+            <div class="device-upgrade-dev-body">
+                <label class="device-upgrade-dev-field">
+                    <span>${this.escHtml(this._deviceT('device_upgrade_mirror_label'))}</span>
+                    <select class="device-upgrade-dev-select" data-device-upgrade-mirror${dis}>${optionsHtml}</select>
+                </label>
+                <input type="url" class="device-upgrade-dev-input" data-device-upgrade-mirror-custom hidden${dis} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${this.escAttr(this._deviceT('device_upgrade_mirror_placeholder'))}" aria-label="${this.escAttr(this._deviceT('device_upgrade_mirror_custom'))}">
+                <label class="device-upgrade-dev-field">
+                    <span>${this.escHtml(this._deviceT('device_upgrade_version_label'))}</span>
+                    <input type="text" class="device-upgrade-dev-input" data-device-upgrade-version${dis} maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${this.escAttr(this._deviceT('device_upgrade_version_placeholder'))}">
+                </label>
+            </div>
+        </details>`;
+    }
+
+    _readDeviceUpgradeDevOptions(overlay) {
+        const devEl = overlay?.querySelector?.('[data-device-upgrade-dev]');
+        if (!devEl) return { ok: true, releaseHost: '', version: '' };
+        const mirrorSel = devEl.querySelector('[data-device-upgrade-mirror]');
+        const customInput = devEl.querySelector('[data-device-upgrade-mirror-custom]');
+        const verInput = devEl.querySelector('[data-device-upgrade-version]');
+        const selected = String(mirrorSel?.value || '').trim();
+        let releaseHost = '';
+        if (selected === '__custom__') {
+            const raw = String(customInput?.value || '').trim();
+            const normalized = typeof this._normalizeMirrorBase === 'function'
+                ? this._normalizeMirrorBase(raw)
+                : (() => {
+                    try {
+                        const u = new URL(raw.replace(/\/+$/, ''));
+                        if (u.username || u.password || u.hash || u.search) return '';
+                        const lo = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname);
+                        if (u.protocol !== 'https:' && !(u.protocol === 'http:' && lo)) return '';
+                        return (u.origin + (u.pathname === '/' ? '' : u.pathname)).replace(/\/+$/, '');
+                    } catch (_) { return ''; }
+                })();
+            if (!normalized) {
+                return { ok: false, error: this._deviceT('device_upgrade_mirror_invalid') };
+            }
+            releaseHost = normalized;
+        } else if (selected) {
+            releaseHost = selected.replace(/\/+$/, '');
+        }
+        const rawVer = String(verInput?.value || '').trim().replace(/^v/i, '');
+        if (rawVer && !/^\d+\.\d+\.\d+(?:-[\w-]+(?:\.[\w-]+)*)?$/.test(rawVer)) {
+            return { ok: false, error: this._deviceT('device_upgrade_version_invalid') };
+        }
+        return { ok: true, releaseHost, version: rawVer };
+    }
+
+    async _copyOmtcUpgradeCommand(overlay) {
+        let cmd = 'omtc upgrade -y';
+        const opts = this._readDeviceUpgradeDevOptions(overlay);
+        if (opts.ok) {
+            if (opts.releaseHost) cmd += ` --release-host ${opts.releaseHost}`;
+            if (opts.version) cmd += ` --version ${opts.version}`;
+        }
         try {
             if (window.__omtShellBridge && typeof window.__omtShellBridge.writeClipboardText === 'function') {
                 await window.__omtShellBridge.writeClipboardText(window, this._shellInfo, { text: cmd });
@@ -2789,6 +2897,14 @@
             }
             pollState.job = report?.job;
         }
+        let upgradeDevOpts = { ok: true, releaseHost: '', version: '' };
+        if (action === 'upgrade') {
+            upgradeDevOpts = this._readDeviceUpgradeDevOptions(overlay);
+            if (!upgradeDevOpts.ok) {
+                setStatus(upgradeDevOpts.error, { error: true });
+                return;
+            }
+        }
         pollState.action = action;
         btn.disabled = restart.disabled = true;
         btn.dataset.upgrading = '1';
@@ -2815,7 +2931,10 @@
         } else if (action === 'upgrade') {
             setStatus(tr('device_upgrade_omtc_requesting'));
             try {
-                const page = await query({ op: 'upgrade_omtc' });
+                const req = { op: 'upgrade_omtc' };
+                if (upgradeDevOpts.releaseHost) req.release_host = upgradeDevOpts.releaseHost;
+                if (upgradeDevOpts.version) req.version = upgradeDevOpts.version;
+                const page = await query(req);
                 const result = page?.upgrade_result;
                 before = result?.current_version || before;
                 pollState.job = result?.job;

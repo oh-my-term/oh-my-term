@@ -293,13 +293,8 @@ fn pick_binary_for_platform<'a>(
         .map(|(k, v)| (k.as_str(), v))
 }
 
-/// Fetch and parse `{server}/metainfo.json`, verifying its inline Ed25519
-/// signature against the release pubkey. An EMPTY pubkey is fail-closed:
-/// unsigned metainfo must never be accepted silently at the library level
-/// (issue #184 N3) — callers that legitimately have no pin must opt out
-/// explicitly before reaching this function.
-pub fn fetch_server_metainfo<S: HttpSource>(
-    channel_base: &str,
+fn fetch_metainfo_at_url<S: HttpSource>(
+    url: &str,
     src: &S,
     release_pubkey_b64: &str,
 ) -> Result<Metainfo, UpdateError> {
@@ -308,9 +303,7 @@ pub fn fetch_server_metainfo<S: HttpSource>(
             "release pubkey is required to verify signed metainfo (empty pin)".into(),
         ));
     }
-    let base = channel_base.trim_end_matches('/');
-    let url = format!("{base}/metainfo.json");
-    let bytes = src.fetch(&url)?;
+    let bytes = src.fetch(url)?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| UpdateError::ManifestParse(format!("metainfo not utf-8: {e}")))?;
     let metainfo =
@@ -325,6 +318,21 @@ pub fn fetch_server_metainfo<S: HttpSource>(
         ));
     }
     Ok(metainfo)
+}
+
+/// Fetch and parse `{server}/metainfo.json`, verifying its inline Ed25519
+/// signature against the release pubkey. An EMPTY pubkey is fail-closed:
+/// unsigned metainfo must never be accepted silently at the library level
+/// (issue #184 N3) — callers that legitimately have no pin must opt out
+/// explicitly before reaching this function.
+pub fn fetch_server_metainfo<S: HttpSource>(
+    channel_base: &str,
+    src: &S,
+    release_pubkey_b64: &str,
+) -> Result<Metainfo, UpdateError> {
+    let base = channel_base.trim_end_matches('/');
+    let url = format!("{base}/metainfo.json");
+    fetch_metainfo_at_url(&url, src, release_pubkey_b64)
 }
 
 /// Decide what to do without downloading the binary yet — separates the
@@ -342,7 +350,21 @@ pub fn plan_metainfo_target<S: HttpSource>(
     src: &S,
     target: Option<&str>,
 ) -> Result<MetainfoDecision, UpdateError> {
-    let metainfo = fetch_server_metainfo(&opts.channel_base, src, &opts.release_pubkey_b64)?;
+    let base = opts.channel_base.trim_end_matches('/');
+    let metainfo = if let Some(version) = target
+        && !base.ends_with(&format!("/releases/download/v{version}"))
+    {
+        // Flat omtd mirrors co-host stable `metainfo.json` alongside per-version
+        // signed catalogs (`metainfo-v<ver>.json`), so check the versioned
+        // catalog first and fall back to `metainfo.json` for single-version channels.
+        let versioned_url = format!("{base}/metainfo-v{version}.json");
+        match fetch_metainfo_at_url(&versioned_url, src, &opts.release_pubkey_b64) {
+            Ok(m) => m,
+            Err(_) => fetch_server_metainfo(&opts.channel_base, src, &opts.release_pubkey_b64)?,
+        }
+    } else {
+        fetch_server_metainfo(&opts.channel_base, src, &opts.release_pubkey_b64)?
+    };
     if let Some(version) = target {
         if version != metainfo.client_version {
             return Err(UpdateError::ManifestParse(format!(
@@ -1842,6 +1864,54 @@ mod tests {
         .unwrap()
         .expect("upgrade outcome");
         assert_eq!(outcome.binary_bytes, bin);
+    }
+
+    #[test]
+    fn plan_metainfo_target_prefers_versioned_catalog_in_flat_mirror() {
+        let (sk, pk_b64) = ephemeral_pubkey_b64();
+        let mut src = MockSource::new();
+        let stable_bin = b"STABLE-BIN";
+        let beta_bin = b"BETA-BIN";
+        src.set(
+            "https://mirror.test/share/omtd/dist/metainfo.json",
+            make_signed_metainfo_v2(
+                "5.13.2",
+                "omtc-linux-amd64-v5.13.2.gz",
+                "linux/amd64",
+                stable_bin,
+                &sk,
+            ),
+        );
+        src.set(
+            "https://mirror.test/share/omtd/dist/metainfo-v5.13.3-beta.1.json",
+            make_signed_metainfo_v2(
+                "5.13.3-beta.1",
+                "omtc-linux-amd64-v5.13.3-beta.1.gz",
+                "linux/amd64",
+                beta_bin,
+                &sk,
+            ),
+        );
+        let opts = MetainfoUpgradeOpts {
+            channel_base: "https://mirror.test/share/omtd/dist".into(),
+            artifact_layout: ArtifactLayout::Flat,
+            current_version: "5.13.2".into(),
+            platform: "linux/amd64".into(),
+            release_pubkey_b64: pk_b64,
+        };
+        let decision = plan_metainfo_target(&opts, &src, Some("5.13.3-beta.1")).unwrap();
+        match decision {
+            MetainfoDecision::UpgradeAvailable {
+                to, download_url, ..
+            } => {
+                assert_eq!(to, "5.13.3-beta.1");
+                assert_eq!(
+                    download_url,
+                    "https://mirror.test/share/omtd/dist/omtc-linux-amd64-v5.13.3-beta.1.gz"
+                );
+            }
+            other => panic!("expected UpgradeAvailable, got {other:?}"),
+        }
     }
 
     #[test]

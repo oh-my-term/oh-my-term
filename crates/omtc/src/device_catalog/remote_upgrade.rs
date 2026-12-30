@@ -17,8 +17,36 @@ pub(super) fn try_begin_remote_upgrade(
     true
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct RemoteUpgradeOptions {
+    pub(super) release_host: Option<String>,
+    pub(super) version: Option<String>,
+}
+
+pub(super) fn parse_remote_upgrade_options(
+    release_host: Option<&str>,
+    version: Option<&str>,
+) -> Result<RemoteUpgradeOptions, String> {
+    let release_host = match release_host.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(crate::cli_util::normalize_release_host_value(raw)?),
+        None => None,
+    };
+    let version = match version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            omt_common::metainfo::requested_version(raw)
+                .map_err(|err| format!("invalid target version: {err}"))?,
+        ),
+        None => None,
+    };
+    Ok(RemoteUpgradeOptions {
+        release_host,
+        version,
+    })
+}
+
 pub(super) fn spawn_detached_omtc_upgrade(
     data_dir: &std::path::Path,
+    options: &RemoteUpgradeOptions,
 ) -> Result<CatalogUpgradeResult, String> {
     let _guard = maintenance_lock()?;
     let current_version = crate::current_client_version();
@@ -36,11 +64,22 @@ pub(super) fn spawn_detached_omtc_upgrade(
         });
     }
     let job = format!("{}-{}", std::process::id(), now_ms());
-    cmd.args(["upgrade", "-y"]).env(JOB_ENV, &job);
-    if let Err(e) = write_report(
-        data_dir,
-        &serde_json::json!({"job":job,"state":"starting","at":now_ms(),"previous":current_version}),
-    )
+    cmd.args(["upgrade", "-y"]);
+    if let Some(host) = options.release_host.as_deref() {
+        cmd.args(["--release-host", host]);
+    }
+    if let Some(ver) = options.version.as_deref() {
+        cmd.args(["--version", ver]);
+    }
+    cmd.env(JOB_ENV, &job);
+    let mut report_body = serde_json::json!({"job":job,"state":"starting","at":now_ms(),"previous":current_version});
+    if let Some(host) = options.release_host.as_deref() {
+        report_body["release_host"] = host.into();
+    }
+    if let Some(ver) = options.version.as_deref() {
+        report_body["target_version"] = ver.into();
+    }
+    if let Err(e) = write_report(data_dir, &report_body)
     .and_then(|_| spawn_and_reap(&mut cmd, false))
     {
         *slot.lock().unwrap_or_else(|err| err.into_inner()) = None;
@@ -217,7 +256,11 @@ pub(crate) fn maintenance_request(
     use std::sync::atomic::Ordering;
     let dir = report_dir();
     if request["op"] == "upgrade_omtc" {
-        let result = spawn_detached_omtc_upgrade(&dir)?;
+        let options = parse_remote_upgrade_options(
+            request["release_host"].as_str(),
+            request["version"].as_str(),
+        )?;
+        let result = spawn_detached_omtc_upgrade(&dir, &options)?;
         return Ok(
             serde_json::json!({"sessions":[], "client_version":crate::current_client_version(), "upgrade_result":result}),
         );
@@ -279,6 +322,26 @@ fn status(mut report: serde_json::Value) -> (serde_json::Value, bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parse_remote_upgrade_options_validates_host_and_version() {
+        assert_eq!(
+            parse_remote_upgrade_options(None, None).unwrap(),
+            RemoteUpgradeOptions::default()
+        );
+        let parsed = parse_remote_upgrade_options(
+            Some("  https://mirror.example.com/share/omtd/dist/  "),
+            Some("v5.13.3-beta.1"),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.release_host.as_deref(),
+            Some("https://mirror.example.com/share/omtd/dist")
+        );
+        assert_eq!(parsed.version.as_deref(), Some("5.13.3-beta.1"));
+        assert!(parse_remote_upgrade_options(Some("http://mirror.example.com/dist"), None).is_err());
+        assert!(parse_remote_upgrade_options(None, Some("../5.13.3")).is_err());
+    }
 
     #[test]
     fn maintenance_status_distinguishes_failed_and_installed_jobs() {
