@@ -170,6 +170,9 @@ enum Operation {
         #[serde(default)]
         force_refresh: bool,
     },
+    AcpHandoffInfo {
+        session_id: String,
+    },
     UpgradeOmtc {
         #[serde(default)]
         release_host: Option<String>,
@@ -259,6 +262,8 @@ pub(crate) struct CatalogPage {
     acp_repair: Option<crate::acp::npx_repair::Outcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_sessions: Option<crate::acp::AcpSessionListPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp_handoff_info: Option<crate::acp::AcpHandoffInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_policy: Option<crate::acp_policy::AcpPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -506,6 +511,7 @@ impl Catalog {
                 dir_listing: Some(dir_listing),
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: None,
@@ -572,6 +578,7 @@ impl Catalog {
                 dir_listing: None,
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: Some(upgrade_result),
@@ -619,6 +626,7 @@ impl Catalog {
                 dir_listing: None,
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: None,
@@ -657,6 +665,7 @@ impl Catalog {
                 dir_listing: None,
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: None,
@@ -695,6 +704,7 @@ impl Catalog {
                 dir_listing: None,
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: None,
@@ -737,6 +747,7 @@ impl Catalog {
                 dir_listing: None,
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: None,
@@ -772,6 +783,7 @@ impl Catalog {
                 dir_listing: None,
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: None,
@@ -814,6 +826,7 @@ impl Catalog {
                 dir_listing: None,
                 acp_repair: None,
                 acp_sessions: None,
+                acp_handoff_info: None,
                 acp_policy: None,
                 acp_memory_stats: None,
                 upgrade_result: None,
@@ -866,27 +879,32 @@ impl Catalog {
                 }
             };
             return Ok(CatalogPage {
-                sessions: Vec::new(),
-                next: None,
                 device_name,
                 device_name_explicit,
                 client_os: std::env::consts::OS.to_string(),
                 client_version: omt_common::version::CLIENT_BUILD.to_string(),
-                device_color_scheme: None,
-                device_color_scheme_explicit: false,
-                acp_agents: Vec::new(),
-                llm_providers: Vec::new(),
-                dir_listing: None,
-                acp_repair: None,
                 acp_sessions: Some(page),
-                acp_policy: None,
-                acp_memory_stats: None,
-                upgrade_result: None,
-                agent_resources: None,
-                llm_providers_detail: None,
-                llm_test_result: None,
-                llm_providers_export: None,
-                llm_import_count: None,
+                ..Default::default()
+            });
+        }
+        if let Some(Operation::AcpHandoffInfo { session_id }) = operation {
+            let name_path = self.path.with_file_name("device-name");
+            let (device_name, device_name_explicit) = read_device_name_at(&name_path);
+            let mgr = self
+                .acp_manager()
+                .cloned()
+                .ok_or_else(|| "ACP manager unavailable".to_string())?;
+            let sid = session_id.clone();
+            let info = tokio::task::spawn_blocking(move || mgr.handoff_info(&sid))
+                .await
+                .map_err(|e| format!("handoff lookup failed: {e}"))??;
+            return Ok(CatalogPage {
+                device_name,
+                device_name_explicit,
+                client_os: std::env::consts::OS.to_string(),
+                client_version: omt_common::version::CLIENT_BUILD.to_string(),
+                acp_handoff_info: Some(info),
+                ..Default::default()
             });
         }
         let mut current = self.state.lock().await;
@@ -1140,6 +1158,7 @@ impl Catalog {
             Some(Operation::CreateDir { .. })
             | Some(Operation::RepairAcpAdapter { .. })
             | Some(Operation::ListAcpSessions { .. })
+            | Some(Operation::AcpHandoffInfo { .. })
             | Some(Operation::UpgradeOmtc { .. })
             | Some(Operation::AgentResources { .. })
             | Some(Operation::ListLlmProvidersDetail)
@@ -1161,6 +1180,7 @@ impl Catalog {
                     | Operation::CreateDir { .. }
                     | Operation::RepairAcpAdapter { .. }
                     | Operation::ListAcpSessions { .. }
+                    | Operation::AcpHandoffInfo { .. }
                     | Operation::UpgradeOmtc { .. }
                     | Operation::AgentResources { .. }
                     | Operation::ListLlmProvidersDetail
@@ -1341,6 +1361,7 @@ impl Catalog {
             dir_listing,
             acp_repair: None,
             acp_sessions: None,
+            acp_handoff_info: None,
             acp_policy,
             acp_memory_stats,
             upgrade_result: None,

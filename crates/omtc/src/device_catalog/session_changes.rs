@@ -42,7 +42,8 @@ pub(super) fn apply(rows: &mut BTreeMap<String, Session>, op: Operation, now: u6
         | Operation::ListDir { .. }
         | Operation::CreateDir { .. }
         | Operation::RepairAcpAdapter { .. }
-        | Operation::ListAcpSessions { .. } => unreachable!(),
+        | Operation::ListAcpSessions { .. }
+        | Operation::AcpHandoffInfo { .. } => unreachable!(),
         Operation::Reserve {
             id,
             name,

@@ -2276,4 +2276,70 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             host.remove();
         }
     });
+
+    it('builds agent handoff dialog with agent session id (not OMT id), session file paths, target agent suffix, and guidelines', async () => {
+        const fs = await import('node:fs');
+        const path = await import('node:path');
+        const dialogSrc = fs.readFileSync(path.resolve(__dirname, '../dialog.js'), 'utf8');
+        const classSrc = `class H {\n${dialogSrc}\n}\nreturn H;`;
+        const H = new Function(classSrc)();
+        const app = new H();
+        app._getLang = () => 'zh';
+        app._acpDirBasename = (cwd) => String(cwd || '').split('/').filter(Boolean).pop() || '/';
+        app._deviceAcpAgents = new Map([
+            ['dev-1', [
+                { id: 'codex', name: 'Codex', available: true },
+                { id: 'claude', name: 'Claude Code', available: true },
+                { id: 'pi', name: 'Pi', available: true },
+            ]],
+        ]);
+        app.sessions = [{
+            id: 'dev-1~omt-uuid-9999',
+            device_id: 'dev-1',
+            session_kind: 'acp',
+            agent_id: 'codex',
+            agent_name: 'Codex',
+            name: 'task-932-bigo',
+            cwd: '/data/work/repo',
+            group_name: 'Work',
+        }];
+        app.terminals = {};
+        app.getAcpSessionHandoffInfo = vi.fn().mockResolvedValue({
+            session_id: 'omt-uuid-9999',
+            agent_id: 'codex',
+            agent_name: 'Codex',
+            name: 'task-932-bigo',
+            cwd: '/data/work/repo',
+            acp_session_id: '01a25ebf-f123-7143-b3cc-4c6ba001645e',
+            agent_session_file: '/home/u/.codex/sessions/2026/12/31/rollout-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl',
+            omt_history_file: '/home/u/.omt/acp-sessions/omt-uuid-9999.history.jsonl',
+        });
+        const openSpy = vi.fn().mockResolvedValue(undefined);
+        app.openNewSessionDialog = openSpy;
+
+        await app.handoffAgentSession('dev-1~omt-uuid-9999', { x: 10, y: 20 });
+
+        expect(app.getAcpSessionHandoffInfo).toHaveBeenCalledWith('dev-1', 'omt-uuid-9999');
+        expect(openSpy).toHaveBeenCalledTimes(1);
+        const [devId, opts] = openSpy.mock.calls[0];
+        expect(devId).toBe('dev-1');
+        expect(opts.sessionKind).toBe('acp');
+        expect(opts.agentId).toBe('claude');
+        expect(opts.groupName).toBe('Work');
+        expect(opts.agentHandoff.cwd).toBe('/data/work/repo');
+        expect(opts.agentHandoff.sourceName).toBe('task-932-bigo');
+        const prompt = opts.agentHandoff.prompt;
+        // Must contain the native Agent Session ID and exact session file paths
+        expect(prompt).toContain('01a25ebf-f123-7143-b3cc-4c6ba001645e');
+        expect(prompt).toContain('/home/u/.codex/sessions/2026/12/31/rollout-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl');
+        expect(prompt).toContain('/home/u/.omt/acp-sessions/omt-uuid-9999.history.jsonl');
+        // Must NOT confuse OMT session ID as the Agent Session ID
+        expect(prompt).not.toContain('原 Agent Session ID：omt-uuid-9999');
+        // Must include core handoff guardrails
+        expect(prompt).toContain('git status');
+        expect(prompt).toContain('不要把大日志文件全量塞进上下文');
+        expect(app._handoffAgentSuffix('claude')).toBe('claude');
+        expect(app._handoffAgentSuffix('codex')).toBe('codex');
+        expect(app._handoffAgentSuffix('antigravity')).toBe('agy');
+    });
 });

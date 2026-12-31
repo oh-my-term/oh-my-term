@@ -2654,6 +2654,7 @@
             this._primaryRecoveryTimer = null;
             void this._attemptPrimaryAccountRecovery();
         }, delays[idx]);
+        this._refreshSnapshotNotices?.();
     }
 
     _offlineRecoveryCatalogsSettled() {
@@ -2753,6 +2754,7 @@
             this._primaryRecoveryTimer = null;
         }
         this._primaryRecoveryInFlight = true;
+        this._refreshSnapshotNotices?.();
         const ac = new AbortController();
         let timeout;
         let valid = null;
@@ -2772,6 +2774,7 @@
         } finally {
             clearTimeout(timeout);
             this._primaryRecoveryInFlight = false;
+            this._refreshSnapshotNotices?.();
         }
         if (valid === true) {
             this._clearPrimaryAccountRecovery?.();

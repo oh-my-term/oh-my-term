@@ -5941,7 +5941,7 @@ fn classify_catalog_slot_lane(data: &str) -> CatalogSlotLane {
         .ok()
         .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned));
     match op.as_deref() {
-        Some("list_acp_sessions" | "list_dir" | "create_dir" | "test_llm_provider" | "repair_acp_adapter") => CatalogSlotLane::Aux,
+        Some("list_acp_sessions" | "acp_handoff_info" | "list_dir" | "create_dir" | "test_llm_provider" | "repair_acp_adapter") => CatalogSlotLane::Aux,
         _ => CatalogSlotLane::Core,
     }
 }

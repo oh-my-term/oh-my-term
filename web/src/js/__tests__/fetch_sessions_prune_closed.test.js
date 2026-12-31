@@ -537,4 +537,56 @@ describe('local account session catalog', () => {
         app.sessions = [];
         expect(app._restoreSessionSnapshot()).toBe(false);
     });
+
+    it('renders 3-step live sync progress inside .catalog-notice across auth, device, and catalog sync stages', async () => {
+        const { appDom } = await import('./helpers/app_dom.js');
+        const { app, document } = appDom('https://server.example', { lang: 'zh' });
+        const notice = document.createElement('div');
+        notice.className = 'catalog-notice';
+        const strong = document.createElement('strong');
+        notice.appendChild(strong);
+
+        // Stage 1: primary account auth recovery in flight
+        app._workspacePrimaryOffline = true;
+        app._primaryRecoveryInFlight = true;
+        app.devices = [{ id: 'd1', connected: false, _cachedAt: Date.now() }];
+        app.sessions = [{ id: 'd1~s1', device_id: 'd1', _cachedAt: Date.now(), _cachedAccount: true }];
+        app._renderCatalogNoticeProgress(notice, 'd1');
+        let box = notice.querySelector('.catalog-sync-progress');
+        expect(box.dataset.syncStep).toBe('1');
+        expect(box.dataset.syncState).toBe('active');
+        expect(box.querySelector('.catalog-sync-text').textContent).toContain('步骤 1/3');
+        expect(box.querySelector('.catalog-sync-retry').hidden).toBe(true);
+
+        // Stage 2: account recovered, device list still loading / offline
+        app._workspacePrimaryOffline = false;
+        app._primaryRecoveryInFlight = false;
+        app.devices = [{ id: 'd1', connected: false }];
+        app._renderCatalogNoticeProgress(notice, 'd1');
+        expect(box.dataset.syncStep).toBe('2');
+        expect(box.dataset.syncState).toBe('waiting');
+        expect(box.querySelector('.catalog-sync-text').textContent).toContain('步骤 2/3');
+        expect(box.querySelector('.catalog-sync-retry').hidden).toBe(false);
+
+        // Stage 3a: device connected and catalog sync in progress
+        app.devices = [{ id: 'd1', connected: true }];
+        app._deviceCatalogRequests = new Map([['d1', Promise.resolve()]]);
+        app._renderCatalogNoticeProgress(notice, 'd1');
+        expect(box.dataset.syncStep).toBe('3');
+        expect(box.dataset.syncState).toBe('active');
+        expect(box.querySelector('.catalog-sync-text').textContent).toContain('步骤 3/3');
+        expect(box.querySelectorAll('.catalog-sync-step.is-done').length).toBe(2);
+
+        // Stage 3b: catalog sync failed -> shows warn state + Retry button triggering retry
+        app._deviceCatalogRequests.clear();
+        app._deviceCatalogFailed = new Set(['d1']);
+        app._renderCatalogNoticeProgress(notice, 'd1');
+        expect(box.dataset.syncStep).toBe('3');
+        expect(box.dataset.syncState).toBe('error');
+        const retryBtn = box.querySelector('.catalog-sync-retry');
+        expect(retryBtn.hidden).toBe(false);
+        const retrySpy = vi.spyOn(app, '_retryCachedSync').mockImplementation(() => {});
+        retryBtn.click();
+        expect(retrySpy).toHaveBeenCalledWith('d1');
+    });
 });

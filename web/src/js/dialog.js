@@ -30,7 +30,180 @@
         });
     }
 
-    async openNewSessionDialog(preselectedDeviceId = '', { anchor, origin, sessionKind = 'acp', agentId = '', groupName = '', handoff } = {}) {
+    _handoffAgentSuffix(agentId) {
+        const norm = String(agentId || '').trim().toLowerCase();
+        if (norm === 'claude' || norm === 'claude-code') return 'claude';
+        if (norm === 'codex') return 'codex';
+        if (norm === 'pi') return 'pi';
+        if (norm === 'opencode') return 'opencode';
+        if (norm === 'antigravity' || norm === 'agy') return 'agy';
+        if (norm === 'qoder') return 'qoder';
+        return norm.replace(/[^a-z0-9_-]+/g, '') || 'handoff';
+    }
+
+    _nativeAgentSessionHint(agentId, agentSessionId, isZh) {
+        const norm = String(agentId || '').trim().toLowerCase();
+        const sid = agentSessionId || '<session_id>';
+        if (norm === 'claude' || norm === 'claude-code') {
+            return isZh
+                ? `未直接定位到文件，可检查 ~/.claude/projects/*/${sid}.jsonl`
+                : `Not resolved automatically; check ~/.claude/projects/*/${sid}.jsonl`;
+        }
+        if (norm === 'codex') {
+            return isZh
+                ? `未直接定位到文件，可检查 ~/.codex/sessions/*/*/*/*${sid}*.jsonl`
+                : `Not resolved automatically; check ~/.codex/sessions/*/*/*/*${sid}*.jsonl`;
+        }
+        if (norm === 'pi') {
+            return isZh
+                ? `未直接定位到文件，可检查 ~/.pi/agent/sessions/*/*${sid}*.jsonl`
+                : `Not resolved automatically; check ~/.pi/agent/sessions/*/*${sid}*.jsonl`;
+        }
+        if (norm === 'antigravity' || norm === 'agy') {
+            return isZh
+                ? `未直接定位到文件，可检查 ~/.gemini/antigravity-cli/brain/${sid}/.system_generated/logs/transcript_full.jsonl`
+                : `Not resolved automatically; check ~/.gemini/antigravity-cli/brain/${sid}/.system_generated/logs/transcript_full.jsonl`;
+        }
+        if (norm === 'opencode') {
+            return isZh
+                ? '未直接定位到文件，可检查 ~/.local/share/opencode/'
+                : 'Not resolved automatically; check ~/.local/share/opencode/';
+        }
+        return '';
+    }
+
+    _buildAgentHandoffPrompt({ sourceAgentId, sourceAgentName, sourceName, cwd, agentSessionId, agentSessionFile, omtHistoryFile }) {
+        const lang = (typeof this._getLang === 'function' ? this._getLang() : (window.__omtLang || 'zh'));
+        const isZh = String(lang || '').toLowerCase().startsWith('zh');
+        const agentLabel = sourceAgentName && sourceAgentId && sourceAgentName.toLowerCase() !== sourceAgentId.toLowerCase()
+            ? `${sourceAgentName} (${sourceAgentId})`
+            : (sourceAgentName || sourceAgentId || 'Agent');
+        const fileLine = agentSessionFile || this._nativeAgentSessionHint(sourceAgentId, agentSessionId, isZh);
+
+        if (isZh) {
+            const lines = [
+                `你正在接手一个由 ${agentLabel} 进行到一半的任务（原 Agent 额度耗尽或切换工具），请先还原上下文再继续推进。`,
+                '',
+                '## 原会话信息',
+                `- 原 Agent：${agentLabel}`,
+                ...(sourceName ? [`- 原会话名称：${sourceName}`] : []),
+                `- 原 Agent Session ID：${agentSessionId || '（未获取到，请直接查看下方记录文件）'}`,
+                ...(fileLine ? [`- 原 Agent 会话文件：${fileLine}`] : []),
+                ...(omtHistoryFile ? [`- OMT 归档历史（JSONL，含完整对话与工具记录，可作补充/兜底）：${omtHistoryFile}`] : []),
+                ...(cwd ? [`- 项目目录：${cwd}`] : []),
+                '',
+                '## 接手注意事项',
+                '1. **不要把大日志文件全量塞进上下文**：会话 JSONL 文件可能很大，切勿直接整文件 `cat`/全量读入；请先用脚本（如 `python3` / `jq` / `tail`）提取最近几轮的用户需求、助手最终结论、未完成步骤和关键报错，再按需回溯早期的关键决策。',
+                '2. **以磁盘和 Git 现状为准**：先检查 `git status`、`git diff`、`git log -n 5` 以及相关文件实际内容，核实原 Agent 已经改了什么、哪些改到一半、有没有未提交改动或残留进程，不要盲信旧会话记忆，避免重复修改或覆盖已有成果。',
+                '3. **只读参考原会话**：原会话文件仅供读取上下文，不要修改或删除旧 Agent 的 session 文件。',
+                '4. **先简短同步再推进**：读完记录并核对现场后，先用简短几行向我汇报：① 当前任务目标；② 已完成进展；③ 剩余待办与阻塞点；④ 下一步计划。若原会话最后的指令明确且无破坏性风险，汇报后可直接继续执行；若存在未决分歧、风险操作或方向不明确，先向我确认再动手。',
+                '5. **延续原会话约定**：遵循项目里的 `AGENTS.md` / `CLAUDE.md` 以及原会话中用户明确提出过的约束与偏好。',
+            ];
+            return lines.join('\n');
+        }
+
+        const lines = [
+            `You are taking over an in-progress task previously handled by ${agentLabel} (due to quota exhaustion or switching agents). Restore context accurately before continuing.`,
+            '',
+            '## Previous Session',
+            `- Previous Agent: ${agentLabel}`,
+            ...(sourceName ? [`- Previous Session Name: ${sourceName}`] : []),
+            `- Previous Agent Session ID: ${agentSessionId || '(unavailable; inspect the log file below)'}`,
+            ...(fileLine ? [`- Previous Agent Session File: ${fileLine}`] : []),
+            ...(omtHistoryFile ? [`- OMT Archived History (JSONL fallback/supplement with messages & tool calls): ${omtHistoryFile}`] : []),
+            ...(cwd ? [`- Project Directory: ${cwd}`] : []),
+            '',
+            '## Handoff Guidelines',
+            '1. **Do not dump huge logs into context**: Session JSONL files can be very large. Avoid `cat`/reading the entire file; use a small script (`python3`/`jq`/`tail`) to extract recent user requests, final conclusions, pending steps, and errors, then inspect earlier decisions only as needed.',
+            '2. **Trust disk & Git state over session memory**: Check `git status`, `git diff`, `git log -n 5`, and the relevant files first to verify what was already changed, left half-done, or uncommitted so you do not duplicate or clobber completed work.',
+            '3. **Treat old session files as read-only**: Never modify or delete the previous agent session files.',
+            '4. **Sync a brief handoff summary before acting**: Report in a few concise lines: (1) current goal, (2) completed work, (3) remaining items / blockers, and (4) next step. Proceed directly if the latest user instruction is unambiguous and non-destructive; otherwise confirm with me first.',
+            '5. **Keep existing conventions**: Follow `AGENTS.md` / `CLAUDE.md` and any explicit constraints or preferences established in the prior session.',
+        ];
+        return lines.join('\n');
+    }
+
+    _pickHandoffTargetAgent(deviceId, sourceAgentId) {
+        const norm = (id) => {
+            const s = String(id || '').trim().toLowerCase();
+            if (s === 'claude-code') return 'claude';
+            if (s === 'agy') return 'antigravity';
+            return s;
+        };
+        const src = norm(sourceAgentId);
+        const list = (this._deviceAcpAgents?.get(deviceId) || []).filter((a) => a && a.available !== false && a.id);
+        const others = list.filter((a) => norm(a.id) !== src);
+        if (!others.length) return list[0]?.id || '';
+        const preferred = src === 'codex'
+            ? ['claude', 'pi', 'opencode', 'antigravity', 'qoder']
+            : (src === 'claude'
+                ? ['codex', 'pi', 'opencode', 'antigravity', 'qoder']
+                : ['claude', 'codex', 'pi', 'opencode', 'antigravity', 'qoder']);
+        for (const want of preferred) {
+            const hit = others.find((a) => norm(a.id) === want);
+            if (hit) return hit.id;
+        }
+        return others[0].id;
+    }
+
+    async handoffAgentSession(sessionId, anchor) {
+        const listed = (this.sessions || []).find((s) => s.id === sessionId);
+        const session = this._sessionWithMetadata?.(listed) || listed;
+        if (!session || session.session_kind !== 'acp') return;
+        const deviceId = String(session.device_id || '').trim();
+        if (!deviceId) return;
+        const blocked = this._cachedSessionReason?.(deviceId);
+        if (blocked) return this.showToast?.(blocked, 3500);
+
+        const entry = this.terminals?.[sessionId];
+        const acpView = entry?.acpView;
+        const rawOmtSid = String(session.session_id || session.raw_id || sessionId.split('~').pop() || '').trim();
+        let remoteInfo = null;
+        if (rawOmtSid && typeof this.getAcpSessionHandoffInfo === 'function') {
+            try {
+                remoteInfo = await Promise.race([
+                    this.getAcpSessionHandoffInfo(deviceId, rawOmtSid),
+                    new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
+                ]);
+            } catch (_) {
+                remoteInfo = null;
+            }
+        }
+
+        const sourceAgentId = String(remoteInfo?.agent_id || acpView?.agentId || session.agent_id || '').trim();
+        const sourceAgentName = String(remoteInfo?.agent_name || acpView?.agentName || session.agent_name || sourceAgentId).trim();
+        const sourceName = String(remoteInfo?.name || session.name || acpView?.session?.name || '').trim();
+        const cwd = String(remoteInfo?.cwd || acpView?.cwd || session.cwd || '').trim();
+        const agentSessionId = String(remoteInfo?.acp_session_id || acpView?.acpSessionId || session.acp_session_id || '').trim();
+        const agentSessionFile = String(remoteInfo?.agent_session_file || '').trim();
+        const omtHistoryFile = String(remoteInfo?.omt_history_file || '').trim();
+
+        const targetAgentId = this._pickHandoffTargetAgent(deviceId, sourceAgentId);
+        const prompt = this._buildAgentHandoffPrompt({
+            sourceAgentId,
+            sourceAgentName,
+            sourceName,
+            cwd,
+            agentSessionId,
+            agentSessionFile,
+            omtHistoryFile,
+        });
+
+        await this.openNewSessionDialog(deviceId, {
+            anchor,
+            sessionKind: 'acp',
+            agentId: targetAgentId,
+            groupName: session.group_name || '',
+            agentHandoff: {
+                sourceName: sourceName || this._acpDirBasename(cwd),
+                sourceAgentId,
+                cwd,
+                prompt,
+            },
+        });
+    }
+
+    async openNewSessionDialog(preselectedDeviceId = '', { anchor, origin, sessionKind = 'acp', agentId = '', groupName = '', handoff, agentHandoff } = {}) {
         const blocked = preselectedDeviceId ? this._cachedSessionReason?.(preselectedDeviceId)
             : this._newSessionOfflineReason?.();
         if (blocked) return this.showToast(blocked, 3500);
@@ -67,6 +240,7 @@
         document.getElementById('newGroupName').value = groupName;
         this._nsUserPickedPermMode = '';
         this._nsCwdShowHidden = false;
+        this._nsAgentHandoff = agentHandoff || null;
         this._nsExplicitAgentId = String(agentId || '').trim();
         const agentInput = document.getElementById('newAcpAgentId');
         if (agentInput) agentInput.value = this._nsExplicitAgentId;
@@ -96,6 +270,14 @@
                 }
             }
             this._updateAutoAcpSessionName();
+        } else if (agentHandoff) {
+            if (agentHandoff.cwd) {
+                const cwdEl = document.getElementById('newAcpCwd');
+                if (cwdEl) cwdEl.value = agentHandoff.cwd;
+            }
+            const promptEl = document.getElementById('newAcpInitialPrompt');
+            if (promptEl) promptEl.value = agentHandoff.prompt || '';
+            this._updateAutoAcpSessionName({ force: true });
         }
 
         const datalist = document.getElementById('groupNameList');
@@ -559,6 +741,13 @@
         if (selectedTitle) {
             const chars = Array.from(selectedTitle);
             autoName = chars.length > 64 ? `${chars.slice(0, 63).join('')}…` : selectedTitle;
+        } else if (this._nsAgentHandoff?.sourceName) {
+            const suffix = this._handoffAgentSuffix(agentId);
+            const base = String(this._nsAgentHandoff.sourceName).trim()
+                || this._acpDirBasename(document.getElementById('newAcpCwd')?.value || '');
+            const candidate = base.toLowerCase().endsWith(`-${suffix}`) ? base : `${base}-${suffix}`;
+            const chars = Array.from(candidate);
+            autoName = chars.length > 64 ? `${chars.slice(0, 63).join('')}…` : candidate;
         } else {
             const cwd = document.getElementById('newAcpCwd')?.value || '';
             autoName = this._acpDirBasename(cwd);
@@ -3266,6 +3455,7 @@
         if (split?.createSlot && !keepSplitSlot) this._splitReleaseCreateSlot(split, split.createSlot);
         this._newSessionDialogGen = (this._newSessionDialogGen || 0) + 1;
         this._nsLastDeviceId = null;
+        this._nsAgentHandoff = null;
         this._closeNsCwdBrowser();
         this._setNewSessionCreatingUi(false);
         window.__omtDropdowns?.closeAll?.();

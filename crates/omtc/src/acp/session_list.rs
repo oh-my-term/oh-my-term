@@ -610,3 +610,222 @@ pub(super) async fn finalize_session_list_page(mut page: AcpSessionListPage) -> 
     }
     page
 }
+
+fn find_codex_session_jsonl_in(sessions_dir: &Path, acp_session_id: &str) -> Option<PathBuf> {
+    if !is_safe_claude_session_id(acp_session_id) || !sessions_dir.is_dir() {
+        return None;
+    }
+    let suffix_dash = format!("-{acp_session_id}.jsonl");
+    let exact_name = format!("{acp_session_id}.jsonl");
+    let mut stack: Vec<(PathBuf, usize)> = vec![(sessions_dir.to_path_buf(), 0)];
+    let mut scanned_dirs = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if scanned_dirs >= 512 {
+            break;
+        }
+        scanned_dirs += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    && (name == exact_name || name.ends_with(&suffix_dash))
+                {
+                    return Some(path);
+                }
+            } else if path.is_dir() && depth < 4 {
+                subdirs.push(path);
+            }
+        }
+        // Sort ascending before pushing onto LIFO stack so newest YYYY/MM/DD dirs pop first.
+        subdirs.sort();
+        for sub in subdirs {
+            stack.push((sub, depth + 1));
+        }
+    }
+    None
+}
+
+fn find_file_in_subdirs(
+    root: &Path,
+    max_depth: usize,
+    predicate: impl Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut scanned = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if scanned >= 256 {
+            break;
+        }
+        scanned += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    && predicate(name)
+                {
+                    return Some(path);
+                }
+            } else if path.is_dir() && depth < max_depth {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn find_native_agent_session_file_in(
+    home: &Path,
+    agent_id: &str,
+    acp_session_id: &str,
+    claude_dir_override: Option<&Path>,
+    codex_dir_override: Option<&Path>,
+    pi_dir_override: Option<&Path>,
+) -> Option<PathBuf> {
+    let sid = acp_session_id.trim();
+    if !is_safe_claude_session_id(sid) {
+        return None;
+    }
+    match omt_common::acp_agents::BuiltinAcpAgent::from_id(agent_id) {
+        Some(omt_common::acp_agents::BuiltinAcpAgent::Claude) => {
+            let base = claude_dir_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".claude"));
+            find_claude_session_jsonl(&base.join("projects"), sid)
+        }
+        Some(omt_common::acp_agents::BuiltinAcpAgent::Codex) => {
+            let base = codex_dir_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".codex"));
+            find_codex_session_jsonl_in(&base.join("sessions"), sid)
+        }
+        Some(omt_common::acp_agents::BuiltinAcpAgent::Pi) => {
+            let base = pi_dir_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".pi").join("agent"));
+            find_file_in_subdirs(&base.join("sessions"), 2, |name| {
+                name.ends_with(".jsonl") && name.contains(sid)
+            })
+        }
+        Some(omt_common::acp_agents::BuiltinAcpAgent::Antigravity) => {
+            for root in [
+                home.join(".gemini").join("antigravity-cli").join("brain"),
+                home.join(".gemini").join("antigravity").join("brain"),
+            ] {
+                let transcript = root
+                    .join(sid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript_full.jsonl");
+                if transcript.is_file() {
+                    return Some(transcript);
+                }
+                let fallback = root
+                    .join(sid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                if fallback.is_file() {
+                    return Some(fallback);
+                }
+            }
+            None
+        }
+        Some(omt_common::acp_agents::BuiltinAcpAgent::OpenCode) => {
+            let oc_dir = home.join(".local").join("share").join("opencode");
+            let json_name = format!("{sid}.json");
+            let prefixed_name = format!("ses_{sid}.json");
+            if let Some(found) = find_file_in_subdirs(&oc_dir.join("storage").join("session"), 3, |name| {
+                name == json_name || name == prefixed_name
+            }) {
+                return Some(found);
+            }
+            let db = oc_dir.join("opencode.db");
+            db.is_file().then_some(db)
+        }
+        Some(omt_common::acp_agents::BuiltinAcpAgent::Qoder) => {
+            let exact = format!("{sid}.jsonl");
+            find_file_in_subdirs(&home.join(".qoder").join("projects"), 2, |name| name == exact)
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn find_native_agent_session_file(agent_id: &str, acp_session_id: &str) -> Option<PathBuf> {
+    let home = home_dir()?;
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let codex_dir = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let pi_dir = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    find_native_agent_session_file_in(
+        &home,
+        agent_id,
+        acp_session_id,
+        claude_dir.as_deref(),
+        codex_dir.as_deref(),
+        pi_dir.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod handoff_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_native_session_files_for_claude_codex_pi_and_antigravity() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        let claude_file = home.join(".claude/projects/-tmp-app/11111111-2222-3333-4444-555555555555.jsonl");
+        std::fs::create_dir_all(claude_file.parent().unwrap()).unwrap();
+        std::fs::write(&claude_file, "{}\n").unwrap();
+        assert_eq!(
+            find_native_agent_session_file_in(home, "claude", "11111111-2222-3333-4444-555555555555", None, None, None),
+            Some(claude_file)
+        );
+
+        let codex_file = home.join(".codex/sessions/2026/12/31/rollout-2026-12-31T10-00-00-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl");
+        std::fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        std::fs::write(&codex_file, "{}\n").unwrap();
+        assert_eq!(
+            find_native_agent_session_file_in(home, "codex", "01a25ebf-f123-7143-b3cc-4c6ba001645e", None, None, None),
+            Some(codex_file)
+        );
+
+        let pi_file = home.join(".pi/agent/sessions/--tmp-app--/2026-12-31T10-00-00_pi-sess-99.jsonl");
+        std::fs::create_dir_all(pi_file.parent().unwrap()).unwrap();
+        std::fs::write(&pi_file, "{}\n").unwrap();
+        assert_eq!(
+            find_native_agent_session_file_in(home, "pi", "pi-sess-99", None, None, None),
+            Some(pi_file)
+        );
+
+        let agy_file = home.join(".gemini/antigravity-cli/brain/agy-conv-1/.system_generated/logs/transcript_full.jsonl");
+        std::fs::create_dir_all(agy_file.parent().unwrap()).unwrap();
+        std::fs::write(&agy_file, "{}\n").unwrap();
+        assert_eq!(
+            find_native_agent_session_file_in(home, "antigravity", "agy-conv-1", None, None, None),
+            Some(agy_file)
+        );
+
+        // Path traversal must be rejected.
+        assert_eq!(
+            find_native_agent_session_file_in(home, "claude", "../secret", None, None, None),
+            None
+        );
+    }
+}

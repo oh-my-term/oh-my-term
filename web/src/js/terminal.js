@@ -10079,6 +10079,8 @@
             this._hideReconnectPrompt?.(sessionId);
             entry.acpView?.setReconnectState?.(null);
             if (entry.snapshotPreview) {
+                const existingNotice = entry.el?.querySelector('.catalog-notice');
+                if (existingNotice) this._renderCatalogNoticeProgress?.(existingNotice, preview.device_id);
                 this._refreshPreviewDevice(preview.device_id);
                 return;
             }
@@ -10087,6 +10089,7 @@
             const notice = document.createElement('div');
             notice.className = 'catalog-notice';
             notice.setAttribute('role', 'status');
+            notice.dataset.deviceId = preview.device_id || '';
             const reason = document.createElement('strong');
             reason.textContent = this._cachedSessionReason(preview.device_id);
             const synced = document.createElement('div');
@@ -10094,6 +10097,7 @@
             const state = this._cachedStateLabel?.(preview);
             if (state) synced.textContent += ' · ' + this._sessionT('catalog_last_state', { state: this._sessionT(state) });
             notice.append(reason, synced);
+            this._renderCatalogNoticeProgress?.(notice, preview.device_id);
             entry.el.classList.add('catalog-preview');
             (entry.acpView?.root || entry.el).prepend(notice);
             if (entry.acpView) {

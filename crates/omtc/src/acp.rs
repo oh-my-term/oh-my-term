@@ -283,6 +283,25 @@ pub(crate) struct AcpSessionListPage {
     pub supports_fork: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AcpHandoffInfo {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omt_history_file: Option<String>,
+}
+
 fn default_goal_status() -> String {
     "active".to_string()
 }

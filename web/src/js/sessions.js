@@ -1789,6 +1789,26 @@
         return res.acp_sessions;
     }
 
+    async getAcpSessionHandoffInfo(deviceId, sessionId) {
+        const target = this._deviceViewerTarget?.(deviceId);
+        const sid = String(sessionId || '').trim();
+        if (!target || !sid) return null;
+        const primaryUrl = target.nodeUrl || target.wsUrl;
+        const fallbackUrl = target.nodeUrl ? target.wsUrl : null;
+        const op = { op: 'acp_handoff_info', session_id: sid };
+        this._exchangePassiveNext = false;
+        let task = this._exchangeDeviceCatalog(target, primaryUrl, op, null);
+        if (fallbackUrl) {
+            task = task.catch((error) => {
+                if (!error?.omtBeforeOpen) throw error;
+                this._exchangePassiveNext = false;
+                return this._exchangeDeviceCatalog(target, fallbackUrl, op, null);
+            });
+        }
+        const res = await task;
+        return res?.acp_handoff_info || null;
+    }
+
     _requestDeviceCatalog(target, operation = null) {
         if (operation && ['reserve', 'delete', 'patch', 'rename_device', 'restart_omtc', 'upgrade_omtc'].includes(operation.op)) {
             const reason = this._cachedSessionReason?.(target.deviceId);
@@ -1814,7 +1834,7 @@
         const userWait = new Promise(resolve => { notifyUserWait = resolve; });
         const primaryUrl = target.nodeUrl || target.wsUrl;
         const fallbackUrl = target.nodeUrl ? target.wsUrl : null;
-        const isMutating = Boolean(operation && operation.op !== 'list_dir' && operation.op !== 'list_acp_sessions');
+        const isMutating = Boolean(operation && operation.op !== 'list_dir' && operation.op !== 'list_acp_sessions' && operation.op !== 'acp_handoff_info');
         const runOnce = () => {
             this._exchangePassiveNext = passive;
             let attempt = this._exchangeDeviceCatalog(target, primaryUrl, operation, notifyUserWait);
@@ -1883,10 +1903,14 @@
                 }
             }
             throw error;
-        }).finally(() => requests.delete(target.deviceId));
+        }).finally(() => {
+            requests.delete(target.deviceId);
+            this._refreshSnapshotNotices?.();
+        });
         request.userWait = userWait;
-        request.mutating = Boolean(operation && operation.op !== 'list_dir' && operation.op !== 'list_acp_sessions');
+        request.mutating = Boolean(operation && operation.op !== 'list_dir' && operation.op !== 'list_acp_sessions' && operation.op !== 'acp_handoff_info');
         requests.set(target.deviceId, request);
+        this._refreshSnapshotNotices?.();
         return request;
     }
 
@@ -2740,14 +2764,169 @@
         void this._listDeviceSessions(target, '/api/v1/terminal/sessions');
     }
 
+    _cachedSyncProgress(deviceId) {
+        const d = this.devices?.find(row => row.id === deviceId);
+        const s = this.sessions?.find(row => row.device_id === deviceId && row._cachedAt);
+        const labels = [
+            this._sessionT('catalog_step_server'),
+            this._sessionT('catalog_step_device'),
+            this._sessionT('catalog_step_sync'),
+        ];
+        const build = (step, state, text, canRetry = false) => ({
+            step,
+            total: 3,
+            state,
+            text,
+            canRetry,
+            percent: step === 1 ? (state === 'active' ? 28 : 15) : step === 2 ? (state === 'active' ? 60 : 45) : (state === 'active' ? 88 : 72),
+            steps: labels.map((label, idx) => {
+                const num = idx + 1;
+                let st = 'pending';
+                if (num < step) st = 'done';
+                else if (num === step) st = state === 'active' ? 'active' : (state === 'error' || state === 'auth_expired' ? 'warn' : 'waiting');
+                return { num, label, status: st };
+            }),
+        });
+
+        const primaryOffline = (this._workspacePrimaryOffline && !d?.profile_id && !s?.profile_id)
+            || Boolean(d?._cachedAt && this._workspacePrimaryOffline)
+            || Boolean(s?._cachedAccount && !d?.connected && this._workspacePrimaryOffline);
+        if (primaryOffline) {
+            if (this._workspacePrimaryAuthExpired) {
+                return build(1, 'auth_expired', this._sessionT('catalog_step_auth_expired'), false);
+            }
+            if (this._primaryRecoveryInFlight) {
+                return build(1, 'active', this._sessionT('catalog_step_auth_checking'), false);
+            }
+            return build(1, 'waiting', this._sessionT('catalog_step_auth_retry'), true);
+        }
+        if (!d || d._cachedAt) {
+            return build(2, 'active', this._sessionT('catalog_step_device_loading'), false);
+        }
+        if (d.connected === false && !d.direct_endpoint && !d.direct_profile) {
+            return build(2, 'waiting', this._sessionT('catalog_step_device_offline'), true);
+        }
+        if (this._untrustedCatalogDeviceIds?.has(deviceId)) {
+            return build(3, 'error', this._sessionT('catalog_step_trust_pending'), true);
+        }
+        if (this._deviceCatalogRequests?.has(deviceId)) {
+            return build(3, 'active', this._sessionT('catalog_step_catalog_syncing'), false);
+        }
+        if (this._deviceCatalogFailed?.has(deviceId)) {
+            return build(3, 'error', this._sessionT('catalog_step_catalog_retry'), true);
+        }
+        return build(3, 'active', this._sessionT('catalog_step_attaching'), false);
+    }
+
+    _retryCachedSync(deviceId) {
+        if (this._workspacePrimaryOffline) {
+            void this._attemptPrimaryAccountRecovery?.();
+            this._refreshSnapshotNotices?.();
+            return;
+        }
+        this._deviceCatalogBackoff?.delete(deviceId);
+        void this.fetchAllDevices?.();
+        const d = this.devices?.find(row => row.id === deviceId);
+        if (d && !d._cachedAt && (d.connected || d.direct_endpoint || d.direct_profile)) {
+            this._refreshPreviewDevice?.(deviceId);
+        } else {
+            void this.fetchSessions?.();
+        }
+        this._refreshSnapshotNotices?.();
+    }
+
+    _renderCatalogNoticeProgress(notice, deviceId) {
+        if (!notice || !deviceId) return;
+        const label = notice.querySelector('strong');
+        if (label) label.textContent = this._cachedSessionReason(deviceId);
+        const info = this._cachedSyncProgress(deviceId);
+        let box = notice.querySelector('.catalog-sync-progress');
+        if (!box) {
+            box = document.createElement('div');
+            box.className = 'catalog-sync-progress';
+            const stepsRow = document.createElement('div');
+            stepsRow.className = 'catalog-sync-steps';
+            const track = document.createElement('div');
+            track.className = 'catalog-sync-track';
+            const fill = document.createElement('div');
+            fill.className = 'catalog-sync-fill';
+            track.appendChild(fill);
+            const detailRow = document.createElement('div');
+            detailRow.className = 'catalog-sync-detail';
+            const indicator = document.createElement('span');
+            indicator.className = 'catalog-sync-indicator';
+            indicator.setAttribute('aria-hidden', 'true');
+            const detailText = document.createElement('span');
+            detailText.className = 'catalog-sync-text';
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'catalog-sync-retry';
+            retryBtn.textContent = this._sessionT('catalog_sync_retry_now');
+            retryBtn.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                this._retryCachedSync(notice.dataset.deviceId || deviceId);
+            });
+            detailRow.append(indicator, detailText, retryBtn);
+            box.append(stepsRow, track, detailRow);
+            notice.appendChild(box);
+        }
+        notice.dataset.deviceId = deviceId;
+        box.dataset.syncStep = String(info.step);
+        box.dataset.syncState = info.state;
+
+        const stepsRow = box.querySelector('.catalog-sync-steps');
+        if (stepsRow) {
+            stepsRow.textContent = '';
+            for (const st of info.steps) {
+                const chip = document.createElement('span');
+                chip.className = `catalog-sync-step is-${st.status}`;
+                const badge = document.createElement('span');
+                badge.className = 'catalog-sync-step-num';
+                badge.textContent = st.status === 'done' ? '✓' : String(st.num);
+                const text = document.createElement('span');
+                text.textContent = st.label;
+                chip.append(badge, text);
+                stepsRow.appendChild(chip);
+            }
+        }
+        const fill = box.querySelector('.catalog-sync-fill');
+        if (fill) {
+            fill.style.width = `${info.percent}%`;
+            fill.classList.toggle('is-active', info.state === 'active');
+            fill.classList.toggle('is-warn', info.state === 'error' || info.state === 'auth_expired');
+        }
+        const indicator = box.querySelector('.catalog-sync-indicator');
+        if (indicator) {
+            indicator.className = 'catalog-sync-indicator is-' + info.state;
+        }
+        const detailText = box.querySelector('.catalog-sync-text');
+        if (detailText) detailText.textContent = info.text;
+        const retryBtn = box.querySelector('.catalog-sync-retry');
+        if (retryBtn) {
+            retryBtn.hidden = !info.canRetry;
+            retryBtn.textContent = this._sessionT('catalog_sync_retry_now');
+        }
+    }
+
+    _refreshSnapshotNotices() {
+        for (const [sid, entry] of Object.entries(this.terminals || {})) {
+            if (!entry?.snapshotPreview) continue;
+            const session = (this.sessions || []).find(s => s.id === sid);
+            const notice = entry.el?.querySelector('.catalog-notice');
+            if (!notice) continue;
+            const devId = session?.device_id || notice.dataset.deviceId;
+            if (devId) this._renderCatalogNoticeProgress(notice, devId);
+        }
+    }
+
     _resumeSnapshotViews() {
         for (const [sid, entry] of Object.entries(this.terminals || {})) {
             if (!entry.snapshotPreview) continue;
             const session = this.sessions.find(s => s.id === sid);
             if (!session) continue;
             if (session._cachedAt) {
-                const label = entry.el?.querySelector('.catalog-notice strong');
-                if (label) label.textContent = this._cachedSessionReason(session.device_id);
+                const notice = entry.el?.querySelector('.catalog-notice');
+                if (notice) this._renderCatalogNoticeProgress(notice, session.device_id);
                 continue;
             }
             entry.snapshotPreview = false;
@@ -5326,6 +5505,9 @@
             const devAttr = this.escAttr ? this.escAttr(session.device_id) : String(session.device_id || '');
             html += `<div class="ctx-item" data-act="ctx-new-session-same-device">${this._sessionTHtml('session_context_new_terminal_on_device')}</div>`;
             html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-new-agent-submenu" data-arg-device="${devAttr}" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_new_agent_on_device')}<span aria-hidden="true">›</span></button>`;
+            if (session.session_kind === 'acp') {
+                html += `<button type="button" class="ctx-item" data-act="ctx-handoff-agent">${this._sessionTHtml('session_context_handoff_agent')}</button>`;
+            }
         }
         if (this.canOpenTerminalWindow?.() || this._splitView) {
             html += `<div class="ctx-item" data-act="ctx-open-in-normal-view">${this._sessionTHtml('session_context_open_in_normal_view')}</div>`;
@@ -5455,6 +5637,9 @@
             const devAttr = this.escAttr ? this.escAttr(session.device_id) : String(session.device_id || '');
             html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-new-session-same-device">${this._sessionTHtml('session_context_new_terminal_on_device')}</button>`;
             html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-new-agent-submenu" data-arg-device="${devAttr}" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_new_agent_on_device')}<span aria-hidden="true">›</span></button>`;
+            if (session.session_kind === 'acp') {
+                html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-handoff-agent">${this._sessionTHtml('session_context_handoff_agent')}</button>`;
+            }
         }
         if (this.canOpenTerminalWindow?.() || this._splitView) {
             html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-open-in-normal-view">${this._sessionTHtml('session_context_open_in_normal_view')}</button>`;
@@ -6539,6 +6724,14 @@
                 'ctx-new-agent-submenu': (el) => {
                     const devId = el.getAttribute('data-arg-device') || '';
                     this._showCtxAgentSubmenu(devId, el, el.closest('#navDropdown, #contextMenu') || document.getElementById('contextMenu'));
+                },
+                'ctx-handoff-agent': (el, event) => {
+                    const sid = this.contextSessionId;
+                    const rect = el.getBoundingClientRect();
+                    const anchor = { x: event?.clientX || rect.left, y: event?.clientY || rect.top };
+                    this.hideContextMenu();
+                    this.closeNavDropdown?.();
+                    if (sid) void this.handoffAgentSession?.(sid, anchor);
                 },
                 'ctx-open-in-normal-view': () => {
                     this.closeNavDropdown?.();

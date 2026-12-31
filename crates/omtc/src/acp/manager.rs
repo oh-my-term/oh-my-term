@@ -623,6 +623,60 @@ impl AcpManager {
         true
     }
 
+    pub(crate) fn handoff_info(&self, sid: &str) -> Result<AcpHandoffInfo, String> {
+        let sid = sid.trim();
+        if sid.is_empty() {
+            return Err("session_id is required".into());
+        }
+        let (agent_id, agent_name, name, cwd, acp_session_id): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = if let Some(session) = self.get_session(sid) {
+            let snap = session.catalog_snapshot();
+            (
+                snap.agent_id,
+                snap.agent_name,
+                snap.name,
+                snap.cwd,
+                snap.acp_session_id,
+            )
+        } else if let Some(ref store_dir) = self.store_dir
+            && let Ok(raw) = std::fs::read(persisted_session_path(store_dir, sid))
+            && let Ok(rec) = serde_json::from_slice::<PersistedAcpSession>(&raw)
+        {
+            (
+                rec.agent_id,
+                rec.agent_name,
+                rec.name,
+                rec.cwd,
+                rec.acp_session_id,
+            )
+        } else {
+            return Err("ACP session not found".into());
+        };
+        let agent_session_file = acp_session_id
+            .as_deref()
+            .and_then(|acp_sid| session_list::find_native_agent_session_file(&agent_id, acp_sid))
+            .map(|p| p.to_string_lossy().into_owned());
+        let omt_history_file = self.store_dir.as_ref().and_then(|dir| {
+            let p = crate::acp::history_archive::persisted_history_archive_path(dir, sid);
+            p.is_file().then(|| p.to_string_lossy().into_owned())
+        });
+        Ok(AcpHandoffInfo {
+            session_id: sid.to_string(),
+            agent_id,
+            agent_name,
+            name,
+            cwd,
+            acp_session_id,
+            agent_session_file,
+            omt_history_file,
+        })
+    }
+
     pub(crate) fn current_policy(&self) -> AcpPolicy {
         match &self.policy_path {
             Some(p) => read_acp_policy_at(p),
