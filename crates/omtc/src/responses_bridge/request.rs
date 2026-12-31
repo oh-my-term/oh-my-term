@@ -99,6 +99,7 @@ fn request_messages(
     req: &Value,
     routes: &ToolRoutes,
     has_declaration: bool,
+    structured: bool,
 ) -> Result<(Vec<Value>, Vec<Value>), String> {
     let mut system = Vec::new();
     if !req["instructions"].is_null() {
@@ -142,26 +143,88 @@ fn request_messages(
             }
             Some("function_call_output" | "custom_tool_call_output") => {
                 let output = &item["output"];
-                let content = if output.is_string() {
-                    output.clone()
+                let synthetic_name = if item["call_id"].is_null() {
+                    item["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                 } else {
-                    json!(content_blocks(output, true)?)
+                    None
                 };
-                push_message(
-                    &mut messages,
-                    "user",
-                    vec![json!({
-                        "type": "tool_result",
-                        "tool_use_id": nonempty(item, "call_id")?,
-                        "content": content,
-                    })],
-                );
+                if let Some(name) = synthetic_name {
+                    // Synthetic Responses outputs without a `call_id` but with an
+                    // explicit `name` (e.g. Codex `agent.goal_objective` items
+                    // persisted in rollouts) cannot be sent as Anthropic
+                    // `tool_result` blocks; preserve their content as a user
+                    // context message instead of failing the turn.
+                    let mut blocks = if output.is_null() {
+                        Vec::new()
+                    } else {
+                        content_blocks(output, true)?
+                    };
+                    if !blocks.is_empty() {
+                        let label = match item["namespace"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(ns) => format!("[{ns}.{name}]"),
+                            None => format!("[{name}]"),
+                        };
+                        if let Some(first_text) = blocks
+                            .first_mut()
+                            .filter(|b| b["type"] == "text")
+                            .and_then(|b| b["text"].as_str().map(str::to_owned))
+                        {
+                            blocks[0]["text"] = json!(format!("{label}\n{first_text}"));
+                        } else {
+                            blocks.insert(0, json!({"type": "text", "text": label}));
+                        }
+                        push_message(&mut messages, "user", blocks);
+                    }
+                } else {
+                    let content = if output.is_string() {
+                        output.clone()
+                    } else {
+                        json!(content_blocks(output, true)?)
+                    };
+                    push_message(
+                        &mut messages,
+                        "user",
+                        vec![json!({
+                            "type": "tool_result",
+                            "tool_use_id": nonempty(item, "call_id")?,
+                            "content": content,
+                        })],
+                    );
+                }
             }
-            Some("reasoning")
-                if item["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("rs_resp_"))
-                    && item["encrypted_content"].is_null() => {}
+            Some("additional_tools") => {
+                if !structured && item["role"] == "developer" {
+                    // Historical developer tool declaration from an earlier OpenAI
+                    // Responses turn (e.g. a Codex rollout forked onto an Anthropic
+                    // provider). Active tools for this turn come from `req["tools"]`.
+                } else {
+                    return Err("additional_tools requires a leading developer declaration before a structured request without history".into());
+                }
+            }
+            Some("compaction") => {
+                // Opaque OpenAI-encrypted compaction summaries cannot be decrypted
+                // by Anthropic upstreams; preserve plain-text summary if present,
+                // otherwise skip cleanly.
+                if let Some(summary) = item["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+                    push_message(
+                        &mut messages,
+                        "assistant",
+                        vec![json!({"type": "text", "text": summary})],
+                    );
+                }
+            }
+            Some("reasoning" | "configuration_update") => {
+                // OpenAI reasoning items (including `encrypted_content` blobs from
+                // prior OpenAI turns) and mid-rollout configuration_update markers
+                // cannot be replayed to Anthropic upstreams.
+            }
             Some("message") | None => match nonempty(item, "role")? {
                 "system" | "developer" => system.extend(content_blocks(&item["content"], false)?),
                 "assistant" => push_message(
@@ -477,8 +540,14 @@ fn developer_tools(req: &Value, structured: bool) -> Result<Option<&[Value]>, St
     else {
         return Ok(None);
     };
-    if !structured
-        || first["role"] != "developer"
+    if !structured {
+        // Non-structured conversation/compaction requests may carry historical
+        // developer `additional_tools` items from a prior OpenAI Codex rollout;
+        // `request_messages` validates and skips them while `req["tools"]` carries
+        // the current turn's active tools.
+        return Ok(None);
+    }
+    if first["role"] != "developer"
         || !items[1..].iter().all(|item| {
             (item["type"].is_null() || item["type"] == "message")
                 && matches!(item["role"].as_str(), Some("developer" | "system" | "user"))
@@ -707,7 +776,12 @@ pub(crate) fn responses_req_to_anthropic_with_max_output(
     let format = map_output_format(&req["text"], &mut out)?;
     let declared = developer_tools(&req, format.uses_schema())?;
     let tools = map_tools(&req, &mut out, declared)?;
-    let (system, messages) = request_messages(&req, &tools.routes, declared.is_some())?;
+    let (system, messages) = request_messages(
+        &req,
+        &tools.routes,
+        declared.is_some(),
+        format.uses_schema(),
+    )?;
     if messages.is_empty() {
         return Err("input must contain a non-empty message".into());
     }

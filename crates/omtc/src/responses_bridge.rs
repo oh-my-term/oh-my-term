@@ -1657,4 +1657,118 @@ mod tests {
         let kept_messages: Value = serde_json::from_slice(&kept.body).unwrap();
         assert_eq!(kept_messages["max_tokens"], 4096);
     }
+
+    #[test]
+    fn forked_codex_rollout_history_items_translate_cleanly_to_anthropic() {
+        let req = json!({
+            "model": "deepseek-v4.1-flash",
+            "stream": true,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "shell_command",
+                    "description": "Run shell command",
+                    "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+                }
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_1",
+                    "role": "developer",
+                    "tools": [
+                        {"type": "namespace", "name": "functions", "tools": [
+                            {"type": "custom", "name": "exec", "format": {"type": "text"}}
+                        ]}
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "Base instructions"}]
+                },
+                {
+                    "type": "compaction",
+                    "id": "cmp_1",
+                    "encrypted_content": "opaque-openai-blob"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Investigate issue"}]
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_openai_1",
+                    "summary": [],
+                    "encrypted_content": "opaque-reasoning-blob"
+                },
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "call_id": "call_exec_1",
+                    "name": "exec",
+                    "input": "ls -la"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "id": "ctco_1",
+                    "call_id": "call_exec_1",
+                    "output": [{"type": "input_text", "text": "ok"}]
+                },
+                {
+                    "type": "function_call_output",
+                    "id": "fco_goal",
+                    "name": "goal_objective",
+                    "namespace": "agent",
+                    "output": "Collect logs and report findings"
+                },
+                {
+                    "type": "additional_tools",
+                    "id": "at_2",
+                    "role": "developer",
+                    "tools": []
+                },
+                {
+                    "type": "configuration_update",
+                    "reasoning": {"effort": "medium"}
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Continue"}]
+                }
+            ]
+        });
+
+        let bridged = responses_req_to_anthropic(req.to_string().as_bytes()).unwrap();
+        let body: Value = serde_json::from_slice(&bridged.body).unwrap();
+        assert_eq!(body["system"], "Base instructions");
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"][0]["type"], "tool_use");
+        assert_eq!(msgs[1]["content"][0]["id"], "call_exec_1");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
+        assert_eq!(msgs[2]["content"][0]["tool_use_id"], "call_exec_1");
+        let user_texts: Vec<&str> = msgs[2]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str()).flatten())
+            .collect();
+        assert!(
+            user_texts
+                .iter()
+                .any(|t| t.contains("[agent.goal_objective]") && t.contains("Collect logs")),
+            "expected synthetic function_call_output text to be preserved: {user_texts:?}"
+        );
+        assert!(user_texts.contains(&"Continue"));
+
+        // Non-developer additional_tools must still be rejected.
+        let mut bad = req;
+        bad["input"][0]["role"] = json!("user");
+        assert!(responses_req_to_anthropic(bad.to_string().as_bytes()).is_err());
+    }
 }
