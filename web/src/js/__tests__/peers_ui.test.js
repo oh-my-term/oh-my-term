@@ -763,4 +763,103 @@ describe('background online startup, red dot badge, and top-right message bubble
         );
         await vi.waitFor(() => expect(app.openSettingsTab).toHaveBeenCalledWith('network'));
     });
+
+    it('proactively connects and keeps paired devices alive in the background without opening the Peers tab', async () => {
+        document.body.innerHTML = '<button id="tabPeers"></button><div id="peersPanel"></div>';
+        const peerKey = 'ef'.repeat(32);
+        let listener = null;
+        window.__omtListenEvent = vi.fn((event, handler) => {
+            if (event === 'peer-event') listener = handler;
+            return () => {};
+        });
+        const invoke = vi.fn((cmd, args) => {
+            if (cmd === 'peer_service_start') {
+                return Promise.resolve({ device_name: 'Phone', fingerprint: 'ab'.repeat(32), listen_addrs: [], discovered: [], connections: [] });
+            }
+            if (cmd === 'peer_paired_list') {
+                return Promise.resolve([{ pubkey: peerKey, name: 'MacBook', os: 'macos' }]);
+            }
+            if (cmd === 'peer_connect_paired') return Promise.resolve('dial-bg-1');
+            return Promise.resolve();
+        });
+        app._shellInfo = { peer_transfer: true, peer_local: true };
+        app._activeTab = 'sessions'; // Never opened Peers tab
+        app._hostInvoke = invoke;
+
+        app._initPeersTab();
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('peer_connect_paired', { peer_pubkey: peerKey }));
+        expect(app._activeTab).toBe('sessions');
+
+        // Dropping a ready connection while still on Sessions tab schedules reconnect automatically.
+        listener({ payload: { kind: 'connected', connection_id: 'dial-bg-1', pubkey: peerKey, name: 'MacBook' } });
+        expect(app._peerReadyConnection(peerKey)?.id).toBe('dial-bg-1');
+
+        vi.useFakeTimers();
+        try {
+            listener({ payload: { kind: 'closed', connection_id: 'dial-bg-1', error: 'connection reset' } });
+            await vi.advanceTimersByTimeAsync(1100);
+            expect(invoke.mock.calls.filter(([c]) => c === 'peer_connect_paired')).toHaveLength(2);
+        } finally {
+            app._cancelAllPeerReconnects();
+            vi.useRealTimers();
+        }
+    });
+
+    it('quick-sends selected text or links to a connected or offline paired device via showSendTextToPeerDialog', async () => {
+        document.body.innerHTML = '<button id="tabPeers"></button><div id="peersPanel"></div>';
+        const readyKey = '11'.repeat(32);
+        const offlineKey = '22'.repeat(32);
+        const invoke = vi.fn((cmd, args) => {
+            if (cmd === 'peer_paired_list') {
+                return Promise.resolve([
+                    { pubkey: readyKey, name: 'MacBook' },
+                    { pubkey: offlineKey, name: 'iPad' },
+                ]);
+            }
+            if (cmd === 'peer_send_text') return Promise.resolve('wire-1');
+            if (cmd === 'peer_connect_paired') return Promise.resolve('dial-ipad');
+            return Promise.resolve();
+        });
+        app._shellInfo = { peer_transfer: true, peer_local: true };
+        app._hostInvoke = invoke;
+        app._peerInfo = { device_name: 'Phone', fingerprint: 'ab'.repeat(32) };
+        app._peerMode = 'workspace';
+        app._peerPaired = [
+            { pubkey: readyKey, name: 'MacBook' },
+            { pubkey: offlineKey, name: 'iPad' },
+        ];
+        app._peerConnections = {
+            'c-mac': { id: 'c-mac', pubkey: readyKey, name: 'MacBook', status: 'ready' },
+        };
+        app.showToast = vi.fn();
+
+        // 1) Sending to an already-connected device dispatches immediately.
+        app.showSendTextToPeerDialog('https://example.test/hello');
+        const modal = document.getElementById('peerQuickSendModal');
+        expect(modal).toBeTruthy();
+        expect(modal.querySelector('.peer-quick-send-preview').textContent).toBe('https://example.test/hello');
+        const macRow = modal.querySelector(`[data-peer-pubkey="${readyKey}"]`);
+        expect(macRow).toBeTruthy();
+        macRow.click();
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('peer_send_text', {
+            connection_id: 'c-mac',
+            text: 'https://example.test/hello',
+        }));
+        expect(document.getElementById('peerQuickSendModal')).toBeNull();
+        expect(app.showToast).toHaveBeenCalled();
+
+        // 2) Clicking an offline paired device dials, waits for connected event, then sends.
+        app.showSendTextToPeerDialog('selected snippet');
+        const modal2 = document.getElementById('peerQuickSendModal');
+        const ipadRow = modal2.querySelector(`[data-peer-pubkey="${offlineKey}"]`);
+        ipadRow.click();
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('peer_connect_paired', { peer_pubkey: offlineKey }));
+        app._onPeerEvent({ kind: 'connected', connection_id: 'dial-ipad', pubkey: offlineKey, name: 'iPad' });
+        await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith('peer_send_text', {
+            connection_id: 'dial-ipad',
+            text: 'selected snippet',
+        }));
+        expect(document.getElementById('peerQuickSendModal')).toBeNull();
+        app._cancelAllPeerReconnects();
+    });
 });

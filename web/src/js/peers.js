@@ -132,19 +132,59 @@
     if (tab) tab.style.display = supported ? '' : 'none';
     this._syncPeerUnreadBadges();
     // Auto-start the local Peer service at launch whenever the Online switch is
-    // enabled so paired phones/peers can connect and send messages immediately
-    // without first opening the Peers tab.
+    // enabled and actively maintain connections with paired devices so direct
+    // send works immediately without first opening the Peers tab.
     if (supported
         && this._shellInfo?.peer_local === true
         && typeof this._hostInvoke === 'function'
         && this._peerOnlineEnabled()) {
         this._bindPeerRuntime();
+        this._peerAttempted = this._peerAttempted || new Set();
+        this._ensurePeerKeepaliveTimer();
         if (!this._peerStarting && !this._peerInfo) {
             this._peerStarting = true;
             Promise.resolve()
                 .then(() => this._startPeerService({ background: true }))
                 .finally(() => { this._peerStarting = false; });
         }
+    }
+    }
+
+    _ensurePeerKeepaliveTimer() {
+    if (this._peerKeepaliveTimer || typeof setInterval !== 'function') return;
+    this._peerKeepaliveTimer = setInterval(() => {
+        if (!this._peerOnlineEnabled() || this._mobilePaused || this._peerMode !== 'workspace') return;
+        if (!Array.isArray(this._peerPaired) || !this._peerPaired.length) return;
+        this._peerAttempted = this._peerAttempted || new Set();
+        let shouldPump = false;
+        for (const peer of this._peerPaired) {
+            if (!peer?.pubkey) continue;
+            if (this._peerReadyConnection(peer.pubkey)
+                || this._peerDials?.has(peer.pubkey)
+                || this._peerAutoReconnect?.get(peer.pubkey)?.timer) continue;
+            this._peerAttempted.delete(peer.pubkey);
+            shouldPump = true;
+        }
+        if (shouldPump) this._pumpPeerReconnects(true);
+    }, 45000);
+    }
+
+    _resumePeerKeepalive() {
+    if (!this._shellInfo?.peer_transfer || !this._shellInfo?.peer_local
+        || typeof this._hostInvoke !== 'function' || !this._peerOnlineEnabled() || this._mobilePaused) return;
+    this._bindPeerRuntime();
+    this._ensurePeerKeepaliveTimer();
+    if (!this._peerInfo && !this._peerStarting) {
+        this._peerAttempted = new Set();
+        this._peerStarting = true;
+        Promise.resolve()
+            .then(() => this._startPeerService({ background: this._activeTab !== 'peers' }))
+            .finally(() => { this._peerStarting = false; });
+        return;
+    }
+    if (this._peerMode === 'workspace') {
+        this._peerAttempted = new Set();
+        void this._refreshPeerPaired().then(() => this._pumpPeerReconnects(true));
     }
     }
 
@@ -215,7 +255,8 @@
             }
             if (background && this._activeTab !== 'peers') {
                 this._peerMode = 'workspace';
-                return this._refreshPeerPaired();
+                this._peerAttempted = this._peerAttempted || new Set();
+                return this._refreshPeerPaired().then(() => this._pumpPeerReconnects());
             }
             this._setPeerMode('workspace');
             return this._refreshPeerPaired().then(() => this._pumpPeerReconnects());
@@ -232,10 +273,13 @@
     const next = Boolean(enabled);
     try { localStorage.setItem('omt_peers_online_enabled', next ? '1' : '0'); } catch (_) {}
     if (!next) {
+        this._cancelAllPeerReconnects?.();
         this._dismissPeerNotificationBubble();
         this._peerInfo = null;
         this._peerDiscovery = Object.create(null);
         this._peerConnections = Object.create(null);
+        this._peerDials?.clear?.();
+        this._peerAttempted = null;
         this._peerActiveSessionId = null;
         this._peerView = 'roster';
         this._peerUnread = {};
@@ -1558,7 +1602,7 @@
     }
 
     _pumpPeerReconnects(retryMissing = false) {
-    if (this._activeTab !== 'peers' || this._peerMode !== 'workspace' || !this._peerAttempted) return;
+    if (!this._peerOnlineEnabled() || this._mobilePaused || this._peerMode !== 'workspace' || !this._peerAttempted) return;
     if (retryMissing) {
         for (const peer of this._peerPaired) {
             if (this._peerConnectionErrors?.get(peer.pubkey) === 'peer_no_addresses') this._peerAttempted.delete(peer.pubkey);
@@ -1615,7 +1659,7 @@
     }
 
     _schedulePeerReconnect(pubkey) {
-    if (!pubkey || this._activeTab !== 'peers' || this._peerMode !== 'workspace' || !this._peerAttempted
+    if (!pubkey || !this._peerOnlineEnabled() || this._mobilePaused || this._peerMode !== 'workspace' || !this._peerAttempted
         || this._peerReadyConnection(pubkey) || this._peerDials?.has(pubkey)) return;
     this._peerAutoReconnect ??= new Map();
     const recovery = this._peerAutoReconnect.get(pubkey) || { attempts: 0, timer: null };
@@ -1624,7 +1668,7 @@
     const delay = Math.min(30000, 1000 * 2 ** Math.min(recovery.attempts, 5));
     recovery.timer = setTimeout(() => {
         recovery.timer = null;
-        if (this._activeTab !== 'peers' || this._peerMode !== 'workspace' || this._peerReadyConnection(pubkey)) {
+        if (!this._peerOnlineEnabled() || this._mobilePaused || this._peerMode !== 'workspace' || this._peerReadyConnection(pubkey)) {
             this._cancelPeerReconnect(pubkey);
             return;
         }
@@ -1642,6 +1686,277 @@
     if (!recovery) return;
     clearTimeout(recovery.timer);
     this._peerAutoReconnect.delete(pubkey);
+    }
+
+    _cancelAllPeerReconnects() {
+    if (this._peerKeepaliveTimer) {
+        clearInterval(this._peerKeepaliveTimer);
+        this._peerKeepaliveTimer = null;
+    }
+    if (!this._peerAutoReconnect) return;
+    for (const recovery of this._peerAutoReconnect.values()) {
+        if (recovery?.timer != null) clearTimeout(recovery.timer);
+    }
+    this._peerAutoReconnect.clear();
+    }
+
+    _canSendTextToPeer() {
+    return Boolean(this._shellInfo?.peer_transfer === true
+        && this._shellInfo?.peer_local === true
+        && typeof this._hostInvoke === 'function');
+    }
+
+    _notifyPeerQuickSendWaiters(pubkey, connId, error = null) {
+    const waiters = this._peerQuickSendWaiters;
+    if (!waiters || !waiters.size) return;
+    for (const waiter of Array.from(waiters)) {
+        if (pubkey && waiter.pubkey && waiter.pubkey !== pubkey) continue;
+        waiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        if (error) waiter.reject(new Error(error));
+        else waiter.resolve(connId);
+    }
+    }
+
+    _waitForPeerReady(pubkey, timeoutMs = 10000) {
+    const existing = this._peerReadyConnection(pubkey);
+    if (existing) return Promise.resolve(existing.id);
+    return new Promise((resolve, reject) => {
+        const waiters = this._peerQuickSendWaiters ||= new Set();
+        const waiter = { pubkey, resolve, reject, timer: null };
+        waiter.timer = setTimeout(() => {
+            waiters.delete(waiter);
+            reject(new Error('timeout'));
+        }, timeoutMs);
+        waiters.add(waiter);
+    });
+    }
+
+    _dispatchQuickPeerText(connectionId, text, peerName) {
+    const message = {
+        id: 'out-' + crypto.randomUUID(),
+        from: 'me',
+        text,
+        time: this._peerMsgTime(),
+        addedAt: Date.now(),
+    };
+    const list = this._peerMessages[connectionId] ||= [];
+    list.push(message);
+    this._persistPeerMessage(connectionId, message, true);
+    if (this._peerActiveSessionId === connectionId) {
+        this._appendPeerMessageDom(connectionId, message);
+    }
+    void this._sendPeerMessage(connectionId, message, connectionId);
+    this.showToast?.(this._peerT('peer_quick_send_sent', { name: peerName || connectionId }), 2600);
+    }
+
+    showSendTextToPeerDialog(rawText) {
+    const text = String(rawText ?? '');
+    if (!text.trim() || !this._canSendTextToPeer()) return;
+    this._bindPeerRuntime();
+    document.getElementById('peerQuickSendModal')?.remove();
+    this._peerQuickSendEscUnreg?.();
+    this._peerQuickSendEscUnreg = null;
+
+    const overlay = document.createElement('div');
+    overlay.id = 'peerQuickSendModal';
+    overlay.className = 'modal-overlay peer-quick-send-overlay';
+    overlay.style.display = 'flex';
+
+    const dialog = document.createElement('div');
+    dialog.className = 'modal-content peer-quick-send-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', this._peerT('peer_quick_send_title'));
+
+    const header = document.createElement('div');
+    header.className = 'peer-quick-send-header';
+    const title = document.createElement('h3');
+    title.className = 'modal-title';
+    title.textContent = this._peerT('peer_quick_send_title');
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'peer-quick-send-close';
+    closeBtn.setAttribute('aria-label', this._peerT('cancel'));
+    closeBtn.textContent = '×';
+    header.append(title, closeBtn);
+
+    const preview = document.createElement('div');
+    preview.className = 'peer-quick-send-preview';
+    preview.textContent = text;
+    preview.title = text;
+
+    const body = document.createElement('div');
+    body.className = 'peer-quick-send-list';
+
+    const errBox = document.createElement('div');
+    errBox.className = 'modal-error peer-quick-send-error';
+    errBox.hidden = true;
+
+    dialog.append(header, preview, body, errBox);
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+
+    let sendingPubkey = null;
+    const close = () => {
+        if (this._peerQuickSendRefresh === renderList) this._peerQuickSendRefresh = null;
+        this._peerQuickSendEscUnreg?.();
+        this._peerQuickSendEscUnreg = null;
+        overlay.remove();
+    };
+    closeBtn.addEventListener('click', close);
+    overlay.addEventListener('click', (ev) => {
+        if (ev.target === overlay) close();
+    });
+    this._peerQuickSendEscUnreg = this._registerPopupEscape?.(overlay, close) || null;
+
+    const renderList = () => {
+        if (!overlay.isConnected) return;
+        body.textContent = '';
+        if (!this._peerOnlineEnabled()) {
+            const box = document.createElement('div');
+            box.className = 'peer-quick-send-empty';
+            const hint = document.createElement('div');
+            hint.textContent = this._peerT('peer_quick_send_offline_hint');
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'modal-btn primary';
+            btn.textContent = this._peerT('peer_quick_send_go_online');
+            btn.addEventListener('click', () => {
+                this.peerToggleOnline(true);
+                renderList();
+            });
+            box.append(hint, btn);
+            body.appendChild(box);
+            return;
+        }
+        const entries = [];
+        const seenPubkeys = new Set();
+        for (const conn of Object.values(this._peerConnections || {})) {
+            if (!conn || conn.status !== 'ready') continue;
+            if (conn.pubkey) seenPubkeys.add(conn.pubkey);
+            entries.push({
+                kind: 'ready',
+                connectionId: conn.id,
+                pubkey: conn.pubkey || '',
+                name: conn.name || conn.addr || conn.id,
+                os: conn.os || '',
+            });
+        }
+        for (const peer of (this._peerPaired || [])) {
+            if (!peer?.pubkey || seenPubkeys.has(peer.pubkey)) continue;
+            seenPubkeys.add(peer.pubkey);
+            entries.push({
+                kind: this._peerDials?.has(peer.pubkey) ? 'connecting' : 'offline',
+                connectionId: null,
+                pubkey: peer.pubkey,
+                name: peer.name || this._peerShortFingerprint(peer.pubkey),
+                os: peer.os || '',
+            });
+        }
+        if (!entries.length) {
+            const box = document.createElement('div');
+            box.className = 'peer-quick-send-empty';
+            const hint = document.createElement('div');
+            hint.textContent = this._peerT('peer_quick_send_empty');
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'modal-btn primary';
+            btn.textContent = this._peerT('peer_quick_send_open_peers');
+            btn.addEventListener('click', () => {
+                close();
+                if (this.isNarrowViewport?.() && this.sidebarCollapsed) this.toggleSidebar?.();
+                this.switchTab?.('peers');
+            });
+            box.append(hint, btn);
+            body.appendChild(box);
+            return;
+        }
+        for (const item of entries) {
+            const row = document.createElement('button');
+            row.type = 'button';
+            row.className = 'peer-quick-send-item is-' + item.kind;
+            row.dataset.peerPubkey = item.pubkey;
+            if (item.connectionId) row.dataset.peerConnId = item.connectionId;
+            const isSendingThis = sendingPubkey && sendingPubkey === item.pubkey;
+            row.disabled = Boolean(sendingPubkey);
+            const dot = document.createElement('span');
+            dot.className = isSendingThis || item.kind === 'connecting'
+                ? 'omt-inline-spinner peer-quick-send-spinner'
+                : ('peers-status-dot ' + (item.kind === 'ready' ? 'is-ready' : 'is-closed'));
+            dot.setAttribute('aria-hidden', 'true');
+            const info = document.createElement('span');
+            info.className = 'peer-quick-send-meta';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'peer-quick-send-name';
+            nameEl.textContent = item.name;
+            const subEl = document.createElement('span');
+            subEl.className = 'peer-quick-send-state';
+            subEl.textContent = isSendingThis
+                ? this._peerT('peer_quick_send_sending')
+                : (item.kind === 'ready'
+                    ? this._peerT('peer_quick_send_ready')
+                    : (item.kind === 'connecting'
+                        ? this._peerT('peer_quick_send_connecting')
+                        : this._peerT('peer_quick_send_offline')));
+            info.append(nameEl, subEl);
+            row.append(dot, info);
+            row.addEventListener('click', async () => {
+                errBox.hidden = true;
+                errBox.textContent = '';
+                const liveConn = item.connectionId && this._peerConnections[item.connectionId]?.status === 'ready'
+                    ? this._peerConnections[item.connectionId]
+                    : this._peerReadyConnection(item.pubkey);
+                if (liveConn) {
+                    this._dispatchQuickPeerText(liveConn.id, text, item.name);
+                    close();
+                    return;
+                }
+                if (!item.pubkey) return;
+                sendingPubkey = item.pubkey;
+                renderList();
+                try {
+                    const waitReady = this._waitForPeerReady(item.pubkey, 10000);
+                    void this._dialPeer(item.pubkey);
+                    const connId = await waitReady;
+                    if (!overlay.isConnected) return;
+                    this._dispatchQuickPeerText(connId, text, item.name);
+                    close();
+                } catch (err) {
+                    sendingPubkey = null;
+                    if (!overlay.isConnected) return;
+                    const msg = String(err?.message || err);
+                    errBox.textContent = msg === 'timeout'
+                        ? this._peerT('peer_quick_send_timeout', { name: item.name })
+                        : this._peerHintForError(msg);
+                    errBox.hidden = false;
+                    renderList();
+                }
+            });
+            body.appendChild(row);
+        }
+    };
+
+    this._peerQuickSendRefresh = renderList;
+    renderList();
+    if (this._peerOnlineEnabled()) {
+        if (!this._peerInfo && !this._peerStarting) {
+            this._peerStarting = true;
+            this._peerAttempted = this._peerAttempted || new Set();
+            Promise.resolve()
+                .then(() => this._startPeerService({ background: this._activeTab !== 'peers' }))
+                .finally(() => {
+                    this._peerStarting = false;
+                    renderList();
+                });
+        } else {
+            this._peerAttempted = new Set();
+            void this._refreshPeerPaired().then(() => {
+                this._pumpPeerReconnects(true);
+                renderList();
+            });
+        }
+    }
     }
 
     _adoptPeerConnection(previous, next) {
@@ -1903,7 +2218,10 @@
             if (payload.error) this._setPeerError(payload.error);
             break;
         case 'pairing_updated':
-            this._refreshPeerPaired();
+            void this._refreshPeerPaired().then(() => {
+                this._pumpPeerReconnects();
+                this._peerQuickSendRefresh?.();
+            });
             break;
         case 'connecting':
             this._peerConnections[payload.connection_id] = {
@@ -1946,7 +2264,9 @@
             this._patchPeersLanList();
             this._finishPeerDial(payload.pubkey);
             this._finishPeerReconnect(payload.connection_id);
+            this._notifyPeerQuickSendWaiters(payload.pubkey, payload.connection_id);
             this._refreshPeerPaired();
+            this._peerQuickSendRefresh?.();
             break;
         }
         case 'connection_reused': {
@@ -2018,10 +2338,14 @@
             }
             if (dial) this._finishPeerDial(dial[0], error);
             this._finishPeerLanDial(closedId, error);
+            if (pubkey && !this._peerReadyConnection(pubkey)) {
+                this._notifyPeerQuickSendWaiters(pubkey, closedId, error);
+            }
             if (wasReady && this._peerShouldRetryConnection(payload.error)) this._schedulePeerReconnect(pubkey);
             this._patchPeersLanList();
             this._patchPeerConnectionStatus();
             this._patchPeersPairedList();
+            this._peerQuickSendRefresh?.();
             break;
         }
         case 'text': {

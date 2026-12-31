@@ -520,6 +520,46 @@ describe('terminal selection link menu behavior', () => {
         expect(entry.dispose).toHaveBeenCalledTimes(1);
         expect(app.terminals.s1).toBeUndefined();
     });
+
+    it('offers Send to device below Copy for selected text and Send link to device for single/multiple links when peer transfer is available', () => {
+        app._canSendTextToPeer = () => true;
+        app.showSendTextToPeerDialog = vi.fn();
+
+        // Plain selected text: Send to device sits right after Copy.
+        normalText = foldedText = 'hello peer world';
+        let menu = showMenu();
+        const copyEl = menu.querySelector('#terminalSelectionCopy');
+        const sendEl = menu.querySelector('#terminalSelectionSendToPeer');
+        expect(sendEl).toBeTruthy();
+        expect(copyEl.nextElementSibling).toBe(sendEl);
+        sendEl.click();
+        expect(app.showSendTextToPeerDialog).toHaveBeenCalledWith('hello peer world');
+
+        // Single bare URL: Copy is hidden, Send link to device sends the URL.
+        app.showSendTextToPeerDialog.mockClear();
+        normalText = foldedText = 'https://example.test/doc';
+        menu = showMenu();
+        expect(menu.querySelector('#terminalSelectionSendToPeer')).toBeNull();
+        const sendLinkEl = menu.querySelector('#terminalSelectionSendLinkToPeer');
+        expect(sendLinkEl).toBeTruthy();
+        sendLinkEl.click();
+        expect(app.showSendTextToPeerDialog).toHaveBeenCalledWith('https://example.test/doc');
+
+        // Multiple links: Send links to device opens submenu with Send all + individual links.
+        app.showSendTextToPeerDialog.mockClear();
+        normalText = foldedText = 'see https://a.example/1 and https://b.example/2';
+        menu = showMenu();
+        expect(menu.querySelector('#terminalSelectionSendToPeer')).toBeTruthy();
+        const multiSendLink = menu.querySelector('#terminalSelectionSendLinkToPeer');
+        expect(multiSendLink).toBeTruthy();
+        multiSendLink.click();
+        const sub = document.getElementById('terminalSelectionCopySubmenu');
+        expect(sub).toBeTruthy();
+        const items = [...sub.querySelectorAll('[data-copy-item]')];
+        expect(items.map(b => b.title)).toEqual(['https://a.example/1', 'https://b.example/2']);
+        items[1].click();
+        expect(app.showSendTextToPeerDialog).toHaveBeenCalledWith('https://b.example/2');
+    });
 });
 
 describe('terminal link chooser suppresses the soft keyboard', () => {

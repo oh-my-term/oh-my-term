@@ -1099,6 +1099,9 @@
             ? shellBridge.nativeIdentityBridgeAvailable(window, this._shellInfo)
             : false;
         this._isTauri = this._hasTauriHost && !this._shellMode;
+        if (this._shellInfo?.peer_transfer === true) {
+            this._initPeersTab?.();
+        }
         if (this._disposeWindowTitleSync) {
             try { this._disposeWindowTitleSync(); } catch (_) {}
             this._disposeWindowTitleSync = null;
@@ -2923,6 +2926,7 @@
             }
             this._deviceCatalogBackoff?.clear();
             this._expireAllDeviceMuxCatalogs?.();
+            this._resumePeerKeepalive?.();
             if (this._startupAuthPendingRetry) {
                 if (this._startupAuthRetryTimer) {
                     clearTimeout(this._startupAuthRetryTimer);

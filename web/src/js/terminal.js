@@ -2548,6 +2548,39 @@
             }
             menu.querySelector('#terminalSelectionCancel').before(openLink);
             menu.querySelector('#terminalSelectionCancel').before(copyLink);
+            if (this._canSendTextToPeer?.()) {
+                const sendLink = document.createElement('div');
+                sendLink.className = 'ctx-item';
+                sendLink.id = 'terminalSelectionSendLinkToPeer';
+                sendLink.setAttribute('role', 'button');
+                sendLink.tabIndex = 0;
+                if (url) {
+                    sendLink.textContent = this._terminalT('send_link_to_device');
+                    sendLink.title = url;
+                } else {
+                    sendLink.textContent = this._terminalT('send_links_to_device_count', { count: urls.length });
+                }
+                menu.querySelector('#terminalSelectionCancel').before(sendLink);
+            }
+        }
+        if (this._canSendTextToPeer?.() && !menu.querySelector('#terminalSelectionCopy')?.hidden) {
+            const sendToPeer = document.createElement('div');
+            sendToPeer.className = 'ctx-item';
+            sendToPeer.id = 'terminalSelectionSendToPeer';
+            sendToPeer.setAttribute('role', 'button');
+            sendToPeer.tabIndex = 0;
+            sendToPeer.textContent = this._terminalT('send_to_device');
+            const activateSendToPeer = () => {
+                this._hideTerminalSelectionOverlay();
+                this.showSendTextToPeerDialog(text);
+            };
+            sendToPeer.onclick = activateSendToPeer;
+            sendToPeer.onkeydown = (event) => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                activateSendToPeer();
+            };
+            menu.querySelector('#terminalSelectionCopy').after(sendToPeer);
         }
         if (viewFilesPath) {
             const viewInFiles = document.createElement('div');
@@ -2780,6 +2813,28 @@
                 };
             }
         }
+        const sendLink = menu.querySelector('#terminalSelectionSendLinkToPeer');
+        if (sendLink) {
+            const sendLinkValue = (value) => {
+                this._hideTerminalSelectionOverlay();
+                this.showSendTextToPeerDialog?.(value);
+            };
+            if (urls.length > 1) {
+                this._wireTerminalSelectionCopySubmenuTrigger(sendLink, urls, {
+                    parentMenu: menu,
+                    onCopy: sendLinkValue,
+                    allLabelKey: 'send_all_links_to_device_count',
+                });
+            } else {
+                const activateSendLink = () => sendLinkValue(urls[0]);
+                sendLink.onclick = activateSendLink;
+                sendLink.onkeydown = (event) => {
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    activateSendLink();
+                };
+            }
+        }
         const cancel = () => this._hideTerminalSelectionOverlay();
         menu.querySelector('#terminalSelectionCancel').onclick = cancel;
         // Top-right close: dismiss the menu but keep the highlight, the
@@ -2899,7 +2954,7 @@
         }
     }
 
-    _showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu } = {}) {
+    _showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu, allLabelKey = 'copy_all_count' } = {}) {
         if (!triggerEl || !Array.isArray(items) || !items.length || typeof onCopy !== 'function') return null;
         this._hideTerminalSelectionCopySubmenu();
         const sub = document.createElement('div');
@@ -2913,8 +2968,8 @@
         allBtn.className = 'ctx-item term-sel-copy-all';
         allBtn.setAttribute('role', 'menuitem');
         allBtn.setAttribute('data-copy-all', '1');
-        const allText = this._terminalT('copy_all_count', { count: items.length });
-        allBtn.textContent = allText !== 'copy_all_count' ? allText : `Copy all (${items.length})`;
+        const allText = this._terminalT(allLabelKey, { count: items.length });
+        allBtn.textContent = allText !== allLabelKey ? allText : `All (${items.length})`;
         allBtn.addEventListener('click', (ev) => {
             ev.preventDefault();
             ev.stopPropagation();
@@ -2998,7 +3053,7 @@
         return sub;
     }
 
-    _wireTerminalSelectionCopySubmenuTrigger(triggerEl, items, { onCopy, parentMenu } = {}) {
+    _wireTerminalSelectionCopySubmenuTrigger(triggerEl, items, { onCopy, parentMenu, allLabelKey = 'copy_all_count' } = {}) {
         if (!triggerEl) return;
         triggerEl.classList.add('ctx-submenu-trigger');
         triggerEl.setAttribute('aria-haspopup', 'menu');
@@ -3015,7 +3070,7 @@
                 clearTimeout(this._terminalSelectionCopySubmenuTimer);
                 this._terminalSelectionCopySubmenuTimer = null;
             }
-            this._showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu });
+            this._showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu, allLabelKey });
         };
         triggerEl.addEventListener('mouseenter', openSub);
         triggerEl.onclick = (ev) => {
@@ -3032,7 +3087,7 @@
             if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'ArrowRight') {
                 ev.preventDefault();
                 ev.stopPropagation();
-                const sub = this._showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu });
+                const sub = this._showTerminalSelectionCopySubmenu(triggerEl, items, { onCopy, parentMenu, allLabelKey });
                 sub?.querySelector('[data-copy-all]')?.focus?.();
             }
         };
@@ -7019,6 +7074,51 @@
 
             menu.querySelector('#terminalSelectionCancel').before(openLink);
             menu.querySelector('#terminalSelectionCancel').before(copyLink);
+            if (this._canSendTextToPeer?.()) {
+                const sendLink = document.createElement('div');
+                sendLink.className = 'ctx-item';
+                sendLink.id = 'terminalSelectionSendLinkToPeer';
+                sendLink.setAttribute('role', 'button');
+                sendLink.tabIndex = 0;
+                const sendLinkVal = (value) => {
+                    closeMenu();
+                    this.showSendTextToPeerDialog?.(value);
+                };
+                if (url) {
+                    sendLink.textContent = this._terminalT('send_link_to_device');
+                    sendLink.title = url;
+                    const activateSendLink = () => sendLinkVal(url);
+                    sendLink.onclick = activateSendLink;
+                    sendLink.onkeydown = (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateSendLink(); }
+                    };
+                } else {
+                    sendLink.textContent = this._terminalT('send_links_to_device_count', { count: urls.length });
+                    this._wireTerminalSelectionCopySubmenuTrigger(sendLink, urls, {
+                        parentMenu: menu,
+                        onCopy: sendLinkVal,
+                        allLabelKey: 'send_all_links_to_device_count',
+                    });
+                }
+                menu.querySelector('#terminalSelectionCancel').before(sendLink);
+            }
+        }
+        if (this._canSendTextToPeer?.() && !fromPoint && !menu.querySelector('#terminalSelectionCopy')?.hidden) {
+            const sendToPeer = document.createElement('div');
+            sendToPeer.className = 'ctx-item';
+            sendToPeer.id = 'terminalSelectionSendToPeer';
+            sendToPeer.setAttribute('role', 'button');
+            sendToPeer.tabIndex = 0;
+            sendToPeer.textContent = this._terminalT('send_to_device');
+            const activateSendToPeer = () => {
+                closeMenu();
+                this.showSendTextToPeerDialog?.(text);
+            };
+            sendToPeer.onclick = activateSendToPeer;
+            sendToPeer.onkeydown = (e) => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateSendToPeer(); }
+            };
+            menu.querySelector('#terminalSelectionCopy').after(sendToPeer);
         }
 
         const resolveSelectionRect = () => {
