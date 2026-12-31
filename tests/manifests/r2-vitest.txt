@@ -50,6 +50,7 @@ web/src/js/__tests__/error_codes.test.js
 web/src/js/__tests__/external_url.test.js
 web/src/js/__tests__/files_context_menu_selection.test.js
 web/src/js/__tests__/files_dir_picker.test.js
+web/src/js/__tests__/files_download_history.test.js
 web/src/js/__tests__/files_filter_per_session.test.js
 web/src/js/__tests__/files_hide_dotfiles.test.js
 web/src/js/__tests__/files_media_preview.test.js
@@ -57,6 +58,7 @@ web/src/js/__tests__/files_media_stream.test.js
 web/src/js/__tests__/files_nav_back.test.js
 web/src/js/__tests__/files_preview_toolbar.test.js
 web/src/js/__tests__/files_symlink_behavior.test.js
+web/src/js/__tests__/files_video_player.test.js
 web/src/js/__tests__/files_windows_paths.test.js
 web/src/js/__tests__/foreign_size_sync_button.test.js
 web/src/js/__tests__/frozen_finalize_popup.test.js
@@ -176,6 +178,7 @@ web/src/js/__tests__/trust_onboarding.test.js
 web/src/js/__tests__/trust_reattach_after_commit.test.js
 web/src/js/__tests__/ui_foundation.test.js
 web/src/js/__tests__/ui_polish_batch.test.js
+web/src/js/__tests__/update_changelog_ui.test.js
 web/src/js/__tests__/user_wait_budget.test.js
 web/src/js/__tests__/utils_js_arg.test.js
 web/src/js/__tests__/v2_format_downgrade_banner.test.js
