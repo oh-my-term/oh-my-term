@@ -150,6 +150,7 @@
             omt_agent_order: 'local-override',
             omt_developer_mode: 'process-state',
             omt_claude_tui_wrap: 'process-state', // Clear the retired preference on sign-out.
+            omt_files_session_state_v1: 'process-state',
             // Manual rollback knob for the P2P switch dwell (no UI; an
             // operator sets '0' to disable the dwell). Machine-local
             // behavior override, not a user preference to carry.
