@@ -3819,13 +3819,21 @@
         for (const property of ['--split-pick-x', '--split-pick-y', '--split-pick-shift']) {
             prompt.style.removeProperty(property);
         }
-        if (anchor) {
+        const effectiveAnchor = anchor
+            || (this._lastPointerAnchor && (Date.now() - this._lastPointerAnchor.at) <= 15000
+                ? { x: this._lastPointerAnchor.x, y: this._lastPointerAnchor.y }
+                : null);
+        if (effectiveAnchor) {
             const margin = 8;
             const grid = view.grid.parentElement.getBoundingClientRect();
-            prompt.style.setProperty('--split-pick-x', Math.max(margin,
-                Math.min(anchor.x, window.innerWidth - prompt.offsetWidth - margin)) + 'px');
-            prompt.style.setProperty('--split-pick-y', Math.max(grid.top + margin,
-                Math.min(anchor.y, grid.bottom - prompt.offsetHeight - margin)) + 'px');
+            const width = prompt.offsetWidth || 260;
+            const height = prompt.offsetHeight || 42;
+            const x = Math.max(margin,
+                Math.min(effectiveAnchor.x - width / 2, window.innerWidth - width - margin));
+            const y = Math.max(grid.top + margin,
+                Math.min(effectiveAnchor.y + 14, grid.bottom - height - margin));
+            prompt.style.setProperty('--split-pick-x', Math.round(x) + 'px');
+            prompt.style.setProperty('--split-pick-y', Math.round(y) + 'px');
             prompt.style.setProperty('--split-pick-shift', '0px');
         }
         return new Promise(resolve => {

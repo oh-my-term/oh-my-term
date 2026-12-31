@@ -90,6 +90,21 @@ describe('startup sign-in verification', () => {
         expect(app._setVerifiedAccountContext).toHaveBeenCalledTimes(1);
         expect(app.showTerminal).toHaveBeenCalledTimes(1);
     });
+
+    it('mobile workspace_first enters terminal immediately and verifies auth asynchronously without blocking on loadingView', async () => {
+        app._shellInfo = { workspace_first: true, mobile_shell: true };
+        app._jwtToken = 'cached-sign-in';
+        app._primarySnapshot = null;
+        app._restoreSessionSnapshot = vi.fn(() => false);
+        app._installNetworkRecoveryListeners = vi.fn();
+        app._attemptPrimaryAccountRecovery = vi.fn();
+        app._fetch = vi.fn(() => new Promise(() => {})); // never resolves during boot
+        await app._verifyStartupAuth();
+        expect(app.showTerminal).toHaveBeenCalledTimes(1);
+        expect(app._attemptPrimaryAccountRecovery).toHaveBeenCalledTimes(1);
+        expect(app._workspacePrimaryOffline).toBe(true);
+        expect(app._fetch).not.toHaveBeenCalled();
+    });
 });
 
 describe('android startup safe-area and loading contract', () => {

@@ -198,6 +198,15 @@ for line in sys.stdin:
         check_unprompted_switch(&mgr, &dir, python_agent("qoder", "Qoder", &script)).await;
     }
 
+    #[tokio::test]
+    async fn pi_switch_recreates_only_before_first_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("pi.py");
+        std::fs::write(&script, UNPROMPTED_AGENT).unwrap();
+        let mgr = Arc::new(AcpManager::new(None));
+        check_unprompted_switch(&mgr, &dir, python_agent("pi", "Pi", &script)).await;
+    }
+
     async fn check_unprompted_switch(mgr: &Arc<AcpManager>, dir: &tempfile::TempDir, desc: AcpAgentDescriptor) {
         let (sess, _tx, _rx) = spawn_test_acp_ready(mgr, "blank", dir.path().to_str().unwrap(), desc).await;
         wait_test_acp_idle(&sess).await;

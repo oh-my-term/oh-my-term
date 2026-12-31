@@ -662,6 +662,7 @@ impl AcpSession {
                 Some(
                     omt_common::acp_agents::BuiltinAcpAgent::Claude
                         | omt_common::acp_agents::BuiltinAcpAgent::Codex
+                        | omt_common::acp_agents::BuiltinAcpAgent::Pi
                         | omt_common::acp_agents::BuiltinAcpAgent::Qoder
                 )
             );

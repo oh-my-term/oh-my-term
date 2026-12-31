@@ -13,9 +13,20 @@
                 confirmLabel: this.t('codex_handoff_preview'),
             } : null);
         if (!choice || !deviceId) return;
+        const forkSource = view.acpSessionId ? {
+            session_id: view.acpSessionId,
+            title: (view.session?.name || '').trim() || view.cwd || view.acpSessionId,
+            cwd: view.cwd || '',
+        } : null;
+        const handoff = {
+            providerId,
+            cwd: view.cwd,
+            prompt: choice === 'alternative' ? recent.join('\n\n') : '',
+            ...(forkSource ? { forkSource } : {}),
+        };
         await this.openNewSessionDialog(deviceId, {
             agentId: 'codex',
-            handoff: { providerId, cwd: view.cwd, prompt: choice === 'alternative' ? recent.join('\n\n') : '' },
+            handoff,
         });
     }
 
@@ -77,6 +88,13 @@
             this._renderNewSessionAcpProviders(preselectedDeviceId);
             document.getElementById('newAcpCwd').value = handoff.cwd || '';
             document.getElementById('newAcpInitialPrompt').value = handoff.prompt;
+            if (handoff.forkSource?.session_id) {
+                this._selectNsAcpResumeItem?.(handoff.forkSource, { closePicker: true });
+                if (this._nsAcpResume) {
+                    this._nsAcpResume.fork = true;
+                    this._renderNsAcpResumeUi?.();
+                }
+            }
             this._updateAutoAcpSessionName();
         }
 

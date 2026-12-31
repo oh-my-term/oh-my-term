@@ -187,14 +187,14 @@ fn prepare_codex_launcher(
     let (name, script) = (
         "codex",
         format!(
-            "#!/bin/sh\nset -- {flags} \"$@\"\nif [ -n \"$OMT_CODEX_JS_ENTRY\" ]; then\n  exec node \"$OMT_CODEX_JS_ENTRY\" \"$@\"\nfi\nexec \"$OMT_CODEX_EXECUTABLE\" \"$@\"\n"
+            "#!/bin/sh\nset -- {flags} \"$@\"\nif [ -n \"$OMT_CODEX_MODEL_CATALOG\" ]; then\n  set -- -c \"model_catalog_json=\\\"$OMT_CODEX_MODEL_CATALOG\\\"\" \"$@\"\nfi\nif [ -n \"$OMT_CODEX_JS_ENTRY\" ]; then\n  exec node \"$OMT_CODEX_JS_ENTRY\" \"$@\"\nfi\nexec \"$OMT_CODEX_EXECUTABLE\" \"$@\"\n"
         ),
     );
     #[cfg(windows)]
     let (name, script) = (
         "codex.cmd",
         format!(
-            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif defined OMT_CODEX_JS_ENTRY goto js\r\n\"%OMT_CODEX_EXECUTABLE%\" {flags} %*\r\nexit /b %errorlevel%\r\n:js\r\nnode \"%OMT_CODEX_JS_ENTRY%\" {flags} %*\r\nexit /b %errorlevel%\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"OMT_CAT_FLAG=\"\r\nif defined OMT_CODEX_MODEL_CATALOG set \"OMT_CAT_FLAG=-c model_catalog_json=\\\"%OMT_CODEX_MODEL_CATALOG%\\\"\"\r\nif defined OMT_CODEX_JS_ENTRY goto js\r\n\"%OMT_CODEX_EXECUTABLE%\" %OMT_CAT_FLAG% {flags} %*\r\nexit /b %errorlevel%\r\n:js\r\nnode \"%OMT_CODEX_JS_ENTRY%\" %OMT_CAT_FLAG% {flags} %*\r\nexit /b %errorlevel%\r\n"
         ),
     );
     let path = temp.path().join(name);

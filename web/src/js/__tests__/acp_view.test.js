@@ -268,6 +268,22 @@ describe('AcpSessionView interactive lifecycle', () => {
         });
         await select();
         expect(app.openNewSessionDialog.mock.calls[1][1].handoff.prompt).toBe('codex_handoff_user：question\n\nCodex：reply');
+        // When the source Codex session has an active acpSessionId, handoff pre-wires forkSource
+        // so the new session forks with full context + fork_parent history instead of starting blank.
+        app.showConfirm.mockResolvedValueOnce(true);
+        view.acpSessionId = 'codex-thread-99';
+        view.session.name = 'Main Codex Task';
+        await select();
+        expect(app.openNewSessionDialog).toHaveBeenLastCalledWith('dev1', {
+            agentId: 'codex',
+            handoff: {
+                providerId: to,
+                cwd: '/repo',
+                prompt: '',
+                forkSource: { session_id: 'codex-thread-99', title: 'Main Codex Task', cwd: '/repo' },
+            },
+        });
+        view.acpSessionId = '';
         expect(sent.some(cmd => cmd.op === 'set_provider')).toBe(false);
         if (from) {
             view.modelCtxBtn.click();

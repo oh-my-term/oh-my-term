@@ -899,6 +899,7 @@ pub(crate) fn configure_codex_proxy_launcher(
             return Err("CODEX_PATH contains characters invalid in a Windows path".into());
         }
         proxy_env.insert("OMT_CODEX_EXECUTABLE".into(), executable);
+        prepare_codex_model_catalog_for_proxy(proxy_env);
         return Ok(());
     }
 
@@ -912,7 +913,201 @@ pub(crate) fn configure_codex_proxy_launcher(
         .to_str()
         .ok_or("Codex entry path is not valid UTF-8")?;
     proxy_env.insert("OMT_CODEX_JS_ENTRY".into(), entry.to_owned());
+    prepare_codex_model_catalog_for_proxy(proxy_env);
     Ok(())
+}
+
+/// Codex CLI (>= 0.180) clamps `-c model_context_window=<N>` to the model's
+/// catalog `context_window` (272k for unknown custom slugs). When a proxy
+/// provider configures a model window > 272k, clone the binary's own embedded
+/// `models.json` catalog and upsert the custom model entry with its configured
+/// context window so Codex preserves built-in system instructions and honors
+/// the full window.
+fn prepare_codex_model_catalog_for_proxy(proxy_env: &mut HashMap<String, String>) {
+    const CODEX_FALLBACK_MODEL_CONTEXT_WINDOW: u64 = 272_000;
+    let Some(launcher_path) = proxy_env.get("CODEX_PATH").map(PathBuf::from) else {
+        return;
+    };
+    let Some(launcher_dir) = launcher_path.parent() else {
+        return;
+    };
+    let Some(raw_cfg) = proxy_env.get("CODEX_CONFIG") else {
+        return;
+    };
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(raw_cfg) else {
+        return;
+    };
+    let Some(ctx) = cfg
+        .get("model_context_window")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > CODEX_FALLBACK_MODEL_CONTEXT_WINDOW)
+    else {
+        return;
+    };
+    let Some(model_slug) = cfg
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let compact_limit = cfg
+        .get("model_auto_compact_token_limit")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(ctx)
+        .min(ctx);
+
+    let Some(codex_bin) = resolve_native_codex_binary(proxy_env) else {
+        return;
+    };
+    let Some(mut catalog) = load_codex_embedded_catalog_cached(&codex_bin) else {
+        return;
+    };
+    let Some(models) = catalog
+        .get_mut("models")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let Some(mut custom_entry) = models.first().cloned() else {
+        return;
+    };
+    let Some(obj) = custom_entry.as_object_mut() else {
+        return;
+    };
+    obj.insert("slug".into(), serde_json::json!(model_slug));
+    obj.insert("display_name".into(), serde_json::json!(model_slug));
+    obj.insert("context_window".into(), serde_json::json!(ctx));
+    obj.insert("max_context_window".into(), serde_json::json!(ctx));
+    obj.insert("auto_compact_token_limit".into(), serde_json::json!(compact_limit));
+    obj.insert("visibility".into(), serde_json::json!("list"));
+    obj.insert("supported_in_api".into(), serde_json::json!(true));
+    if let Some(existing) = models
+        .iter_mut()
+        .find(|m| m.get("slug").and_then(serde_json::Value::as_str) == Some(model_slug))
+    {
+        *existing = custom_entry;
+    } else {
+        models.insert(0, custom_entry);
+    }
+
+    let catalog_path = launcher_dir.join("model-catalog.json");
+    let Ok(bytes) = serde_json::to_vec(&catalog) else {
+        return;
+    };
+    if std::fs::write(&catalog_path, bytes).is_ok()
+        && let Some(path_str) = catalog_path.to_str()
+    {
+        proxy_env.insert("OMT_CODEX_MODEL_CATALOG".into(), path_str.to_owned());
+    }
+}
+
+fn resolve_native_codex_binary(proxy_env: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(exe) = proxy_env.get("OMT_CODEX_EXECUTABLE").filter(|s| !s.is_empty()) {
+        let p = find_executable(exe).unwrap_or_else(|| PathBuf::from(exe));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let js_entry = proxy_env.get("OMT_CODEX_JS_ENTRY").filter(|s| !s.is_empty())?;
+    let js_path = std::fs::canonicalize(js_entry).unwrap_or_else(|_| PathBuf::from(js_entry));
+    let codex_pkg_dir = js_path.parent()?.parent()?; // .../@openai/codex
+    let mut search_scopes = Vec::new();
+    if let Some(scope_dir) = codex_pkg_dir.parent() {
+        search_scopes.push(scope_dir.to_path_buf()); // sibling .../@openai/codex-linux-x64
+    }
+    search_scopes.push(codex_pkg_dir.join("node_modules").join("@openai"));
+    let bin_name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    for scope in search_scopes {
+        let Ok(pkgs) = std::fs::read_dir(&scope) else {
+            continue;
+        };
+        for pkg in pkgs.flatten() {
+            let name = pkg.file_name();
+            let name_s = name.to_string_lossy();
+            if !name_s.starts_with("codex-") {
+                continue;
+            }
+            let vendor_dir = pkg.path().join("vendor");
+            let Ok(triples) = std::fs::read_dir(&vendor_dir) else {
+                continue;
+            };
+            for triple in triples.flatten() {
+                let candidate = triple.path().join("bin").join(bin_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_codex_embedded_catalog_cached(bin_path: &Path) -> Option<serde_json::Value> {
+    use std::sync::{Mutex, OnceLock};
+    type CacheKey = (PathBuf, u64, u128);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, Option<serde_json::Value>>>> = OnceLock::new();
+
+    let meta = std::fs::metadata(bin_path).ok()?;
+    let len = meta.len();
+    // Guard against huge unexpected files (Codex native binary is ~40-120 MB).
+    if len == 0 || len > 512 * 1024 * 1024 {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (bin_path.to_path_buf(), len, mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let parsed = extract_codex_embedded_catalog(bin_path);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 8 {
+        guard.clear();
+    }
+    guard.insert(key, parsed.clone());
+    parsed
+}
+
+fn extract_codex_embedded_catalog(bin_path: &Path) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(bin_path).ok()?;
+    let needles: &[&[u8]] = &[b"{\n  \"models\": [", b"{\"models\":["];
+    for needle in needles {
+        let mut search_from = 0usize;
+        while search_from + needle.len() <= bytes.len() {
+            let rel = bytes[search_from..]
+                .windows(needle.len())
+                .position(|w| w == *needle);
+            let Some(rel) = rel else {
+                break;
+            };
+            let start = search_from + rel;
+            let mut de = serde_json::Deserializer::from_slice(&bytes[start..])
+                .into_iter::<serde_json::Value>();
+            if let Some(Ok(val)) = de.next()
+                && val
+                    .get("models")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.first()
+                            .and_then(|m| m.get("slug"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                    })
+            {
+                return Some(val);
+            }
+            search_from = start + needle.len();
+        }
+    }
+    None
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1735,4 +1930,75 @@ fn find_executable_prefers_newer_adapter_over_earlier_shadowed_copy_and_checks_c
         ..custom_old
     };
     assert!(!custom_new.is_legacy_adapter());
+}
+
+#[test]
+fn codex_model_catalog_generated_from_embedded_catalog_when_ctx_exceeds_272k() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("fake-codex");
+    let embedded = serde_json::json!({
+        "models": [{
+            "slug": "gpt-builtin",
+            "display_name": "GPT Builtin",
+            "context_window": 272000,
+            "max_context_window": 872000,
+            "auto_compact_token_limit": null,
+            "model_messages": { "instructions_template": "Built-in Codex system prompt" },
+            "visibility": "list",
+            "supported_in_api": true
+        }]
+    });
+    let mut payload = b"\x7fELFfake-header-bytes".to_vec();
+    payload.extend_from_slice(serde_json::to_string_pretty(&embedded).unwrap().as_bytes());
+    payload.extend_from_slice(b"\x00\x00trailing-elf-data");
+    std::fs::write(&bin, payload).unwrap();
+
+    let launcher = dir.path().join("codex");
+    std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+
+    let mut proxy_env = HashMap::new();
+    proxy_env.insert("CODEX_PATH".into(), launcher.to_string_lossy().into_owned());
+    proxy_env.insert("OMT_CODEX_EXECUTABLE".into(), bin.to_string_lossy().into_owned());
+    proxy_env.insert(
+        "CODEX_CONFIG".into(),
+        serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "model_context_window": 1048576,
+            "model_auto_compact_token_limit": 1048576
+        })
+        .to_string(),
+    );
+    prepare_codex_model_catalog_for_proxy(&mut proxy_env);
+
+    let catalog_path = proxy_env
+        .get("OMT_CODEX_MODEL_CATALOG")
+        .expect("must write model-catalog.json when ctx > 272k");
+    let catalog: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(catalog_path).unwrap()).unwrap();
+    let models = catalog["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "custom model must be added alongside built-in models");
+    assert_eq!(models[0]["slug"], "deepseek-v4.1-flash");
+    assert_eq!(models[0]["context_window"], 1048576);
+    assert_eq!(models[0]["max_context_window"], 1048576);
+    assert_eq!(models[0]["auto_compact_token_limit"], 1048576);
+    assert_eq!(
+        models[0]["model_messages"]["instructions_template"],
+        "Built-in Codex system prompt"
+    );
+
+    // Windows <= 272k must NOT generate a catalog override.
+    let mut small_env = HashMap::new();
+    small_env.insert("CODEX_PATH".into(), launcher.to_string_lossy().into_owned());
+    small_env.insert("OMT_CODEX_EXECUTABLE".into(), bin.to_string_lossy().into_owned());
+    small_env.insert(
+        "CODEX_CONFIG".into(),
+        serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "model_context_window": 200000,
+            "model_auto_compact_token_limit": 200000
+        })
+        .to_string(),
+    );
+    prepare_codex_model_catalog_for_proxy(&mut small_env);
+    assert!(!small_env.contains_key("OMT_CODEX_MODEL_CATALOG"));
 }

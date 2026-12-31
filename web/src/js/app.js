@@ -2279,6 +2279,14 @@
             }
         }, 12000);
         this._installDataActDelegation();
+        if (!this._lastPointerAnchorInstalled && typeof window !== 'undefined') {
+            this._lastPointerAnchorInstalled = true;
+            window.addEventListener('pointerdown', (ev) => {
+                if (Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY) && (ev.clientX || ev.clientY)) {
+                    this._lastPointerAnchor = { x: ev.clientX, y: ev.clientY, at: Date.now() };
+                }
+            }, { capture: true, passive: true });
+        }
         this._initNormalSessionLabel();
         this._installPopupEscapeRouter();
         this._initPeersTab();
@@ -2947,8 +2955,17 @@
 
     async _verifyStartupAuth() {
         if (this._startupAuthAttempt) return;
-        if (this._primarySnapshot && !new URLSearchParams(location.search).has('profileLogin')
-            && this._restoreSessionSnapshot?.()) {
+        const profileLogin = new URLSearchParams(location.search).has('profileLogin');
+        const restoredSnapshot = !profileLogin && this._primarySnapshot
+            && this._restoreSessionSnapshot?.();
+        // On workspace-first mobile shells, never block startup behind the full-screen
+        // login spinner while verifying auth: enter the workspace immediately so the
+        // last cached session or Agent view restores first, and verify auth async.
+        const asyncMobileWorkspace = !profileLogin && this._shellInfo?.workspace_first === true
+            && (Boolean(this._jwtToken) || Boolean(this._workspaceProfiles?.length)
+                || Boolean(this._agentReadUiState?.()?.open));
+        if (restoredSnapshot || asyncMobileWorkspace) {
+            if (!restoredSnapshot) this._restoreSessionSnapshot?.();
             // Reuse offline startup recovery. Only a verified account can
             // fetch remote rows or attach a primary session.
             this._workspacePrimaryOffline = this._workspacePrimaryUnavailable = true;
@@ -5941,10 +5958,16 @@
         this._pendingNormalSessionKey = null;
         this._pendingSplitRestoreKey = null;
         this._pendingWindowSession = null;
-        if (this.sessions?.some(s => s._cachedAt) || (!this.sessions?.length && this._restoreSessionSnapshot?.())) {
+        if (this.sessions?.some(s => s._cachedAt)
+            || (!this.sessions?.length && this._restoreSessionSnapshot?.())
+            || this._workspacePrimaryOffline
+            || (this._shellInfo?.workspace_first && this._agentReadUiState?.()?.open)) {
             this.renderSessionList();
             this.renderDeviceList();
             this._hideStartupLoading();
+            if (!agentWindow && this._agentReadUiState?.()?.open) {
+                this._agentMaybeRestoreOpenOnStartup?.();
+            }
         }
         const cachedLayout = this._splitHasCachedSessions?.();
         const deferWorkspace = this._workspacePrimaryOffline && !cachedLayout;
