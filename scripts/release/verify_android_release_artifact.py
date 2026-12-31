@@ -34,6 +34,7 @@ from pathlib import Path
 
 PAGE_SIZE_16K = 16384
 ABI_64BIT = ("arm64-v8a", "x86_64")
+DEV_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?$")
 
 
 def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -208,6 +209,8 @@ def main() -> None:
     parser.add_argument("--apkanalyzer-path", help="override apkanalyzer path")
     parser.add_argument("--forbid-debug-cert", action="store_true",
                         help="fail if APK is signed with an Android Debug certificate")
+    parser.add_argument("--require-dev-version", action="store_true",
+                        help="fail unless APK versionName matches X.Y.Z-dev.YYYYMMDD.<sha7>[.dirty]")
     args = parser.parse_args()
 
     apk = Path(args.apk)
@@ -256,6 +259,10 @@ def main() -> None:
     if actual_version != args.expect_version:
         sys.exit(
             f"FAIL: APK versionName mismatch: expected {args.expect_version}, got {actual_version}"
+        )
+    if args.require_dev_version and not DEV_VERSION_RE.fullmatch(actual_version):
+        sys.exit(
+            f"FAIL: dev APK versionName must match X.Y.Z-dev.YYYYMMDD.<sha7>[.dirty], got {actual_version!r}"
         )
 
     if args.expect_package or args.expect_label or args.expect_version_code is not None:

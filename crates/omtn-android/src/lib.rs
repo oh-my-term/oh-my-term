@@ -5724,6 +5724,19 @@ class RustWebViewClient(webView: RustWebView, context: Context): WebViewClient()
         assert_eq!(patched, twice, "both patches together must be idempotent");
     }
 
+    #[test]
+    fn android_dev_gradle_enforces_date_and_commit_in_version_name() {
+        let gradle = include_str!("../gen/android/app/build.gradle.kts");
+        assert!(
+            gradle.contains(r#"^\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?$"#),
+            "build.gradle.kts must fail-close dev builds without X.Y.Z-dev.YYYYMMDD.<sha7>"
+        );
+        assert!(
+            gradle.contains("require(devVersionRe.matches(resolvedVersionName))"),
+            "build.gradle.kts must enforce the dev version regex"
+        );
+    }
+
     /// codex r1（issue #16 W5-09）：解锁成功是受保护容器唯一能被证明的时刻——
     /// 解锁命令要把这个已被证明的口令交给退役扫描（尽力而为，存疑即保留）。
     #[test]
