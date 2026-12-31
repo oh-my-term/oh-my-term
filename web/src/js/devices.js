@@ -3874,7 +3874,7 @@
                 if (!body.firstChild) this._renderTerminalColorEditor(body, 'device', deviceId);
             }
             if (tab === 'agent') {
-                if (modalOpts?.agentSubTab || modalOpts?.openAddProvider) {
+                if (modalOpts?.agentSubTab || modalOpts?.openAddProvider || modalOpts?.editProviderId) {
                     activateAgentSubtab(String(modalOpts?.agentSubTab || 'providers'));
                 }
                 const llmPanel = overlay.querySelector('[data-ds-llm-providers-panel]');
@@ -3886,6 +3886,7 @@
                         registerSaveHandler: (fn) => saveHandlers.set('llm_provider', fn),
                         deviceInfo: d,
                         openAddProvider: Boolean(modalOpts?.openAddProvider),
+                        editProviderId: String(modalOpts?.editProviderId || '').trim(),
                         agentId: String(modalOpts?.agentId || '').trim(),
                         onProvidersChange: (latestProvs) => syncCliGuideProviders?.(latestProvs),
                     });
@@ -5745,12 +5746,7 @@
                     render();
                 });
 
-                const editBtn = document.createElement('button');
-                editBtn.type = 'button';
-                editBtn.className = 'modal-btn ds-llm-xs-btn';
-                editBtn.dataset.dsLlmEdit = p.id;
-                editBtn.textContent = tr('ds_llm_edit');
-                editBtn.addEventListener('click', () => {
+                const buildEditStateForProvider = (p) => {
                     const models = (Array.isArray(p.models) && p.models.length)
                         ? p.models.map(m => ({ ...m, thinking_levels: Array.isArray(m.thinking_levels) ? [...m.thinking_levels] : [] }))
                         : (p.default_model ? [{
@@ -5763,8 +5759,7 @@
                             effective_context_window: p.max_context_window || null,
                             max_output_tokens: 65536,
                         }] : [makeEmptyModel()]);
-                    state.migrating = false;
-                    state.editing = {
+                    return {
                         isNew: false,
                         id: p.id,
                         name: p.name || p.id,
@@ -5776,6 +5771,16 @@
                         models,
                         testResult: null,
                     };
+                };
+
+                const editBtn = document.createElement('button');
+                editBtn.type = 'button';
+                editBtn.className = 'modal-btn ds-llm-xs-btn';
+                editBtn.dataset.dsLlmEdit = p.id;
+                editBtn.textContent = tr('ds_llm_edit');
+                editBtn.addEventListener('click', () => {
+                    state.migrating = false;
+                    state.editing = buildEditStateForProvider(p);
                     render();
                 });
 
@@ -6208,7 +6213,7 @@
                 if (!Number.isFinite(n) || n <= 0) return null;
                 return Math.round(unit === 'K' ? n * 1024 : n);
             };
-            const makeTokenInput = ({ rawValue, placeholderK, placeholderTok, onChange }) => {
+            const makeTokenInput = ({ rawValue, placeholderK, placeholderTok, placeholderText, title, onChange }) => {
                 const wrap = document.createElement('div');
                 wrap.className = 'ds-llm-tok-wrap';
                 const inp = document.createElement('input');
@@ -6216,7 +6221,10 @@
                 inp.step = state.tokenUnit === 'K' ? 'any' : '1';
                 inp.min = '0';
                 inp.value = formatTokenVal(rawValue, state.tokenUnit);
-                inp.placeholder = state.tokenUnit === 'K' ? String(placeholderK) : String(placeholderTok);
+                inp.placeholder = placeholderText
+                    ? String(placeholderText)
+                    : (state.tokenUnit === 'K' ? String(placeholderK) : String(placeholderTok));
+                if (title) inp.title = String(title);
                 const unitBtn = document.createElement('button');
                 unitBtn.type = 'button';
                 unitBtn.className = 'ds-llm-tok-unit-btn';
@@ -6306,8 +6314,8 @@
                 });
                 const effCtxWrap = makeTokenInput({
                     rawValue: m.effective_context_window,
-                    placeholderK: 200,
-                    placeholderTok: 200000,
+                    placeholderText: tr('ds_llm_model_eff_ctx_placeholder'),
+                    title: tr('ds_llm_model_eff_ctx_tip'),
                     onChange: (val) => { m.effective_context_window = val; },
                 });
                 const outWrap = makeTokenInput({
@@ -6537,6 +6545,7 @@
         };
 
         let autoOpenedAdd = false;
+        let autoOpenedEdit = false;
         const loadProviders = () => {
             if (typeof this.listDeviceLlmProvidersDetail !== 'function') {
                 state.loading = false;
@@ -6556,7 +6565,37 @@
                 state.unsupported = false;
                 state.error = '';
                 state.errorKind = '';
-                if (opts.openAddProvider && !autoOpenedAdd && !state.editing) {
+                if (opts.editProviderId && !autoOpenedEdit && !state.editing) {
+                    const target = list.find((p) => String(p?.id || '') === opts.editProviderId);
+                    if (target) {
+                        autoOpenedEdit = true;
+                        const models = (Array.isArray(target.models) && target.models.length)
+                            ? target.models.map(m => ({ ...m, thinking_levels: Array.isArray(m.thinking_levels) ? [...m.thinking_levels] : [] }))
+                            : (target.default_model ? [{
+                                id: target.default_model,
+                                display_name: target.default_model,
+                                supports_vision: true,
+                                thinking_levels: [],
+                                default_thinking_level: '',
+                                context_window: target.max_context_window || 262144,
+                                effective_context_window: target.max_context_window || null,
+                                max_output_tokens: 65536,
+                            }] : [makeEmptyModel()]);
+                        state.migrating = false;
+                        state.editing = {
+                            isNew: false,
+                            id: target.id,
+                            name: target.name || target.id,
+                            protocol: target.protocol || 'openai',
+                            base_url: target.base_url || '',
+                            api_key: '',
+                            api_key_masked: target.api_key_masked || '',
+                            has_api_key: Boolean(target.has_api_key),
+                            models,
+                            testResult: null,
+                        };
+                    }
+                } else if (opts.openAddProvider && !autoOpenedAdd && !state.editing) {
                     autoOpenedAdd = true;
                     const defaultProtocol = String(opts.agentId || '').trim().toLowerCase().startsWith('claude')
                         ? 'anthropic'
@@ -6577,8 +6616,8 @@
                 }
                 render();
                 refreshAgentDefaultDropdowns();
-                if (autoOpenedAdd && state.editing?.isNew) {
-                    container.querySelector('.ds-llm-form')?.scrollIntoView?.({ block: 'nearest' });
+                if ((autoOpenedAdd && state.editing?.isNew) || (autoOpenedEdit && state.editing && !state.editing.isNew)) {
+                    container.querySelector('.ds-llm-editor, .ds-llm-form')?.scrollIntoView?.({ block: 'nearest' });
                 }
             }).catch((err) => {
                 const msg = String(err?.message || err || '');

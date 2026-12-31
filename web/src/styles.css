@@ -21021,6 +21021,37 @@ select:not([hidden]) {
     background: var(--omt-accent);
     color: var(--omt-accent-ink);
 }
+.acp-provider-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    width: 100%;
+    min-width: 0;
+}
+.acp-provider-row > .acp-provider-opt {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.acp-provider-edit-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--omt-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+.acp-provider-edit-btn:hover,
+.acp-provider-edit-btn:focus-visible {
+    background: var(--omt-hover-bg);
+    color: var(--omt-accent);
+}
 .acp-provider-opt {
     display: flex;
     align-items: center;

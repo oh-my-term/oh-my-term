@@ -2038,6 +2038,44 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
         }
     });
 
+    it('renders edit icon button for user-added providers only (not default) and calls openEditProvider without switching', () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const onEdit = vi.fn();
+        const sent = [];
+        const view = new AcpSessionView(host, {
+            sessionId: 'acp-edit-prov-1',
+            session: { id: 'acp-edit-prov-1', name: 'Codex', agent_id: 'codex', agent_name: 'Codex', device_id: 'dev-1', provider_id: 'opencode' },
+            availableProviders: [
+                { id: 'opencode', name: 'opencode', default_model: 'deepseek-v4.1-flash' },
+                { id: 'deepseek', name: 'DeepSeek', default_model: 'deepseek-chat' },
+            ],
+            openEditProvider: onEdit,
+            sendCommand: (cmd) => { sent.push(cmd); return true; },
+            t: (_k, fb) => fb || _k,
+        });
+        try {
+            view.modelCtxBtn.click();
+            const defaultOpt = view.providerOptions.querySelector('[data-provider-id=""]');
+            expect(defaultOpt).toBeTruthy();
+            expect(defaultOpt.closest('.acp-provider-row')).toBeNull();
+            expect(view.providerOptions.querySelector('[data-provider-edit=""]')).toBeNull();
+
+            const editOpencode = view.providerOptions.querySelector('[data-provider-edit="opencode"]');
+            const editDeepseek = view.providerOptions.querySelector('[data-provider-edit="deepseek"]');
+            expect(editOpencode).toBeTruthy();
+            expect(editDeepseek).toBeTruthy();
+
+            editDeepseek.click();
+            expect(onEdit).toHaveBeenCalledTimes(1);
+            expect(onEdit).toHaveBeenCalledWith('deepseek');
+            expect(sent).toEqual([]);
+        } finally {
+            view.destroy();
+            host.remove();
+        }
+    });
+
     it('shows restart-session banner when updated adapter is already installed on disk and preserves it across snapshot replay', () => {
         const host = document.createElement('div');
         document.body.appendChild(host);

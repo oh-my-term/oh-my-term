@@ -452,4 +452,52 @@ describe('showDeviceSettingsModal openAddProvider jump regression', () => {
         overlay.querySelector('[data-ds-close]').click();
         expect(document.querySelector('[data-device-settings-modal]')).toBeNull();
     });
+
+    it('opens edit form directly for editProviderId and uses descriptive placeholder for Agent context limit', async () => {
+        app.allDevices = [device('dev-provider-edit', { client_version: '5.14.0', connected: true })];
+        app._deviceViewerTarget = () => ({ deviceId: 'dev-provider-edit', profileId: 'p1', wireDeviceId: 'dev-provider-edit' });
+        app.listDeviceLlmProvidersDetail = vi.fn().mockResolvedValue([
+            {
+                id: 'opencode',
+                name: 'opencode',
+                protocol: 'anthropic',
+                base_url: 'https://opencode.ai/inference/go/anthropic',
+                has_api_key: true,
+                api_key_masked: 'sk-...1234',
+                models: [
+                    {
+                        id: 'deepseek-v4.1-flash',
+                        display_name: 'deepseek-v4.1-flash',
+                        context_window: 1048576,
+                        effective_context_window: null,
+                        max_output_tokens: 131072,
+                        thinking_levels: ['high'],
+                        default_thinking_level: 'high',
+                        supports_vision: true,
+                    },
+                ],
+            },
+        ]);
+
+        app.showDeviceSettingsModal('dev-provider-edit', {
+            initialTab: 'agent',
+            agentSubTab: 'providers',
+            editProviderId: 'opencode',
+            agentId: 'codex',
+        });
+
+        const overlay = document.querySelector('[data-device-settings-modal]');
+        expect(overlay).toBeTruthy();
+        await new Promise((r) => setTimeout(r, 10));
+
+        expect(overlay.querySelector('[data-ds-llm-form-save="1"]')).toBeTruthy();
+        const inputs = [...overlay.querySelectorAll('.ds-llm-tok-wrap input')];
+        expect(inputs.length).toBeGreaterThanOrEqual(2);
+        // Second token input is Agent context limit — should NOT show misleading numeric "200"
+        expect(inputs[1].placeholder).not.toBe('200');
+        expect(inputs[1].placeholder).toMatch(/Same as model|默认同标称/);
+
+        overlay.querySelector('[data-ds-close]').click();
+        expect(document.querySelector('[data-device-settings-modal]')).toBeNull();
+    });
 });

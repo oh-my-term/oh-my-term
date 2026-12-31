@@ -5479,6 +5479,14 @@
                         agentId: acpSession.agent_id || '',
                     })
                     : null,
+                openEditProvider: acpSession?.device_id
+                    ? (providerId) => this.showDeviceSettingsModal?.(acpSession.device_id, {
+                        initialTab: 'agent',
+                        agentSubTab: 'providers',
+                        editProviderId: String(providerId || '').trim(),
+                        agentId: acpSession.agent_id || '',
+                    })
+                    : null,
                 openResetTerminal: acpSession?.device_id
                     ? ({ agentId, command, sessionName } = {}) => {
                         const cmdText = String(command || '').trim();

@@ -1647,6 +1647,7 @@ function makeMenuIconSvg(doc, kind, size = 14) {
                 { d: 'M9.8 9.8a2.3 2.3 0 0 1 4.4.8c0 1.4-2.2 1.8-2.2 3M12 17h.01' },
             ], size);
         case 'auto_edit':
+        case 'edit':
             return makeSvgIcon(doc, '0 0 24 24', [
                 { d: 'M12 20h9' },
                 { d: 'M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z' },
@@ -2058,6 +2059,7 @@ export class AcpSessionView {
         this.openAgentResources = options.openAgentResources;
         this.openCodexHandoff = options.openCodexHandoff;
         this.openAddProvider = typeof options.openAddProvider === 'function' ? options.openAddProvider : null;
+        this.openEditProvider = typeof options.openEditProvider === 'function' ? options.openEditProvider : null;
         this.openResetTerminal = typeof options.openResetTerminal === 'function' ? options.openResetTerminal : null;
         this.registerTaskPopup = options.registerTaskPopup;
         this.repairAdapter = options.repairAdapter || null;
@@ -11075,6 +11077,7 @@ export class AcpSessionView {
             providers.unshift({ id: this.providerId, name: this.providerId });
         }
         const canAddProvider = Boolean(this.openAddProvider) && !this.isFrozen();
+        const canEditProvider = Boolean(this.openEditProvider) && !this.isFrozen();
         this._providerSubmenuItem.hidden = !providers.length && !canAddProvider;
         this.providerOptions.replaceChildren();
         if (providers.length || canAddProvider) {
@@ -11117,7 +11120,25 @@ export class AcpSessionView {
                 if (prov.default_model) {
                     opt.insertBefore(this._node('span', 'acp-provider-model-hint', prov.default_model), checkEl);
                 }
-                this.providerOptions.appendChild(opt);
+                if (id && canEditProvider) {
+                    const row = this._node('div', 'acp-provider-row' + (active ? ' is-active' : ''));
+                    const editBtn = this._node('button', 'acp-provider-edit-btn');
+                    editBtn.type = 'button';
+                    editBtn.dataset.providerEdit = id;
+                    const editLabel = this._tr('acp_provider_edit_action', 'Edit model provider');
+                    editBtn.title = editLabel;
+                    editBtn.setAttribute('aria-label', `${editLabel}: ${prov.name || id}`);
+                    editBtn.appendChild(makeMenuIconSvg(this.doc, 'edit', 13));
+                    editBtn.addEventListener('click', (ev) => {
+                        ev.stopPropagation();
+                        this._closePopup();
+                        this.openEditProvider?.(id);
+                    });
+                    row.append(opt, editBtn);
+                    this.providerOptions.appendChild(row);
+                } else {
+                    this.providerOptions.appendChild(opt);
+                }
             }
             if (canAddProvider) {
                 this.providerOptions.appendChild(this._node('div', 'acp-provider-add-divider'));
