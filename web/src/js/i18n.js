@@ -1250,6 +1250,7 @@ export const OMT_I18N_DICTIONARIES = {
         catalog_step_catalog_retry: { en: 'Step 3/3 · Device sync failed, waiting for automatic retry…', zh: '步骤 3/3 · 设备同步暂时失败，正在准备自动重试…' },
         catalog_step_trust_pending: { en: 'Step 3/3 · Waiting for device fingerprint trust confirmation…', zh: '步骤 3/3 · 等待确认设备指纹信任…' },
         catalog_step_attaching: { en: 'Step 3/3 · Restoring live session connection…', zh: '步骤 3/3 · 正在恢复实时会话连接…' },
+        catalog_sync_device_count: { en: '{done}/{total} devices synced', zh: '已同步 {done}/{total} 台设备' },
         catalog_sync_retry_now: { en: 'Retry now', zh: '立即重试' },
         sessions_empty: { en: 'No terminal sessions', zh: '没有终端会话' },
         sessions_attached_empty: { en: 'No attached sessions', zh: '没有已附加会话' },

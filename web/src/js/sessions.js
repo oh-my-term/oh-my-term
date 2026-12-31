@@ -399,13 +399,16 @@
             this.devices = current
                 .filter(item => item?.profile_id !== profileId)
                 .concat(freshDevices);
+            this._refreshSnapshotNotices?.();
             return;
         }
         if (this._workspaceProfiles?.length) {
             this.devices = freshDevices.concat(current.filter(item => !!item?.profile_id));
+            this._refreshSnapshotNotices?.();
             return;
         }
         this.devices = freshDevices;
+        this._refreshSnapshotNotices?.();
     }
 
     _isDeviceCatalogMigratedError(error) {
@@ -1964,6 +1967,7 @@
                     resumed = true;
                 }
                 if (resumed) this._resumeSnapshotViews?.();
+                this._refreshSnapshotNotices?.();
             }
             return rows;
         }).catch(error => {
@@ -2247,10 +2251,12 @@
         const request = profile ? this._workspaceServerRequest(profile, 'GET', path) : this._serverApi('GET', path);
         const entry = { scope, token, generation, request };
         reads.set(profile, entry);
+        this._refreshSnapshotNotices?.();
         try {
             return await request;
         } finally {
             if (reads.get(profile) === entry) reads.delete(profile);
+            this._refreshSnapshotNotices?.();
         }
     }
 
@@ -2889,15 +2895,103 @@
         return build(3, 'active', this._sessionT('catalog_step_attaching'), false);
     }
 
+    _sidebarCachedSyncProgress(cached = null) {
+        const rows = Array.isArray(cached)
+            ? cached
+            : [...(this.sessions || []), ...(this.devices || [])].filter(s => s?._cachedAt);
+        const pendingDeviceIds = new Set();
+        for (const row of rows) {
+            const devId = row.device_id || row.id;
+            if (devId) pendingDeviceIds.add(devId);
+        }
+        const firstDevId = pendingDeviceIds.values().next().value || '';
+        if (!pendingDeviceIds.size) {
+            return {
+                deviceId: '',
+                reason: this._sessionT('catalog_account_offline'),
+                info: this._cachedSyncProgress(''),
+            };
+        }
+        const allDeviceIds = new Set(pendingDeviceIds);
+        for (const d of (this.devices || [])) {
+            if (d?.id) allDeviceIds.add(d.id);
+        }
+        const rank = (info) => {
+            if (info.state === 'active') return info.step === 1 ? 50 : info.step === 2 ? 45 : 40;
+            if (info.state === 'auth_expired') return 35;
+            if (info.state === 'error') return 25;
+            return 10;
+        };
+        let bestDevId = firstDevId;
+        let bestInfo = this._cachedSyncProgress(firstDevId);
+        let bestScore = rank(bestInfo);
+        for (const devId of pendingDeviceIds) {
+            const candidate = this._cachedSyncProgress(devId);
+            const score = rank(candidate);
+            if (score > bestScore || (score === bestScore && candidate.step < bestInfo.step)) {
+                bestDevId = devId;
+                bestInfo = candidate;
+                bestScore = score;
+            }
+        }
+        const total = allDeviceIds.size;
+        const done = Math.max(0, total - pendingDeviceIds.size);
+        let info = bestInfo;
+        if (total > 1) {
+            const suffix = this._sessionT('catalog_sync_device_count', { done, total });
+            const ratio = done / total;
+            const percent = bestInfo.step === 3
+                ? Math.min(95, Math.max(bestInfo.percent, Math.round(62 + ratio * 33)))
+                : bestInfo.percent;
+            info = {
+                ...bestInfo,
+                percent,
+                text: bestInfo.text ? `${bestInfo.text} · ${suffix}` : suffix,
+            };
+        }
+        return {
+            deviceId: bestDevId,
+            reason: this._cachedSessionReason(bestDevId) || this._sessionT('catalog_account_offline'),
+            info,
+        };
+    }
+
+    _catalogNoticeProgressHtml(info, deviceId = '') {
+        if (!info) return '';
+        const stepsHtml = (info.steps || []).map(st => {
+            const badge = st.status === 'done' ? '✓' : String(st.num);
+            return `<span class="catalog-sync-step is-${this.escAttr(st.status)}">`
+                + `<span class="catalog-sync-step-num">${this.escHtml(badge)}</span>`
+                + `<span>${this.escHtml(st.label)}</span>`
+                + `</span>`;
+        }).join('');
+        const fillCls = 'catalog-sync-fill'
+            + (info.state === 'active' ? ' is-active' : '')
+            + ((info.state === 'error' || info.state === 'auth_expired') ? ' is-warn' : '');
+        return `<div class="catalog-sync-progress" data-sync-step="${this.escAttr(String(info.step))}" data-sync-state="${this.escAttr(info.state)}">`
+            + `<div class="catalog-sync-steps">${stepsHtml}</div>`
+            + `<div class="catalog-sync-track"><div class="${fillCls}" style="width:${Math.max(0, Math.min(100, Number(info.percent) || 0))}%"></div></div>`
+            + `<div class="catalog-sync-detail">`
+            + `<span class="catalog-sync-indicator is-${this.escAttr(info.state)}" aria-hidden="true"></span>`
+            + `<span class="catalog-sync-text">${this.escHtml(info.text)}</span>`
+            + `<button type="button" class="catalog-sync-retry" data-act="retry-cached-sync" data-arg-device-id="${this.escAttr(deviceId || '')}"${info.canRetry ? '' : ' hidden'}>${this.escHtml(this._sessionT('catalog_sync_retry_now'))}</button>`
+            + `</div>`
+            + `</div>`;
+    }
+
     _retryCachedSync(deviceId) {
         if (this._workspacePrimaryOffline) {
             void this._attemptPrimaryAccountRecovery?.();
             this._refreshSnapshotNotices?.();
             return;
         }
-        this._deviceCatalogBackoff?.delete(deviceId);
+        if (deviceId) {
+            this._deviceCatalogBackoff?.delete(deviceId);
+        } else {
+            this._deviceCatalogBackoff?.clear();
+        }
         void this.fetchAllDevices?.();
-        const d = this.devices?.find(row => row.id === deviceId);
+        const d = deviceId ? this.devices?.find(row => row.id === deviceId) : null;
         if (d && !d._cachedAt && (d.connected || d.direct_endpoint || d.direct_profile)) {
             this._refreshPreviewDevice?.(deviceId);
         } else {
@@ -2906,11 +3000,11 @@
         this._refreshSnapshotNotices?.();
     }
 
-    _renderCatalogNoticeProgress(notice, deviceId) {
-        if (!notice || !deviceId) return;
+    _renderCatalogNoticeProgress(notice, deviceId, precomputedInfo = null, precomputedReason = null) {
+        if (!notice) return;
         const label = notice.querySelector('strong');
-        if (label) label.textContent = this._cachedSessionReason(deviceId);
-        const info = this._cachedSyncProgress(deviceId);
+        if (label) label.textContent = precomputedReason ?? this._cachedSessionReason(deviceId);
+        const info = precomputedInfo || this._cachedSyncProgress(deviceId);
         let box = notice.querySelector('.catalog-sync-progress');
         if (!box) {
             box = document.createElement('div');
@@ -2941,7 +3035,7 @@
             box.append(stepsRow, track, detailRow);
             notice.appendChild(box);
         }
-        notice.dataset.deviceId = deviceId;
+        notice.dataset.deviceId = deviceId || '';
         box.dataset.syncStep = String(info.step);
         box.dataset.syncState = info.state;
 
@@ -2976,6 +3070,9 @@
         if (retryBtn) {
             retryBtn.hidden = !info.canRetry;
             retryBtn.textContent = this._sessionT('catalog_sync_retry_now');
+            if (retryBtn.dataset.act === 'retry-cached-sync') {
+                retryBtn.setAttribute('data-arg-device-id', deviceId || '');
+            }
         }
     }
 
@@ -2987,6 +3084,16 @@
             if (!notice) continue;
             const devId = session?.device_id || notice.dataset.deviceId;
             if (devId) this._renderCatalogNoticeProgress(notice, devId);
+        }
+        const sidebarNotice = typeof document !== 'undefined'
+            ? document.querySelector('#sessionList .catalog-notice[data-sidebar-sync="1"]')
+            : null;
+        if (sidebarNotice) {
+            const cached = [...(this.sessions || []), ...(this.devices || [])].filter(s => s?._cachedAt);
+            if (cached.length || (this._workspacePrimaryOffline && !this._workspacePrimaryAuthExpired)) {
+                const agg = this._sidebarCachedSyncProgress(cached);
+                this._renderCatalogNoticeProgress(sidebarNotice, agg.deviceId, agg.info, agg.reason);
+            }
         }
     }
 
@@ -3878,16 +3985,18 @@
         const cached = [...(this.sessions || []), ...(this.devices || [])].filter(s => s._cachedAt);
         if (cached.length) {
             const time = new Date(cached.reduce((oldest, row) => Math.min(oldest, row._cachedAt), Infinity)).toLocaleString();
-            const reason = this._cachedSessionReason(cached[0].device_id || cached[0].id);
-            banners += '<div class="catalog-notice" role="status"><strong>' + this.escHtml(reason)
-                + '</strong><div>' + this.escHtml(this._sessionT('catalog_snapshot', { time })) + '</div></div>';
+            const agg = this._sidebarCachedSyncProgress(cached);
+            banners += `<div class="catalog-notice" role="status" data-sidebar-sync="1" data-device-id="${this.escAttr(agg.deviceId)}">`
+                + '<strong>' + this.escHtml(agg.reason) + '</strong>'
+                + '<div>' + this.escHtml(this._sessionT('catalog_snapshot', { time })) + '</div>'
+                + this._catalogNoticeProgressHtml(agg.info, agg.deviceId)
+                + '</div>';
         } else if (!onlyAuth && this._workspacePrimaryOffline && !this._workspacePrimaryAuthExpired) {
-            const detail = this._primaryRecoveryInFlight
-                ? this._sessionT('catalog_step_auth_checking')
-                : this._sessionT('catalog_step_auth_retry');
-            banners += '<div class="catalog-notice" role="status"><strong>'
-                + this.escHtml(this._sessionT('catalog_account_offline'))
-                + '</strong><div>' + this.escHtml(detail) + '</div></div>';
+            const agg = this._sidebarCachedSyncProgress([]);
+            banners += `<div class="catalog-notice" role="status" data-sidebar-sync="1" data-device-id="">`
+                + '<strong>' + this.escHtml(agg.reason) + '</strong>'
+                + this._catalogNoticeProgressHtml(agg.info, '')
+                + '</div>';
         }
         const expiredAccounts = [];
         if (this._serverUrl && (this._workspacePrimaryAuthExpired
@@ -6755,6 +6864,10 @@
     _dataActSessions() {
         return {
             click: {
+                'retry-cached-sync': (el, ev) => {
+                    ev.stopPropagation();
+                    this._retryCachedSync(el.getAttribute('data-arg-device-id') || '');
+                },
                 'group-header': (el) => this.toggleGroup(el.getAttribute('data-arg-name')),
                 'clear-session-search': () => this._clearSessionSearch(true),
                 'toggle-session-device-filter': () => this.toggleSessionDeviceFilterMenu(),

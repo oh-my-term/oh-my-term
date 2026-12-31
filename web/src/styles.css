@@ -11325,16 +11325,22 @@ body.omt-split-active .split-toolbar, .split-options {
     transition: width 0.25s ease;
 }
 .catalog-sync-fill.is-active {
-    opacity: 0.9;
-    animation: catalog-sync-pulse 1.4s ease-in-out infinite;
+    background: linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--omt-accent) 70%, transparent) 0%,
+        var(--omt-accent) 50%,
+        color-mix(in srgb, var(--omt-accent) 70%, transparent) 100%
+    );
+    background-size: 200% 100%;
+    animation: catalog-sync-shimmer 1.25s linear infinite;
 }
 .catalog-sync-fill.is-warn {
     background: var(--omt-warning);
     animation: none;
 }
-@keyframes catalog-sync-pulse {
-    0%, 100% { opacity: 0.55; }
-    50% { opacity: 1; }
+@keyframes catalog-sync-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
 }
 .catalog-sync-detail {
     display: flex;

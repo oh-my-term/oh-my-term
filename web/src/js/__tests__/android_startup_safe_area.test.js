@@ -214,6 +214,51 @@ describe('startup sign-in verification', () => {
         expect(domApp._restoreSessionSnapshot()).toBe(true);
         expect(domApp.sessions).toHaveLength(1);
     });
+
+    it('renders live 3-step sync progress in the sidebar catalog banner and advances across steps', async () => {
+        const { appDom } = await import('./helpers/app_dom.js');
+        const { app: domApp, document: doc } = appDom('https://server.example', { lang: 'zh' });
+        const now = Date.now() - 10_000;
+        domApp.devices = [
+            { id: 'd1', name: 'workstation', connected: false, _cachedAt: now },
+            { id: 'd2', name: 'build-host', connected: false, _cachedAt: now },
+        ];
+        domApp.sessions = [
+            { id: 'd1~s1', device_id: 'd1', name: 'session-alpha', _cachedAt: now, _cachedAccount: true },
+            { id: 'd2~s2', device_id: 'd2', name: 'session-beta', _cachedAt: now, _cachedAccount: true },
+        ];
+        domApp._workspacePrimaryOffline = true;
+        domApp._primaryRecoveryInFlight = true;
+        domApp.renderSessionList();
+
+        const sidebarNotice = doc.querySelector('#sessionList .catalog-notice[data-sidebar-sync="1"]');
+        expect(sidebarNotice).toBeTruthy();
+        expect(sidebarNotice.querySelector('.catalog-sync-progress')?.dataset.syncStep).toBe('1');
+        expect(sidebarNotice.querySelector('.catalog-sync-steps')?.textContent).toContain('连接服务器');
+        expect(sidebarNotice.querySelector('.catalog-sync-steps')?.textContent).toContain('检测设备');
+        expect(sidebarNotice.querySelector('.catalog-sync-steps')?.textContent).toContain('同步会话');
+        expect(sidebarNotice.querySelector('.catalog-sync-text')?.textContent).toContain('步骤 1/3');
+        expect(sidebarNotice.querySelector('.catalog-sync-fill')?.classList.contains('is-active')).toBe(true);
+
+        // Advance to Step 3 with 1/2 devices already synced
+        domApp._workspacePrimaryOffline = false;
+        domApp._primaryRecoveryInFlight = false;
+        domApp.devices = [
+            { id: 'd1', name: 'workstation', connected: true },
+            { id: 'd2', name: 'build-host', connected: true },
+        ];
+        domApp.sessions = [
+            { id: 'd1~s1', device_id: 'd1', name: 'session-alpha', _cachedAt: now },
+            { id: 'd2~s2', device_id: 'd2', name: 'session-beta' },
+        ];
+        domApp._deviceCatalogRequests = new Map([['d1', { mutating: false }]]);
+        domApp.renderSessionList();
+        const updated = doc.querySelector('#sessionList .catalog-notice[data-sidebar-sync="1"]');
+        expect(updated.querySelector('.catalog-sync-progress')?.dataset.syncStep).toBe('3');
+        expect(updated.querySelector('.catalog-sync-text')?.textContent).toContain('步骤 3/3');
+        expect(updated.querySelector('.catalog-sync-text')?.textContent).toContain('已同步 1/2 台设备');
+        expect(updated.querySelectorAll('.catalog-sync-step.is-done')).toHaveLength(2);
+    });
 });
 
 describe('android startup safe-area and loading contract', () => {
