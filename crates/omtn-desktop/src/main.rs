@@ -7005,6 +7005,7 @@ async fn omta_update_get_status(
             built_at: None,
             message: String::new(),
             source: Some("bundled".to_string()),
+            changelog: None,
         });
     }
     let runtime = app.state::<omtn_shell::OmtaRuntime>().inner().clone();
@@ -7071,6 +7072,7 @@ async fn omta_check_target(
             built_at: None,
             message: "omta is up to date".to_string(),
             source: None,
+            changelog: None,
         },
         omta_updater::InstallOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -7079,6 +7081,7 @@ async fn omta_check_target(
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
             source: None,
+            changelog: None,
         },
         omta_updater::InstallOutcome::UpdateReady {
             new_version,
@@ -7091,6 +7094,7 @@ async fn omta_check_target(
             built_at: Some(built_at),
             message: format!("omta {new_version} will activate after restart"),
             source: None,
+            changelog: None,
         },
     })
 }
@@ -7119,10 +7123,12 @@ async fn omta_update_probe(
             built_at: None,
             message: "omta is up to date".to_string(),
             source: None,
+            changelog: None,
         },
         omta_updater::ProbeOutcome::UpdateReady {
             new_version,
             built_at,
+            changelog,
         } => OmtaUpdateStatus {
             state: "update_ready".to_string(),
             current_version,
@@ -7130,6 +7136,7 @@ async fn omta_update_probe(
             built_at: Some(built_at),
             message: format!("omta {new_version} is staged and awaiting activation"),
             source: None,
+            changelog,
         },
         omta_updater::ProbeOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -7138,10 +7145,12 @@ async fn omta_update_probe(
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
             source: None,
+            changelog: None,
         },
         omta_updater::ProbeOutcome::Available {
             new_version,
             built_at,
+            changelog,
         } => OmtaUpdateStatus {
             state: "available".to_string(),
             current_version,
@@ -7149,6 +7158,7 @@ async fn omta_update_probe(
             built_at: Some(built_at),
             message: format!("omta {new_version} is available"),
             source: None,
+            changelog,
         },
     })
 }
@@ -7193,6 +7203,9 @@ struct OmtnUpdateCheckStatus {
     /// custom mirrors and versioned `metainfo-v<ver>.json` catalogs).
     #[serde(skip_serializing_if = "Option::is_none")]
     catalog_url: Option<String>,
+    /// Optional bilingual release changelog from the signed metainfo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changelog: Option<omt_common::metainfo::BilingualChangelog>,
 }
 
 /// One downloadable installer entry, derived from the verified metainfo.
@@ -7862,6 +7875,7 @@ async fn omtn_update_check_now(
             },
             platform_artifact,
             catalog_url: Some(used_catalog_url),
+            changelog: metainfo.changelog.clone().and_then(|c| c.into_non_empty()),
         })
     })
     .await

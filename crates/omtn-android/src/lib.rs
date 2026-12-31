@@ -2193,6 +2193,7 @@ async fn omta_check_target(
             built_at: None,
             message: "omta is up to date".to_string(),
             source: None,
+            changelog: None,
         },
         omta_updater::InstallOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -2201,6 +2202,7 @@ async fn omta_check_target(
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
             source: None,
+            changelog: None,
         },
         omta_updater::InstallOutcome::UpdateReady {
             new_version,
@@ -2213,6 +2215,7 @@ async fn omta_check_target(
             built_at: Some(built_at),
             message: format!("omta {new_version} will activate after restart"),
             source: None,
+            changelog: None,
         },
     })
 }
@@ -2313,10 +2316,12 @@ async fn omta_update_probe(
             built_at: None,
             message: "omta is up to date".to_string(),
             source: None,
+            changelog: None,
         },
         omta_updater::ProbeOutcome::UpdateReady {
             new_version,
             built_at,
+            changelog,
         } => OmtaUpdateStatus {
             state: "update_ready".to_string(),
             current_version: state.current_version,
@@ -2324,6 +2329,7 @@ async fn omta_update_probe(
             built_at: Some(built_at),
             message: format!("omta {new_version} is staged and awaiting activation"),
             source: None,
+            changelog,
         },
         omta_updater::ProbeOutcome::Quarantined { version } => OmtaUpdateStatus {
             state: "quarantined".to_string(),
@@ -2332,10 +2338,12 @@ async fn omta_update_probe(
             built_at: None,
             message: format!("omta {version} is quarantined after a failed health check"),
             source: None,
+            changelog: None,
         },
         omta_updater::ProbeOutcome::Available {
             new_version,
             built_at,
+            changelog,
         } => OmtaUpdateStatus {
             state: "available".to_string(),
             current_version: state.current_version,
@@ -2343,6 +2351,7 @@ async fn omta_update_probe(
             built_at: Some(built_at),
             message: format!("omta {new_version} is available"),
             source: None,
+            changelog,
         },
     })
 }

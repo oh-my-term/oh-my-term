@@ -100,6 +100,8 @@ pub struct InstallerMetainfoView {
     pub token: String,
     pub project_version: String,
     pub binaries: Vec<InstallerBinaryView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<omt_common::metainfo::BilingualChangelog>,
 }
 
 #[derive(Clone, Serialize)]
@@ -820,6 +822,7 @@ pub async fn installer_metainfo_verify(
                 platform: entry.platform.clone(),
             })
             .collect(),
+        changelog: metainfo.changelog.clone().and_then(|c| c.into_non_empty()),
     };
     state.metainfos.lock().unwrap().insert(
         token,

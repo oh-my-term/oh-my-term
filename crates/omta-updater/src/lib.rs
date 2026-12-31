@@ -25,9 +25,10 @@ pub use crate::bundle::verify_inner_integrity;
 use crate::bundle::{assert_bundle_hash, safe_extract, safe_extract_brotli};
 use crate::http::{assert_url_allowed, HttpSource, UrlPolicy};
 use crate::manifest::{
-    assert_bundle_size, assert_newer, resolve_bundle_url, verify_signed_manifest,
-    MANIFEST_BYTES_CAP,
+    assert_bundle_size, assert_newer, resolve_bundle_url, resolve_sibling_changelog_urls,
+    verify_signed_changelog, verify_signed_manifest, MANIFEST_BYTES_CAP,
 };
+use omt_common::metainfo::BilingualChangelog;
 
 pub struct InstallInput<'a> {
     /// Full URL of the signed channel/version manifest. It is independent of
@@ -63,8 +64,16 @@ pub enum InstallOutcome {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ProbeOutcome {
     UpToDate,
-    Available { new_version: String, built_at: i64 },
-    UpdateReady { new_version: String, built_at: i64 },
+    Available {
+        new_version: String,
+        built_at: i64,
+        changelog: Option<BilingualChangelog>,
+    },
+    UpdateReady {
+        new_version: String,
+        built_at: i64,
+        changelog: Option<BilingualChangelog>,
+    },
     Quarantined { version: String },
 }
 
@@ -424,6 +433,26 @@ pub fn install_update_target<H: HttpSource>(
 /// comparisons. It never calls `fetch_to_file`, never writes to `store`, and
 /// never mutates `state`, so it is safe to run before asking the user to
 /// confirm a download.
+fn fetch_probe_changelog<H: HttpSource>(
+    input: &InstallInput<'_>,
+    policy: UrlPolicy,
+    manifest: &WebManifest,
+    http: &H,
+) -> Option<BilingualChangelog> {
+    if let Some(inline) = manifest.changelog.clone().and_then(|c| c.into_non_empty()) {
+        return Some(inline);
+    }
+    for url in resolve_sibling_changelog_urls(input.manifest_url, &manifest.version, policy) {
+        if let Ok(bytes) = http.fetch(&url, MANIFEST_BYTES_CAP) {
+            if let Some(cl) = verify_signed_changelog(&bytes, input.pinned_pubkey, &manifest.version)
+            {
+                return Some(cl);
+            }
+        }
+    }
+    None
+}
+
 pub fn probe_update<H: HttpSource>(
     input: &InstallInput<'_>,
     state: &State,
@@ -437,6 +466,7 @@ pub fn probe_update<H: HttpSource>(
             return Ok(ProbeOutcome::UpdateReady {
                 new_version: state.pending_version.clone().unwrap_or_default(),
                 built_at: state.pending_built_at.unwrap_or(0),
+                changelog: None,
             });
         }
         StateMachine::Swapping | StateMachine::HealthCheck => {
@@ -472,15 +502,19 @@ pub fn probe_update<H: HttpSource>(
         });
     }
     if state.pending_version.as_deref() == Some(manifest.version.as_str()) {
+        let changelog = fetch_probe_changelog(input, policy, &manifest, http);
         return Ok(ProbeOutcome::UpdateReady {
             new_version: manifest.version,
             built_at: manifest.built_at,
+            changelog,
         });
     }
     if manifest_is_installable(state, &manifest.version, manifest.built_at)? {
+        let changelog = fetch_probe_changelog(input, policy, &manifest, http);
         Ok(ProbeOutcome::Available {
             new_version: manifest.version,
             built_at: manifest.built_at,
+            changelog,
         })
     } else {
         Ok(ProbeOutcome::UpToDate)

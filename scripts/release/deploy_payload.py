@@ -265,6 +265,11 @@ def main():
     # set AND drops the GitHub-channel-moved families.
     if components_was_passed:
         payload = narrow_payload(payload, components)
+    if "omta" in deployed:
+        ver_cl = f"omta-v{versions['WEB_ASSETS']}.changelog.json"
+        for cl_name in (ver_cl, "omta-changelog.json"):
+            if os.path.isfile(os.path.join(dist_dir, cl_name)):
+                payload.add(cl_name)
 
     missing = sorted(name for name in payload
                      if not os.path.isfile(os.path.join(dist_dir, name)))

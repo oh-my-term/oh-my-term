@@ -55,6 +55,8 @@ pub struct OmtaUpdateStatus {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<omt_common::metainfo::BilingualChangelog>,
 }
 
 /// Pure presentation mapping from the updater state machine to [`OmtaUpdateStatus`].
@@ -74,6 +76,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
                 built_at: state.pending_built_at,
                 message: format!("omta {pending} will activate after restart"),
                 source: None,
+                changelog: None,
             }
         }
         omta_updater::StateMachine::RolledBack => {
@@ -88,6 +91,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
                 built_at: None,
                 message: format!("omta {failed} is quarantined after a failed health check"),
                 source: None,
+                changelog: None,
             }
         }
         omta_updater::StateMachine::HealthCheck => OmtaUpdateStatus {
@@ -100,6 +104,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
                 state.current_version
             ),
             source: None,
+            changelog: None,
         },
         // Active | Swapping — normal operation.
         _ => OmtaUpdateStatus {
@@ -109,6 +114,7 @@ pub fn omta_update_status_from_state(state: &omta_updater::State) -> OmtaUpdateS
             built_at: None,
             message: "omta updates are enabled".to_string(),
             source: None,
+            changelog: None,
         },
     }
 }

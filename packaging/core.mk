@@ -249,7 +249,21 @@ sign-omta:
 			*-*) echo "sign-omta: pre-release v$(WEB_ASSETS_VERSION) — keeping dist/omta-update.json (latest) untouched" ;; \
 			*) cp dist/omta-v$(WEB_ASSETS_VERSION).manifest.json dist/omta-update.json; \
 			   chmod 0644 dist/omta-update.json ;; \
-		esac
+		esac; \
+		python3 scripts/release/release_changelog.py \
+			--version $(WEB_ASSETS_VERSION) \
+			--notes dist/notes/omta.md \
+			--version-rs crates/omt-common/src/version.rs \
+			--version-key WEB_ASSETS \
+			--output dist/omta-v$(WEB_ASSETS_VERSION).changelog.json; \
+		if [ -f dist/omta-v$(WEB_ASSETS_VERSION).changelog.json ]; then \
+			scripts/release/sign-manifest.sh "$(OMT_RELEASE_KEY_PATH)" dist/omta-v$(WEB_ASSETS_VERSION).changelog.json; \
+			case "$(WEB_ASSETS_VERSION)" in \
+				*-*) ;; \
+				*) cp dist/omta-v$(WEB_ASSETS_VERSION).changelog.json dist/omta-changelog.json; \
+				   chmod 0644 dist/omta-changelog.json ;; \
+			esac; \
+		fi
 	@echo "sign-omta: omta v$(WEB_ASSETS_VERSION) version + host-relative stable manifest signed"
 
 sign-release-darwin-arm64:
@@ -300,7 +314,7 @@ validate-omta:
 	esac
 
 # Distribution gates
-.PHONY: dist-full dist-notes check-web-assets-drift validate-deploy-prebuilt publish-github-release test-packaging
+.PHONY: dist-full dist-notes sign-changelogs check-web-assets-drift validate-deploy-prebuilt publish-github-release test-packaging
 DEPLOY_SERVER_INPUT := bin/omts
 DEPLOY_OAUTH_INPUT := dist/oauth-callback.html
 DEPLOY_META_INPUT := dist/metainfo.json
@@ -329,6 +343,26 @@ dist-full: check-web-assets-drift dist
 	python3 scripts/release/deploy-receipt.py create $(DEPLOY_RECEIPT_INPUTS)
 dist-notes:
 	python3 scripts/release/gen_release_notes.py --dist dist
+# Re-sign dist/metainfo.json + dist/omta-v<VER>.changelog.json (+ stable alias)
+# + deploy receipt after bilingual dist/notes/*.md have been finalized.
+sign-changelogs:
+	$(check_release_signing_key)
+	python3 scripts/release/release_changelog.py \
+		--version $(WEB_ASSETS_VERSION) \
+		--notes dist/notes/omta.md \
+		--version-rs crates/omt-common/src/version.rs \
+		--version-key WEB_ASSETS \
+		--output dist/omta-v$(WEB_ASSETS_VERSION).changelog.json \
+		--require-bilingual
+	scripts/release/sign-manifest.sh "$(OMT_RELEASE_KEY_PATH)" dist/omta-v$(WEB_ASSETS_VERSION).changelog.json
+	@case "$(WEB_ASSETS_VERSION)" in \
+		*-*) ;; \
+		*) cp dist/omta-v$(WEB_ASSETS_VERSION).changelog.json dist/omta-changelog.json; \
+		   chmod 0644 dist/omta-changelog.json ;; \
+	esac
+	$(MAKE) sign-metainfo
+	python3 scripts/release/deploy-receipt.py create $(DEPLOY_RECEIPT_INPUTS)
+	@echo "sign-changelogs: bilingual changelogs embedded and signed for omta + metainfo"
 validate-deploy-prebuilt:
 	@SEED_OMTN_FLAG=""; \
 	if [ -f dist/.deploy-ready.json ] && ! python3 -c 'import json,sys; sys.exit(0 if any("omtn-" in k for k in json.load(open("dist/.deploy-ready.json"))["files"]) else 1)'; then \

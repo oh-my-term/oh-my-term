@@ -259,6 +259,53 @@ describe('startup sign-in verification', () => {
         expect(updated.querySelector('.catalog-sync-text')?.textContent).toContain('已同步 1/2 台设备');
         expect(updated.querySelectorAll('.catalog-sync-step.is-done')).toHaveLength(2);
     });
+
+    it('separates long-term offline devices from active sync count and renders a compact offline summary once online devices finish', async () => {
+        const { appDom } = await import('./helpers/app_dom.js');
+        const { app: domApp, document: doc } = appDom('https://server.example', { lang: 'zh' });
+        const now = Date.now() - 60_000;
+        domApp._workspacePrimaryOffline = false;
+        domApp._primaryRecoveryInFlight = false;
+        domApp.devices = [
+            { id: 'd1', name: 'workstation', connected: true },
+            { id: 'd2', name: 'build-host', connected: true },
+            { id: 'd3', name: 'archived-box', connected: false },
+        ];
+        // While d1 is still syncing online and d3 is known offline:
+        domApp.sessions = [
+            { id: 'd1~s1', device_id: 'd1', name: 'session-alpha', _cachedAt: now },
+            { id: 'd2~s2', device_id: 'd2', name: 'session-beta' },
+            { id: 'd3~s3', device_id: 'd3', name: 'session-old', _cachedAt: now },
+        ];
+        domApp._deviceCatalogRequests = new Map([['d1', { mutating: false }]]);
+        domApp.renderSessionList();
+
+        const syncing = doc.querySelector('#sessionList .catalog-notice[data-sidebar-sync="1"]');
+        expect(syncing.classList.contains('is-offline-summary')).toBe(false);
+        expect(syncing.querySelector('.catalog-sync-progress')?.dataset.syncMode).toBe('steps');
+        expect(syncing.querySelector('.catalog-sync-text')?.textContent).toContain('已同步 1/2 台在线设备（1 台离线）');
+        expect(syncing.querySelector('.catalog-sync-text')?.textContent).not.toContain('。 ·');
+
+        // Once all online devices finish syncing and only the offline device stays cached:
+        domApp._deviceCatalogRequests.clear();
+        domApp.sessions = [
+            { id: 'd1~s1', device_id: 'd1', name: 'session-alpha' },
+            { id: 'd2~s2', device_id: 'd2', name: 'session-beta' },
+            { id: 'd3~s3', device_id: 'd3', name: 'session-old', _cachedAt: now },
+        ];
+        domApp.renderSessionList();
+
+        const summary = doc.querySelector('#sessionList .catalog-notice[data-sidebar-sync="1"]');
+        expect(summary.classList.contains('is-offline-summary')).toBe(true);
+        expect(summary.querySelector('strong')?.textContent).toBe('在线设备已同步（2 台）· 1 台离线');
+        expect(summary.querySelector('.catalog-snapshot-time')?.hidden).toBe(true);
+        const box = summary.querySelector('.catalog-sync-progress');
+        expect(box?.dataset.syncMode).toBe('offline');
+        expect(box?.querySelector('.catalog-sync-steps')?.hidden).toBe(true);
+        expect(box?.querySelector('.catalog-sync-track')?.hidden).toBe(true);
+        expect(box?.querySelector('.catalog-sync-text')?.textContent).toContain('archived-box 当前离线，其缓存会话只读');
+        expect(box?.querySelector('.catalog-sync-retry')?.textContent).toBe('重新检测');
+    });
 });
 
 describe('android startup safe-area and loading contract', () => {

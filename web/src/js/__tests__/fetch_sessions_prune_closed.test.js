@@ -558,22 +558,39 @@ describe('local account session catalog', () => {
         expect(box.querySelector('.catalog-sync-text').textContent).toContain('步骤 1/3');
         expect(box.querySelector('.catalog-sync-retry').hidden).toBe(true);
 
-        // Stage 2: account recovered, device list still loading / offline
+        // Stage 2a: account recovered, device list still loading (cached device row)
         app._workspacePrimaryOffline = false;
         app._primaryRecoveryInFlight = false;
-        app.devices = [{ id: 'd1', connected: false }];
+        app.devices = [{ id: 'd1', connected: false, _cachedAt: Date.now() }];
         app._renderCatalogNoticeProgress(notice, 'd1');
         expect(box.dataset.syncStep).toBe('2');
-        expect(box.dataset.syncState).toBe('waiting');
+        expect(box.dataset.syncState).toBe('active');
+        expect(box.dataset.syncMode).toBe('steps');
+        expect(box.querySelector('.catalog-sync-steps').hidden).toBe(false);
         expect(box.querySelector('.catalog-sync-text').textContent).toContain('步骤 2/3');
-        expect(box.querySelector('.catalog-sync-retry').hidden).toBe(false);
 
-        // Stage 3a: device connected and catalog sync in progress
+        // Stage 2b: server confirmed device is offline -> compact offline notice, no stuck stepper
+        app.devices = [{ id: 'd1', name: 'cold-box', connected: false }];
+        app._renderCatalogNoticeProgress(notice, 'd1');
+        expect(box.dataset.syncState).toBe('offline');
+        expect(box.dataset.syncMode).toBe('offline');
+        expect(box.querySelector('.catalog-sync-steps').hidden).toBe(true);
+        expect(box.querySelector('.catalog-sync-track').hidden).toBe(true);
+        expect(box.querySelector('.catalog-sync-text').textContent).toContain('该设备当前离线');
+        expect(box.querySelector('.catalog-sync-text').textContent).not.toContain('步骤 2/3');
+        expect(box.querySelector('.catalog-sync-retry').hidden).toBe(false);
+        expect(box.querySelector('.catalog-sync-retry').textContent).toBe('重新检测');
+        expect(strong.textContent).toContain('设备当前离线');
+
+        // Stage 3a: device connected and catalog sync in progress -> stepper reappears
         app.devices = [{ id: 'd1', connected: true }];
         app._deviceCatalogRequests = new Map([['d1', Promise.resolve()]]);
         app._renderCatalogNoticeProgress(notice, 'd1');
         expect(box.dataset.syncStep).toBe('3');
         expect(box.dataset.syncState).toBe('active');
+        expect(box.dataset.syncMode).toBe('steps');
+        expect(box.querySelector('.catalog-sync-steps').hidden).toBe(false);
+        expect(box.querySelector('.catalog-sync-track').hidden).toBe(false);
         expect(box.querySelector('.catalog-sync-text').textContent).toContain('步骤 3/3');
         expect(box.querySelectorAll('.catalog-sync-step.is-done').length).toBe(2);
 

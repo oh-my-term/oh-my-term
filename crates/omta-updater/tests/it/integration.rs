@@ -283,6 +283,7 @@ fn probe_reports_available_without_downloading_or_mutating_state() {
         ProbeOutcome::Available {
             new_version: "3.41.3".into(),
             built_at: 200,
+            changelog: None,
         }
     );
     // State is untouched: no staging, no version bookkeeping moved.
@@ -356,6 +357,7 @@ fn probe_reports_staged_update_instead_of_claiming_up_to_date() {
         ProbeOutcome::UpdateReady {
             new_version: "3.41.3".into(),
             built_at: 200,
+            changelog: None,
         }
     );
 }
@@ -459,6 +461,7 @@ fn missing_active_recovers_exact_floor_but_rejects_older_release() {
         ProbeOutcome::Available {
             new_version: floor.into(),
             built_at: 200,
+            changelog: None,
         }
     );
     assert!(matches!(
@@ -866,4 +869,80 @@ fn prerelease_does_not_pollute_anti_downgrade_floor() {
         outcome2,
         InstallOutcome::UpdateReady { ref new_version, .. } if new_version == "5.11.3-beta.2"
     ));
+}
+
+#[test]
+fn probe_loads_signed_sibling_bilingual_changelog_and_ignores_tampered_one() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ed25519_dalek::Signer;
+    use omt_common::canonical_json::canonicalize_without;
+    use omt_common::metainfo::BilingualChangelog;
+
+    let signing_key = {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b).expect("entropy");
+        SigningKey::from_bytes(&b)
+    };
+    let pinned = signing_key.verifying_key().to_bytes();
+    let bundle = build_bundle(b"<html>cl</html>");
+    let manifest_url = "https://cdn.example/omta-update.json";
+    let manifest = signed_manifest(&signing_key, &bundle, "5.14.2", 300, "omta.tar.gz", pinned);
+
+    let mut cl_val = serde_json::json!({
+        "schema_version": 1,
+        "artifact": "omta-changelog",
+        "version": "5.14.2",
+        "changelog": {
+            "zh": "- 支持更新日志预览",
+            "en": "- Preview bilingual changelogs before upgrading"
+        }
+    });
+    let sig = signing_key.sign(&canonicalize_without(&cl_val, "signature"));
+    cl_val["signature"] = serde_json::Value::String(STANDARD.encode(sig.to_bytes()));
+    let signed_cl = serde_json::to_vec(&cl_val).unwrap();
+
+    let http = FakeHttp {
+        bodies: HashMap::from([
+            (manifest_url.into(), manifest.clone()),
+            (
+                "https://cdn.example/omta-v5.14.2.changelog.json".into(),
+                signed_cl,
+            ),
+        ]),
+    };
+    let (_temp, _store, state) = fixture("5.14.1");
+    let input = probe_input(manifest_url, &pinned);
+    let outcome = probe_update(&input, &state, &http).unwrap();
+    assert_eq!(
+        outcome,
+        ProbeOutcome::Available {
+            new_version: "5.14.2".into(),
+            built_at: 300,
+            changelog: Some(BilingualChangelog {
+                zh: "- 支持更新日志预览".into(),
+                en: "- Preview bilingual changelogs before upgrading".into(),
+            }),
+        }
+    );
+
+    // Tampered changelog must be silently discarded without breaking the update probe.
+    let mut bad_cl = cl_val.clone();
+    bad_cl["changelog"]["zh"] = serde_json::Value::String("- tampered".into());
+    let http_bad = FakeHttp {
+        bodies: HashMap::from([
+            (manifest_url.into(), manifest),
+            (
+                "https://cdn.example/omta-v5.14.2.changelog.json".into(),
+                serde_json::to_vec(&bad_cl).unwrap(),
+            ),
+        ]),
+    };
+    assert_eq!(
+        probe_update(&input, &state, &http_bad).unwrap(),
+        ProbeOutcome::Available {
+            new_version: "5.14.2".into(),
+            built_at: 300,
+            changelog: None,
+        }
+    );
 }

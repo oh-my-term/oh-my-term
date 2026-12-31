@@ -6000,7 +6000,7 @@
         }
     }
 
-    async fileDownload(path) {
+    async fileDownload(path, opts = {}) {
         const sessionId = this._fileSurfaceSessionId();
         const entry = sessionId && this.terminals && this.terminals[sessionId];
         const ws = (entry && entry.ws) || this._fileSurfaceWs();
@@ -6027,6 +6027,20 @@
         if (existing && existing.terminalState === 'error' && existing.partial && existing.path === path) {
             this._resumeDownloadTask(existing, false);
             return;
+        }
+        if (!opts || opts.forceRedownload !== true) {
+            const prior = this._findDownloadedFile(sessionId, path);
+            if (prior) {
+                const item = this._fileState(sessionId)?._currentFileItems?.[path] || null;
+                const remoteSize = item && Number.isFinite(Number(item.size)) ? Number(item.size) : null;
+                const remoteMod = item && item.mod_time != null ? String(item.mod_time) : null;
+                const remoteChanged = Boolean(
+                    (remoteSize !== null && prior.size != null && remoteSize !== prior.size)
+                    || (remoteMod !== null && prior.modTime != null && remoteMod !== prior.modTime)
+                );
+                this._showAlreadyDownloadedModal(prior, { sessionId, path, remoteChanged });
+                return;
+            }
         }
         if (existing && existing.clearTimer) {
             clearTimeout(existing.clearTimer);
@@ -6246,6 +6260,14 @@
                 // P1). _cancelDownloadTask refuses the committing phase for
                 // the same reason.
                 saved.size = result.totalSize;
+                this._recordDownloadedFile({
+                    sessionId: task.sessionId,
+                    path: task.path,
+                    name: result.name,
+                    savedPath: saved.path,
+                    handle: saved.handle,
+                    size: result.totalSize,
+                });
                 this._finishDownloadTask(task, 'done', { saved });
                 // Native save completion: only the EXPANDED view gets the
                 // result modal right away — a collapsed task gets its toast
@@ -6271,6 +6293,14 @@
                 if (a.parentNode) a.parentNode.removeChild(a);
                 URL.revokeObjectURL(url);
             }
+            this._recordDownloadedFile({
+                sessionId: task.sessionId,
+                path: task.path,
+                name: result.name,
+                savedPath: '',
+                handle: '',
+                size: result.totalSize || (result.bytes ? result.bytes.length : 0),
+            });
             // Completion must be acknowledged explicitly, not
             // auto-dismissed — the browser save prompt may still be pending.
             this._finishDownloadTask(task, 'done', {
@@ -6593,6 +6623,183 @@
             document.removeEventListener('keydown', onKey, true);
             window.removeEventListener('resize', onDismiss);
         };
+    }
+
+    _downloadHistoryStorageKey() {
+        return 'omt_file_downloads_v1';
+    }
+
+    _downloadRecordKey(sessionId, path) {
+        const sess = (this.sessions || []).find(s => s && s.id === sessionId);
+        const scope = (sess && sess.device_id) || sessionId || 'default';
+        return `${scope}\0${path}`;
+    }
+
+    _loadDownloadHistory() {
+        try {
+            const raw = globalThis.localStorage?.getItem(this._downloadHistoryStorageKey());
+            if (!raw) return [];
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            return [];
+        }
+    }
+
+    _saveDownloadHistory(entries) {
+        try {
+            globalThis.localStorage?.setItem(
+                this._downloadHistoryStorageKey(),
+                JSON.stringify(entries.slice(0, 200)),
+            );
+        } catch (_) { /* ignore storage quota / private mode */ }
+    }
+
+    _recordDownloadedFile({ sessionId, path, name, savedPath, handle, size, modTime } = {}) {
+        if (!path) return;
+        const key = this._downloadRecordKey(sessionId, path);
+        const item = this._fileState?.(sessionId)?._currentFileItems?.[path] || null;
+        const resolvedSize = Number.isFinite(Number(size))
+            ? Number(size)
+            : (item && Number.isFinite(Number(item.size)) ? Number(item.size) : null);
+        const resolvedMod = modTime != null
+            ? String(modTime)
+            : (item && item.mod_time != null ? String(item.mod_time) : null);
+        const now = Date.now();
+        const entry = {
+            key,
+            path,
+            name: name || this._fileBaseName(path),
+            savedPath: savedPath || '',
+            size: resolvedSize,
+            modTime: resolvedMod,
+            savedAt: now,
+        };
+        const list = this._loadDownloadHistory().filter(row => row && row.key !== key);
+        list.unshift(entry);
+        this._saveDownloadHistory(list);
+        this._downloadSavedHandles = this._downloadSavedHandles || new Map();
+        if (handle) {
+            this._downloadSavedHandles.set(key, {
+                handle,
+                savedPath: entry.savedPath,
+                size: entry.size,
+                modTime: entry.modTime,
+                savedAt: now,
+            });
+        } else {
+            this._downloadSavedHandles.delete(key);
+        }
+    }
+
+    _findDownloadedFile(sessionId, path) {
+        if (!path) return null;
+        const key = this._downloadRecordKey(sessionId, path);
+        const persisted = this._loadDownloadHistory().find(row => row && row.key === key) || null;
+        const live = this._downloadSavedHandles?.get(key) || null;
+        if (!persisted && !live) return null;
+        return {
+            key,
+            path,
+            name: (persisted && persisted.name) || this._fileBaseName(path),
+            savedPath: (live && live.savedPath) || (persisted && persisted.savedPath) || '',
+            handle: (live && live.handle) || '',
+            size: (live && live.size != null) ? live.size : (persisted ? persisted.size : null),
+            modTime: (live && live.modTime != null) ? live.modTime : (persisted ? persisted.modTime : null),
+            savedAt: (live && live.savedAt) || (persisted && persisted.savedAt) || 0,
+        };
+    }
+
+    _showAlreadyDownloadedModal(record, { sessionId, path, remoteChanged = false } = {}) {
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-overlay';
+        overlay.setAttribute('data-file-redownload-modal', '1');
+        const invoke = this._fileSaveBridgeInvoke();
+        const hasLiveHandle = Boolean(invoke && record.handle);
+        const sizeLabel = record.size
+            ? `<div class="download-complete-meta">${this.tHtml('download_complete_size', { size: this._formatDownloadSize(record.size) })}</div>`
+            : '';
+        const timeLabel = record.savedAt
+            ? `<div class="download-complete-meta">${this.tHtml('files_already_downloaded_at', { time: new Date(record.savedAt).toLocaleString() })}</div>`
+            : '';
+        const pathLabel = record.savedPath
+            ? `<div class="download-complete-meta">${this.tHtml('download_complete_path', { path: record.savedPath })}</div>`
+            : '';
+        const changedHint = remoteChanged
+            ? `<div class="download-complete-warn">${this.tHtml('files_already_downloaded_remote_changed')}</div>`
+            : '';
+        const earlierHint = !hasLiveHandle
+            ? `<div class="download-complete-hint">${this.tHtml('files_already_downloaded_earlier_session')}</div>`
+            : '';
+        const openPrimary = hasLiveHandle && !remoteChanged;
+        const redownloadPrimary = !hasLiveHandle || remoteChanged;
+        const actionsHtml = [
+            hasLiveHandle
+                ? `<button type="button" class="modal-btn${openPrimary ? ' primary' : ''}" data-file-redownload-open>${this.tHtml('files_saved_open')}</button>`
+                : '',
+            hasLiveHandle
+                ? `<button type="button" class="modal-btn" data-file-redownload-reveal>${this.tHtml('files_saved_reveal')}</button>`
+                : '',
+            !hasLiveHandle && record.savedPath
+                ? `<button type="button" class="modal-btn" data-file-redownload-copy>${this.tHtml('files_already_downloaded_copy_path')}</button>`
+                : '',
+            `<button type="button" class="modal-btn${redownloadPrimary ? ' primary' : ''}" data-file-redownload-again>${this.tHtml('files_already_downloaded_redownload')}</button>`,
+            `<button type="button" class="modal-btn" data-file-redownload-cancel>${this.tHtml('cancel')}</button>`,
+        ].filter(Boolean).join('');
+        overlay.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(`
+            <div class="modal-content download-complete-modal" role="dialog" aria-modal="true">
+                <div class="download-complete-title">${this.tHtml('files_already_downloaded_title')}</div>
+                <div class="download-complete-meta">${this.tHtml('download_complete_file', { file: record.name || this._fileBaseName(path) })}</div>
+                ${sizeLabel}
+                ${timeLabel}
+                ${pathLabel}
+                ${changedHint}
+                ${earlierHint}
+                <div class="download-complete-actions">${actionsHtml}</div>
+            </div>`);
+        if (this._mountSessionPopup) {
+            if (!this._mountSessionPopup(overlay, sessionId, this._fileDialogHost(sessionId))) return;
+        } else document.body.appendChild(overlay);
+        const unreg = (typeof this._registerPopupEscape === 'function')
+            ? this._registerPopupEscape(overlay, () => close())
+            : () => {};
+        const close = () => { unreg(); overlay.remove(); };
+        overlay._closeSessionPopup = close;
+        overlay.addEventListener('click', (event) => {
+            if (event.target === overlay) close();
+        });
+        overlay.querySelector('[data-file-redownload-cancel]')?.addEventListener('click', close);
+        overlay.querySelector('[data-file-redownload-again]')?.addEventListener('click', () => {
+            close();
+            void this.fileDownload(path, { forceRedownload: true });
+        });
+        overlay.querySelector('[data-file-redownload-copy]')?.addEventListener('click', () => {
+            if (!record.savedPath) return;
+            const copied = () => this.showToast?.(this._fileT('files_already_downloaded_path_copied'), 1800);
+            if (typeof this._copyText === 'function') {
+                Promise.resolve(this._copyText(record.savedPath)).then(copied).catch(() => {});
+            } else if (navigator.clipboard?.writeText) {
+                navigator.clipboard.writeText(record.savedPath).then(copied).catch(() => {});
+            }
+        });
+        overlay.querySelector('[data-file-redownload-open]')?.addEventListener('click', () => {
+            if (!invoke || !record.handle) return;
+            invoke('save_file_open', { handle: record.handle }).then(() => {
+                close();
+            }).catch((err) => {
+                const raw = typeof err === 'string' ? err : String((err && err.message) || err);
+                const blocked = String(raw || '').startsWith('save_file_open_blocked');
+                this.showToast?.(this.t(blocked ? 'files_saved_open_blocked' : 'files_already_downloaded_open_missing'), 4000);
+            });
+        });
+        overlay.querySelector('[data-file-redownload-reveal]')?.addEventListener('click', () => {
+            if (!invoke || !record.handle) return;
+            invoke('save_file_reveal', { handle: record.handle }).then(() => {
+                close();
+            }).catch(() => {
+                this.showToast?.(this.t('files_already_downloaded_open_missing'), 4000);
+            });
+        });
     }
 
     // Completion dialog for a shell-saved download: what landed where, plus

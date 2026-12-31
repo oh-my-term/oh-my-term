@@ -474,6 +474,96 @@
         });
     }
 
+    _normalizeChangelog(raw) {
+        if (!raw) return null;
+        if (typeof raw === 'string') {
+            const text = raw.trim();
+            return text ? { zh: text, en: '' } : null;
+        }
+        if (typeof raw !== 'object') return null;
+        const zh = typeof raw.zh === 'string' ? raw.zh.trim() : '';
+        const en = typeof raw.en === 'string' ? raw.en.trim() : '';
+        return (zh || en) ? { zh, en } : null;
+    }
+
+    _buildChangelogElement(raw, { version = '' } = {}) {
+        const cl = this._normalizeChangelog(raw);
+        if (!cl) return null;
+        const tr = (key, vars) => (typeof this.t === 'function' ? this.t(key, vars) : key);
+        const activeUiLang = String(this._i18n?.getLanguage?.() || this.lang || 'en').toLowerCase();
+        const preferZh = activeUiLang.startsWith('zh');
+        let activeLang = preferZh ? (cl.zh ? 'zh' : 'en') : (cl.en ? 'en' : 'zh');
+        const hasBoth = Boolean(cl.zh && cl.en);
+
+        const box = document.createElement('div');
+        box.className = 'update-changelog';
+        box.setAttribute('data-update-changelog', '1');
+        box.dataset.changelogLang = activeLang;
+
+        const header = document.createElement('div');
+        header.className = 'update-changelog-header';
+        const title = document.createElement('span');
+        title.className = 'update-changelog-title';
+        title.textContent = version
+            ? tr('changelog_version_label', { version })
+            : tr('changelog_heading');
+        header.appendChild(title);
+
+        const bodyWrap = document.createElement('div');
+        bodyWrap.className = 'update-changelog-content';
+        const renderContent = (lang) => {
+            activeLang = lang;
+            box.dataset.changelogLang = lang;
+            bodyWrap.textContent = '';
+            const text = (lang === 'zh' ? cl.zh : cl.en) || cl.zh || cl.en;
+            const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            const allBullets = lines.length > 0 && lines.every(l => /^[-*•]\s+/.test(l));
+            if (allBullets) {
+                const ul = document.createElement('ul');
+                ul.className = 'update-changelog-list';
+                for (const line of lines) {
+                    const li = document.createElement('li');
+                    li.textContent = line.replace(/^[-*•]\s+/, '');
+                    ul.appendChild(li);
+                }
+                bodyWrap.appendChild(ul);
+            } else {
+                const pre = document.createElement('div');
+                pre.className = 'update-changelog-body';
+                pre.textContent = text;
+                bodyWrap.appendChild(pre);
+            }
+            for (const btn of header.querySelectorAll('[data-changelog-lang]')) {
+                const on = btn.dataset.changelogLang === lang;
+                btn.classList.toggle('is-active', on);
+                btn.setAttribute('aria-pressed', String(on));
+            }
+        };
+
+        if (hasBoth) {
+            const toggle = document.createElement('div');
+            toggle.className = 'update-changelog-lang-toggle';
+            toggle.setAttribute('role', 'group');
+            for (const code of ['zh', 'en']) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'update-changelog-lang-btn';
+                btn.dataset.changelogLang = code;
+                btn.textContent = tr(code === 'zh' ? 'changelog_lang_zh' : 'changelog_lang_en');
+                btn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    renderContent(code);
+                });
+                toggle.appendChild(btn);
+            }
+            header.appendChild(toggle);
+        }
+        box.append(header, bodyWrap);
+        renderContent(activeLang);
+        return box;
+    }
+
     showConfirm(title, message, confirmLabel, cancelLabel, sessionId, alternative, dialogHost) {
         const ownsFocus = !sessionId || !this._splitView || this.currentSessionId === sessionId;
         const previousFocus = ownsFocus && document.activeElement;
@@ -543,7 +633,12 @@
 
             modal._closeSessionPopup = () => dismiss(false);
             const confirm = modal.querySelector('#_cfmYes');
-            if (alternative) {
+            if (alternative && alternative.extraEl) {
+                const copy = modal.querySelector('[data-confirm-message]');
+                if (copy) copy.after(alternative.extraEl);
+                if (alternative.primaryConfirm) confirm.classList.replace('danger-solid', 'primary');
+            }
+            if (alternative && alternative.label) {
                 const label = document.createElement('label');
                 label.className = 'modal-confirm-option';
                 const checkbox = document.createElement('input');

@@ -26,6 +26,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_changelog import resolve_changelog
+
 # Matches the versioned binary names produced by `make dist` at PR 5+.
 # The optional `.gz` suffix is the gzip form — since drop-bare
 # (docs/plans/drop-bare-omtc.md) omtc publishes gz-only (dist-omtc-gz
@@ -161,10 +164,11 @@ def build_metainfo(
     version_rs: Path,
     generated_at: str,
     git_commit: str,
+    notes_paths: list[Path] | None = None,
 ) -> dict:
     versions = parse_versions(version_rs)
     binaries = build_binaries(dist_dir, versions["CLIENT"], versions["PROJECT"])
-    return {
+    doc = {
         "schema_version": 2,
         "project_version": versions["PROJECT"],
         "client_version": versions["CLIENT"],
@@ -175,6 +179,14 @@ def build_metainfo(
         "install_sh": f"install-v{versions['CLIENT']}.sh",
         "binaries": binaries,
     }
+    candidates = notes_paths if notes_paths is not None else [
+        dist_dir / "notes" / "omtn.md",
+        dist_dir / "notes" / "omtc.md",
+    ]
+    changelog = resolve_changelog(candidates, version_rs, "PROJECT")
+    if changelog:
+        doc["changelog"] = changelog
+    return doc
 
 
 def resolve_git_commit(explicit: str | None) -> str:
@@ -217,6 +229,12 @@ def main() -> None:
         help="override git commit hash (default: git rev-parse HEAD)",
     )
     parser.add_argument(
+        "--notes",
+        action="append",
+        default=None,
+        help="optional dist/notes/<bucket>.md path(s) for bilingual changelog extraction",
+    )
+    parser.add_argument(
         "--pretty",
         action="store_true",
         help="emit indented JSON instead of the default compact form.",
@@ -231,8 +249,9 @@ def main() -> None:
         _dt.timezone.utc
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     git_commit = resolve_git_commit(args.git_commit)
+    notes_paths = [Path(p).resolve() for p in args.notes] if args.notes else None
 
-    metainfo = build_metainfo(dist, version_rs, generated_at, git_commit)
+    metainfo = build_metainfo(dist, version_rs, generated_at, git_commit, notes_paths=notes_paths)
 
     if args.pretty:
         text = json.dumps(metainfo, indent=2, sort_keys=True, ensure_ascii=False) + "\n"

@@ -155,7 +155,8 @@ BUCKET_EXACT_NAMES = {
     # omtc's channel entry point (also read by the desktop installer UI)
     "metainfo.json": "omtc",
     # the omta update-channel manifest (host-relative form) belongs
-    # beside the bundle it points at
+    # beside the bundle it points at (omta-changelog.json / omta-v*.changelog.json
+    # also route to "omta" via BUCKET_PREFIXES ("omta-", "omta"))
     "omta-update.json": "omta",
     # deployment material for the server family (oauth/landing pages use it)
     "omt-mobile-icon.png": "omts",

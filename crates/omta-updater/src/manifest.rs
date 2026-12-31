@@ -2,6 +2,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
 use omt_common::canonical_json::canonicalize_without;
 use omt_common::crypto::hex_lower;
+use omt_common::metainfo::BilingualChangelog;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -25,7 +26,77 @@ pub struct WebManifest {
     pub min_omtn_contract: u32,
     pub next_pubkey: String,
     pub next_pubkey_hash: String,
+    #[serde(default)]
+    pub changelog: Option<BilingualChangelog>,
     pub signature: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SignedOmtaChangelog {
+    schema_version: u32,
+    artifact: String,
+    version: String,
+    changelog: BilingualChangelog,
+    signature: String,
+}
+
+/// Verify an inline-signed sibling `omta-v<ver>.changelog.json` /
+/// `omta-changelog.json` payload against the pinned release pubkey.
+/// Kept separate from `omta-update.json` so legacy `omtn` shells with
+/// `deny_unknown_fields` on `WebManifest` continue parsing manifests cleanly.
+pub fn verify_signed_changelog(
+    bytes: &[u8],
+    pubkey: &[u8; 32],
+    expected_version: &str,
+) -> Option<BilingualChangelog> {
+    if bytes.len() > MANIFEST_BYTES_CAP {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let signature_b64 = value.get("signature")?.as_str()?;
+    let signature_bytes = STANDARD.decode(signature_b64).ok()?;
+    let signature_array: [u8; 64] = signature_bytes.try_into().ok()?;
+    let verifying_key = VerifyingKey::from_bytes(pubkey).ok()?;
+    verifying_key
+        .verify_strict(
+            &canonicalize_without(&value, "signature"),
+            &Signature::from_bytes(&signature_array),
+        )
+        .ok()?;
+    let parsed: SignedOmtaChangelog = serde_json::from_slice(bytes).ok()?;
+    if parsed.schema_version != 1
+        || parsed.artifact != "omta-changelog"
+        || parsed.version != expected_version
+    {
+        return None;
+    }
+    parsed.changelog.into_non_empty()
+}
+
+/// Candidate sibling changelog URLs next to `manifest_url` (exact version first,
+/// then stable alias). Returns empty when `manifest_url` cannot be resolved.
+pub fn resolve_sibling_changelog_urls(
+    manifest_url: &str,
+    version: &str,
+    policy: UrlPolicy,
+) -> Vec<String> {
+    let Ok(base) = Url::parse(manifest_url) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for name in [
+        format!("omta-v{version}.changelog.json"),
+        "omta-changelog.json".to_string(),
+    ] {
+        if let Ok(resolved) = base.join(&name) {
+            let url = resolved.to_string();
+            if assert_url_allowed(&url, policy).is_ok() && !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -310,6 +381,7 @@ mod tests {
             min_omtn_contract: 3,
             next_pubkey: STANDARD.encode([0_u8; 32]),
             next_pubkey_hash: hex_lower(&Sha256::digest([0_u8; 32])),
+            changelog: None,
             signature: String::new(),
         };
         assert!(matches!(
@@ -336,6 +408,7 @@ mod tests {
             min_omtn_contract: 99,
             next_pubkey: STANDARD.encode([0_u8; 32]),
             next_pubkey_hash: hex_lower(&Sha256::digest([0_u8; 32])),
+            changelog: None,
             signature: String::new(),
         };
         manifest.verify_contract(None).unwrap();
@@ -360,6 +433,7 @@ mod tests {
             min_omtn_contract: 2,
             next_pubkey: STANDARD.encode(key),
             next_pubkey_hash: hex_lower(&Sha256::digest(key)),
+            changelog: None,
             signature: String::new(),
         };
         manifest.verify_next_pubkey_hash().unwrap();
@@ -409,6 +483,7 @@ mod tests {
             min_omtn_contract: 2,
             next_pubkey: STANDARD.encode(key),
             next_pubkey_hash: hex_lower(&Sha256::digest(key)),
+            changelog: None,
             signature: STANDARD.encode([1_u8; 64]),
         };
         manifest.validate_structure().unwrap();

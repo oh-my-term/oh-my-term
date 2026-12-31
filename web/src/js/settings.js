@@ -2173,7 +2173,7 @@
         el.classList.toggle('error', !!isError);
     }
 
-    _setOmtnStatus(message, isError, downloadUrl, linkLabel) {
+    _setOmtnStatus(message, isError, downloadUrl, linkLabel, changelog = null, changelogVersion = '') {
         const el = document.getElementById('settOmtnStatus');
         if (!el) return;
         el.textContent = message || '';
@@ -2197,6 +2197,10 @@
             });
             el.appendChild(link);
         }
+        const clEl = changelog && typeof this._buildChangelogElement === 'function'
+            ? this._buildChangelogElement(changelog, { version: changelogVersion })
+            : null;
+        if (clEl) el.appendChild(clEl);
     }
 
     async _loadOmtnUpdateSettings() {
@@ -2345,6 +2349,9 @@
                     }),
                     false,
                     status.download_url || '',
+                    undefined,
+                    status.changelog || null,
+                    status.latest_version || '',
                 );
                 this.showToast(this.t('settings_omtn_update_toast', { latest: status.latest_version || '' }), 6000);
             } else {
@@ -3048,18 +3055,29 @@
             const recognized = probe && ['available', 'update_ready', 'up_to_date', 'quarantined'].includes(probe.state);
             if (recognized) {
                 if (probe.state === 'available') {
+                    const clEl = probe.changelog && typeof this._buildChangelogElement === 'function'
+                        ? this._buildChangelogElement(probe.changelog, { version: probe.latest_version || '' })
+                        : null;
+                    const confirmExtra = clEl ? { extraEl: clEl, primaryConfirm: true } : undefined;
                     const confirmed = await this.showConfirm(
                         this.t('settings_omta_confirm_title'),
                         this.t('settings_omta_confirm_download', {
                             latest: probe.latest_version || '',
                             current: probe.current_version || '',
                         }),
+                        clEl ? this.t('version_omta_update_apply') : undefined,
+                        undefined,
+                        undefined,
+                        confirmExtra,
                     );
                     if (!confirmed) {
                         setStatus(this.t('settings_omta_update_skipped'), false);
                         return;
                     }
                     const applied = await invoke('omta_update_check');
+                    if (applied && !applied.changelog && probe.changelog) {
+                        applied.changelog = probe.changelog;
+                    }
                     await this._offerOmtaHotSwap(applied, setStatus, invoke);
                     return;
                 }

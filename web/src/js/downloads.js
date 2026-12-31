@@ -1154,7 +1154,7 @@
 
     // Fill a version-row status line: text below the version number, plus an
     // optional inline action button (更新 / 下载 / 切换源) and guidance note.
-    _setVersionStatus(status, { text, detail, hint, error, actionLabel, onAction } = {}) {
+    _setVersionStatus(status, { text, detail, hint, error, actionLabel, onAction, changelog, changelogVersion } = {}) {
         if (!status || !status.isConnected) return;
         status.textContent = '';
         status.classList.toggle('error', !!error);
@@ -1180,6 +1180,10 @@
             action.addEventListener('click', () => onAction());
             status.appendChild(action);
         }
+        const clEl = changelog && typeof this._buildChangelogElement === 'function'
+            ? this._buildChangelogElement(changelog, { version: changelogVersion || '' })
+            : null;
+        if (clEl) status.appendChild(clEl);
     }
 
     // Auto-check on popup open: probe the omta OTA channel (side-effect-free —
@@ -1266,6 +1270,8 @@
             this._setVersionStatus(status, {
                 text: this.t('version_update_available', { version: probe.latest_version || probe.current_version || '' }),
                 actionLabel: this.t('version_omta_update_apply'),
+                changelog: probe.changelog || null,
+                changelogVersion: probe.latest_version || '',
                 onAction: () => this._omtaCheckFlow({
                     setStatus: (msg, isError) => this._setVersionStatus(status, { text: msg, error: isError }),
                 }),
@@ -1393,6 +1399,8 @@
                 this._setVersionStatus(status, newer ? {
                     text: this.t('version_update_available', { version: meta.project_version }),
                     actionLabel: this.t('version_omtn_update_download'),
+                    changelog: meta.changelog || null,
+                    changelogVersion: meta.project_version || '',
                     onAction: () => this._focusVersionDownloadCard(overlay),
                 } : { text: this.t('version_update_up_to_date') });
             } catch (error) {
@@ -1500,6 +1508,8 @@
             this._setVersionStatus(status, {
                 text: this.t('version_update_available', { version: (check && check.latest_version) || '' }),
                 actionLabel: hasCard ? this.t('version_omtn_update_download') : '',
+                changelog: (check && check.changelog) || null,
+                changelogVersion: (check && check.latest_version) || '',
                 onAction: hasCard ? () => this._focusVersionDownloadCard(overlay) : null,
             });
             if (hasCard) {

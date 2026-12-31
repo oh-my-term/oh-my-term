@@ -80,6 +80,31 @@ pub struct Ui {
     pub sha256: BTreeMap<String, String>,
 }
 
+/// Bilingual user-facing release notes (`zh` / `en`) embedded inside signed
+/// release metadata so upgrade prompts can show what changed in the user's
+/// language with an optional manual language toggle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BilingualChangelog {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub zh: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub en: String,
+}
+
+impl BilingualChangelog {
+    pub fn is_empty(&self) -> bool {
+        self.zh.trim().is_empty() && self.en.trim().is_empty()
+    }
+
+    pub fn into_non_empty(self) -> Option<Self> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
 /// Top-level metainfo document — schema v2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metainfo {
@@ -91,6 +116,9 @@ pub struct Metainfo {
     /// build environment can resolve one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<String>,
+    /// Optional bilingual release changelog shown to users before upgrading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<BilingualChangelog>,
     pub ui: Ui,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_sh: Option<String>,
@@ -282,6 +310,7 @@ mod tests {
             client_version: "3.26.0".to_string(),
             generated_at: "2026-04-23T09:00:00Z".to_string(),
             git_commit: None,
+            changelog: None,
             ui: Ui {
                 entry: UiEntry {
                     terminal: "ui/terminal.a1b2c3d4.html".to_string(),
