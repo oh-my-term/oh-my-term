@@ -5965,11 +5965,14 @@
         this._pendingNormalSessionKey = null;
         this._pendingSplitRestoreKey = null;
         this._pendingWindowSession = null;
+        const hasRemoteSessions = () => (this.sessions || []).some(
+            s => s && !s.is_local_page && s.session_kind !== 'page',
+        );
+        const restoredSnapshotInShow = !hasRemoteSessions() && !!this._restoreSessionSnapshot?.();
         if (this._shellInfo?.workspace_first === true
+            || restoredSnapshotInShow
             || this.sessions?.some(s => s._cachedAt)
-            || (!this.sessions?.length && this._restoreSessionSnapshot?.())
             || this._workspacePrimaryOffline) {
-            if (!this.sessions?.length) this._restoreSessionSnapshot?.();
             this.renderSessionList();
             this.renderDeviceList();
             this._hideStartupLoading();

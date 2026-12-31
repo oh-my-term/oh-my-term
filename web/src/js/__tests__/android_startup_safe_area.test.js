@@ -126,6 +126,94 @@ describe('startup sign-in verification', () => {
         expect(loadingView.style.display).toBe('none');
         expect(doc.getElementById('terminalView').style.display).toBe('block');
     });
+
+    it('restores cached remote sessions and last open session immediately even when local page sessions already populate this.sessions', async () => {
+        const { appDom } = await import('./helpers/app_dom.js');
+        const { app: domApp, document: doc, window: win } = appDom('https://server.example', { lang: 'zh' });
+        const profile = { id: 'acct-1', name: 'Personal', web_base_url: 'https://server.example', role: 'admin', needs_sign_in: false };
+        const devId = 'acct-1~dev-1';
+        const sid = `${devId}~acp-1`;
+        const localPage = { id: 'page_local_1', name: 'Local Page', session_kind: 'page', is_local_page: true, status: 'running' };
+
+        Object.assign(domApp, {
+            _hasTauriHost: true,
+            _serverUrl: '',
+            _shellInfo: { workspace_first: true, mobile_shell: true, mobile_workspace_accounts: true, local_direct_devices: true },
+            _workspaceProfiles: [profile],
+            _workspacePrimaryUnavailable: true,
+            _workspacePrimaryOffline: false,
+            devices: [{ id: devId, name: 'workstation', profile_id: profile.id, status: 'active', connected: true }],
+            sessions: [{ id: sid, device_id: devId, device_name: 'workstation', profile_id: profile.id, name: 'session-alpha', session_kind: 'acp', agent_id: 'codex', status: 'running' }],
+            _lastCatalogSync: Date.now(),
+        });
+        domApp._saveSessionSnapshot();
+        const normalKey = domApp._normalSessionStorageKey();
+        expect(normalKey).toBeTruthy();
+        win.localStorage.setItem(normalKey, sid);
+
+        // Cold start: constructor's _initPageSessions already placed a local page
+        // session into this.sessions before showTerminal() runs.
+        domApp.devices = [];
+        domApp.allDevices = [];
+        domApp.sessions = [localPage];
+        domApp._mergeLocalPageSessions = () => {
+            if (!domApp.sessions.some(s => s.id === localPage.id)) domApp.sessions.push(localPage);
+        };
+        domApp.fetchSessions = vi.fn(() => new Promise(() => {}));
+        domApp.fetchDevices = vi.fn(() => new Promise(() => {}));
+        domApp.initTerminal = vi.fn();
+        domApp.setupMobileKeys = vi.fn();
+        domApp.connectTerminal = vi.fn((id) => { domApp.currentSessionId = id; });
+        win.matchMedia = vi.fn(() => ({ matches: true, addEventListener: vi.fn() }));
+
+        domApp.showTerminal();
+        expect(doc.getElementById('loadingView').style.display).toBe('none');
+        expect(domApp.sessions.some(s => s.id === sid && s._cachedAt)).toBe(true);
+        expect(doc.getElementById('sessionList').textContent).toContain('session-alpha');
+        expect(doc.getElementById('sessionList').textContent).not.toContain('没有终端会话');
+
+        await vi.waitFor(() => expect(domApp.connectTerminal).toHaveBeenCalledWith(sid));
+    });
+
+    it('falls back to pure-JS SHA-256 when WebCrypto is unavailable and preserves snapshot while primary is offline', async () => {
+        const { appDom } = await import('./helpers/app_dom.js');
+        const { app: domApp, window: win } = appDom('https://server.example', { lang: 'zh' });
+        Object.assign(win, { TextEncoder });
+        Object.assign(domApp, {
+            _hasTauriHost: true,
+            _serverUrl: 'https://server.example',
+            _jwtToken: 'jwt-fallback-token',
+            _shellInfo: { workspace_first: true, mobile_shell: true },
+            devices: [{ id: 'd1', name: 'workstation', status: 'active', connected: true }],
+            sessions: [{ id: 'd1~s1', device_id: 'd1', name: 'Work', status: 'running' }],
+            _lastCatalogSync: Date.now(),
+        });
+        await domApp._prepareSessionSnapshot();
+        const webCryptoKey = domApp._primarySnapshot?.key;
+        expect(webCryptoKey).toMatch(/^omt\.catalog\.v1\.[0-9a-f]{64}$/);
+        domApp._saveSessionSnapshot();
+
+        // Simulate a WebView/context where crypto.subtle is unavailable:
+        // pure-JS SHA-256 must derive the exact same key and restore the snapshot.
+        const origCrypto = globalThis.crypto;
+        vi.stubGlobal('crypto', { getRandomValues: origCrypto.getRandomValues.bind(origCrypto) });
+        try {
+            await domApp._prepareSessionSnapshot();
+            expect(domApp._primarySnapshot?.key).toBe(webCryptoKey);
+        } finally {
+            vi.stubGlobal('crypto', origCrypto);
+        }
+
+        // While primary is offline with 0 loaded devices, _saveSessionSnapshot
+        // must NOT erase the persisted snapshot from localStorage.
+        domApp.devices = [];
+        domApp.sessions = [];
+        domApp._workspacePrimaryOffline = true;
+        domApp._saveSessionSnapshot();
+        expect(win.localStorage.getItem(webCryptoKey)).toBeTruthy();
+        expect(domApp._restoreSessionSnapshot()).toBe(true);
+        expect(domApp.sessions).toHaveLength(1);
+    });
 });
 
 describe('android startup safe-area and loading contract', () => {

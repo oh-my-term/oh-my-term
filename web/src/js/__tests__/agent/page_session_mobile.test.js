@@ -881,4 +881,47 @@ describe('Mobile Page Session UX, keyboard hiding, and occlusion', () => {
 
         hasFocusSpy.mockRestore();
     });
+
+    it('renderPageList does not set HTML5 draggable on rows (avoiding Android long-press ghost) and handles context menu cleanly', async () => {
+        localStorage.removeItem('omt_page_sessions_v1');
+        localStorage.removeItem('omt_page_groups_v1');
+        document.body.innerHTML = `
+            <div id="pageList"></div>
+            <div id="contextMenu" style="display:none"></div>
+            <div id="moveGroupMenu" style="display:none"></div>
+        `;
+        const app = new PageMixin();
+        app._shellInfo = { mobile_shell: true, workspace_first: true };
+        app._pageT = (k) => k;
+        app.escHtml = (s) => String(s ?? '');
+        app.escAttr = (s) => String(s ?? '');
+        app.terminals = {};
+        app.sessions = [];
+        app.renderSessionList = vi.fn();
+        app._renderSplitChrome = vi.fn();
+        app._schedulePageBoundsSync = vi.fn();
+        app._cancelLongPress = vi.fn();
+        app._setMenuAnchor = vi.fn();
+        app._clearMenuAnchor = vi.fn();
+        app.hideContextMenu = vi.fn();
+        app._hideGroupContextMenu = vi.fn();
+        app._initPageSessions();
+
+        const created = await app.createPageSession({
+            url: 'https://example.test/app',
+            name: 'Example Page',
+            open: false,
+        });
+        app.renderPageList();
+
+        const item = document.querySelector(`#pageList .session-item[data-session-id="${created.id}"]`);
+        expect(item).toBeTruthy();
+        expect(item.getAttribute('draggable')).toBeNull();
+
+        item.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 120 }));
+        const menu = document.getElementById('contextMenu');
+        expect(menu.style.display).toBe('block');
+        expect(app._cancelLongPress).toHaveBeenCalled();
+        expect(menu.querySelector('[data-page-act="copy-url"]')).toBeTruthy();
+    });
 });

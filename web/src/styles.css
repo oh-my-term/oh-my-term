@@ -1118,6 +1118,8 @@ svg[stroke="currentColor"] {
             transition: background 0.1s;
             user-select: none;
             -webkit-user-select: none;
+            -webkit-touch-callout: none;
+            -webkit-user-drag: none;
         }
         .session-item:hover,
         .session-item.ctx-anchor { background: var(--omt-accent-sheen); }
@@ -1143,6 +1145,8 @@ svg[stroke="currentColor"] {
             border-radius: 3px;
             user-select: none;
             -webkit-user-select: none;
+            -webkit-touch-callout: none;
+            -webkit-user-drag: none;
         }
         .group-header:hover,
         .group-header.ctx-anchor { background: var(--omt-accent-softer); }

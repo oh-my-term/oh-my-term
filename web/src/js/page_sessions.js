@@ -3097,6 +3097,8 @@
         const rec = this._getPageSessionRec(sessionId);
         const menu = document.getElementById('contextMenu');
         if (!rec || !menu) return;
+        this._cancelLongPress?.();
+        this._pageCtxMenuClose?.();
         this.hideContextMenu?.();
         this._hideGroupContextMenu?.();
         this.contextSessionId = sessionId;
@@ -3124,26 +3126,35 @@
         menu.classList.remove('ctx-menu-closing');
         menu.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
         menu.style.display = 'block';
-        menu.style.left = Math.round(x) + 'px';
-        menu.style.top = Math.round(y) + 'px';
+        menu.style.left = Math.max(8, Math.round(x)) + 'px';
+        menu.style.top = Math.max(8, Math.round(y)) + 'px';
         const rect = menu.getBoundingClientRect();
         if (rect.right > window.innerWidth) menu.style.left = Math.max(8, window.innerWidth - rect.width - 8) + 'px';
         if (rect.bottom > window.innerHeight) menu.style.top = Math.max(8, window.innerHeight - rect.height - 8) + 'px';
         this._schedulePageBoundsSync?.();
 
         const moveMenu = document.getElementById('moveGroupMenu');
+        let outsideTimer = null;
         const closeAll = () => {
+            if (outsideTimer) { clearTimeout(outsideTimer); outsideTimer = null; }
+            if (this._pageCtxMenuClose === closeAll) this._pageCtxMenuClose = null;
             menu.style.display = 'none';
             if (moveMenu) moveMenu.style.display = 'none';
             this._clearMenuAnchor?.();
             window.removeEventListener('pointerdown', onOutside, true);
             this._schedulePageBoundsSync?.();
         };
+        this._pageCtxMenuClose = closeAll;
         const onOutside = (ev) => {
             if (menu.contains(ev.target) || (moveMenu && moveMenu.contains(ev.target))) return;
             closeAll();
         };
-        setTimeout(() => window.addEventListener('pointerdown', onOutside, true), 0);
+        outsideTimer = setTimeout(() => {
+            outsideTimer = null;
+            if (this._pageCtxMenuClose === closeAll) {
+                window.addEventListener('pointerdown', onOutside, true);
+            }
+        }, 0);
 
         menu.querySelector('[data-page-act="rename"]')?.addEventListener('click', async () => {
             closeAll();
@@ -3292,6 +3303,8 @@
         list.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
         list.scrollTop = scrollTop;
 
+        this._setupPageListDragDrop?.(list);
+
         for (const hdr of list.querySelectorAll('.page-group-header')) {
             const gk = hdr.getAttribute('data-page-group') ?? '';
             hdr.addEventListener('click', () => this._togglePageGroupCollapse(gk));
@@ -3305,46 +3318,117 @@
                 hdr.addEventListener('contextmenu', (ev) => {
                     ev.preventDefault();
                     ev.stopPropagation();
+                    this._cancelPageGroupLongPress?.();
                     this.showPageGroupContextMenu(gk, ev.clientX, ev.clientY, hdr);
                 });
+                hdr.addEventListener('touchstart', (ev) => {
+                    if (!ev.touches?.[0]) return;
+                    this._cancelPageGroupLongPress?.();
+                    const touch = ev.touches[0];
+                    const tx = touch.clientX, ty = touch.clientY;
+                    this._pageGroupLongPressTimer = setTimeout(() => {
+                        this._pageGroupLongPressTimer = null;
+                        this._longPressClickPending = true;
+                        this.showPageGroupContextMenu(gk, tx, ty, hdr);
+                    }, 500);
+                }, { passive: true });
+                hdr.addEventListener('touchmove', () => this._cancelPageGroupLongPress?.(), { passive: true });
+                hdr.addEventListener('touchend', () => this._cancelPageGroupLongPress?.(), { passive: true });
+                hdr.addEventListener('touchcancel', () => this._cancelPageGroupLongPress?.(), { passive: true });
             }
-            hdr.addEventListener('dragover', (ev) => {
-                ev.preventDefault();
-                hdr.classList.add('is-drop-target');
-            });
-            hdr.addEventListener('dragleave', () => hdr.classList.remove('is-drop-target'));
-            hdr.addEventListener('drop', (ev) => {
-                ev.preventDefault();
-                hdr.classList.remove('is-drop-target');
-                const draggedSid = ev.dataTransfer?.getData('text/plain') || this._draggingPageSessionId;
-                this._draggingPageSessionId = null;
-                if (draggedSid && this._isPageSession?.(draggedSid)) {
-                    this._movePageSessionToGroup(draggedSid, gk);
-                }
-            });
         }
 
         for (const item of list.querySelectorAll('.session-item')) {
             const sid = item.dataset.sessionId || item.getAttribute('data-arg-id');
             if (!sid) continue;
-            item.setAttribute('draggable', 'true');
-            item.addEventListener('dragstart', (ev) => {
-                this._draggingPageSessionId = sid;
-                try { ev.dataTransfer?.setData('text/plain', sid); } catch (_) {}
-            });
-            item.addEventListener('dragend', () => {
-                this._draggingPageSessionId = null;
-                list.querySelectorAll('.page-group-header.is-drop-target').forEach(el => el.classList.remove('is-drop-target'));
-            });
+            // Never set HTML5 draggable="true" on the row: Android Chromium
+            // turns a touch long-press on a draggable element into a native
+            // drag-and-drop preview ghost that fights the context menu.
+            // Desktop drag-to-group uses mouse pointer events on .drag-handle.
             item.addEventListener('click', (ev) => {
-                if (ev.target.closest?.('button')) return;
+                if (ev.target.closest?.('button, .drag-handle')) return;
                 ev.stopPropagation();
                 void this.showPageSession(sid, { openInSplit: !!this._splitView, focus: true });
             });
             item.addEventListener('contextmenu', (ev) => {
+                if (ev.target.closest?.('.drag-handle')) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    return;
+                }
                 ev.preventDefault();
                 ev.stopPropagation();
+                this._cancelLongPress?.();
                 this.showPageContextMenu(sid, ev.clientX, ev.clientY, item);
             });
         }
+    }
+
+    _cancelPageGroupLongPress() {
+        if (this._pageGroupLongPressTimer) {
+            clearTimeout(this._pageGroupLongPressTimer);
+            this._pageGroupLongPressTimer = null;
+        }
+    }
+
+    _setupPageListDragDrop(list) {
+        if (!list || list._omtPageDragInstalled) return;
+        list._omtPageDragInstalled = true;
+        let dragEl = null;
+        let dragSid = null;
+        let pointerId = null;
+
+        const clearTargets = () => {
+            list.querySelectorAll('.page-group-header.is-drop-target')
+                .forEach(el => el.classList.remove('is-drop-target'));
+        };
+        const endDrag = () => {
+            if (!dragEl) return;
+            dragEl.classList.remove('dragging');
+            clearTargets();
+            dragEl = null;
+            dragSid = null;
+            pointerId = null;
+        };
+
+        list.addEventListener('pointerdown', (ev) => {
+            if (ev.pointerType && ev.pointerType !== 'mouse') return;
+            const handle = ev.target.closest?.('.drag-handle');
+            if (!handle) return;
+            const item = handle.closest?.('.session-item');
+            const sid = item?.dataset?.sessionId || item?.getAttribute?.('data-arg-id');
+            if (!item || !sid || !this._isPageSession?.(sid)) return;
+            dragEl = item;
+            dragSid = sid;
+            pointerId = ev.pointerId;
+            item.classList.add('dragging');
+            try { list.setPointerCapture(pointerId); } catch (_) {}
+            ev.preventDefault();
+        });
+
+        list.addEventListener('pointermove', (ev) => {
+            if (!dragEl || ev.pointerId !== pointerId) return;
+            const under = document.elementFromPoint(ev.clientX, ev.clientY);
+            const hdr = under?.closest?.('.page-group-header');
+            clearTargets();
+            if (hdr && list.contains(hdr)) hdr.classList.add('is-drop-target');
+            ev.preventDefault();
+        });
+
+        const finishDrop = (ev) => {
+            if (!dragSid || ev.pointerId !== pointerId) return;
+            const sid = dragSid;
+            const under = document.elementFromPoint(ev.clientX, ev.clientY);
+            const hdr = under?.closest?.('.page-group-header');
+            try { list.releasePointerCapture(pointerId); } catch (_) {}
+            endDrag();
+            if (hdr && list.contains(hdr)) {
+                const gk = hdr.getAttribute('data-page-group') ?? '';
+                this._movePageSessionToGroup(sid, gk);
+            }
+        };
+        list.addEventListener('pointerup', finishDrop);
+        list.addEventListener('pointercancel', (ev) => {
+            if (dragEl && ev.pointerId === pointerId) endDrag();
+        });
     }
