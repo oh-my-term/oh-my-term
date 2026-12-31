@@ -170,7 +170,7 @@ describe('startup sign-in verification', () => {
         expect(doc.getElementById('loadingView').style.display).toBe('none');
         expect(domApp.sessions.some(s => s.id === sid && s._cachedAt)).toBe(true);
         expect(doc.getElementById('sessionList').textContent).toContain('session-alpha');
-        expect(doc.getElementById('sessionList').textContent).not.toContain('没有终端会话');
+        expect(doc.getElementById('sessionList').textContent).not.toContain('暂无会话');
 
         await vi.waitFor(() => expect(domApp.connectTerminal).toHaveBeenCalledWith(sid));
     });

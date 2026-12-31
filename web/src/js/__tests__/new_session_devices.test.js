@@ -104,6 +104,44 @@ describe('New Session device picker', () => {
         expect(app.sessions[0]).toEqual(live);
     });
 
+    it('publishes fast device sessions incrementally without waiting for a slow sibling device', async () => {
+        const fastTarget = { deviceId: 'fast' };
+        const slowTarget = { deviceId: 'slow' };
+        const fastLive = { id: 'fast~s1', device_id: 'fast', name: 'Fast Live', session_kind: 'acp', status: 'running' };
+        const fastNew = { id: 'fast~s2', device_id: 'fast', name: 'Fast New', session_kind: 'acp', status: 'running' };
+        const slowCached = { id: 'slow~s1', device_id: 'slow', name: 'Slow Cached', session_kind: 'acp', status: 'running', _cachedAt: 100 };
+        app.devices = [
+            { id: 'fast', name: 'workstation', connected: false, _cachedAt: 100 },
+            { id: 'slow', name: 'phone-a', connected: false, _cachedAt: 100 },
+        ];
+        app.sessions = [
+            { ...fastLive, _cachedAt: 100 },
+            slowCached,
+        ];
+        app._isDeviceTrustedInKnownHosts = () => true;
+        let renderCalls = 0;
+        app.renderSessionList = () => { renderCalls++; };
+        app._sessionsRequestSeq = 5;
+        let resolveSlow;
+        app._deviceSessionApi = (t) => (t.deviceId === 'fast'
+            ? Promise.resolve([fastLive, fastNew])
+            : new Promise((resolve) => { resolveSlow = resolve; }));
+
+        const fastPromise = app._listDeviceSessions(fastTarget, '/api/v1/terminal/sessions');
+        const slowPromise = app._listDeviceSessions(slowTarget, '/api/v1/terminal/sessions');
+        await fastPromise;
+
+        // Fast device sessions are already live and rendered while slow device is still pending.
+        expect(app.sessions.filter(s => s.device_id === 'fast')).toEqual([fastLive, fastNew]);
+        expect(app.sessions.find(s => s.id === 'slow~s1')?._cachedAt).toBe(100);
+        expect(app.devices.find(d => d.id === 'fast')?._cachedAt).toBeUndefined();
+        expect(app.devices.find(d => d.id === 'fast')?.connected).toBe(true);
+        expect(renderCalls).toBe(1);
+
+        resolveSlow([{ ...slowCached, _cachedAt: undefined }]);
+        await slowPromise;
+    });
+
     it('rechecks a restored terminal during polling backoff and attaches only after a live reply', async () => {
         const live = { id: 'd~bash', device_id: 'd', status: 'running' };
         app.sessions = [{ ...live, _cachedAt: 123, session_kind: 'terminal' }];

@@ -1951,31 +1951,73 @@
         const scope = this._sessionListScope?.();
         const push = this._deviceCatalogPushSeq?.get(target.deviceId);
         const listing = this._deviceSessionApi(target, 'GET', path).then(rows => {
-            // A slow unrelated device should not hold a verified preview offline.
-            // Only replace existing previews. The full refresh owns pruning.
-            if (requestSeq === this._sessionsRequestSeq && scope === this._sessionListScope?.()
+            // Publish this device's live sessions incrementally as soon as it
+            // responds so a slow/offline/DERP sibling never holds fast devices
+            // in read-only cached state. Full fetchSessions() still owns
+            // cross-device pruning and snapshot persistence.
+            if (path === '/api/v1/terminal/sessions' && Array.isArray(rows)
+                && requestSeq === this._sessionsRequestSeq && scope === this._sessionListScope?.()
                 && push === this._deviceCatalogPushSeq?.get(target.deviceId)
                 && (!this._workspacePrimaryUnavailable || target.profileId)) {
+                const liveRows = rows.filter(row => row && !row._cachedAt && row.device_id === target.deviceId);
                 let resumed = false;
-                for (const row of rows) {
-                    if (row._cachedAt || row.device_id !== target.deviceId || !this.terminals?.[row.id]?.snapshotPreview) continue;
-                    const index = this.sessions.findIndex(old => old.id === row.id
-                        && old.device_id === row.device_id && old._cachedAt
-                        && (old.session_kind || 'terminal') === (row.session_kind || 'terminal'));
-                    if (index < 0) continue;
-                    this.sessions[index] = row;
-                    resumed = true;
+                for (const row of liveRows) {
+                    if (!this.terminals?.[row.id]?.snapshotPreview) continue;
+                    const old = (this.sessions || []).find(s => s && s.id === row.id
+                        && s.device_id === row.device_id && s._cachedAt
+                        && (s.session_kind || 'terminal') === (row.session_kind || 'terminal'));
+                    if (old) resumed = true;
                 }
-                if (resumed) this._resumeSnapshotViews?.();
-                this._refreshSnapshotNotices?.();
+                if (rows.length === 0 || liveRows.length > 0) {
+                    const current = Array.isArray(this.sessions) ? this.sessions : [];
+                    const prevForDevice = current.filter(s => s && s.device_id === target.deviceId);
+                    const hadCached = prevForDevice.some(s => s._cachedAt);
+                    const changed = hadCached
+                        || prevForDevice.length !== liveRows.length
+                        || liveRows.some((r, idx) => prevForDevice[idx]?.id !== r.id
+                            || prevForDevice[idx]?.status !== r.status
+                            || prevForDevice[idx]?.agent_state !== r.agent_state);
+                    if (changed || prevForDevice.length > 0 || liveRows.length > 0) {
+                        const next = [];
+                        let inserted = false;
+                        for (const s of current) {
+                            if (s && s.device_id === target.deviceId) {
+                                if (!inserted) {
+                                    next.push(...liveRows);
+                                    inserted = true;
+                                }
+                                continue;
+                            }
+                            next.push(s);
+                        }
+                        if (!inserted && liveRows.length) next.push(...liveRows);
+                        this.sessions = next;
+                        this._mergeLocalPageSessions?.();
+                    }
+                    const devRow = (this.devices || []).find(d => d && d.id === target.deviceId);
+                    if (devRow && devRow._cachedAt) {
+                        delete devRow._cachedAt;
+                        devRow.connected = true;
+                    }
+                    if (resumed) this._resumeSnapshotViews?.();
+                    this._resumeWindowSession?.();
+                    if (this._pendingNormalSessionKey) this._restoreRememberedNormalSession?.(this._pendingNormalSessionKey);
+                    if (changed) this.renderSessionList?.();
+                    else this._refreshSnapshotNotices?.();
+                } else {
+                    if (resumed) this._resumeSnapshotViews?.();
+                    this._refreshSnapshotNotices?.();
+                }
             }
             return rows;
         }).catch(error => {
             if (!target.relay && error?.e2eRejectDetails?.kind === 'authorized_keys_missing'
                 && !this._hasLiveDeviceMux?.(target.deviceId)) {
                 this._promptCatalogAuthorization(target, error.e2eRejectDetails, true);
+                this._refreshSnapshotNotices?.();
                 return retained();
             }
+            this._refreshSnapshotNotices?.();
             return unavailable();
         });
         // Keep the authenticated request alive for the confirmation dialog.
