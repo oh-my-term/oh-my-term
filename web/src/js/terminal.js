@@ -5615,6 +5615,11 @@
                         'sync', 'history_page', 'history_detail', 'refresh_quota',
                         'sub_term_open', 'sub_term_input', 'sub_term_resize', 'sub_term_close',
                     ].includes(cmd?.op);
+                    if (!readOnly && this._splitView && this.currentSessionId !== sessionId
+                        && this._splitView.panes.get(sessionId)?.minimized === false
+                        && this._splitMayOpen?.(sessionId) && !entry.splitFrozen) {
+                        this._splitActivate?.(sessionId);
+                    }
                     const payload = JSON.stringify(cmd);
                     return new Promise((resolve) => {
                         const queued = readOnly

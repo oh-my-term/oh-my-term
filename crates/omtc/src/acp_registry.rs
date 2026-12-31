@@ -971,7 +971,15 @@ fn prepare_codex_model_catalog_for_proxy(proxy_env: &mut HashMap<String, String>
     else {
         return;
     };
-    let Some(mut custom_entry) = models.first().cloned() else {
+    let Some(mut custom_entry) = models
+        .iter()
+        .find(|m| {
+            m.get("use_responses_lite").and_then(serde_json::Value::as_bool) != Some(true)
+                && m.get("tool_mode").is_none_or(serde_json::Value::is_null)
+        })
+        .or_else(|| models.first())
+        .cloned()
+    else {
         return;
     };
     let Some(obj) = custom_entry.as_object_mut() else {
@@ -984,6 +992,15 @@ fn prepare_codex_model_catalog_for_proxy(proxy_env: &mut HashMap<String, String>
     obj.insert("auto_compact_token_limit".into(), serde_json::json!(compact_limit));
     obj.insert("visibility".into(), serde_json::json!("list"));
     obj.insert("supported_in_api".into(), serde_json::json!(true));
+    // Custom proxy models speak standard OpenAI Responses (and may bridge to
+    // Anthropic Messages), never OpenAI's proprietary code_mode / responses_lite
+    // (`additional_tools`) or WebSocket transport.
+    obj.insert("tool_mode".into(), serde_json::Value::Null);
+    obj.insert("use_responses_lite".into(), serde_json::json!(false));
+    obj.insert("prefer_websockets".into(), serde_json::json!(false));
+    obj.insert("multi_agent_version".into(), serde_json::Value::Null);
+    obj.insert("allow_only_chatgpt_workspace_executor".into(), serde_json::json!(false));
+    obj.insert("allow_only_codex_cloud_agent_orchestrator".into(), serde_json::json!(false));
     if let Some(existing) = models
         .iter_mut()
         .find(|m| m.get("slug").and_then(serde_json::Value::as_str) == Some(model_slug))
@@ -1937,16 +1954,34 @@ fn codex_model_catalog_generated_from_embedded_catalog_when_ctx_exceeds_272k() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("fake-codex");
     let embedded = serde_json::json!({
-        "models": [{
-            "slug": "gpt-builtin",
-            "display_name": "GPT Builtin",
-            "context_window": 272000,
-            "max_context_window": 872000,
-            "auto_compact_token_limit": null,
-            "model_messages": { "instructions_template": "Built-in Codex system prompt" },
-            "visibility": "list",
-            "supported_in_api": true
-        }]
+        "models": [
+            {
+                "slug": "gpt-code-mode",
+                "display_name": "GPT Code Mode",
+                "tool_mode": "code_mode_only",
+                "use_responses_lite": true,
+                "prefer_websockets": true,
+                "context_window": 272000,
+                "max_context_window": 872000,
+                "auto_compact_token_limit": null,
+                "model_messages": { "instructions_template": "Code mode prompt" },
+                "visibility": "list",
+                "supported_in_api": true
+            },
+            {
+                "slug": "gpt-standard",
+                "display_name": "GPT Standard",
+                "tool_mode": null,
+                "use_responses_lite": false,
+                "prefer_websockets": true,
+                "context_window": 272000,
+                "max_context_window": 272000,
+                "auto_compact_token_limit": null,
+                "model_messages": { "instructions_template": "Built-in Codex system prompt" },
+                "visibility": "list",
+                "supported_in_api": true
+            }
+        ]
     });
     let mut payload = b"\x7fELFfake-header-bytes".to_vec();
     payload.extend_from_slice(serde_json::to_string_pretty(&embedded).unwrap().as_bytes());
@@ -1976,11 +2011,14 @@ fn codex_model_catalog_generated_from_embedded_catalog_when_ctx_exceeds_272k() {
     let catalog: serde_json::Value =
         serde_json::from_slice(&std::fs::read(catalog_path).unwrap()).unwrap();
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models.len(), 2, "custom model must be added alongside built-in models");
+    assert_eq!(models.len(), 3, "custom model must be added alongside built-in models");
     assert_eq!(models[0]["slug"], "deepseek-v4.1-flash");
     assert_eq!(models[0]["context_window"], 1048576);
     assert_eq!(models[0]["max_context_window"], 1048576);
     assert_eq!(models[0]["auto_compact_token_limit"], 1048576);
+    assert_eq!(models[0]["tool_mode"], serde_json::Value::Null);
+    assert_eq!(models[0]["use_responses_lite"], false);
+    assert_eq!(models[0]["prefer_websockets"], false);
     assert_eq!(
         models[0]["model_messages"]["instructions_template"],
         "Built-in Codex system prompt"

@@ -2250,6 +2250,8 @@ export const OMT_I18N_DICTIONARIES = {
         acp_send_timeout: { en: 'No confirmation received yet; your message is still in the input box.', zh: '等待发送确认超时，消息仍保留在输入框中，请检查连接后重试。' },
         acp_send_prompt: { en: 'Send prompt', zh: '发送指令' },
         acp_stop: { en: 'Stop', zh: '停止' },
+        acp_stopping: { en: 'Stopping…', zh: '停止中…' },
+        acp_stop_failed: { en: 'Could not send stop request (session disconnected or read-only).', zh: '无法发送停止请求（会话未连接或处于只读状态）。' },
         acp_stop_turn: { en: 'Stop current turn', zh: '停止当前轮次' },
         acp_history_more: { en: 'Load earlier messages', zh: '查看更早的消息' },
         acp_history_connecting: { en: 'Connecting to device…', zh: '正在连接设备…' },

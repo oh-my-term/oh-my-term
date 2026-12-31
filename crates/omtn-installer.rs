@@ -600,10 +600,11 @@ fn derive_artifact_url(metainfo_url: &str, artifact_key: &str) -> Result<String,
                 .and_then(|u| u.rsplit('/').next())
                 .unwrap_or("");
             // Android mirrors, flat `/dist` catalogs, versioned `metainfo-v*.json`
-            // catalogs, and `/releases/download/v<ver>/metainfo.json` symlinks all
-            // host artifacts directly beside the verified catalog.
+            // catalogs, and `/releases/latest/download` or `/releases/download/v<ver>`
+            // symlinks all host artifacts directly beside the verified catalog.
             if (artifact_key.starts_with("omtn-android-") && artifact_key.ends_with(".apk"))
                 || base.ends_with("/dist")
+                || base.ends_with("/releases/latest/download")
                 || base.contains("/releases/download/")
                 || catalog_file.starts_with("metainfo-v")
             {
@@ -1615,14 +1616,23 @@ mod tests {
             .unwrap(),
             "https://omt.example.com/omt/dist/omtn-desktop-macos-arm64-v3.86.30.app.tar.gz"
         );
-        // A GitHub-adjacent but non-official catalog URL is still dist.
+        // GitHub-style `/releases/latest/download` catalogs (including omtd compat
+        // mirrors) serve artifacts directly beside metainfo.json without `/dist/`.
         assert_eq!(
             derive_artifact_url(
                 "https://github.com/acme/release-omtc/releases/latest/download/metainfo.json",
                 "omtc-linux-amd64-v3.86.30.gz"
             )
             .unwrap(),
-            "https://github.com/acme/release-omtc/releases/latest/download/dist/omtc-linux-amd64-v3.86.30.gz"
+            "https://github.com/acme/release-omtc/releases/latest/download/omtc-linux-amd64-v3.86.30.gz"
+        );
+        assert_eq!(
+            derive_artifact_url(
+                "https://mirror.example.com/share/omtd/releases/latest/download/metainfo.json",
+                "omtn-desktop-macos-arm64-v5.14.0.app.tar.gz"
+            )
+            .unwrap(),
+            "https://mirror.example.com/share/omtd/releases/latest/download/omtn-desktop-macos-arm64-v5.14.0.app.tar.gz"
         );
         // No slash in the URL: still an error, exactly as before.
         assert!(derive_artifact_url("no-slash", "omtc-linux-amd64-v1.gz").is_err());

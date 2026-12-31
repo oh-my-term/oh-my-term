@@ -3409,10 +3409,37 @@ export class AcpSessionView {
         this.expandBtn.addEventListener('click', () => this._setComposerFullscreen(!this.composerFullscreen));
 
         this.stopBtn = this._node('button', 'acp-stop-btn', this._tr('acp_stop', 'Stop'));
+        this.stopBtn.type = 'button';
         this.stopBtn.title = this._tr('acp_stop_turn', 'Stop current turn');
         this.stopBtn.hidden = true;
         this.stopBtn.addEventListener('click', () => {
-            this.sendCommand({ op: 'cancel' });
+            if (this._stopPendingTimer) {
+                clearTimeout(this._stopPendingTimer);
+                this._stopPendingTimer = null;
+            }
+            this._stopPending = true;
+            this._syncActionButton();
+            this._stopPendingTimer = setTimeout(() => {
+                this._stopPendingTimer = null;
+                if (this._stopPending) {
+                    this._stopPending = false;
+                    this._syncActionButton();
+                }
+            }, 4000);
+            Promise.resolve(this.sendCommand({ op: 'cancel' })).then((sent) => {
+                if (sent === false) {
+                    if (this._stopPendingTimer) {
+                        clearTimeout(this._stopPendingTimer);
+                        this._stopPendingTimer = null;
+                    }
+                    this._stopPending = false;
+                    this._syncActionButton();
+                    this.showToast?.(
+                        this._tr('acp_stop_failed', 'Could not send stop request (session disconnected or read-only).'),
+                        3000,
+                    );
+                }
+            }).catch(() => {});
         });
 
         this.actionBtn = this._node('button', 'acp-send-btn', this._tr('acp_send', 'Send'));
@@ -3636,9 +3663,20 @@ export class AcpSessionView {
         const sending = Boolean(this._sendingPrompt);
         const sendingUi = sending || uploadingAny;
         const hasDraft = Boolean(this.textarea.value.trim() || this.pendingAttachments.length > 0);
+        if (!running && this._stopPending) {
+            this._stopPending = false;
+            if (this._stopPendingTimer) {
+                clearTimeout(this._stopPendingTimer);
+                this._stopPendingTimer = null;
+            }
+        }
         if (this.stopBtn) {
             this.stopBtn.hidden = !running;
             this.stopBtn.disabled = !running;
+            this.stopBtn.textContent = this._stopPending
+                ? this._tr('acp_stopping', 'Stopping…')
+                : this._tr('acp_stop', 'Stop');
+            this.stopBtn.classList.toggle('is-stopping', Boolean(running && this._stopPending));
             if (this._taskPanel && (this._taskPanel.dirty || this._taskPanel.running !== running)) {
                 this._taskPanel.dirty = false;
                 this._taskPanel.running = running;
@@ -13514,6 +13552,10 @@ export class AcpSessionView {
         if (this._retryCountdownTimer) {
             clearInterval(this._retryCountdownTimer);
             this._retryCountdownTimer = null;
+        }
+        if (this._stopPendingTimer) {
+            clearTimeout(this._stopPendingTimer);
+            this._stopPendingTimer = null;
         }
         this._hideAtPopup();
         this._atDirCache.clear();

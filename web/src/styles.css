@@ -17386,6 +17386,11 @@ ol.acp-md-list ol.acp-md-list ol.acp-md-list { list-style-type: lower-roman; }
     background: var(--omt-muted-bg);
     color: var(--omt-muted);
     border: 1px solid var(--omt-border-soft);
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+    word-break: break-word;
 }
 .acp-system-banner.level-error {
     background: var(--omt-danger-bg);
