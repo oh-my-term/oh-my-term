@@ -5696,6 +5696,34 @@ class RustWebViewClient(webView: RustWebView, context: Context): WebViewClient()
         webview_client_patch_under_test::patch_external_app_launch(&mut content);
     }
 
+    #[test]
+    fn media_range_stream_patch_wraps_206_and_is_idempotent_with_external_app_patch() {
+        let mut patched = WRY_WEBVIEW_CLIENT_TEMPLATE.replacen(
+            "        lastInterceptedUrl = request.url\n        return null\n",
+            "        lastInterceptedUrl = request.url\n        return if (assetLoader != null) {\n            assetLoader.shouldInterceptRequest(request.url)\n        } else {\n            val rustWebView = view as RustWebView\n            val response = Rust.handleRequest(rustWebView.id, request, rustWebView.isDocumentStartScriptEnabled)\n            if (response != null) {\n                if (response.responseHeaders != null) {\n                    response.responseHeaders[\"Cache-Control\"] = \"no-store\"\n                } else {\n                    response.responseHeaders = mapOf(\"Cache-Control\" to \"no-store\")\n                }\n            }\n            interceptedState[request.url.toString()] = response != null\n            return response\n        }\n",
+            1,
+        );
+        webview_client_patch_under_test::patch_external_app_launch(&mut patched);
+        webview_client_patch_under_test::patch_media_range_stream(&mut patched);
+
+        assert!(patched.contains("wrapPreSlicedMediaRangeResponse(request, response)"));
+        assert!(patched.contains("private class PreSlicedRangeInputStream("));
+        assert!(patched.contains("host != \"omt-media.localhost\""));
+        assert_eq!(
+            patched.matches("private class PreSlicedRangeInputStream(").count(),
+            1
+        );
+        assert_eq!(
+            patched.matches("wrapPreSlicedMediaRangeResponse(request, response)").count(),
+            1
+        );
+
+        let mut twice = patched.clone();
+        webview_client_patch_under_test::patch_external_app_launch(&mut twice);
+        webview_client_patch_under_test::patch_media_range_stream(&mut twice);
+        assert_eq!(patched, twice, "both patches together must be idempotent");
+    }
+
     /// codex r1（issue #16 W5-09）：解锁成功是受保护容器唯一能被证明的时刻——
     /// 解锁命令要把这个已被证明的口令交给退役扫描（尽力而为，存疑即保留）。
     #[test]
