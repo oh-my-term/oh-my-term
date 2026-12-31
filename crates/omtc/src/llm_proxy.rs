@@ -64,9 +64,19 @@ struct ProxySessionLease {
     http: reqwest::Client,
     session_id: String,
     agent_id: String,
+    selected_model: Option<String>,
     provider: LlmProviderConfig,
     gemini_usage: Option<gemini::UsageSlot>,
     _temp_agent_dir: Option<tempfile::TempDir>,
+}
+
+struct ResolvedProxyLease {
+    provider: LlmProviderConfig,
+    session_id: String,
+    agent_id: String,
+    selected_model: Option<String>,
+    gemini_usage: Option<gemini::UsageSlot>,
+    http: reqwest::Client,
 }
 
 fn expand_session_headers(
@@ -240,6 +250,10 @@ impl LlmProxy {
                     session_id: session_id.to_string(),
                     gemini_usage: routed_model.as_ref().map(|_| gemini::UsageSlot::default()),
                     agent_id: agent_norm,
+                    selected_model: selected_model
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                     provider,
                     _temp_agent_dir: temp_agent_dir,
                 },
@@ -394,19 +408,113 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
 fn lookup_lease(
     leases: &Arc<Mutex<HashMap<String, ProxySessionLease>>>,
     candidate: &str,
-) -> Option<(LlmProviderConfig, String, Option<gemini::UsageSlot>, reqwest::Client)> {
+) -> Option<ResolvedProxyLease> {
     let guard = leases.lock().unwrap_or_else(|e| e.into_inner());
     for (tok, lease) in guard.iter() {
         if ct_eq_str(tok, candidate) {
-            return Some((
-                lease.provider.clone(),
-                lease.session_id.clone(),
-                lease.gemini_usage.clone(),
-                lease.http.clone(),
-            ));
+            return Some(ResolvedProxyLease {
+                provider: lease.provider.clone(),
+                session_id: lease.session_id.clone(),
+                agent_id: lease.agent_id.clone(),
+                selected_model: lease.selected_model.clone(),
+                gemini_usage: lease.gemini_usage.clone(),
+                http: lease.http.clone(),
+            });
         }
     }
     None
+}
+
+fn is_codex_openai_model_slug(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-")
+        || lower.starts_with("codex-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+}
+
+fn resolve_provider_fallback_model<'a>(
+    provider: &'a LlmProviderConfig,
+    selected_model: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(sel) = selected_model.map(str::trim).filter(|s| !s.is_empty())
+        && (provider.models.is_empty()
+            || provider.find_model(sel).is_some()
+            || provider.default_model.as_deref() == Some(sel))
+    {
+        return Some(sel);
+    }
+    provider
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            provider
+                .models
+                .first()
+                .map(|m| m.id.trim())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Rewrite agent-internal / stale rollout model slugs (e.g. `gpt-6.3-astra`
+/// during pre-turn compaction of a forked OpenAI Codex rollout, or
+/// `codex-auto-review` for Codex's guardian thread) to the provider's active
+/// model when the requested slug is not supported by this provider.
+fn rewrite_unsupported_provider_model(
+    agent_id: &str,
+    provider: &LlmProviderConfig,
+    selected_model: Option<&str>,
+    body: &mut Vec<u8>,
+) {
+    let Some(fallback) = resolve_provider_fallback_model(provider, selected_model) else {
+        return;
+    };
+    let first_non_ws = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if first_non_ws != Some(b'{') {
+        return;
+    }
+    let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return;
+    };
+    let Some(req_model) = payload
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if req_model == fallback {
+        return;
+    }
+    let should_rewrite = if !provider.models.is_empty() {
+        provider.find_model(req_model).is_none()
+            && provider.default_model.as_deref() != Some(req_model)
+    } else if agent_id == "codex" {
+        req_model.eq_ignore_ascii_case("codex-auto-review")
+            || (provider.protocol == LlmProtocol::Anthropic
+                && is_codex_openai_model_slug(req_model)
+                && !is_codex_openai_model_slug(fallback))
+    } else {
+        false
+    };
+    if !should_rewrite {
+        return;
+    }
+    tracing::debug!(
+        agent = agent_id,
+        provider = %provider.id,
+        requested = req_model,
+        rewritten = fallback,
+        "rewrote unsupported model slug to active provider model"
+    );
+    payload["model"] = serde_json::json!(fallback);
+    if let Ok(rewritten) = serde_json::to_vec(&payload) {
+        *body = rewritten;
+    }
 }
 
 fn is_opencode_ai_base_url(base_url: &str) -> bool {
@@ -608,7 +716,15 @@ async fn handle_proxy_conn(
         request_error(reader.get_mut(), gemini_path, 401, "missing proxy virtual token").await;
         return Ok(());
     };
-    let Some((provider, lease_session_id, gemini_route, http)) = lookup_lease(&leases, token) else {
+    let Some(ResolvedProxyLease {
+        provider,
+        session_id: lease_session_id,
+        agent_id: lease_agent_id,
+        selected_model: lease_selected_model,
+        gemini_usage: gemini_route,
+        http,
+    }) = lookup_lease(&leases, token)
+    else {
         request_error(
             reader.get_mut(),
             gemini_path,
@@ -620,7 +736,7 @@ async fn handle_proxy_conn(
     };
 
     let body_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let body = if is_chunked {
+    let mut body = if is_chunked {
         match tokio::time::timeout_at(body_deadline, read_chunked_body(&mut reader)).await {
             Ok(Ok(b)) => b,
             Ok(Err(msg)) if msg.contains("limit") || msg.contains("too large") => {
@@ -662,6 +778,15 @@ async fn handle_proxy_conn(
         return gemini::serve(
             reader.get_mut(), client, &provider, &lease_session_id, (&method, raw_target), &body, usage,
         ).await;
+    }
+
+    if method == reqwest::Method::POST && !body.is_empty() {
+        rewrite_unsupported_provider_model(
+            &lease_agent_id,
+            &provider,
+            lease_selected_model.as_deref(),
+            &mut body,
+        );
     }
 
     // Compose upstream URL cleanly without double version prefix when base_url
@@ -2361,5 +2486,79 @@ mod tests {
         assert!(built.headers().get("proxy-authorization").is_none());
         assert!(built.headers().get("x-hop-secret").is_none());
         assert_eq!(built.headers().get("user-agent").unwrap(), "pi/1.12.0");
+    }
+
+    #[test]
+    fn rewrites_unsupported_codex_models_for_provider_lease_without_breaking_configured_models() {
+        let provider = LlmProviderConfig {
+            id: "opencode".into(),
+            name: "opencode".into(),
+            protocol: LlmProtocol::Anthropic,
+            base_url: "https://opencode.ai/inference/go/anthropic".into(),
+            api_key: "k".into(),
+            default_model: Some("deepseek-v4.1-flash".into()),
+            max_context_window: Some(1_048_576),
+            models: vec![
+                LlmProviderModelConfig {
+                    id: "deepseek-v4.1-flash".into(),
+                    display_name: "deepseek-v4.1-flash".into(),
+                    supports_vision: true,
+                    thinking_levels: Vec::new(),
+                    default_thinking_level: None,
+                    context_window: Some(1_048_576),
+                    effective_context_window: None,
+                    max_output_tokens: Some(131_072),
+                },
+                LlmProviderModelConfig {
+                    id: "glm-5".into(),
+                    display_name: "glm-5".into(),
+                    supports_vision: false,
+                    thinking_levels: Vec::new(),
+                    default_thinking_level: None,
+                    context_window: None,
+                    effective_context_window: None,
+                    max_output_tokens: None,
+                },
+            ],
+            agents: Vec::new(),
+            custom_headers: HashMap::new(),
+            extra_env: HashMap::new(),
+            extra_args: Vec::new(),
+            source: "local".into(),
+        };
+
+        // Stale OpenAI rollout model during Codex compaction -> rewritten to active model.
+        let mut compact_body = br#"{"model":"gpt-6.3-astra","input":"compact"}"#.to_vec();
+        rewrite_unsupported_provider_model("codex", &provider, None, &mut compact_body);
+        let parsed: serde_json::Value = serde_json::from_slice(&compact_body).unwrap();
+        assert_eq!(parsed["model"], "deepseek-v4.1-flash");
+
+        // Codex auto-review guardian model -> rewritten to selected model when set.
+        let mut review_body = br#"{"model":"codex-auto-review","input":"review"}"#.to_vec();
+        rewrite_unsupported_provider_model("codex", &provider, Some("glm-5"), &mut review_body);
+        let parsed: serde_json::Value = serde_json::from_slice(&review_body).unwrap();
+        assert_eq!(parsed["model"], "glm-5");
+
+        // Explicitly configured alternate model on the same provider -> preserved!
+        let mut alt_body = br#"{"model":"glm-5","input":"hi"}"#.to_vec();
+        rewrite_unsupported_provider_model("codex", &provider, None, &mut alt_body);
+        let parsed: serde_json::Value = serde_json::from_slice(&alt_body).unwrap();
+        assert_eq!(parsed["model"], "glm-5");
+
+        // Provider with empty model catalog (free-form OpenAI gateway) -> preserves custom model,
+        // but Anthropic Codex lease still rewrites stale OpenAI slugs.
+        let mut free_anthropic = provider.clone();
+        free_anthropic.models.clear();
+        let mut stale_body = br#"{"model":"gpt-6.3-astra","input":"hi"}"#.to_vec();
+        rewrite_unsupported_provider_model("codex", &free_anthropic, None, &mut stale_body);
+        let parsed: serde_json::Value = serde_json::from_slice(&stale_body).unwrap();
+        assert_eq!(parsed["model"], "deepseek-v4.1-flash");
+
+        let mut free_openai = free_anthropic.clone();
+        free_openai.protocol = LlmProtocol::Openai;
+        let mut custom_body = br#"{"model":"gpt-5.4","input":"hi"}"#.to_vec();
+        rewrite_unsupported_provider_model("codex", &free_openai, None, &mut custom_body);
+        let parsed: serde_json::Value = serde_json::from_slice(&custom_body).unwrap();
+        assert_eq!(parsed["model"], "gpt-5.4");
     }
 }

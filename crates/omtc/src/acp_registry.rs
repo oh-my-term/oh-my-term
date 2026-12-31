@@ -992,6 +992,10 @@ fn prepare_codex_model_catalog_for_proxy(proxy_env: &mut HashMap<String, String>
     obj.insert("auto_compact_token_limit".into(), serde_json::json!(compact_limit));
     obj.insert("visibility".into(), serde_json::json!("list"));
     obj.insert("supported_in_api".into(), serde_json::json!(true));
+    obj.insert("priority".into(), serde_json::json!(0));
+    obj.insert("upgrade".into(), serde_json::Value::Null);
+    obj.insert("guardian".into(), serde_json::Value::Null);
+    obj.insert("auto_review_model_override".into(), serde_json::Value::Null);
     // Custom proxy models speak standard OpenAI Responses (and may bridge to
     // Anthropic Messages), never OpenAI's proprietary code_mode / responses_lite
     // (`additional_tools`) or WebSocket transport.
