@@ -1980,6 +1980,7 @@
             mp4: 'video/mp4',
             webm: 'video/webm',
             mov: 'video/quicktime',
+            m4v: 'video/mp4',
             mp3: 'audio/mpeg',
             wav: 'audio/wav',
             ogg: 'audio/ogg',
@@ -1997,6 +1998,22 @@
     // 'IMAGE/SVG+XML; charset=utf-8' → 'image/svg+xml'.
     _mimeEssence(mime) {
         return String(mime || '').split(';')[0].trim().toLowerCase();
+    }
+
+    // Chromium/Android WebView often rejects 'video/quicktime' even when the
+    // .mov container carries standard H.264/AAC playable as 'video/mp4'.
+    _resolvePlayableVideoMime(mime) {
+        const essence = this._mimeEssence(mime);
+        if (essence !== 'video/quicktime') return essence;
+        try {
+            const probeEl = typeof document !== 'undefined' ? document.createElement('video') : null;
+            if (probeEl && typeof probeEl.canPlayType === 'function'
+                && !probeEl.canPlayType('video/quicktime')
+                && probeEl.canPlayType('video/mp4')) {
+                return 'video/mp4';
+            }
+        } catch (e) {}
+        return essence;
     }
 
     // The Blob type a device-reported MIME may select in the preview, or ''.
@@ -2235,7 +2252,9 @@
         const bridge = this._mediaStreamBridge();
         if (!bridge) return false;
         if (!this._omtcSupportsFileReadRange(sid)) return false;
-        const probe = await this._fileReadRange(sid, ws, path, 0, 1, 2500);
+        // Remote/FUSE mounts (e.g. cloud drives) may take several seconds to
+        // warm up on first open; allow 8s before giving up on streaming.
+        const probe = await this._fileReadRange(sid, ws, path, 0, 1, 8000);
         if (!probe.ok || !Number.isFinite(probe.totalSize) || probe.totalSize <= 0) {
             return false;
         }
@@ -2250,11 +2269,14 @@
         } catch (e) {
             return false;
         }
+        const streamMime = mime.startsWith('video/')
+            ? (this._resolvePlayableVideoMime(mime) || mime)
+            : mime;
         let opened;
         try {
             opened = await bridge.invoke('media_stream_open', {
                 totalSize: probe.totalSize,
-                mime,
+                mime: streamMime,
             });
         } catch (e) {
             return false;
@@ -2275,20 +2297,38 @@
             this._filesElement('fileEditorEncoding').style.display = 'none';
             const viewEl = this._filesElement('fileViewContent');
             if (!viewEl) return;
-            const onPreMetaError = () => {
+            const onPreMetaError = (mediaErr) => {
+                // Skip blind full-file RAM fallback for large files when the
+                // browser explicitly reports a decode/codec error (codes 3/4):
+                // downloading 60+ MB into a Blob won't make an unsupported
+                // codec playable and only stalls before showing the error.
+                const errCode = mediaErr?.code || 0;
+                if ((errCode === 3 || errCode === 4) && probe.totalSize > 32 * 1024 * 1024) {
+                    return false;
+                }
+                let triggered = false;
                 this._withFilesScope(scope, () => {
                     if (this._fileState()._fileMediaStreamId !== opened.stream_id) return;
+                    triggered = true;
                     this._revokeFilePreviewUrl();
                     void this._loadPreviewBytes(path, name, 'media', mime, { disableStream: true });
+                });
+                return triggered;
+            };
+            const onRetry = () => {
+                this._withFilesScope(scope, () => {
+                    void this._loadPreviewBytes(path, name, 'media', mime);
                 });
             };
             if (mime.startsWith('video/')) {
                 this._mountVideoPlayer(viewEl, {
                     src: opened.url,
                     name,
-                    mime,
+                    path,
+                    mime: streamMime,
                     isStream: true,
                     onPreMetaError,
+                    onRetry,
                 });
             } else {
                 viewEl.className = '';
@@ -3306,12 +3346,16 @@
         // counts only when the preview allow-lists it (issue #16 W4-01),
         // otherwise the file's own extension decides.
         const mime = this._previewMime(mimeOverride) || this._mediaMimeType(name);
+        const blobMime = mime.startsWith('video/')
+            ? (this._resolvePlayableVideoMime(mime) || mime)
+            : mime;
         const filePath = this._fileState().fileManagerEditing;
+        const scope = this._filesScope;
         let src = '';
         if (mediaData instanceof Uint8Array) {
-            src = URL.createObjectURL(new Blob([mediaData], { type: mime }));
+            src = URL.createObjectURL(new Blob([mediaData], { type: blobMime }));
         } else {
-            src = URL.createObjectURL(new Blob([this._decodeBase64ToBytes(mediaData || '')], { type: mime }));
+            src = URL.createObjectURL(new Blob([this._decodeBase64ToBytes(mediaData || '')], { type: blobMime }));
         }
         this._rememberFilePreviewUrl(src);
         viewEl.className = 'file-media-view';
@@ -3466,7 +3510,18 @@
                 });
             }
         } else if (mime.startsWith('video/')) {
-            this._mountVideoPlayer(viewEl, { src, name, mime, isStream: false });
+            this._mountVideoPlayer(viewEl, {
+                src,
+                name,
+                path: filePath,
+                mime: blobMime,
+                isStream: false,
+                onRetry: () => {
+                    this._withFilesScope(scope, () => {
+                        void this._loadPreviewBytes(filePath, name, 'media', mime);
+                    });
+                },
+            });
         } else if (mime.startsWith('audio/')) {
             viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))('<div class="file-media-wrap file-audio-wrap"><audio class="file-media-preview" controls src="' + this.escAttr(src) + '"></audio></div>');
         } else {
@@ -3483,7 +3538,7 @@
         return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
     }
 
-    _mountVideoPlayer(viewEl, { src, name, isStream, onPreMetaError } = {}) {
+    _mountVideoPlayer(viewEl, { src, name, path, mime, isStream, onPreMetaError, onRetry } = {}) {
         if (!viewEl || !src) return;
         const state = this._fileState();
         if (typeof state._fileVideoCleanup === 'function') {
@@ -3491,9 +3546,10 @@
             state._fileVideoCleanup = null;
             try { prevCleanup(); } catch (e) {}
         }
-        viewEl.className = 'file-media-view';
+        viewEl.className = 'file-media-view file-video-view';
         this._applyTextWrap?.();
 
+        const targetPath = path || state.fileManagerEditing || '';
         const t = (key, fallback) => {
             const v = this._fileT?.(key);
             return v && v !== key ? v : fallback;
@@ -3503,6 +3559,7 @@
         const pauseSvg = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
         const volSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
         const muteSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+        const rotateSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="12" height="15" rx="2"/><path d="M18 3a4 4 0 0 1 3 3.87V10"/><polyline points="19 8 21 10 23 8"/></svg>';
         const fsEnterSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M21 16v3a2 2 0 0 1-2 2h-3"/></svg>';
         const fsExitSvg = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="M14 10l7-7"/><path d="M3 21l7-7"/></svg>';
         const speedOptsHtml = rates.map((r) => (
@@ -3511,12 +3568,24 @@
         )).join('');
 
         viewEl.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(''
-            + '<div class="file-media-shell file-video-shell" data-file-video-shell>'
+            + '<div class="file-media-shell file-video-shell is-loading" data-file-video-shell>'
             + '  <div class="file-video-stage" data-file-video-stage>'
             + '    <video class="file-media-preview file-video-el" playsinline preload="metadata" src="' + this.escAttr(src) + '"></video>'
             + '    <button type="button" class="file-video-center-play" data-video-act="toggle-play" title="' + this.escAttr(t('files_video_play', 'Play')) + '" aria-label="' + this.escAttr(t('files_video_play', 'Play')) + '">'
             + '      <svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7z"/></svg>'
             + '    </button>'
+            + '    <div class="file-video-loading" data-file-video-loading>'
+            + '      <span class="file-video-spinner" aria-hidden="true"></span>'
+            + '      <span data-file-video-loading-text>' + this.escHtml(t('files_video_loading', 'Loading video…')) + '</span>'
+            + '    </div>'
+            + '    <div class="file-video-error" data-file-video-error hidden>'
+            + '      <div class="file-video-error-msg" data-file-video-error-msg></div>'
+            + '      <div class="file-video-error-detail" data-file-video-error-detail hidden></div>'
+            + '      <div class="file-video-error-actions">'
+            + '        <button type="button" class="file-video-btn file-video-text-btn" data-video-act="retry">' + this.escHtml(t('files_video_retry', 'Retry')) + '</button>'
+            + (targetPath ? ('        <button type="button" class="file-video-btn file-video-text-btn" data-video-act="download">' + this.escHtml(t('files_video_download_play', 'Download & play locally')) + '</button>') : '')
+            + '      </div>'
+            + '    </div>'
             + '    <div class="file-video-hud" data-file-video-hud hidden></div>'
             + '    <div class="file-video-fs-top" data-file-video-fs-top>'
             + '      <span class="file-video-fs-title">' + this.escHtml(name || '') + '</span>'
@@ -3553,6 +3622,7 @@
             + '        <button type="button" class="file-video-btn file-video-zoom-btn" data-video-act="zoom-out" title="' + this.escAttr(t('files_zoom_out', 'Zoom out')) + '" aria-label="' + this.escAttr(t('files_zoom_out', 'Zoom out')) + '">−</button>'
             + '        <button type="button" class="file-video-btn file-video-zoom-label" data-video-act="zoom-reset" title="' + this.escAttr(t('files_zoom_reset', 'Reset zoom')) + '" aria-label="' + this.escAttr(t('files_zoom_reset', 'Reset zoom')) + '">100%</button>'
             + '        <button type="button" class="file-video-btn file-video-zoom-btn" data-video-act="zoom-in" title="' + this.escAttr(t('files_zoom_in', 'Zoom in')) + '" aria-label="' + this.escAttr(t('files_zoom_in', 'Zoom in')) + '">+</button>'
+            + '        <button type="button" class="file-video-btn" data-video-act="rotate" data-video-rotate-btn title="' + this.escAttr(t('files_video_rotate', 'Rotate video (landscape / portrait)')) + '" aria-label="' + this.escAttr(t('files_video_rotate', 'Rotate video (landscape / portrait)')) + '" aria-pressed="false">' + rotateSvg + '</button>'
             + '        <button type="button" class="file-video-btn" data-video-act="fullscreen" data-video-fs-btn title="' + this.escAttr(t('files_fullscreen', 'Fullscreen')) + '" aria-label="' + this.escAttr(t('files_fullscreen', 'Fullscreen')) + '" aria-pressed="false">' + fsEnterSvg + '</button>'
             + '      </div>'
             + '    </div>'
@@ -3562,6 +3632,11 @@
         const shell = viewEl.querySelector('[data-file-video-shell]');
         const stage = viewEl.querySelector('[data-file-video-stage]');
         const video = viewEl.querySelector('video.file-media-preview');
+        const loadingEl = viewEl.querySelector('[data-file-video-loading]');
+        const loadingTextEl = viewEl.querySelector('[data-file-video-loading-text]');
+        const errorEl = viewEl.querySelector('[data-file-video-error]');
+        const errorMsgEl = viewEl.querySelector('[data-file-video-error-msg]');
+        const errorDetailEl = viewEl.querySelector('[data-file-video-error-detail]');
         const hudEl = viewEl.querySelector('[data-file-video-hud]');
         const scrubberEl = viewEl.querySelector('[data-video-scrubber]');
         const seekInput = viewEl.querySelector('[data-video-seek]');
@@ -3577,22 +3652,29 @@
         const speedMenu = viewEl.querySelector('[data-video-speed-menu]');
         const fitBtn = viewEl.querySelector('[data-video-fit-btn]');
         const zoomLabel = viewEl.querySelector('[data-video-act="zoom-reset"]');
+        const rotateBtn = viewEl.querySelector('[data-video-rotate-btn]');
         const fsBtn = viewEl.querySelector('[data-video-fs-btn]');
         if (!shell || !stage || !video) return;
 
+        const MIN_ZOOM = 0.5;
+        const MAX_ZOOM = 4;
         let metaLoaded = false;
+        let hasError = false;
         let scrubbing = false;
         let zoom = 1;
         let panX = 0;
         let panY = 0;
         let fitMode = 'contain';
+        let isRotated = false;
         let isFullscreen = false;
         let enteredNativeFs = false;
         let unregEsc = null;
         let hudTimer = null;
+        let loadWatchdogTimer = null;
         let tapTimer = null;
         let lastTapAt = 0;
         let lastTapZone = '';
+        let stageResizeObserver = null;
 
         const setTrusted = (el, html) => {
             if (el) el.innerHTML = (globalThis.__omtTrustedHtml || ((v) => v))(html);
@@ -3613,6 +3695,71 @@
                 hudEl.classList.remove('is-hold-boost');
             }
         };
+        const showLoading = (msg) => {
+            if (hasError) return;
+            shell.classList.add('is-loading');
+            if (loadingTextEl && msg) loadingTextEl.textContent = msg;
+            if (loadingEl) loadingEl.hidden = false;
+        };
+        const clearLoading = () => {
+            clearTimeout(loadWatchdogTimer);
+            loadWatchdogTimer = null;
+            shell.classList.remove('is-loading');
+            if (loadingEl) loadingEl.hidden = true;
+        };
+        const showVideoError = (mediaErr) => {
+            hasError = true;
+            clearLoading();
+            shell.classList.add('is-error');
+            const code = mediaErr?.code || 0;
+            const codeNames = { 1: 'ABORTED', 2: 'NETWORK', 3: 'DECODE', 4: 'SRC_NOT_SUPPORTED' };
+            let msg;
+            if (code === 4) msg = t('files_video_err_unsupported', 'Cannot play this video in the built-in player.');
+            else if (code === 3) msg = t('files_video_err_decode', 'Video decode failed.');
+            else if (code === 2) msg = t('files_video_err_network', 'Failed to load video stream.');
+            else msg = t('files_video_err_generic', 'Unable to load this video.');
+            if (errorMsgEl) errorMsgEl.textContent = msg;
+            const detailParts = [];
+            if (code) detailParts.push('MEDIA_ERR_' + (codeNames[code] || code));
+            if (mediaErr?.message) detailParts.push(String(mediaErr.message));
+            if (mime) detailParts.push(mime);
+            if (errorDetailEl) {
+                errorDetailEl.textContent = detailParts.join(' · ');
+                errorDetailEl.hidden = detailParts.length === 0;
+            }
+            if (errorEl) errorEl.hidden = false;
+        };
+        const syncInlineRotationSize = () => {
+            if (isRotated && !isFullscreen) {
+                const w = stage.clientWidth;
+                const h = stage.clientHeight;
+                if (w > 0 && h > 0) {
+                    stage.style.setProperty('--video-rot-w', h + 'px');
+                    stage.style.setProperty('--video-rot-h', w + 'px');
+                }
+            } else {
+                stage.style.removeProperty('--video-rot-w');
+                stage.style.removeProperty('--video-rot-h');
+            }
+        };
+        const syncRotationUi = () => {
+            shell.classList.toggle('is-rotated', isRotated && isFullscreen);
+            stage.classList.toggle('is-inline-rotated', isRotated && !isFullscreen);
+            rotateBtn?.classList.toggle('is-active', isRotated);
+            rotateBtn?.setAttribute('aria-pressed', isRotated ? 'true' : 'false');
+            syncInlineRotationSize();
+        };
+        const toggleRotate = () => {
+            isRotated = !isRotated;
+            syncRotationUi();
+            applyTransform(false);
+            const vw = window.innerWidth || 0;
+            const vh = window.innerHeight || 0;
+            const nowLandscape = isRotated ? (vh >= vw) : (vw >= vh);
+            showHud(nowLandscape
+                ? t('files_video_rotate_landscape', 'Landscape')
+                : t('files_video_rotate_portrait', 'Portrait'));
+        };
         const clampPan = () => {
             if (zoom <= 1) {
                 panX = 0;
@@ -3625,16 +3772,22 @@
             panY = Math.max(-maxY, Math.min(maxY, panY));
         };
         const applyTransform = (announce = false) => {
-            if (zoom < 1.04) zoom = 1;
-            zoom = Math.max(1, Math.min(4, zoom));
+            if (Math.abs(zoom - 1) < 0.04) zoom = 1;
+            zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
             clampPan();
-            if (zoom === 1) {
-                video.style.transform = '';
-                stage.classList.remove('is-zoomed');
-            } else {
-                video.style.transform = 'translate3d(' + Math.round(panX) + 'px, ' + Math.round(panY) + 'px, 0) scale(' + zoom.toFixed(3) + ')';
-                stage.classList.add('is-zoomed');
+            const inlineRot = isRotated && !isFullscreen;
+            const parts = [];
+            if (zoom > 1 && (panX !== 0 || panY !== 0)) {
+                parts.push('translate3d(' + Math.round(panX) + 'px, ' + Math.round(panY) + 'px, 0)');
             }
+            if (zoom !== 1) {
+                parts.push('scale(' + zoom.toFixed(3) + ')');
+            }
+            if (inlineRot) {
+                parts.push('rotate(90deg)');
+            }
+            video.style.transform = parts.join(' ');
+            stage.classList.toggle('is-zoomed', zoom > 1);
             const pct = Math.round(zoom * 100) + '%';
             if (zoomLabel) zoomLabel.textContent = pct;
             if (announce) showHud(pct);
@@ -3786,6 +3939,7 @@
                 }
                 enteredNativeFs = false;
             }
+            syncRotationUi();
             applyTransform(false);
         };
 
@@ -3839,13 +3993,16 @@
             } else if (ev.key === 'f' || ev.key === 'F') {
                 ev.preventDefault();
                 setFullscreen(!isFullscreen);
+            } else if (ev.key === 'r' || ev.key === 'R') {
+                ev.preventDefault();
+                toggleRotate();
             } else if (ev.key === '+' || ev.key === '=') {
                 ev.preventDefault();
-                zoom = Math.min(4, zoom * 1.25);
+                zoom = Math.min(MAX_ZOOM, zoom * 1.25);
                 applyTransform(true);
             } else if (ev.key === '-') {
                 ev.preventDefault();
-                zoom = Math.max(1, zoom / 1.25);
+                zoom = Math.max(MIN_ZOOM, zoom / 1.25);
                 applyTransform(true);
             } else if (ev.key === '0') {
                 ev.preventDefault();
@@ -3855,11 +4012,43 @@
         };
         document.addEventListener('keydown', onKeyDown, true);
 
+        const onWindowResize = () => {
+            if (isRotated && !isFullscreen) syncInlineRotationSize();
+        };
+        window.addEventListener('resize', onWindowResize);
+        if (typeof ResizeObserver === 'function') {
+            stageResizeObserver = new ResizeObserver(() => {
+                if (isRotated && !isFullscreen) syncInlineRotationSize();
+            });
+            try { stageResizeObserver.observe(stage); } catch (e) {}
+        }
+
+        if (video.readyState >= 1) {
+            metaLoaded = true;
+            clearLoading();
+        } else {
+            loadWatchdogTimer = setTimeout(() => {
+                if (!metaLoaded && !hasError && loadingTextEl) {
+                    loadingTextEl.textContent = t('files_video_stalled', 'Video is taking a long time to load.');
+                }
+            }, 20000);
+        }
+
         video.addEventListener('loadedmetadata', () => {
             metaLoaded = true;
+            clearLoading();
             syncProgressUi();
             syncPlayUi();
             syncMuteUi();
+        });
+        video.addEventListener('loadeddata', clearLoading);
+        video.addEventListener('canplay', clearLoading);
+        video.addEventListener('playing', clearLoading);
+        video.addEventListener('seeked', clearLoading);
+        video.addEventListener('waiting', () => {
+            if (!video.paused && !video.ended) {
+                showLoading(t('files_video_loading', 'Loading video…'));
+            }
         });
         video.addEventListener('play', syncPlayUi);
         video.addEventListener('pause', syncPlayUi);
@@ -3868,11 +4057,13 @@
         video.addEventListener('durationchange', syncProgressUi);
         video.addEventListener('progress', syncProgressUi);
         video.addEventListener('volumechange', syncMuteUi);
-        if (typeof onPreMetaError === 'function') {
-            video.addEventListener('error', () => {
-                if (!metaLoaded) onPreMetaError();
-            }, { once: true });
-        }
+        video.addEventListener('error', () => {
+            if (!metaLoaded && typeof onPreMetaError === 'function') {
+                const handled = onPreMetaError(video.error);
+                if (handled) return;
+            }
+            showVideoError(video.error);
+        });
 
         const applyScrubFraction = (frac) => {
             if (!Number.isFinite(frac)) return;
@@ -3890,10 +4081,15 @@
         };
         if (scrubberEl) {
             let activeScrubPointerId = null;
-            const fractionFromClientX = (clientX) => {
+            const fractionFromPointer = (ev) => {
                 const rect = scrubberEl.getBoundingClientRect();
-                if (!rect || rect.width <= 0) return null;
-                return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+                if (!rect) return null;
+                if (isFullscreen && isRotated) {
+                    if (rect.height <= 0) return null;
+                    return Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+                }
+                if (rect.width <= 0) return null;
+                return Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
             };
             const finishScrub = (ev) => {
                 if (!scrubbing) return;
@@ -3916,20 +4112,20 @@
                 if (activeScrubPointerId !== null) {
                     try { scrubberEl.setPointerCapture?.(activeScrubPointerId); } catch (e) {}
                 }
-                const frac = fractionFromClientX(ev.clientX);
+                const frac = fractionFromPointer(ev);
                 if (frac !== null) applyScrubFraction(frac);
             });
             scrubberEl.addEventListener('pointermove', (ev) => {
                 if (!scrubbing) return;
                 if (activeScrubPointerId !== null && ev.pointerId !== activeScrubPointerId) return;
-                const frac = fractionFromClientX(ev.clientX);
+                const frac = fractionFromPointer(ev);
                 if (frac !== null) applyScrubFraction(frac);
             });
             scrubberEl.addEventListener('pointerup', finishScrub);
             scrubberEl.addEventListener('pointercancel', finishScrub);
             scrubberEl.addEventListener('click', (ev) => {
                 ev.stopPropagation();
-                const frac = fractionFromClientX(ev.clientX);
+                const frac = fractionFromPointer(ev);
                 if (frac !== null) applyScrubFraction(frac);
             });
         }
@@ -3973,16 +4169,32 @@
             } else if (act === 'fit-toggle') {
                 setFitMode(fitMode === 'contain' ? 'cover' : 'contain');
             } else if (act === 'zoom-in') {
-                zoom = Math.min(4, zoom * 1.25);
+                zoom = Math.min(MAX_ZOOM, zoom * 1.25);
                 applyTransform(true);
             } else if (act === 'zoom-out') {
-                zoom = Math.max(1, zoom / 1.25);
+                zoom = Math.max(MIN_ZOOM, zoom / 1.25);
                 applyTransform(true);
             } else if (act === 'zoom-reset') {
                 zoom = 1;
                 applyTransform(true);
+            } else if (act === 'rotate') {
+                toggleRotate();
             } else if (act === 'fullscreen') {
                 setFullscreen(!isFullscreen);
+            } else if (act === 'retry') {
+                if (typeof onRetry === 'function') {
+                    onRetry();
+                } else {
+                    hasError = false;
+                    shell.classList.remove('is-error');
+                    if (errorEl) errorEl.hidden = true;
+                    showLoading(t('files_video_loading', 'Loading video…'));
+                    try { video.load?.(); } catch (e) {}
+                }
+            } else if (act === 'download') {
+                if (targetPath && typeof this.fileDownload === 'function') {
+                    this.fileDownload(targetPath);
+                }
             }
         });
 
@@ -4032,14 +4244,14 @@
         );
         stage.addEventListener('wheel', (ev) => {
             ev.preventDefault();
-            zoom = Math.max(1, Math.min(4, zoom * (ev.deltaY < 0 ? 1.15 : 1 / 1.15)));
+            zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * (ev.deltaY < 0 ? 1.15 : 1 / 1.15)));
             applyTransform(true);
         }, { passive: false });
         stage.addEventListener('contextmenu', (ev) => {
             if (holdActive || holdTimer) ev.preventDefault();
         });
         stage.addEventListener('pointerdown', (ev) => {
-            if (ev.target.closest?.('button') || pinching) return;
+            if (hasError || ev.target.closest?.('button') || pinching) return;
             if (ev.button !== undefined && ev.button !== 0) return;
             dragMoved = 0;
             holdPointerId = ev.pointerId ?? null;
@@ -4077,9 +4289,11 @@
                 if (moved > 10) cancelHoldTimer();
             }
             if (!panLast || pinching) return;
-            const dx = ev.clientX - panLast.x;
-            const dy = ev.clientY - panLast.y;
-            dragMoved += Math.hypot(dx, dy);
+            const rawDx = ev.clientX - panLast.x;
+            const rawDy = ev.clientY - panLast.y;
+            const dx = (isFullscreen && isRotated) ? rawDy : rawDx;
+            const dy = (isFullscreen && isRotated) ? -rawDx : rawDy;
+            dragMoved += Math.hypot(rawDx, rawDy);
             panX += dx;
             panY += dy;
             panLast = { x: ev.clientX, y: ev.clientY };
@@ -4104,7 +4318,7 @@
         stage.addEventListener('touchmove', (ev) => {
             if (!pinching || ev.touches.length !== 2 || !pinchDist0) return;
             ev.preventDefault();
-            zoom = Math.max(1, Math.min(4, pinchZoom0 * (pinchDist(ev.touches) / pinchDist0)));
+            zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, pinchZoom0 * (pinchDist(ev.touches) / pinchDist0)));
             applyTransform(true);
         }, { passive: false });
         const endPinch = () => { pinching = false; pinchDist0 = 0; };
@@ -4112,6 +4326,7 @@
         stage.addEventListener('touchcancel', endPinch);
 
         stage.addEventListener('click', (ev) => {
+            if (hasError) return;
             if (suppressNextStageClick) {
                 suppressNextStageClick = false;
                 dragMoved = 0;
@@ -4122,7 +4337,9 @@
                 return;
             }
             const rect = stage.getBoundingClientRect();
-            const relX = rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
+            const relX = (isFullscreen && isRotated)
+                ? (rect.height > 0 ? (ev.clientY - rect.top) / rect.height : 0.5)
+                : (rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5);
             const zone = relX < 0.3 ? 'left' : (relX > 0.7 ? 'right' : 'center');
             const now = Date.now();
             if (now - lastTapAt < 260 && zone === lastTapZone) {
@@ -4155,7 +4372,13 @@
         state._fileVideoCleanup = () => {
             endHoldBoost();
             clearTimeout(hudTimer);
+            clearTimeout(loadWatchdogTimer);
             clearTimeout(tapTimer);
+            if (stageResizeObserver) {
+                try { stageResizeObserver.disconnect(); } catch (e) {}
+                stageResizeObserver = null;
+            }
+            window.removeEventListener('resize', onWindowResize);
             window.removeEventListener('blur', endHoldBoost);
             document.removeEventListener('fullscreenchange', onFullscreenChange);
             document.removeEventListener('webkitfullscreenchange', onFullscreenChange);

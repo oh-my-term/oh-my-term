@@ -81,7 +81,9 @@ pub(crate) fn resolve_user_path(path: &str) -> PathBuf {
 pub struct FileOperationQueue(mpsc::Sender<TerminalMessage>);
 impl FileOperationQueue {
     pub fn new(responses: mpsc::Sender<TerminalMessage>) -> Self {
-        let (tx, mut rx) = mpsc::channel::<TerminalMessage>(16);
+        // 64-slot queue prevents concurrent 8 MiB video Range reads (16 blocks)
+        // + concurrent seek/audio/list operations from overflowing into "busy" (HTTP 502).
+        let (tx, mut rx) = mpsc::channel::<TerminalMessage>(64);
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 let handler = match msg.msg_type.as_str() {
@@ -1991,7 +1993,7 @@ mod tests {
         })
         .await
         .unwrap();
-        for _ in 0..17 {
+        for _ in 0..65 {
             queue.enqueue(
                 &busy_tx,
                 make_msg("file_list", dir.path().to_str().unwrap()),

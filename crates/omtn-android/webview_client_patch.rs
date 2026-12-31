@@ -900,7 +900,11 @@ pub const MEDIA_RANGE_HELPERS: &str = r#"
     ) : java.io.InputStream() {
         override fun available(): Int {
             val total = virtualPrefix + delegate.available().toLong()
-            return if (total in 1L..Int.MAX_VALUE.toLong()) total.toInt() else 0
+            return when {
+                total <= 0L -> 0
+                total > Int.MAX_VALUE.toLong() -> Int.MAX_VALUE
+                else -> total.toInt()
+            }
         }
 
         override fun skip(n: Long): Long {
