@@ -146,7 +146,7 @@
         return others[0].id;
     }
 
-    async handoffAgentSession(sessionId, anchor) {
+    async handoffAgentSession(sessionId, anchor, { targetAgentId = '' } = {}) {
         const listed = (this.sessions || []).find((s) => s.id === sessionId);
         const session = this._sessionWithMetadata?.(listed) || listed;
         if (!session || session.session_kind !== 'acp') return;
@@ -158,49 +158,89 @@
         const entry = this.terminals?.[sessionId];
         const acpView = entry?.acpView;
         const rawOmtSid = String(session.session_id || session.raw_id || sessionId.split('~').pop() || '').trim();
-        let remoteInfo = null;
+
+        const baseSourceAgentId = String(acpView?.agentId || session.agent_id || '').trim();
+        const baseSourceAgentName = String(acpView?.agentName || session.agent_name || baseSourceAgentId).trim();
+        const baseSourceName = String(session.name || acpView?.session?.name || '').trim();
+        const baseCwd = String(acpView?.cwd || session.cwd || '').trim();
+        const baseAgentSessionId = String(acpView?.acpSessionId || session.acp_session_id || '').trim();
+        const resolvedTargetAgentId = String(targetAgentId || '').trim()
+            || this._pickHandoffTargetAgent(deviceId, baseSourceAgentId);
+
+        const initialPrompt = this._buildAgentHandoffPrompt({
+            sourceAgentId: baseSourceAgentId,
+            sourceAgentName: baseSourceAgentName,
+            sourceName: baseSourceName,
+            cwd: baseCwd,
+            agentSessionId: baseAgentSessionId,
+            agentSessionFile: '',
+            omtHistoryFile: '',
+        });
+
+        let infoPromise = null;
         if (rawOmtSid && typeof this.getAcpSessionHandoffInfo === 'function') {
-            try {
-                remoteInfo = await Promise.race([
-                    this.getAcpSessionHandoffInfo(deviceId, rawOmtSid),
-                    new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
-                ]);
-            } catch (_) {
-                remoteInfo = null;
-            }
+            infoPromise = Promise.race([
+                this.getAcpSessionHandoffInfo(deviceId, rawOmtSid).catch(() => null),
+                new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+            ]);
         }
 
-        const sourceAgentId = String(remoteInfo?.agent_id || acpView?.agentId || session.agent_id || '').trim();
-        const sourceAgentName = String(remoteInfo?.agent_name || acpView?.agentName || session.agent_name || sourceAgentId).trim();
-        const sourceName = String(remoteInfo?.name || session.name || acpView?.session?.name || '').trim();
-        const cwd = String(remoteInfo?.cwd || acpView?.cwd || session.cwd || '').trim();
-        const agentSessionId = String(remoteInfo?.acp_session_id || acpView?.acpSessionId || session.acp_session_id || '').trim();
-        const agentSessionFile = String(remoteInfo?.agent_session_file || '').trim();
-        const omtHistoryFile = String(remoteInfo?.omt_history_file || '').trim();
-
-        const targetAgentId = this._pickHandoffTargetAgent(deviceId, sourceAgentId);
-        const prompt = this._buildAgentHandoffPrompt({
-            sourceAgentId,
-            sourceAgentName,
-            sourceName,
-            cwd,
-            agentSessionId,
-            agentSessionFile,
-            omtHistoryFile,
-        });
+        const agentHandoff = {
+            sourceName: baseSourceName || this._acpDirBasename(baseCwd),
+            sourceAgentId: baseSourceAgentId,
+            sourceAgentName: baseSourceAgentName,
+            cwd: baseCwd,
+            agentSessionId: baseAgentSessionId,
+            prompt: initialPrompt,
+            infoPromise,
+        };
 
         await this.openNewSessionDialog(deviceId, {
             anchor,
             sessionKind: 'acp',
-            agentId: targetAgentId,
+            agentId: resolvedTargetAgentId,
             groupName: session.group_name || '',
-            agentHandoff: {
-                sourceName: sourceName || this._acpDirBasename(cwd),
-                sourceAgentId,
-                cwd,
-                prompt,
-            },
+            agentHandoff,
         });
+    }
+
+    _seedNewSessionClientsFromDevices(preselectedDeviceId) {
+        if (!preselectedDeviceId) return false;
+        const existing = Array.isArray(this.clients) ? this.clients : [];
+        if (existing.some(c => c && c.device_id === preselectedDeviceId)) return true;
+        const devices = Array.isArray(this.devices) ? this.devices : [];
+        const matched = devices.find(d => d && d.id === preselectedDeviceId && !d._cachedAt);
+        if (!matched) return false;
+        const seeded = devices
+            .filter(d => d && !d._cachedAt && !this._cachedSessionReason?.(d.id)
+                && (d.connected || d.direct_endpoint || d.direct_profile || d.id === preselectedDeviceId))
+            .map(d => ({
+                device_id: d.id,
+                device_name: d.name || d.raw_name || d.id,
+                client_key: 'device',
+                profile_id: d.profile_id,
+                profile_name: d.profile_name,
+                raw_device_name: d.raw_name || d.configured_name || d.name,
+                connected: d.connected !== false,
+                client_os: d.client_os,
+            }));
+        if (!seeded.some(c => c.device_id === preselectedDeviceId)) return false;
+        this.clients = seeded;
+        return true;
+    }
+
+    _setNewSessionHandoffStatus(loading, text = '') {
+        if (this._nsCreatingActive) return;
+        const statusBox = document.getElementById('newSessionStatus');
+        const statusText = document.getElementById('newSessionStatusText');
+        if (!statusBox || !statusText) return;
+        if (loading && text) {
+            statusText.textContent = text;
+            statusBox.hidden = false;
+        } else {
+            statusText.textContent = '';
+            statusBox.hidden = true;
+        }
     }
 
     async openNewSessionDialog(preselectedDeviceId = '', { anchor, origin, sessionKind = 'acp', agentId = '', groupName = '', handoff, agentHandoff } = {}) {
@@ -227,15 +267,22 @@
         if (searchInput) searchInput.value = '';
         this._setNewSessionSortMode('recent');
         this._closeNewSessionSortMenu();
-        await this.fetchClients(generation);
-        if (this._newSessionDialogGen !== generation
-            || (split && (this._splitView !== split || split.createSlot !== slot))) return;
+        const warmSeeded = this._seedNewSessionClientsFromDevices(preselectedDeviceId);
+        let bgFetchClients = null;
+        if (warmSeeded) {
+            bgFetchClients = Promise.resolve(this.fetchClients(generation)).catch(() => {});
+        } else {
+            await this.fetchClients(generation);
+            if (this._newSessionDialogGen !== generation
+                || (split && (this._splitView !== split || split.createSlot !== slot))) return;
+        }
 
         for (const id of ['newArgs', 'newCwd', 'newName', 'newAcpCwd', 'newAcpInitialPrompt']) {
             const input = document.getElementById(id);
             if (input) input.value = '';
         }
         this._nsUserEditedName = false;
+        this._nsUserEditedPrompt = false;
         this._nsUserEditedGroup = Boolean(groupName);
         document.getElementById('newGroupName').value = groupName;
         this._nsUserPickedPermMode = '';
@@ -278,6 +325,44 @@
             const promptEl = document.getElementById('newAcpInitialPrompt');
             if (promptEl) promptEl.value = agentHandoff.prompt || '';
             this._updateAutoAcpSessionName({ force: true });
+            if (agentHandoff.infoPromise) {
+                this._setNewSessionHandoffStatus(true, this.t('session_handoff_loading_info'));
+                Promise.resolve(agentHandoff.infoPromise).then((remoteInfo) => {
+                    if (this._newSessionDialogGen !== generation || this._nsAgentHandoff !== agentHandoff) return;
+                    if (remoteInfo) {
+                        const nextAgentId = String(remoteInfo.agent_id || agentHandoff.sourceAgentId || '').trim();
+                        const nextAgentName = String(remoteInfo.agent_name || agentHandoff.sourceAgentName || nextAgentId).trim();
+                        const nextSourceName = String(remoteInfo.name || agentHandoff.sourceName || '').trim();
+                        const nextCwd = String(remoteInfo.cwd || agentHandoff.cwd || '').trim();
+                        const nextAgentSid = String(remoteInfo.acp_session_id || agentHandoff.agentSessionId || '').trim();
+                        const nextAgentFile = String(remoteInfo.agent_session_file || '').trim();
+                        const nextOmtFile = String(remoteInfo.omt_history_file || '').trim();
+                        const nextPrompt = this._buildAgentHandoffPrompt({
+                            sourceAgentId: nextAgentId,
+                            sourceAgentName: nextAgentName,
+                            sourceName: nextSourceName,
+                            cwd: nextCwd,
+                            agentSessionId: nextAgentSid,
+                            agentSessionFile: nextAgentFile,
+                            omtHistoryFile: nextOmtFile,
+                        });
+                        agentHandoff.sourceAgentId = nextAgentId;
+                        agentHandoff.sourceAgentName = nextAgentName;
+                        agentHandoff.sourceName = nextSourceName || this._acpDirBasename(nextCwd);
+                        agentHandoff.cwd = nextCwd;
+                        agentHandoff.agentSessionId = nextAgentSid;
+                        agentHandoff.prompt = nextPrompt;
+                        const cwdInput = document.getElementById('newAcpCwd');
+                        if (cwdInput && !cwdInput.value && nextCwd) cwdInput.value = nextCwd;
+                        const pEl = document.getElementById('newAcpInitialPrompt');
+                        if (pEl && !this._nsUserEditedPrompt) pEl.value = nextPrompt;
+                        if (!this._nsUserEditedName) this._updateAutoAcpSessionName({ force: true });
+                    }
+                    this._setNewSessionHandoffStatus(false);
+                }).catch(() => {
+                    if (this._newSessionDialogGen === generation) this._setNewSessionHandoffStatus(false);
+                });
+            }
         }
 
         const datalist = document.getElementById('groupNameList');
@@ -295,6 +380,18 @@
         this._setNewSessionMobileStep(startOnParams ? 'params' : 'device');
         document.body.classList.add('omt-new-session-open');
         this._wireNewSessionDialog(modal);
+        if (bgFetchClients) {
+            void bgFetchClients.then(() => {
+                if (this._newSessionDialogGen !== generation || this._nsCreatingActive
+                    || typeof document === 'undefined' || !document
+                    || !modal?.isConnected || modal.style.display === 'none') return;
+                const currentVal = document.getElementById('newDeviceId')?.value || '';
+                this.renderNewSessionConnections();
+                if (currentVal && document.getElementById('newDeviceId') && !document.getElementById('newDeviceId').value) {
+                    this.renderNewSessionConnections(preselectedDeviceId);
+                }
+            }).catch(() => {});
+        }
         if (!this._isCompactDeviceDetailView()) document.getElementById('newName')?.focus({ preventScroll: true });
         else if (startOnParams) modal.querySelector('.ns-kind-tab.active')?.focus({ preventScroll: true });
     }
@@ -321,6 +418,9 @@
         const groupInput = modal.querySelector('#newGroupName');
         groupInput?.addEventListener('input', editGroup);
         groupInput?.addEventListener('change', editGroup);
+        modal.querySelector('#newAcpInitialPrompt')?.addEventListener('input', () => {
+            this._nsUserEditedPrompt = true;
+        });
         for (const input of modal.querySelectorAll('.ns-cwd-input-box > input')) {
             const menu = document.getElementById(input.getAttribute('aria-controls'));
             input.addEventListener('click', () => {
@@ -3439,14 +3539,18 @@
     }
 
     async fetchClients(dialogGeneration) {
-        let rows = [];
+        let rows = null;
         try {
-            rows = await this.api('GET', '/api/v1/terminal/clients');
-            rows = rows.filter(row => !this._cachedSessionReason?.(row.device_id));
+            const fetched = await this.api('GET', '/api/v1/terminal/clients');
+            if (Array.isArray(fetched)) {
+                rows = fetched.filter(row => !this._cachedSessionReason?.(row.device_id));
+            }
         } catch (e) {
             console.error('fetchClients:', e);
         }
-        if (dialogGeneration == null || dialogGeneration === this._newSessionDialogGen) this.clients = rows;
+        if (rows !== null && (dialogGeneration == null || dialogGeneration === this._newSessionDialogGen)) {
+            this.clients = rows;
+        }
     }
 
     closeNewSessionDialog({ keepSplitSlot = false } = {}) {
@@ -3468,6 +3572,7 @@
     }
 
     _setNewSessionCreatingUi(busy, statusKey = '') {
+        this._nsCreatingActive = !!busy;
         const modal = document.getElementById('newSessionModal');
         const statusBox = document.getElementById('newSessionStatus');
         const statusText = document.getElementById('newSessionStatusText');

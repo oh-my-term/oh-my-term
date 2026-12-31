@@ -2304,20 +2304,16 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             group_name: 'Work',
         }];
         app.terminals = {};
-        app.getAcpSessionHandoffInfo = vi.fn().mockResolvedValue({
-            session_id: 'omt-uuid-9999',
-            agent_id: 'codex',
-            agent_name: 'Codex',
-            name: 'task-932-bigo',
-            cwd: '/data/work/repo',
-            acp_session_id: '01a25ebf-f123-7143-b3cc-4c6ba001645e',
-            agent_session_file: '/home/u/.codex/sessions/2026/12/31/rollout-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl',
-            omt_history_file: '/home/u/.omt/acp-sessions/omt-uuid-9999.history.jsonl',
-        });
+        let resolveHandoffInfo;
+        app.getAcpSessionHandoffInfo = vi.fn(() => new Promise((resolve) => {
+            resolveHandoffInfo = resolve;
+        }));
         const openSpy = vi.fn().mockResolvedValue(undefined);
         app.openNewSessionDialog = openSpy;
 
-        await app.handoffAgentSession('dev-1~omt-uuid-9999', { x: 10, y: 20 });
+        // Opens dialog immediately WITHOUT blocking on getAcpSessionHandoffInfo,
+        // honoring the explicit targetAgentId selected from the submenu.
+        await app.handoffAgentSession('dev-1~omt-uuid-9999', { x: 10, y: 20 }, { targetAgentId: 'claude' });
 
         expect(app.getAcpSessionHandoffInfo).toHaveBeenCalledWith('dev-1', 'omt-uuid-9999');
         expect(openSpy).toHaveBeenCalledTimes(1);
@@ -2328,18 +2324,86 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
         expect(opts.groupName).toBe('Work');
         expect(opts.agentHandoff.cwd).toBe('/data/work/repo');
         expect(opts.agentHandoff.sourceName).toBe('task-932-bigo');
-        const prompt = opts.agentHandoff.prompt;
-        // Must contain the native Agent Session ID and exact session file paths
-        expect(prompt).toContain('01a25ebf-f123-7143-b3cc-4c6ba001645e');
-        expect(prompt).toContain('/home/u/.codex/sessions/2026/12/31/rollout-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl');
-        expect(prompt).toContain('/home/u/.omt/acp-sessions/omt-uuid-9999.history.jsonl');
-        // Must NOT confuse OMT session ID as the Agent Session ID
-        expect(prompt).not.toContain('原 Agent Session ID：omt-uuid-9999');
-        // Must include core handoff guardrails
-        expect(prompt).toContain('git status');
-        expect(prompt).toContain('不要把大日志文件全量塞进上下文');
+        expect(opts.agentHandoff.infoPromise).toBeTruthy();
+
+        // Initial prompt before RPC resolves still includes core handoff guardrails
+        // and never mislabels OMT session ID as the Agent Session ID.
+        expect(opts.agentHandoff.prompt).not.toContain('原 Agent Session ID：omt-uuid-9999');
+        expect(opts.agentHandoff.prompt).toContain('git status');
+        expect(opts.agentHandoff.prompt).toContain('不要把大日志文件全量塞进上下文');
+
+        // Resolve RPC and verify _buildAgentHandoffPrompt incorporates native Agent Session ID & file paths.
+        resolveHandoffInfo({
+            session_id: 'omt-uuid-9999',
+            agent_id: 'codex',
+            agent_name: 'Codex',
+            name: 'task-932-bigo',
+            cwd: '/data/work/repo',
+            acp_session_id: '01a25ebf-f123-7143-b3cc-4c6ba001645e',
+            agent_session_file: '/home/u/.codex/sessions/2026/12/31/rollout-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl',
+            omt_history_file: '/home/u/.omt/acp-sessions/omt-uuid-9999.history.jsonl',
+        });
+        const resolvedInfo = await opts.agentHandoff.infoPromise;
+        const fullPrompt = app._buildAgentHandoffPrompt({
+            sourceAgentId: resolvedInfo.agent_id,
+            sourceAgentName: resolvedInfo.agent_name,
+            sourceName: resolvedInfo.name,
+            cwd: resolvedInfo.cwd,
+            agentSessionId: resolvedInfo.acp_session_id,
+            agentSessionFile: resolvedInfo.agent_session_file,
+            omtHistoryFile: resolvedInfo.omt_history_file,
+        });
+        expect(fullPrompt).toContain('01a25ebf-f123-7143-b3cc-4c6ba001645e');
+        expect(fullPrompt).toContain('/home/u/.codex/sessions/2026/12/31/rollout-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl');
+        expect(fullPrompt).toContain('/home/u/.omt/acp-sessions/omt-uuid-9999.history.jsonl');
         expect(app._handoffAgentSuffix('claude')).toBe('claude');
         expect(app._handoffAgentSuffix('codex')).toBe('codex');
         expect(app._handoffAgentSuffix('antigravity')).toBe('agy');
+    });
+
+    it('opens an Agent submenu for ctx-handoff-agent, puts other agents first, tags current agent, and forwards selected targetAgentId', async () => {
+        const { fragmentClass, readSource } = await import('./helpers/source.js');
+        const SessionsMixin = fragmentClass(readSource('js/sessions.js'));
+        document.body.innerHTML = `<div id="contextMenu" style="display:block"></div>`;
+        const app = Object.create(SessionsMixin.prototype);
+        app._sessionT = (k) => ({ session_handoff_current_agent: '当前', acp_agent_missing: '未安装' }[k] || k);
+        app._deviceSupportsAcp = () => true;
+        app._deviceAcpAgents = new Map([
+            ['dev-1', [
+                { id: 'codex', name: 'Codex', available: true },
+                { id: 'claude', name: 'Claude Code', available: true },
+                { id: 'pi', name: 'Pi', available: true },
+            ]],
+        ]);
+        app.sessions = [{
+            id: 'dev-1~s1',
+            device_id: 'dev-1',
+            session_kind: 'acp',
+            agent_id: 'codex',
+            name: 'work',
+        }];
+        app.terminals = {};
+        app.hideContextMenu = vi.fn();
+        app.hideDeviceContextMenu = vi.fn();
+        app.closeNavDropdown = vi.fn();
+        app._positionSubmenu = vi.fn();
+        app.handoffAgentSession = vi.fn();
+
+        const parentMenu = document.getElementById('contextMenu');
+        const trigger = document.createElement('button');
+        trigger.dataset.act = 'ctx-handoff-agent';
+        parentMenu.appendChild(trigger);
+
+        app._showCtxAgentSubmenu('dev-1', trigger, parentMenu, { handoffSessionId: 'dev-1~s1' });
+        const submenu = document.getElementById('ctxAgentSubmenu');
+        expect(submenu).toBeTruthy();
+        const items = [...submenu.querySelectorAll('.ctx-agent-submenu-item')];
+        // Other agents (claude, pi) appear before the current agent (codex)
+        expect(items.map(el => el.dataset.agentId)).toEqual(['claude', 'pi', 'codex']);
+        expect(items[2].textContent).toContain('(当前)');
+
+        items[1].click();
+        expect(app.handoffAgentSession).toHaveBeenCalledWith('dev-1~s1', expect.any(Object), { targetAgentId: 'pi' });
+        submenu.remove();
     });
 });

@@ -5735,7 +5735,8 @@
             html += `<div class="ctx-item" data-act="ctx-new-session-same-device">${this._sessionTHtml('session_context_new_terminal_on_device')}</div>`;
             html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-new-agent-submenu" data-arg-device="${devAttr}" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_new_agent_on_device')}<span aria-hidden="true">›</span></button>`;
             if (session.session_kind === 'acp') {
-                html += `<button type="button" class="ctx-item" data-act="ctx-handoff-agent">${this._sessionTHtml('session_context_handoff_agent')}</button>`;
+                const sidAttr = this.escAttr ? this.escAttr(session.id) : String(session.id || '');
+                html += `<button type="button" class="ctx-item ctx-submenu-trigger" data-act="ctx-handoff-agent" data-arg-device="${devAttr}" data-arg-session="${sidAttr}" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_handoff_agent')}<span aria-hidden="true">›</span></button>`;
             }
         }
         if (this.canOpenTerminalWindow?.() || this._splitView) {
@@ -5867,7 +5868,8 @@
             html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-new-session-same-device">${this._sessionTHtml('session_context_new_terminal_on_device')}</button>`;
             html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-new-agent-submenu" data-arg-device="${devAttr}" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_new_agent_on_device')}<span aria-hidden="true">›</span></button>`;
             if (session.session_kind === 'acp') {
-                html += `<button type="button" class="nav-dropdown-item ctx-item" data-act="ctx-handoff-agent">${this._sessionTHtml('session_context_handoff_agent')}</button>`;
+                const sidAttr = this.escAttr ? this.escAttr(session.id) : String(session.id || '');
+                html += `<button type="button" class="nav-dropdown-item ctx-item ctx-submenu-trigger" data-act="ctx-handoff-agent" data-arg-device="${devAttr}" data-arg-session="${sidAttr}" aria-haspopup="menu" aria-expanded="false">${this._sessionTHtml('session_context_handoff_agent')}<span aria-hidden="true">›</span></button>`;
             }
         }
         if (this.canOpenTerminalWindow?.() || this._splitView) {
@@ -6340,7 +6342,7 @@
 
     _hideCtxAgentSubmenu() {
         document.getElementById('ctxAgentSubmenu')?.remove();
-        document.querySelectorAll('[data-act="ctx-new-agent-submenu"][aria-expanded="true"], [data-act="ctx-device-new-agent-submenu"][aria-expanded="true"]').forEach((el) => {
+        document.querySelectorAll('[data-act="ctx-new-agent-submenu"][aria-expanded="true"], [data-act="ctx-handoff-agent"][aria-expanded="true"], [data-act="ctx-device-new-agent-submenu"][aria-expanded="true"]').forEach((el) => {
             el.setAttribute('aria-expanded', 'false');
         });
     }
@@ -6428,6 +6430,10 @@
                 if (act === 'ctx-new-agent-submenu') {
                     const devId = item.getAttribute('data-arg-device') || '';
                     this._showCtxAgentSubmenu(devId, item, anchorMenu, { forceOpen: true });
+                } else if (act === 'ctx-handoff-agent') {
+                    const devId = item.getAttribute('data-arg-device') || '';
+                    const sid = item.getAttribute('data-arg-session') || this.contextSessionId || '';
+                    this._showCtxAgentSubmenu(devId, item, anchorMenu, { forceOpen: true, handoffSessionId: sid });
                 } else if (act === 'ctx-move-to-group') {
                     this.showMoveToGroupMenu({ forceOpen: true, anchorMenu, trigger: item });
                 } else if (act === 'ctx-session-colors') {
@@ -6451,7 +6457,7 @@
         });
     }
 
-    _showCtxAgentSubmenu(deviceId, trigger, parentMenuEl, { forceOpen = false } = {}) {
+    _showCtxAgentSubmenu(deviceId, trigger, parentMenuEl, { forceOpen = false, handoffSessionId = '' } = {}) {
         const wasOpen = trigger?.getAttribute('aria-expanded') === 'true';
         if (wasOpen && forceOpen && document.getElementById('ctxAgentSubmenu')) return;
         this._hideCtxAgentSubmenu();
@@ -6472,12 +6478,31 @@
             { id: 'opencode', name: 'OpenCode', available: true, source: 'native' },
             { id: 'qoder', name: 'Qoder', available: true, source: 'native' },
         ];
-        const agents = this._orderedAgents?.(choices) ?? choices;
+        const normAgent = (id) => {
+            const s = String(id || '').trim().toLowerCase();
+            if (s === 'claude-code') return 'claude';
+            if (s === 'agy') return 'antigravity';
+            return s;
+        };
+        const handoffSession = handoffSessionId
+            ? (this.sessions || []).find(s => s && s.id === handoffSessionId)
+            : null;
+        const sourceAgentNorm = handoffSession
+            ? normAgent(this.terminals?.[handoffSessionId]?.acpView?.agentId || handoffSession.agent_id)
+            : '';
+        let agents = this._orderedAgents?.(choices) ?? choices;
+        if (handoffSessionId && sourceAgentNorm) {
+            // Put other agents first so the common cross-agent handoff target is at the top.
+            const others = agents.filter(a => normAgent(a.id) !== sourceAgentNorm);
+            const same = agents.filter(a => normAgent(a.id) === sourceAgentNorm);
+            agents = others.concat(same);
+        }
 
         const menu = document.createElement('div');
         menu.id = 'ctxAgentSubmenu';
         menu.className = 'ctx-submenu ctx-agent-submenu';
         menu.setAttribute('role', 'menu');
+        if (handoffSessionId) menu.dataset.handoffSessionId = handoffSessionId;
         if (!supportsAcp && !this._deviceViewerTarget?.(deviceId)) {
             const empty = document.createElement('div');
             empty.className = 'ctx-item ctx-item-disabled';
@@ -6490,6 +6515,7 @@
                 item.type = 'button';
                 item.className = 'ctx-item ctx-agent-submenu-item' + (!agent.available ? ' is-unavailable' : '');
                 item.setAttribute('role', 'menuitem');
+                item.dataset.agentId = agent.id;
                 const logo = window.__omtAcpView?.makeAgentLogoSvg?.(document, agent.id, 14);
                 if (logo) {
                     logo.classList.add('ctx-agent-submenu-icon');
@@ -6498,10 +6524,12 @@
                 const label = document.createElement('span');
                 label.className = 'ctx-agent-submenu-label';
                 const baseName = agent.name || agent.id;
+                const isCurrentHandoffAgent = Boolean(handoffSessionId && sourceAgentNorm && normAgent(agent.id) === sourceAgentNorm);
+                const currentSuffix = isCurrentHandoffAgent ? ` (${this._sessionT('session_handoff_current_agent')})` : '';
                 if (!agent.available) {
                     label.textContent = `${baseName} (${this._sessionT('acp_agent_missing')})`;
                 } else if (agent.adapter_upgrade_recommended) {
-                    label.appendChild(document.createTextNode(baseName));
+                    label.appendChild(document.createTextNode(baseName + currentSuffix));
                     const upgradeBadge = document.createElement('span');
                     upgradeBadge.className = 'ctx-agent-submenu-upgrade';
                     upgradeBadge.textContent = ` (${this._sessionT('acp_agent_upgrade_short')})`;
@@ -6521,17 +6549,23 @@
                     });
                     label.appendChild(upgradeBadge);
                 } else {
-                    label.textContent = baseName;
+                    label.textContent = baseName + currentSuffix;
                 }
                 item.appendChild(label);
-                item.addEventListener('click', () => {
+                item.addEventListener('click', (ev) => {
+                    const rect = item.getBoundingClientRect();
+                    const anchor = { x: ev?.clientX || rect.left, y: ev?.clientY || rect.top };
                     this.hideContextMenu?.();
                     this.hideDeviceContextMenu?.();
                     this.closeNavDropdown?.();
-                    void this.openNewSessionDialog?.(deviceId, {
-                        sessionKind: 'acp',
-                        agentId: agent.id,
-                    });
+                    if (handoffSessionId) {
+                        void this.handoffAgentSession?.(handoffSessionId, anchor, { targetAgentId: agent.id });
+                    } else {
+                        void this.openNewSessionDialog?.(deviceId, {
+                            sessionKind: 'acp',
+                            agentId: agent.id,
+                        });
+                    }
                 });
                 menu.appendChild(item);
             }
@@ -6959,7 +6993,18 @@
                     this._showCtxAgentSubmenu(devId, el, el.closest('#navDropdown, #contextMenu') || document.getElementById('contextMenu'));
                 },
                 'ctx-handoff-agent': (el, event) => {
-                    const sid = this.contextSessionId;
+                    const sid = el.getAttribute('data-arg-session') || this.contextSessionId || '';
+                    const devId = el.getAttribute('data-arg-device')
+                        || (this.sessions || []).find(s => s && s.id === sid)?.device_id || '';
+                    if (devId && sid) {
+                        this._showCtxAgentSubmenu(
+                            devId,
+                            el,
+                            el.closest('#navDropdown, #contextMenu') || document.getElementById('contextMenu'),
+                            { handoffSessionId: sid },
+                        );
+                        return;
+                    }
                     const rect = el.getBoundingClientRect();
                     const anchor = { x: event?.clientX || rect.left, y: event?.clientY || rect.top };
                     this.hideContextMenu();
