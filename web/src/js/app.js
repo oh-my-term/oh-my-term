@@ -2336,9 +2336,19 @@
                             return true;
                         }
                     }
-                    if (this.isNarrowViewport() && document.getElementById('filesView')?.getClientRects().length) {
-                        this.switchView('terminal');
-                        return true;
+                    const filesViewVisible = Boolean(document.getElementById('filesView')?.getClientRects().length);
+                    const filesPanelVisible = Boolean(
+                        this._filesPanelOpen && document.getElementById('filesPanel')?.getClientRects().length
+                    );
+                    if (filesViewVisible || filesPanelVisible) {
+                        if (this._fileState?.()?.fileManagerEditing && typeof this.fileEditorBack === 'function') {
+                            this.fileEditorBack({ forceList: true });
+                            return true;
+                        }
+                        if (this.isNarrowViewport() && filesViewVisible) {
+                            this.switchView('terminal');
+                            return true;
+                        }
                     }
                 } catch (_) { /* fall through to the shell */ }
                 return false;

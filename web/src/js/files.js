@@ -228,10 +228,70 @@
         if (files) files.needsRefresh = true;
     }
 
+    _readCachedFilesSessionState(sessionId) {
+        if (!sessionId || typeof localStorage === 'undefined') return null;
+        try {
+            const raw = localStorage.getItem('omt_files_session_state_v1');
+            if (!raw) return null;
+            const map = JSON.parse(raw);
+            if (!map || typeof map !== 'object') return null;
+            const rec = map[sessionId];
+            if (!rec || typeof rec !== 'object') return null;
+            const dir = typeof rec.dir === 'string' && rec.dir.trim() ? rec.dir.trim() : null;
+            const file = typeof rec.file === 'string' && rec.file.trim() ? rec.file.trim() : null;
+            if (!dir && !file) return null;
+            return { dir: dir || (file ? this._fileDirName(file) : null), file };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    _saveCachedFilesSessionState(sessionId, { dir, file = null } = {}) {
+        if (!sessionId || typeof localStorage === 'undefined') return;
+        const cleanDir = typeof dir === 'string' && dir.trim() ? dir.trim() : null;
+        const cleanFile = typeof file === 'string' && file.trim() ? file.trim() : null;
+        if (!cleanDir && !cleanFile) return;
+        try {
+            let map = {};
+            const raw = localStorage.getItem('omt_files_session_state_v1');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
+            }
+            map[sessionId] = {
+                dir: cleanDir || this._fileDirName(cleanFile),
+                file: cleanFile,
+                ts: Date.now(),
+            };
+            const keys = Object.keys(map);
+            if (keys.length > 64) {
+                keys.sort((a, b) => Number(map[a]?.ts || 0) - Number(map[b]?.ts || 0));
+                for (const oldKey of keys.slice(0, keys.length - 64)) {
+                    delete map[oldKey];
+                }
+            }
+            localStorage.setItem('omt_files_session_state_v1', JSON.stringify(map));
+        } catch (_) {
+            // Storage unavailable or quota exceeded — skip silently.
+        }
+    }
+
+    _clearCachedFilesSessionState(sessionId) {
+        if (!sessionId || typeof localStorage === 'undefined') return;
+        try {
+            const raw = localStorage.getItem('omt_files_session_state_v1');
+            if (!raw) return;
+            const map = JSON.parse(raw);
+            if (!map || typeof map !== 'object' || !(sessionId in map)) return;
+            delete map[sessionId];
+            localStorage.setItem('omt_files_session_state_v1', JSON.stringify(map));
+        } catch (_) {}
+    }
+
     // First-open path seeding, shared by the full-page Files view and the
     // floating panel (extracted from switchView): seed the listing start
-    // directory from the session cwd, initialize once, honor a refresh
-    // marked while the surface was closed.
+    // directory from the local per-session cache (or session cwd), initialize
+    // once, and honor a refresh marked while the surface was closed.
     _seedFilesInstanceCwd(files) {
         // A read dropped while its surface was closed re-issues here — AFTER
         // the list refresh (which clears fileManagerEditing, the rename
@@ -246,6 +306,9 @@
         // work is retried on the next data-plane-ready hook instead of
         // sticking on an empty list.
         let listSent = true;
+        let restoreFile = null;
+        let fromCache = false;
+        let fallbackDir = '~';
         if (files.needsRefresh) {
             files.needsRefresh = false;
             if (this.fileListDir(this._fileState().fileManagerPath) === false) {
@@ -260,17 +323,27 @@
             }
         } else {
             if (!files.initialized && this._fileState().fileManagerPath === '/') {
-                // Initialize file manager path from session's cwd on first open
-                const session = this.sessions.find(s => s.id === this._fileSurfaceSessionId());
-                if (session && session.cwd) {
-                    this._fileState().fileManagerPath = session.cwd;
+                const sid = this._fileSurfaceSessionId();
+                const session = this.sessions.find(s => s.id === sid);
+                fallbackDir = (session && session.cwd) ? session.cwd : '~';
+                const cached = this._readCachedFilesSessionState(sid);
+                if (cached?.dir) {
+                    this._fileState().fileManagerPath = cached.dir;
+                    fromCache = true;
+                    if (!pendingRead && cached.file) {
+                        restoreFile = cached.file;
+                    }
                 } else {
-                    // No cwd set — send "~" and let client resolve to $HOME
-                    this._fileState().fileManagerPath = '~';
+                    // Initialize file manager path from session's cwd on first open
+                    this._fileState().fileManagerPath = fallbackDir;
                 }
             }
             if (!files.initialized) {
-                if (this.fileListDir(this._fileState().fileManagerPath) === false) {
+                const revealName = restoreFile ? this._fileBaseName(restoreFile) : null;
+                const listResult = fromCache
+                    ? this.fileListDir(this._fileState().fileManagerPath, revealName, { fromCache: true, fallbackDir })
+                    : this.fileListDir(this._fileState().fileManagerPath);
+                if (listResult === false) {
                     files.needsRefresh = true;
                     listSent = false;
                 } else {
@@ -279,11 +352,13 @@
             }
         }
         this._syncCurrentFilesInstance();
-        if (!pendingRead) return;
-        if (listSent) this.fileOpen(pendingRead);
+        const targetRead = pendingRead || restoreFile;
+        if (!targetRead) return;
+        const openOpts = !pendingRead && restoreFile ? { fromRestore: true } : undefined;
+        if (listSent) this.fileOpen(targetRead, false, openOpts);
         // The list frame never left, so a re-issued read would be dropped
         // too — keep the target pending for the next ready point.
-        else files.pendingReadPath = pendingRead;
+        else files.pendingReadPath = targetRead;
     }
 
     _activateFilesInstance(sessionId = this.currentSessionId) {
@@ -651,7 +726,7 @@
         }
     }
 
-    fileListDir(path, revealName = null) {
+    fileListDir(path, revealName = null, opts = {}) {
         this._closeFilesPathEditor();
         this._fileState()._openedFromSession = false;
         this._fileState()._filesPathNavSeq = (this._fileState()._filesPathNavSeq || 0) + 1;
@@ -730,12 +805,27 @@
                             owning.currentFileItems[this._fileJoin(msg.cwd || path, item.name)] = item;
                         });
                         owning.fileManagerPath = msg.cwd || path;
+                        this._saveCachedFilesSessionState(sessionId, {
+                            dir: owning.fileManagerPath,
+                            file: owning.fileManagerEditing || null,
+                        });
                     }
                 }
                 this._markFilesNeedsRefresh(sessionId);
                 return;
             }
             if (msg.error) {
+                // If a locally cached directory no longer exists, drop the
+                // stale cache and fall back to the session's live cwd / "~".
+                if (opts?.fromCache) {
+                    const fallback = opts.fallbackDir || '~';
+                    this._clearCachedFilesSessionState(sessionId);
+                    if (fallback !== path) {
+                        this._fileState().fileManagerPath = fallback;
+                        this.fileListDir(fallback);
+                        return;
+                    }
+                }
                 // If "~" failed (old client), fall back to "/"
                 if (path === '~') {
                     this._fileState().fileManagerPath = '/';
@@ -762,7 +852,10 @@
                 this._fileState().fileManagerPath = resolvedPath;
             }
             // The listing can finish behind a file preview on first open.
-            if (!this._fileState().fileManagerEditing) this._renderBreadcrumb(resolvedPath);
+            if (!this._fileState().fileManagerEditing) {
+                this._renderBreadcrumb(resolvedPath);
+                this._saveCachedFilesSessionState(sessionId, { dir: resolvedPath, file: null });
+            }
             this._renderFileList(items, resolvedPath, revealName);
             this._syncCurrentFilesInstance();
             // Broadcast CWD change to other observers (skip if triggered by incoming sync)
@@ -2541,8 +2634,11 @@
         const name = this._fileBaseName(path);
         const viewerKind = this._viewerKindForName(name);
 
+        const fromRestore = Boolean(opts?.fromRestore);
+        const openOpts = fromRestore ? { fromRestore: true } : undefined;
         if ((viewerKind === 'media' || viewerKind === 'pdf') && !forceEdit) {
-            this._doFileOpen(path, false, viewerKind);
+            if (openOpts) this._doFileOpen(path, false, viewerKind, '', openOpts);
+            else this._doFileOpen(path, false, viewerKind);
             return;
         }
 
@@ -2554,7 +2650,8 @@
             const fallback = setTimeout(() => this._withFilesScope(scope, () => {
                 if (responded || stale() || (scope && !this._filesDomAlive())) return;
                 responded = true;
-                this._doFileOpen(path, false, 'unsupported-binary');
+                if (openOpts) this._doFileOpen(path, false, 'unsupported-binary', '', openOpts);
+                else this._doFileOpen(path, false, 'unsupported-binary');
             }), 1500);
             this._fileSend({
                 type: 'file_probe',
@@ -2566,6 +2663,13 @@
                 clearTimeout(fallback);
                 if (stale()) return;
                 if (msg.error) {
+                    if (fromRestore) {
+                        this._saveCachedFilesSessionState(sessionId, {
+                            dir: this._fileState().fileManagerPath,
+                            file: null,
+                        });
+                        return;
+                    }
                     // A failed probe (missing path, permission, ...) is not a
                     // preview-kind question. An empty mime here would read as
                     // "unsupported binary" and offer a download of a file that
@@ -2576,21 +2680,25 @@
                 const probedMime = String(msg.data || '');
                 const probedKind = this._viewerKindFromMime(probedMime);
                 if (probedKind === 'unsupported-binary') {
-                    this._doFileOpen(path, false, probedKind, probedMime);
+                    if (openOpts) this._doFileOpen(path, false, probedKind, probedMime, openOpts);
+                    else this._doFileOpen(path, false, probedKind, probedMime);
                 } else {
                     // A probed media type travels on only in its allow-listed
                     // form (issue #16 W4-01); text keeps its charset parameter.
-                    this._doFileOpen(path, false, probedKind,
-                        probedKind === 'media' ? this._previewMime(probedMime) : probedMime);
+                    const mimeArg = probedKind === 'media' ? this._previewMime(probedMime) : probedMime;
+                    if (openOpts) this._doFileOpen(path, false, probedKind, mimeArg, openOpts);
+                    else this._doFileOpen(path, false, probedKind, mimeArg);
                 }
             });
             return;
         }
 
-        this._doFileOpen(path, !!forceEdit, viewerKind, '');
+        if (openOpts) this._doFileOpen(path, !!forceEdit, viewerKind, '', openOpts);
+        else this._doFileOpen(path, !!forceEdit, viewerKind, '');
     }
 
-    _doFileOpen(path, editMode, viewerKind, viewerMime) {
+    _doFileOpen(path, editMode, viewerKind, viewerMime, opts = {}) {
+        const fromRestore = Boolean(opts?.fromRestore);
         const name = this._fileBaseName(path);
         const effectiveViewerKind = viewerKind || this._viewerKindForName(name);
         const supportsEdit = effectiveViewerKind === 'text' || effectiveViewerKind === 'unknown';
@@ -2604,6 +2712,10 @@
 
         // Update breadcrumb to show directory + filename
         const dir = this._fileDirName(path);
+        this._saveCachedFilesSessionState(this._fileSurfaceSessionId(), {
+            dir: dir || this._fileState().fileManagerPath,
+            file: path,
+        });
         this._renderBreadcrumb(dir, name);
         this._filesElement('fileEditorStatus').textContent = this._fileT('loading');
         this._filesElement('fileEditorStatus').style.color = 'var(--omt-muted)';
@@ -2637,7 +2749,8 @@
         // as one base64 file_read_resp — fetch them through the chunked
         // channel instead (see _fetchFileBytes).
         if (effectiveViewerKind === 'media' || effectiveViewerKind === 'pdf') {
-            this._loadPreviewBytes(path, name, effectiveViewerKind, effectiveViewerMime);
+            if (fromRestore) this._loadPreviewBytes(path, name, effectiveViewerKind, effectiveViewerMime, { fromRestore: true });
+            else this._loadPreviewBytes(path, name, effectiveViewerKind, effectiveViewerMime);
             return;
         }
 
@@ -2731,6 +2844,14 @@
             const reader = this.terminals?.[readSid];
             if (reader && reader.ws === readWs && msg.env) reader.fileEditorWriteWs = readWs;
             if (msg.error) {
+                if (fromRestore) {
+                    this._saveCachedFilesSessionState(readSid, {
+                        dir: this._fileDirName(path) || this._fileState().fileManagerPath,
+                        file: null,
+                    });
+                    this.fileEditorBack({ forceList: true });
+                    return;
+                }
                 this._filesElement('fileEditorStatus').textContent = this._fileT('files_error_prefix', { message: msg.error });
                 this._filesElement('fileEditorStatus').style.color = 'var(--omt-danger)';
                 return;
@@ -2891,6 +3012,14 @@
             // on — a preview that lands after a session switch belongs to neither.
             if (this._fileSurfaceSessionId() !== sid || (this._filesScope?.sid || this._activeFilesSessionId) !== sid) return;
             if (result.error) {
+                if (opts?.fromRestore) {
+                    this._saveCachedFilesSessionState(sid, {
+                        dir: this._fileDirName(path) || this._fileState().fileManagerPath,
+                        file: null,
+                    });
+                    this.fileEditorBack({ forceList: true });
+                    return;
+                }
                 statusEl.textContent = this._fileT('files_error_prefix', { message: result.error });
                 statusEl.style.color = 'var(--omt-danger)';
                 return;
@@ -4418,15 +4547,17 @@
         }
     }
 
-    fileEditorBack() {
+    fileEditorBack(opts = {}) {
         const state = this._fileState();
-        const returnToSession = !!(state._openedFromSession && !this._filesPanelOpen && !this._splitView);
+        const returnToSession = !opts?.forceList
+            && !!(state._openedFromSession && !this._filesPanelOpen && !this._splitView);
         state._openedFromSession = false;
         const file = state.fileManagerEditing;
         const dir = file ? this._fileParentPath(file) : state.fileManagerPath;
         const history = this._filesNavHistoryBySession?.[this._fileSurfaceSessionId()];
         if (history?.at(-1)?.dir === dir) history.pop();
         state.fileManagerEditing = null;
+        this._saveCachedFilesSessionState(this._fileSurfaceSessionId(), { dir, file: null });
         state._fileViewMode = 'view';
         state._fileRawContent = null;
         // Drop any in-flight preview fetch and reset viewer state.

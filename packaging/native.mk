@@ -94,10 +94,17 @@ dist-mobile: assemble
 		BUILD_EPOCH="$$(date +%s)"; \
 		DEV_VERSION_CODE=$$((BUILD_EPOCH - 1600000000)); \
 		test "$$DEV_VERSION_CODE" -gt 0 && test "$$DEV_VERSION_CODE" -le 2100000000 || { echo "ERROR: Android dev versionCode is out of range"; exit 1; }; \
-		DEV_GIT_SHA="$$(git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"; \
-		DEV_GIT_DIRTY=""; \
-		if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then DEV_GIT_DIRTY=".dirty"; fi; \
-		EXPECT_ANDROID_VERSION="$(PROJECT_VERSION)-dev.$$DEV_GIT_SHA$$DEV_GIT_DIRTY"; \
+		if [ -n "$(OMT_ANDROID_VERSION_NAME)" ]; then \
+			EXPECT_ANDROID_VERSION="$(OMT_ANDROID_VERSION_NAME)"; \
+		else \
+			DEV_DATE="$$(date +%Y%m%d)"; \
+			DEV_GIT_SHA="$$(git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"; \
+			DEV_GIT_DIRTY=""; \
+			if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then DEV_GIT_DIRTY=".dirty"; fi; \
+			DEV_BASE="$$(python3 -c 'import re,sys; v=sys.argv[1]; m=re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", v); assert m; maj,mn,pat,rest=int(m.group(1)),int(m.group(2)),int(m.group(3)),m.group(4); print(f"{maj}.{mn}.{pat if rest else pat+1}")' "$(PROJECT_VERSION)")"; \
+			EXPECT_ANDROID_VERSION="$$DEV_BASE-dev.$$DEV_DATE.$$DEV_GIT_SHA$$DEV_GIT_DIRTY"; \
+		fi; \
+		python3 -c 'import re,sys; v=sys.argv[1]; assert re.fullmatch(r"\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?", v), f"invalid dev version: {v!r}"' "$$EXPECT_ANDROID_VERSION"; \
 		echo "dist-mobile: dev versionName=$$EXPECT_ANDROID_VERSION versionCode=$$DEV_VERSION_CODE"; \
 		set -- --config "{\"bundle\":{\"android\":{\"versionCode\":$$DEV_VERSION_CODE}}}"; \
 	fi; \
@@ -107,6 +114,8 @@ dist-mobile: assemble
 		CARGO_TARGET_DIR="$(CURDIR)/target/android" \
 		OMT_ANDROID_DEV="$(OMT_ANDROID_DEV)" \
 		OMT_ANDROID_VERSION_NAME="$$EXPECT_ANDROID_VERSION" \
+		OMT_OMTN_VERSION="$${OMT_OMTN_VERSION:-$$EXPECT_ANDROID_VERSION}" \
+		OMT_BUNDLED_OMTA_VERSION="$${OMT_BUNDLED_OMTA_VERSION:-$$EXPECT_ANDROID_VERSION}" \
 		JAVA_HOME="$$ANDROID_JAVA_HOME" \
 		JAVA_TOOL_OPTIONS="$$ANDROID_JTOPTS" \
 		OMT_ANDROID_KEYSTORE_PATH="$$KEYSTORE_PATH" \
@@ -120,6 +129,7 @@ dist-mobile: assemble
 	mkdir -p dist; \
 	set --; \
 	if [ -n "$$DEV_VERSION_CODE" ]; then set -- --expect-version-code "$$DEV_VERSION_CODE"; fi; \
+	if [ "$(OMT_ANDROID_DEV)" = "1" ]; then set -- "$$@" --require-dev-version; fi; \
 	if [ "$(OMT_ANDROID_DEV)" = "0" ]; then set -- "$$@" --forbid-debug-cert; fi; \
 	python3 scripts/release/verify_android_release_artifact.py \
 		--apk "$(MOBILE_RELEASE_APK)" \
@@ -138,15 +148,36 @@ dist-mobile: assemble
 		cp "$(MOBILE_RELEASE_MAPPING)" dist/omtn-android-play-v$(PROJECT_VERSION)-mapping.txt; \
 		echo "dist-mobile(play): wrote dist/omtn-android-play-v$(PROJECT_VERSION).aab (+mapping)"; \
 	else \
-		cp "$(MOBILE_RELEASE_APK)" dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$(PROJECT_VERSION).apk; \
-		cp "$(MOBILE_RELEASE_AAB)" dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$(PROJECT_VERSION).aab; \
-		cp "$(MOBILE_RELEASE_MAPPING)" dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$(PROJECT_VERSION)-mapping.txt; \
-		echo "dist-mobile: wrote dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$(PROJECT_VERSION).apk and .aab (+mapping)"; \
+		OUT_VER="$(if $(filter 1,$(OMT_ANDROID_DEV)),$(OMT_ANDROID_VERSION_NAME),$(PROJECT_VERSION))"; \
+		if [ -z "$$OUT_VER" ]; then OUT_VER="$(PROJECT_VERSION)"; fi; \
+		cp "$(MOBILE_RELEASE_APK)" dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$$OUT_VER.apk; \
+		cp "$(MOBILE_RELEASE_AAB)" dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$$OUT_VER.aab; \
+		cp "$(MOBILE_RELEASE_MAPPING)" dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$$OUT_VER-mapping.txt; \
+		echo "dist-mobile: wrote dist/$(OMT_ANDROID_OUTPUT_PREFIX)-v$$OUT_VER.apk and .aab (+mapping)"; \
 	fi
 
 OMT_DEV_APK_ALLOW_DEV_RELEASE_KEY ?= 1
 dist-mobile-dev:
-	@$(MAKE) dist-mobile OMT_ANDROID_DEV=1 OMT_ANDROID_OUTPUT_PREFIX=omtn-android-dev OMT_ANDROID_KEYSTORE_PATH= OMT_ALLOW_DEV_RELEASE_KEY=$(OMT_DEV_APK_ALLOW_DEV_RELEASE_KEY) OMT_ALLOW_ANDROID_DEBUG_KEY=1
+	@set -e; \
+	DEV_VER="$(OMT_ANDROID_VERSION_NAME)"; \
+	if [ -z "$$DEV_VER" ]; then \
+		DEV_DATE="$$(date +%Y%m%d)"; \
+		DEV_GIT_SHA="$$(git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"; \
+		DEV_GIT_DIRTY=""; \
+		if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then DEV_GIT_DIRTY=".dirty"; fi; \
+		DEV_BASE="$$(python3 -c 'import re,sys; v=sys.argv[1]; m=re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", v); assert m; maj,mn,pat,rest=int(m.group(1)),int(m.group(2)),int(m.group(3)),m.group(4); print(f"{maj}.{mn}.{pat if rest else pat+1}")' "$(PROJECT_VERSION)")"; \
+		DEV_VER="$$DEV_BASE-dev.$$DEV_DATE.$$DEV_GIT_SHA$$DEV_GIT_DIRTY"; \
+	fi; \
+	$(MAKE) dist-mobile \
+		OMT_ANDROID_DEV=1 \
+		OMT_ANDROID_OUTPUT_PREFIX=omtn-android-dev \
+		OMT_ANDROID_KEYSTORE_PATH= \
+		OMT_ALLOW_DEV_RELEASE_KEY=$(OMT_DEV_APK_ALLOW_DEV_RELEASE_KEY) \
+		OMT_ALLOW_ANDROID_DEBUG_KEY=1 \
+		WEB_ASSETS_VERSION="$$DEV_VER" \
+		OMT_ANDROID_VERSION_NAME="$$DEV_VER" \
+		OMT_OMTN_VERSION="$$DEV_VER" \
+		OMT_BUNDLED_OMTA_VERSION="$$DEV_VER"
 
 OMT_PLAY_KEYSTORE_PATH ?= $(HOME)/.config/oh-my-term/secrets/android-play-upload.keystore
 OMT_PLAY_KEYSTORE_PASSWORD_FILE ?= $(HOME)/.config/oh-my-term/secrets/android-play-upload-keystore.password

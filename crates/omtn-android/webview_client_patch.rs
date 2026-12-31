@@ -846,3 +846,146 @@ pub const HELPERS_PRE_W5_10: &str = r#"
     }
 
 "#;
+
+/// The wry 0.57 `shouldInterceptRequest` response-headers block where we hook
+/// the `omt-media://` pre-sliced 206 `InputStream` adapter.
+pub const MEDIA_RANGE_HOOK_TEMPLATE: &str = r#"            if (response != null) {
+                if (response.responseHeaders != null) {
+                    response.responseHeaders["Cache-Control"] = "no-store"
+                } else {
+                    response.responseHeaders = mapOf("Cache-Control" to "no-store")
+                }
+            }
+"#;
+
+/// Patched `shouldInterceptRequest` block: wrap `206 Partial Content` streams
+/// served by `omt-media.localhost` so Chromium's `AndroidStreamReaderURLLoader`
+/// does not reject or double-skip already-sliced `ByteArrayInputStream` bodies.
+pub const MEDIA_RANGE_HOOK_PATCHED: &str = r#"            if (response != null) {
+                if (response.responseHeaders != null) {
+                    response.responseHeaders["Cache-Control"] = "no-store"
+                } else {
+                    response.responseHeaders = mapOf("Cache-Control" to "no-store")
+                }
+                wrapPreSlicedMediaRangeResponse(request, response)
+            }
+"#;
+
+/// Helper class and function injected into `RustWebViewClient.kt` for
+/// `omt-media://` HTTP Range responses on Android WebView.
+///
+/// Chromium's `AndroidStreamReaderURLLoader::OnInputStreamOpened` calls
+/// `InputStreamReader::Seek(byte_range)` on every `shouldInterceptRequest`
+/// response that carried a `Range` request header:
+/// 1. `VerifyRequestedRange` calls `InputStream.available()` and checks
+///    `byte_range.ComputeBounds(size)` — failing with
+///    `ERR_REQUEST_RANGE_NOT_SATISFIABLE` (`net::ERR_FAILED`) whenever
+///    `range.start >= slice.len()` (e.g., any request past the first 1 MiB
+///    chunk or seeking to an MP4 `moov` atom near EOF).
+/// 2. `SkipToRequestedRange` calls `InputStream.skip(range.start)` —
+///    silently discarding the first `range.start` bytes of an already-sliced
+///    `ByteArrayInputStream` whenever `0 < range.start < slice.len()`.
+/// 3. `HeadersComplete` derives `Content-Length` from `VerifyRequestedRange`'s
+///    computed byte count (`last - first + 1`) because `wry` strips Rust's
+///    `Content-Length` header.
+///
+/// Reporting `virtualPrefix + delegate.available()` from `available()` and
+/// absorbing `virtualPrefix` inside `skip()` makes Chromium compute the exact
+/// slice length for `Content-Length` while leaving `delegate` untouched at
+/// offset 0 for `ReadRawData`.
+pub const MEDIA_RANGE_HELPERS: &str = r#"
+    private class PreSlicedRangeInputStream(
+        private val delegate: java.io.InputStream,
+        private var virtualPrefix: Long,
+    ) : java.io.InputStream() {
+        override fun available(): Int {
+            val total = virtualPrefix + delegate.available().toLong()
+            return if (total in 1L..Int.MAX_VALUE.toLong()) total.toInt() else 0
+        }
+
+        override fun skip(n: Long): Long {
+            if (n <= 0L) return 0L
+            if (virtualPrefix > 0L) {
+                val take = minOf(n, virtualPrefix)
+                virtualPrefix -= take
+                return take
+            }
+            return delegate.skip(n)
+        }
+
+        override fun read(): Int = delegate.read()
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+
+        override fun close() = delegate.close()
+    }
+
+    private fun wrapPreSlicedMediaRangeResponse(
+        request: WebResourceRequest,
+        response: WebResourceResponse
+    ) {
+        if (response.statusCode != 206) return
+        val host = request.url?.host?.lowercase() ?: ""
+        val scheme = request.url?.scheme?.lowercase() ?: ""
+        if (host != "omt-media.localhost" && scheme != "omt-media") return
+        val data = response.data ?: return
+        val contentRange = response.responseHeaders
+            ?.entries
+            ?.firstOrNull { it.key.equals("content-range", ignoreCase = true) }
+            ?.value
+            ?: return
+        val trimmed = contentRange.trim()
+        if (!trimmed.startsWith("bytes ", ignoreCase = true)) return
+        val rangePart = trimmed.substring(6).trimStart()
+        val dashIdx = rangePart.indexOf('-')
+        if (dashIdx <= 0) return
+        val start = rangePart.substring(0, dashIdx).toLongOrNull() ?: return
+        if (start <= 0L) return
+        response.data = PreSlicedRangeInputStream(data, start)
+    }
+
+"#;
+
+/// Patch `RustWebViewClient.kt` so pre-sliced `206 Partial Content` streams
+/// served by `omt-media.localhost` work with Android WebView's
+/// `AndroidStreamReaderURLLoader` without double-skipping or range rejection.
+/// Idempotent across repeated builds.
+pub fn patch_media_range_stream(content: &mut String) {
+    if content.contains(MEDIA_RANGE_HOOK_PATCHED) {
+        // Already hooked; ensure helpers are present once.
+        if !content.contains(MEDIA_RANGE_HELPERS) {
+            let anchor = "    override fun shouldOverrideUrlLoading(\n";
+            match content.matches(anchor).count() {
+                0 => panic!("unexpected RustWebViewClient.kt layout: missing shouldOverrideUrlLoading override"),
+                1 => {}
+                n => panic!(
+                    "unexpected RustWebViewClient.kt layout: expected exactly one shouldOverrideUrlLoading anchor, found {}",
+                    n
+                ),
+            }
+            *content = content.replacen(anchor, &(MEDIA_RANGE_HELPERS.to_owned() + anchor), 1);
+        }
+        return;
+    }
+
+    replace_exactly_once(
+        content,
+        MEDIA_RANGE_HOOK_TEMPLATE,
+        MEDIA_RANGE_HOOK_PATCHED,
+        "shouldInterceptRequest response block",
+    );
+
+    if !content.contains(MEDIA_RANGE_HELPERS) {
+        let anchor = "    override fun shouldOverrideUrlLoading(\n";
+        match content.matches(anchor).count() {
+            0 => panic!("unexpected RustWebViewClient.kt layout: missing shouldOverrideUrlLoading override"),
+            1 => {}
+            n => panic!(
+                "unexpected RustWebViewClient.kt layout: expected exactly one shouldOverrideUrlLoading anchor, found {}",
+                n
+            ),
+        }
+        *content = content.replacen(anchor, &(MEDIA_RANGE_HELPERS.to_owned() + anchor), 1);
+    }
+}
+

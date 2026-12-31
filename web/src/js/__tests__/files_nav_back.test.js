@@ -328,3 +328,162 @@ describe('Files breadcrumb path editor', () => {
         expect(app.fileManagerPath).toBe('/work/docs');
     });
 });
+
+describe('Files window per-session local state cache & Back-to-list', () => {
+    function buildCacheHarness() {
+        document.body.innerHTML = `
+            <div id="filesView">
+                <div id="fileToolbar" style="display:flex">
+                    <button id="filesNavBack"></button>
+                    <div id="fileBreadcrumb"></div>
+                    <form id="filePathEditor" hidden><input id="filePathInput"></form>
+                    <button id="filePathEdit"></button>
+                    <input id="fileFilterInput">
+                </div>
+                <div id="fileList"></div>
+                <div id="fileEditor" style="display:none">
+                    <button id="fileEditorBackBtn"><span class="file-editor-back-label">Back</span></button>
+                    <button id="fileEditorToggleView"></button>
+                    <button id="fileEditorSaveBtn"></button>
+                    <span id="fileEditorEncoding"></span>
+                    <span id="fileEditorMeta"></span>
+                    <span id="fileEditorStatus"></span>
+                    <div id="fileViewContent"></div>
+                    <textarea id="fileEditorContent"></textarea>
+                </div>
+            </div>
+        `;
+        const factory = new Function(`
+            class Harness {
+                constructor() {
+                    this.currentSessionId = 's1';
+                    this._activeFilesSessionId = 's1';
+                    this.sessions = [{ id: 's1', cwd: '/home/u/work' }];
+                    this.terminals = { s1: { ws: { readyState: 1 } } };
+                    this.ws = this.terminals.s1.ws;
+                    this._fileCallbacks = {};
+                    this.fileManagerPath = '/';
+                    this.fileManagerEditing = null;
+                    this._fileViewMode = 'view';
+                    this._currentFileItems = {};
+                    this.sent = [];
+                }
+                escHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+                escAttr(s) { return this.escHtml(s); }
+                showMessage() {}
+                showConfirm() { return Promise.resolve(true); }
+                switchView(v) { this.lastSwitchedView = v; }
+                ${filesSource}
+                _syncFilesHideDotfilesControl() {}
+                _paintFileWindowDownloadBar() {}
+                _broadcastFilesCwd() {}
+                _renderBreadcrumb() {}
+                _renderFilesBulkBar() {}
+                _applyFileViewMode() {}
+                _updateFileEditorMeta() {}
+                _syncFileTextActions() {}
+                _fileSend(msg, cb) {
+                    this.sent.push({ msg, cb });
+                    return 'req_' + this.sent.length;
+                }
+            }
+            return new Harness();
+        `);
+        const app = factory();
+        app._ensureFilesTemplate();
+        app._activateFilesInstance('s1');
+        return app;
+    }
+
+    it('caches directory and open file per session and restores both on cold first open', () => {
+        localStorage.clear();
+        const app1 = buildCacheHarness();
+        app1.fileListDir('/home/u/videos');
+        app1.sent.at(-1).cb({ cwd: '/home/u/videos', data: JSON.stringify([{ name: 'clip.mp4', is_dir: false, size: 42 }]) });
+        expect(app1._readCachedFilesSessionState('s1')).toEqual({ dir: '/home/u/videos', file: null });
+
+        app1._loadPreviewBytes = vi.fn();
+        app1.fileOpen('/home/u/videos/clip.mp4');
+        expect(app1._readCachedFilesSessionState('s1')).toEqual({
+            dir: '/home/u/videos',
+            file: '/home/u/videos/clip.mp4',
+        });
+
+        const app2 = buildCacheHarness();
+        app2._loadPreviewBytes = vi.fn();
+        const files = app2._getOrCreateFilesInstance('s1');
+        app2._seedFilesInstanceCwd(files);
+
+        expect(app2.sent[0].msg).toMatchObject({ type: 'file_list', cwd: '/home/u/videos' });
+        expect(app2.fileManagerEditing).toBe('/home/u/videos/clip.mp4');
+        expect(app2._loadPreviewBytes).toHaveBeenCalledWith(
+            '/home/u/videos/clip.mp4',
+            'clip.mp4',
+            'media',
+            '',
+            { fromRestore: true },
+        );
+    });
+
+    it('falls back cleanly to session cwd when a cached directory no longer exists', () => {
+        localStorage.clear();
+        localStorage.setItem('omt_files_session_state_v1', JSON.stringify({
+            s1: { dir: '/home/u/deleted-dir', file: null, ts: Date.now() },
+        }));
+        const app = buildCacheHarness();
+        const files = app._getOrCreateFilesInstance('s1');
+        app._seedFilesInstanceCwd(files);
+
+        expect(app.sent[0].msg).toMatchObject({ type: 'file_list', cwd: '/home/u/deleted-dir' });
+        app.sent[0].cb({ error: 'no such file or directory' });
+
+        expect(app._readCachedFilesSessionState('s1')).toBeNull();
+        expect(app.sent[1].msg).toMatchObject({ type: 'file_list', cwd: '/home/u/work' });
+    });
+
+    it('fileEditorBack({ forceList: true }) returns to list revealing the file and clears cached file', () => {
+        localStorage.clear();
+        const app = buildCacheHarness();
+        app._loadPreviewBytes = vi.fn();
+        app._openedFromSession = true;
+        app.fileOpen('/home/u/videos/demo.mp4');
+        expect(app._readCachedFilesSessionState('s1')?.file).toBe('/home/u/videos/demo.mp4');
+
+        app.fileEditorBack({ forceList: true });
+
+        expect(app.lastSwitchedView).toBeUndefined();
+        expect(app.fileManagerEditing).toBeNull();
+        expect(app._readCachedFilesSessionState('s1')).toEqual({
+            dir: '/home/u/videos',
+            file: null,
+        });
+        const listReq = app.sent.at(-1);
+        expect(listReq.msg).toMatchObject({ type: 'file_list', cwd: '/home/u/videos' });
+        listReq.cb({
+            cwd: '/home/u/videos',
+            data: JSON.stringify([
+                { name: 'a.mp4', is_dir: false, size: 10 },
+                { name: 'demo.mp4', is_dir: false, size: 20 },
+            ]),
+        });
+        const revealed = document.querySelector('.file-item.is-revealed');
+        expect(revealed?.getAttribute('data-path')).toBe('/home/u/videos/demo.mp4');
+    });
+
+    it('bounds cached sessions to 64 LRU entries', () => {
+        localStorage.clear();
+        const app = buildCacheHarness();
+        const base = Date.now() - 100000;
+        const seed = {};
+        for (let i = 0; i < 65; i++) {
+            seed['sess-' + i] = { dir: '/d/' + i, file: null, ts: base + i };
+        }
+        localStorage.setItem('omt_files_session_state_v1', JSON.stringify(seed));
+        app._saveCachedFilesSessionState('sess-new', { dir: '/d/new', file: null });
+        const stored = JSON.parse(localStorage.getItem('omt_files_session_state_v1'));
+        expect(Object.keys(stored)).toHaveLength(64);
+        expect(stored['sess-0']).toBeUndefined();
+        expect(stored['sess-1']).toBeUndefined();
+        expect(stored['sess-new']).toBeTruthy();
+    });
+});

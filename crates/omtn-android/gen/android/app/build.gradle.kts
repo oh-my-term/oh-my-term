@@ -55,9 +55,17 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = providers.environmentVariable("OMT_ANDROID_VERSION_NAME").orNull
+        val resolvedVersionName = providers.environmentVariable("OMT_ANDROID_VERSION_NAME").orNull
             ?.takeIf { it.isNotBlank() }
             ?: tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        if (omtDevBuild) {
+            val devVersionRe = Regex("""^\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?$""")
+            require(devVersionRe.matches(resolvedVersionName)) {
+                "Android dev APK versionName must match X.Y.Z-dev.YYYYMMDD.<sha7>[.dirty] " +
+                    "(set OMT_ANDROID_VERSION_NAME), got '$resolvedVersionName'"
+            }
+        }
+        versionName = resolvedVersionName
         // #239 R8: DownloadsSink cleanup verification runs as an instrumented
         // test on a real MediaStore (API 29+ semantics) — see
         // src/androidTest/java/com/ohmyterm/mobile/DownloadsSinkCleanupTest.kt.

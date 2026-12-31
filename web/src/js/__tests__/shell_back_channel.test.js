@@ -29,8 +29,9 @@ const makeHook = doc => new Function('document', `return function () { return ()
 function makeApp({
     top = null, settingsActive = false, helpActive = false, tab = 'sessions',
     sidebarOpen = false, sidebarVisible = true, narrow = false, peerView = 'roster',
-    filesVisible = false,
+    filesVisible = false, filesPanelOpen = false, editingFile = null,
 } = {}) {
+    const fileState = { fileManagerEditing: editingFile };
     const app = {
         _popupEscapeTopLive: vi.fn(() => top),
         _settingsActive: settingsActive,
@@ -44,6 +45,9 @@ function makeApp({
         _peerMode: 'workspace',
         _peerView: peerView,
         peerBackToRoster: vi.fn(function () { this._peerView = 'roster'; }),
+        _filesPanelOpen: filesPanelOpen,
+        _fileState: () => fileState,
+        fileEditorBack: vi.fn(function () { fileState.fileManagerEditing = null; }),
         switchView: vi.fn(),
     };
     // The hook body reads its collaborators off `this` (the app instance,
@@ -51,7 +55,8 @@ function makeApp({
     // function so the sliced arrow inherits the mocked app.
     const sidebar = { getClientRects: () => sidebarVisible ? [{}] : [] };
     const filesView = { getClientRects: () => filesVisible ? [{}] : [] };
-    const doc = { getElementById: (id) => ({ sidebar, filesView })[id] || null };
+    const filesPanel = { getClientRects: () => filesPanelOpen ? [{}] : [] };
+    const doc = { getElementById: (id) => ({ sidebar, filesView, filesPanel })[id] || null };
 
     app.__omtShellBack = makeHook(doc).call(app);
     return app;
@@ -128,6 +133,24 @@ describe('window.__omtShellBack consumption layers', () => {
         expect(app.switchView).not.toHaveBeenCalled();
         expect(app.__omtShellBack()).toBe(true);
         expect(app.switchView).toHaveBeenCalledWith('terminal');
+    });
+
+    it('returns from file preview/playback to the file list (forceList) before leaving Files', () => {
+        const app = makeApp({ narrow: true, filesVisible: true, editingFile: '/home/u/vids/demo.mp4' });
+        expect(app.__omtShellBack()).toBe(true);
+        expect(app.fileEditorBack).toHaveBeenCalledWith({ forceList: true });
+        expect(app.switchView).not.toHaveBeenCalled();
+        // Second Back now leaves the file list for the terminal.
+        expect(app.__omtShellBack()).toBe(true);
+        expect(app.switchView).toHaveBeenCalledWith('terminal');
+    });
+
+    it('exits file preview in a wide floating Files panel on Back without switching views', () => {
+        const app = makeApp({ narrow: false, filesPanelOpen: true, editingFile: '/home/u/readme.md' });
+        expect(app.__omtShellBack()).toBe(true);
+        expect(app.fileEditorBack).toHaveBeenCalledWith({ forceList: true });
+        expect(app.switchView).not.toHaveBeenCalled();
+        expect(app.__omtShellBack()).toBe(false);
     });
 
     it('minimizes an open ephemeral shell on Back instead of exiting the app', () => {

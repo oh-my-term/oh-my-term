@@ -394,6 +394,7 @@ fn patch_android_webview_client(manifest_dir: &Path) {
     }
 
     patch_external_app_launch(&mut content);
+    patch_media_range_stream(&mut content);
 
     fs::write(&client_path, content).expect("write RustWebViewClient.kt");
 }
