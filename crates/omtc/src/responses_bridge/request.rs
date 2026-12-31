@@ -549,8 +549,12 @@ fn developer_tools(req: &Value, structured: bool) -> Result<Option<&[Value]>, St
     }
     if first["role"] != "developer"
         || !items[1..].iter().all(|item| {
-            (item["type"].is_null() || item["type"] == "message")
-                && matches!(item["role"].as_str(), Some("developer" | "system" | "user"))
+            matches!(item["type"].as_str(), Some("reasoning"))
+                || ((item["type"].is_null() || item["type"] == "message")
+                    && matches!(
+                        item["role"].as_str(),
+                        Some("developer" | "system" | "user" | "assistant")
+                    ))
         })
     {
         return Err("additional_tools requires a leading developer declaration before a structured request without history".into());

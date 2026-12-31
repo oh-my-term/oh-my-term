@@ -864,10 +864,10 @@ mod tests {
 
         let mut duplicate = request.clone();
         duplicate["tools"] = request["input"][0]["tools"].clone();
-        let mut history = request.clone();
-        history["input"].as_array_mut().unwrap().insert(
+        let mut tool_history = request.clone();
+        tool_history["input"].as_array_mut().unwrap().insert(
             1,
-            json!({"type": "message", "role": "assistant", "content": "Old reply"}),
+            json!({"type": "function_call", "call_id": "call_1", "name": "wait", "arguments": "{}"}),
         );
         let mut late = request.clone();
         late["input"].as_array_mut().unwrap().swap(0, 1);
@@ -881,7 +881,7 @@ mod tests {
         required_tool["tool_choice"] = json!("required");
         for invalid in [
             duplicate,
-            history,
+            tool_history,
             late,
             wrong_role,
             unknown_tool,
@@ -890,6 +890,28 @@ mod tests {
         ] {
             assert!(responses_req_to_anthropic(invalid.to_string().as_bytes()).is_err());
         }
+
+        // Multi-turn structured Guardian Review (`codex-auto-review`) carries prior
+        // assistant verdict messages and reasoning items after a leading developer
+        // `additional_tools` declaration, with `tool_choice: none`.
+        let mut guardian_followup = title_request();
+        guardian_followup["input"] = json!([
+            guardian_followup["input"][0].clone(),
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Judge planned action."}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Action 1"}]},
+            {"type": "reasoning", "id": "rs_resp_1", "summary": [], "content": [{"type": "reasoning_text", "text": "Low risk"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "{\"title\":\"allow\"}"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue the same review conversation. Action 2"}]}
+        ]);
+        let guardian_bridged =
+            responses_req_to_anthropic(guardian_followup.to_string().as_bytes()).unwrap();
+        let guardian_body: Value = serde_json::from_slice(&guardian_bridged.body).unwrap();
+        assert_eq!(guardian_body["tool_choice"], json!({"type": "none"}));
+        let guardian_msgs = guardian_body["messages"].as_array().unwrap();
+        assert_eq!(guardian_msgs.len(), 3);
+        assert_eq!(guardian_msgs[0]["role"], "user");
+        assert_eq!(guardian_msgs[1]["role"], "assistant");
+        assert_eq!(guardian_msgs[2]["role"], "user");
     }
 
     #[tokio::test]

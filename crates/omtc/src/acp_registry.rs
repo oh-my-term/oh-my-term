@@ -1013,6 +1013,25 @@ fn prepare_codex_model_catalog_for_proxy(proxy_env: &mut HashMap<String, String>
     } else {
         models.insert(0, custom_entry);
     }
+    // Every model in a proxy catalog (including helper slugs like
+    // `codex-auto-review` used by Guardian Review) talks to `omt_proxy` over
+    // standard HTTP Responses — never OpenAI WebSockets or `code_mode_only` /
+    // `responses_lite` (`additional_tools`).
+    for entry in models.iter_mut() {
+        if let Some(m) = entry.as_object_mut() {
+            m.insert("tool_mode".into(), serde_json::Value::Null);
+            m.insert("use_responses_lite".into(), serde_json::json!(false));
+            m.insert("prefer_websockets".into(), serde_json::json!(false));
+            m.insert(
+                "allow_only_chatgpt_workspace_executor".into(),
+                serde_json::json!(false),
+            );
+            m.insert(
+                "allow_only_codex_cloud_agent_orchestrator".into(),
+                serde_json::json!(false),
+            );
+        }
+    }
 
     let catalog_path = launcher_dir.join("model-catalog.json");
     let Ok(bytes) = serde_json::to_vec(&catalog) else {
