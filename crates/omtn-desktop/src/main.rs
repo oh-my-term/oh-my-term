@@ -9989,6 +9989,7 @@ fn main() {
             save_file::save_file_abort,
             save_file::save_file_open,
             save_file::save_file_reveal,
+            save_file::save_file_exists,
             proxy_config::proxy_config_get,
             proxy_config::proxy_config_set,
             ws_proxy::ws_proxy_open,

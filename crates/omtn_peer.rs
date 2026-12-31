@@ -2029,9 +2029,9 @@ pub async fn peer_saved_file_open(
         let state = app.state::<crate::save_file::SaveFileState>();
         let handle = crate::save_file::remember_peer_download(&state, &service.profile_id, window.label(), file.path, verified);
         if reveal {
-            crate::save_file::save_file_reveal(state, window, handle).await.map(|_| ())
+            crate::save_file::save_file_reveal(app.clone(), state, window, handle).await.map(|_| ())
         } else {
-            crate::save_file::save_file_open(state, window, handle).await
+            crate::save_file::save_file_open(app.clone(), state, window, handle).await
         }
     }
     #[cfg(target_os = "android")]

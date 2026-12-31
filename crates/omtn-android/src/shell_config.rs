@@ -129,6 +129,8 @@ pub struct ShellInfo {
     pub files_save_as: bool,
     /// `save_file_write` accepts Tauri v2 raw binary IPC payloads (zero Base64).
     pub files_save_raw: bool,
+    /// `save_file_exists` checks persisted download handles across restarts.
+    pub files_save_exists: bool,
     /// Peer transfer is desktop-only in Phase 1 (mobile lands in Phase 3);
     /// the bit stays false until the Android/iOS service ships.
     pub peer_transfer: bool,
@@ -403,6 +405,7 @@ pub fn mobile_shell_info() -> ShellInfo {
         // over `postMessage` JSON where Base64 (1.33x) beats Uint8Array's JSON
         // integer-array serialization (3.5x). Keep raw binary IPC desktop-only.
         files_save_raw: false,
+        files_save_exists: cfg!(target_os = "android"),
         // gitea #19 Phase 3: direct peer transfer on mobile. Store builds
         // additionally gate the UI on the billing entitlement (web paywall);
         // direct/sideload builds expose no billing capability and are

@@ -18,8 +18,12 @@
 //! targets.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+
+const MAX_PERSISTED_DOWNLOADS: usize = 200;
+const HISTORY_FILENAME: &str = "save-file-history.json";
 
 /// A registry entry. While Writing it maps 1:1 onto a live DownloadsSink
 /// pending row; after commit the sink handle is gone (MediaStore published
@@ -37,15 +41,141 @@ enum Entry {
         row_uri: String,
         name: String,
         mime: String,
+        committed_at_ms: u64,
     },
 }
 
 #[derive(Default)]
 pub struct SaveFileState {
     entries: Mutex<HashMap<String, Entry>>,
+    loaded: AtomicBool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedEntry {
+    handle: String,
+    row_uri: String,
+    name: String,
+    mime: String,
+    committed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SaveFileStatus {
+    pub exists: bool,
+    pub can_open: bool,
+    pub can_reveal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn next_save_handle() -> String {
+    let seq = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    format!("sf-{:x}-{:x}-{seq}", now_epoch_ms(), std::process::id())
+}
+
+#[allow(dead_code)]
+fn history_file_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    use tauri::Manager;
+    app.path().app_data_dir().ok().map(|d| d.join(HISTORY_FILENAME))
+}
+
+#[allow(dead_code)]
+fn load_persisted_into(state: &SaveFileState, history_path: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(history_path) else {
+        return;
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<PersistedEntry>>(&bytes) else {
+        return;
+    };
+    let mut entries = state.entries.lock().unwrap();
+    for item in items.into_iter().take(MAX_PERSISTED_DOWNLOADS) {
+        if item.handle.is_empty() || item.row_uri.is_empty() {
+            continue;
+        }
+        entries.entry(item.handle).or_insert_with(|| Entry::Committed {
+            row_uri: item.row_uri,
+            name: item.name,
+            mime: item.mime,
+            committed_at_ms: item.committed_at_ms,
+        });
+    }
+}
+
+#[allow(dead_code)]
+fn ensure_loaded(state: &SaveFileState, app: &tauri::AppHandle) {
+    if state.loaded.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(path) = history_file_path(app) {
+        load_persisted_into(state, &path);
+    }
+}
+
+#[allow(dead_code)]
+fn persist_entries_to(state: &SaveFileState, history_path: &std::path::Path) {
+    let mut items: Vec<PersistedEntry> = {
+        let entries = state.entries.lock().unwrap();
+        entries
+            .iter()
+            .filter_map(|(handle, entry)| match entry {
+                Entry::Committed {
+                    row_uri,
+                    name,
+                    mime,
+                    committed_at_ms,
+                } => Some(PersistedEntry {
+                    handle: handle.clone(),
+                    row_uri: row_uri.clone(),
+                    name: name.clone(),
+                    mime: mime.clone(),
+                    committed_at_ms: *committed_at_ms,
+                }),
+                Entry::Writing { .. } => None,
+            })
+            .collect()
+    };
+    items.sort_by(|a, b| b.committed_at_ms.cmp(&a.committed_at_ms));
+    items.truncate(MAX_PERSISTED_DOWNLOADS);
+    let Ok(json) = serde_json::to_vec(&items) else {
+        return;
+    };
+    if let Some(parent) = history_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = history_path.with_extension("json.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp) {
+        use std::io::Write;
+        if f.write_all(&json).is_ok() && f.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp, history_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn persist_entries(state: &SaveFileState, app: &tauri::AppHandle) {
+    if let Some(path) = history_file_path(app) {
+        persist_entries_to(state, &path);
+    }
+}
 
 /// Display-name hygiene: omta sends the file's basename, but the page is
 /// attacker-adjacent (remote device content) — never let a path component,
@@ -75,17 +205,19 @@ fn sanitize_display_name(raw: &str) -> Result<String, String> {
 /// application/octet-stream on the JS side.
 #[tauri::command]
 pub async fn save_file_begin(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SaveFileState>,
     name: String,
     mime: String,
 ) -> Result<String, String> {
+    ensure_loaded(&state, &app);
     let name = sanitize_display_name(&name)?;
     let mime = if mime.trim().is_empty() {
         "application/octet-stream".to_string()
     } else {
         mime.trim().to_string()
     };
-    let handle = format!("sf-{}", NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
+    let handle = next_save_handle();
     let row_uri = crate::downloads_sink::begin(&handle, &name, &mime)?;
     state.entries.lock().unwrap().insert(
         handle.clone(),
@@ -217,9 +349,11 @@ pub async fn save_file_write(
 /// renamed the row on a collision). The handle stays usable for open/reveal.
 #[tauri::command]
 pub async fn save_file_commit(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SaveFileState>,
     handle: String,
 ) -> Result<String, String> {
+    ensure_loaded(&state, &app);
     let (sink_handle, row_uri, name, mime) = {
         // PEEK, not remove: if the MediaStore publish below fails, the
         // entry must stay registered as Writing so a follow-up abort can
@@ -254,8 +388,10 @@ pub async fn save_file_commit(
             row_uri,
             name: final_name.clone(),
             mime,
+            committed_at_ms: now_epoch_ms(),
         },
     );
+    persist_entries(&state, &app);
     Ok(format!("Download/{final_name}"))
 }
 
@@ -282,9 +418,11 @@ pub async fn save_file_abort(
 /// collision renames, a display-name lookup would not).
 #[tauri::command]
 pub async fn save_file_open(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SaveFileState>,
     handle: String,
 ) -> Result<(), String> {
+    ensure_loaded(&state, &app);
     let (row_uri, mime) = {
         let entries = state.entries.lock().unwrap();
         match entries.get(&handle) {
@@ -296,6 +434,11 @@ pub async fn save_file_open(
     if row_uri.is_empty() {
         return Err("saved row uri unavailable".to_string());
     }
+    if !crate::downloads_sink::saved_exists(&row_uri) {
+        state.entries.lock().unwrap().remove(&handle);
+        persist_entries(&state, &app);
+        return Err("save_file_not_found: saved file no longer exists".to_string());
+    }
     crate::downloads_sink::open_saved(&row_uri, &mime)
 }
 
@@ -304,9 +447,11 @@ pub async fn save_file_open(
 /// for the page's feedback toast.
 #[tauri::command]
 pub async fn save_file_reveal(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SaveFileState>,
     handle: String,
 ) -> Result<String, String> {
+    ensure_loaded(&state, &app);
     let entries = state.entries.lock().unwrap();
     match entries.get(&handle) {
         Some(Entry::Committed { .. }) => {
@@ -317,6 +462,49 @@ pub async fn save_file_reveal(
         Some(Entry::Writing { .. }) => Err("save not committed yet".to_string()),
         None => Err("unknown save handle".to_string()),
     }
+}
+
+/// #[tauri::command] — check whether a persisted MediaStore download handle
+/// still exists on device so repeat downloads can offer Open / Downloads /
+/// Redownload cleanly across app restarts.
+#[tauri::command]
+pub async fn save_file_exists(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SaveFileState>,
+    handle: String,
+) -> Result<SaveFileStatus, String> {
+    ensure_loaded(&state, &app);
+    let committed = {
+        let entries = state.entries.lock().unwrap();
+        match entries.get(&handle) {
+            Some(Entry::Committed { row_uri, name, .. }) => Some((row_uri.clone(), name.clone())),
+            _ => None,
+        }
+    };
+    let Some((row_uri, name)) = committed else {
+        return Ok(SaveFileStatus {
+            exists: false,
+            can_open: false,
+            can_reveal: false,
+            path: None,
+        });
+    };
+    if !crate::downloads_sink::saved_exists(&row_uri) {
+        state.entries.lock().unwrap().remove(&handle);
+        persist_entries(&state, &app);
+        return Ok(SaveFileStatus {
+            exists: false,
+            can_open: false,
+            can_reveal: false,
+            path: None,
+        });
+    }
+    Ok(SaveFileStatus {
+        exists: true,
+        can_open: true,
+        can_reveal: true,
+        path: Some(format!("Download/{name}")),
+    })
 }
 
 #[cfg(test)]
@@ -339,5 +527,41 @@ mod tests {
         assert!(sanitize_display_name("..").is_err());
         assert_eq!(sanitize_display_name("../shot.png").unwrap(), "shot.png");
         assert!(sanitize_display_name("bad\nname").is_err());
+    }
+
+    #[test]
+    fn persisted_handles_roundtrip_across_restart() {
+        use super::{Entry, SaveFileState};
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("save-file-history.json");
+        let state1 = SaveFileState::default();
+        let handle = super::next_save_handle();
+        state1.entries.lock().unwrap().insert(
+            handle.clone(),
+            Entry::Committed {
+                row_uri: "content://media/external/downloads/123".to_string(),
+                name: "video.mp4".to_string(),
+                mime: "video/mp4".to_string(),
+                committed_at_ms: 1_700_000_000_000,
+            },
+        );
+        super::persist_entries_to(&state1, &history);
+
+        let state2 = SaveFileState::default();
+        super::load_persisted_into(&state2, &history);
+        let entries = state2.entries.lock().unwrap();
+        match entries.get(&handle) {
+            Some(Entry::Committed {
+                row_uri,
+                name,
+                mime,
+                ..
+            }) => {
+                assert_eq!(row_uri, "content://media/external/downloads/123");
+                assert_eq!(name, "video.mp4");
+                assert_eq!(mime, "video/mp4");
+            }
+            _ => panic!("expected persisted Committed entry after reload"),
+        }
     }
 }

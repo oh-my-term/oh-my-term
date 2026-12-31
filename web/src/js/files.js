@@ -6031,15 +6031,36 @@
         if (!opts || opts.forceRedownload !== true) {
             const prior = this._findDownloadedFile(sessionId, path);
             if (prior) {
-                const item = this._fileState(sessionId)?._currentFileItems?.[path] || null;
-                const remoteSize = item && Number.isFinite(Number(item.size)) ? Number(item.size) : null;
-                const remoteMod = item && item.mod_time != null ? String(item.mod_time) : null;
-                const remoteChanged = Boolean(
-                    (remoteSize !== null && prior.size != null && remoteSize !== prior.size)
-                    || (remoteMod !== null && prior.modTime != null && remoteMod !== prior.modTime)
-                );
-                this._showAlreadyDownloadedModal(prior, { sessionId, path, remoteChanged });
-                return;
+                const probeInvoke = this._fileSaveBridgeInvoke();
+                let canOpen = Boolean(probeInvoke && prior.liveHandle);
+                let canReveal = Boolean(probeInvoke && prior.liveHandle);
+                let resolvedPath = prior.savedPath;
+                let stillExists = true;
+                if (probeInvoke && prior.handle && this._shellInfo?.files_save_exists === true) {
+                    const st = await probeInvoke('save_file_exists', { handle: prior.handle }).catch(() => null);
+                    if (st && st.exists === false) {
+                        this._forgetDownloadedFile(sessionId, path);
+                        stillExists = false;
+                    } else if (st && st.exists === true) {
+                        canOpen = Boolean(st.can_open);
+                        canReveal = Boolean(st.can_reveal);
+                        if (st.path) resolvedPath = st.path;
+                    }
+                }
+                if (stillExists) {
+                    const item = this._fileState(sessionId)?._currentFileItems?.[path] || null;
+                    const remoteSize = item && Number.isFinite(Number(item.size)) ? Number(item.size) : null;
+                    const remoteMod = item && item.mod_time != null ? String(item.mod_time) : null;
+                    const remoteChanged = Boolean(
+                        (remoteSize !== null && prior.size != null && remoteSize !== prior.size)
+                        || (remoteMod !== null && prior.modTime != null && remoteMod !== prior.modTime)
+                    );
+                    this._showAlreadyDownloadedModal(
+                        { ...prior, savedPath: resolvedPath },
+                        { sessionId, path, remoteChanged, canOpen, canReveal },
+                    );
+                    return;
+                }
             }
         }
         if (existing && existing.clearTimer) {
@@ -6671,6 +6692,7 @@
             path,
             name: name || this._fileBaseName(path),
             savedPath: savedPath || '',
+            handle: handle || '',
             size: resolvedSize,
             modTime: resolvedMod,
             savedAt: now,
@@ -6692,6 +6714,14 @@
         }
     }
 
+    _forgetDownloadedFile(sessionId, path) {
+        if (!path) return;
+        const key = this._downloadRecordKey(sessionId, path);
+        const list = this._loadDownloadHistory().filter(row => row && row.key !== key);
+        this._saveDownloadHistory(list);
+        this._downloadSavedHandles?.delete(key);
+    }
+
     _findDownloadedFile(sessionId, path) {
         if (!path) return null;
         const key = this._downloadRecordKey(sessionId, path);
@@ -6703,19 +6733,22 @@
             path,
             name: (persisted && persisted.name) || this._fileBaseName(path),
             savedPath: (live && live.savedPath) || (persisted && persisted.savedPath) || '',
-            handle: (live && live.handle) || '',
+            handle: (live && live.handle) || (persisted && persisted.handle) || '',
+            liveHandle: Boolean(live && live.handle),
             size: (live && live.size != null) ? live.size : (persisted ? persisted.size : null),
             modTime: (live && live.modTime != null) ? live.modTime : (persisted ? persisted.modTime : null),
             savedAt: (live && live.savedAt) || (persisted && persisted.savedAt) || 0,
         };
     }
 
-    _showAlreadyDownloadedModal(record, { sessionId, path, remoteChanged = false } = {}) {
+    _showAlreadyDownloadedModal(record, { sessionId, path, remoteChanged = false, canOpen = false, canReveal = false } = {}) {
         const overlay = document.createElement('div');
         overlay.className = 'modal-overlay';
         overlay.setAttribute('data-file-redownload-modal', '1');
         const invoke = this._fileSaveBridgeInvoke();
-        const hasLiveHandle = Boolean(invoke && record.handle);
+        const allowOpen = Boolean(invoke && record.handle && canOpen);
+        const allowReveal = Boolean(invoke && record.handle && canReveal);
+        const hasAnyNativeAction = allowOpen || allowReveal;
         const sizeLabel = record.size
             ? `<div class="download-complete-meta">${this.tHtml('download_complete_size', { size: this._formatDownloadSize(record.size) })}</div>`
             : '';
@@ -6728,19 +6761,20 @@
         const changedHint = remoteChanged
             ? `<div class="download-complete-warn">${this.tHtml('files_already_downloaded_remote_changed')}</div>`
             : '';
-        const earlierHint = !hasLiveHandle
+        const earlierHint = !hasAnyNativeAction
             ? `<div class="download-complete-hint">${this.tHtml('files_already_downloaded_earlier_session')}</div>`
             : '';
-        const openPrimary = hasLiveHandle && !remoteChanged;
-        const redownloadPrimary = !hasLiveHandle || remoteChanged;
+        const openPrimary = allowOpen && !remoteChanged;
+        const revealPrimary = !allowOpen && allowReveal && !remoteChanged;
+        const redownloadPrimary = !hasAnyNativeAction || remoteChanged;
         const actionsHtml = [
-            hasLiveHandle
+            allowOpen
                 ? `<button type="button" class="modal-btn${openPrimary ? ' primary' : ''}" data-file-redownload-open>${this.tHtml('files_saved_open')}</button>`
                 : '',
-            hasLiveHandle
-                ? `<button type="button" class="modal-btn" data-file-redownload-reveal>${this.tHtml('files_saved_reveal')}</button>`
+            allowReveal
+                ? `<button type="button" class="modal-btn${revealPrimary ? ' primary' : ''}" data-file-redownload-reveal>${this.tHtml('files_saved_reveal')}</button>`
                 : '',
-            !hasLiveHandle && record.savedPath
+            !hasAnyNativeAction && record.savedPath
                 ? `<button type="button" class="modal-btn" data-file-redownload-copy>${this.tHtml('files_already_downloaded_copy_path')}</button>`
                 : '',
             `<button type="button" class="modal-btn${redownloadPrimary ? ' primary' : ''}" data-file-redownload-again>${this.tHtml('files_already_downloaded_redownload')}</button>`,

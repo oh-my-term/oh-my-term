@@ -111,4 +111,50 @@ describe('file download history and redownload prompt', () => {
         expect(modal.querySelector('[data-file-redownload-again]')?.classList.contains('primary')).toBe(true);
         expect(modal.querySelector('.download-complete-hint')).toBeTruthy();
     });
+
+    it('uses save_file_exists across restarts to offer Reveal on desktop, Open+Reveal on Android, and auto-redownload when deleted', async () => {
+        const calls = [];
+        let mockStatus = { exists: true, can_open: false, can_reveal: true, path: '/home/user/Downloads/report.pdf' };
+        app._shellInfo = { files_save: true, files_save_exists: true };
+        app._shellDownloadInvoke = () => async (cmd, args) => {
+            calls.push({ cmd, args });
+            if (cmd === 'save_file_exists') return mockStatus;
+            return null;
+        };
+        app._recordDownloadedFile({
+            sessionId: 'dev-1~sess-1',
+            path: '/tmp/report.pdf',
+            name: 'report.pdf',
+            savedPath: '/home/user/Downloads/report.pdf',
+            handle: 'sf-persisted-1',
+            size: 1024,
+        });
+        // Simulate app restart: in-memory handles cleared, localStorage retains handle.
+        app._downloadSavedHandles.clear();
+        const runSpy = vi.spyOn(app, '_runDownloadTask').mockImplementation(() => {});
+
+        // Desktop post-restart: reveal allowed (primary), direct open omitted (W5-07).
+        await app.fileDownload('/tmp/report.pdf');
+        expect(runSpy).not.toHaveBeenCalled();
+        let modal = doc.querySelector('[data-file-redownload-modal="1"]');
+        expect(modal.querySelector('[data-file-redownload-open]')).toBeNull();
+        expect(modal.querySelector('[data-file-redownload-reveal]')?.classList.contains('primary')).toBe(true);
+        modal.querySelector('[data-file-redownload-reveal]').click();
+        await vi.waitFor(() => expect(calls).toContainEqual({ cmd: 'save_file_reveal', args: { handle: 'sf-persisted-1' } }));
+
+        // Android post-restart: both open (system ACTION_VIEW) and reveal (Downloads) offered.
+        mockStatus = { exists: true, can_open: true, can_reveal: true, path: 'Download/report.pdf' };
+        await app.fileDownload('/tmp/report.pdf');
+        modal = doc.querySelector('[data-file-redownload-modal="1"]');
+        expect(modal.querySelector('[data-file-redownload-open]')?.classList.contains('primary')).toBe(true);
+        expect(modal.querySelector('[data-file-redownload-reveal]')).toBeTruthy();
+        modal.querySelector('[data-file-redownload-cancel]').click();
+
+        // Deleted on disk: save_file_exists -> false -> prunes record and starts download directly.
+        mockStatus = { exists: false, can_open: false, can_reveal: false };
+        await app.fileDownload('/tmp/report.pdf');
+        expect(doc.querySelector('[data-file-redownload-modal="1"]')).toBeNull();
+        expect(runSpy).toHaveBeenCalledTimes(1);
+        expect(app._findDownloadedFile('dev-1~sess-1', '/tmp/report.pdf')).toBeNull();
+    });
 });

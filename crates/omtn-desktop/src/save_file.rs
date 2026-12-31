@@ -17,12 +17,34 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+const MAX_PERSISTED_DOWNLOADS: usize = 200;
+const HISTORY_FILENAME: &str = "save-file-history.json";
 
 #[derive(Default)]
 pub struct SaveFileState {
     entries: Mutex<HashMap<String, Entry>>,
+    loaded: AtomicBool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedEntry {
+    handle: String,
+    profile_id: String,
+    path: String,
+    name: String,
+    committed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SaveFileStatus {
+    pub exists: bool,
+    pub can_open: bool,
+    pub can_reveal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 struct Entry {
@@ -60,6 +82,8 @@ struct Entry {
     committed_handle: Option<std::fs::File>,
     /// r3-f: when the commit happened — the reaper's clock.
     committed_at: std::time::Instant,
+    /// Wall-clock milliseconds when committed (for persisted LRU ordering).
+    committed_at_ms: u64,
     /// r3-f: the content SHAPE at commit (size + mtime). An in-place
     /// rewrite keeps the file identity — the handle's metadata still
     /// matches the path — but it changes size or mtime, so a same-identity
@@ -93,6 +117,110 @@ fn committed_stat_of(file: &std::fs::File) -> Option<CommittedStat> {
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn next_save_handle() -> String {
+    let seq = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    format!("sf-{:x}-{:x}-{seq}", now_epoch_ms(), std::process::id())
+}
+
+fn history_file_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    use tauri::Manager;
+    app.path().app_data_dir().ok().map(|d| d.join(HISTORY_FILENAME))
+}
+
+fn load_persisted_into(state: &SaveFileState, history_path: &std::path::Path) {
+    let Ok(bytes) = std::fs::read(history_path) else {
+        return;
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<PersistedEntry>>(&bytes) else {
+        return;
+    };
+    let mut entries = state.entries.lock().unwrap();
+    let now = std::time::Instant::now();
+    for item in items.into_iter().take(MAX_PERSISTED_DOWNLOADS) {
+        if item.handle.is_empty() || item.profile_id.is_empty() || item.path.is_empty() {
+            continue;
+        }
+        entries.entry(item.handle).or_insert_with(|| Entry {
+            profile_id: item.profile_id,
+            owner_label: String::new(),
+            staging_path: PathBuf::new(),
+            staging_file: None,
+            name: item.name,
+            mime: String::new(),
+            committed_path: Some(PathBuf::from(item.path)),
+            committed_handle: None,
+            committed_at: now,
+            committed_at_ms: item.committed_at_ms,
+            committed_stat: None,
+        });
+    }
+}
+
+fn ensure_loaded(state: &SaveFileState, app: &tauri::AppHandle) {
+    if state.loaded.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(path) = history_file_path(app) {
+        load_persisted_into(state, &path);
+    }
+}
+
+fn persist_entries_to(state: &SaveFileState, history_path: &std::path::Path) {
+    let mut items: Vec<PersistedEntry> = {
+        let entries = state.entries.lock().unwrap();
+        entries
+            .iter()
+            .filter_map(|(handle, entry)| {
+                let path = entry.committed_path.as_ref()?;
+                Some(PersistedEntry {
+                    handle: handle.clone(),
+                    profile_id: entry.profile_id.clone(),
+                    path: path.to_string_lossy().to_string(),
+                    name: entry.name.clone(),
+                    committed_at_ms: entry.committed_at_ms,
+                })
+            })
+            .collect()
+    };
+    items.sort_by(|a, b| b.committed_at_ms.cmp(&a.committed_at_ms));
+    items.truncate(MAX_PERSISTED_DOWNLOADS);
+    let Ok(json) = serde_json::to_vec(&items) else {
+        return;
+    };
+    if let Some(parent) = history_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = history_path.with_extension("json.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp) {
+        use std::io::Write;
+        if f.write_all(&json).is_ok() && f.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp, history_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn persist_entries(state: &SaveFileState, app: &tauri::AppHandle) {
+    if let Some(path) = history_file_path(app) {
+        persist_entries_to(state, &path);
+    }
+}
+
 /// Register a file published by the native peer receiver. The renderer gets
 /// the same profile-bound handle as a Files download, never an opener for
 /// an arbitrary path. The receiver supplies the handle it wrote through.
@@ -103,7 +231,7 @@ pub(crate) fn remember_peer_download(
     path: PathBuf,
     file: Option<std::fs::File>,
 ) -> String {
-    let handle = format!("sf-{}", NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
+    let handle = next_save_handle();
     let now = std::time::Instant::now();
     let committed_stat = file.as_ref().and_then(committed_stat_of);
     state.entries.lock().unwrap().insert(
@@ -118,6 +246,7 @@ pub(crate) fn remember_peer_download(
             committed_path: Some(path),
             committed_handle: file,
             committed_at: now,
+            committed_at_ms: now_epoch_ms(),
             committed_stat,
         },
     );
@@ -456,12 +585,13 @@ pub async fn save_file_begin(
     name: String,
     mime: String,
 ) -> Result<String, String> {
+    ensure_loaded(&state, &app);
     let profile_id = crate::require_window_profile(&window)?.id;
     let name = sanitize_display_name(&name)?;
     // Carried for shell-shape parity with the Android arm; a filesystem
     // placement needs no mime on desktop.
     let mime = mime.trim().to_string();
-    let handle = format!("sf-{}", NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
+    let handle = next_save_handle();
     let dir = staging_dir(&app)?;
     release_surplus_handles(&state, std::time::Instant::now());
     // Sweep + create + register under ONE lock: a snapshot taken before the
@@ -487,6 +617,7 @@ pub async fn save_file_begin(
             committed_path: None,
             committed_handle: None,
             committed_at: std::time::Instant::now(),
+            committed_at_ms: 0,
             committed_stat: None,
         },
     );
@@ -651,10 +782,12 @@ pub async fn save_file_write(
 /// Returns the absolute saved path.
 #[tauri::command]
 pub async fn save_file_commit(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SaveFileState>,
     window: tauri::WebviewWindow,
     handle: String,
 ) -> Result<String, String> {
+    ensure_loaded(&state, &app);
     let profile_id = crate::require_window_profile(&window)?.id;
     let (staging_path, staging_file, name) = {
         let mut entries = state.entries.lock().unwrap();
@@ -752,9 +885,11 @@ pub async fn save_file_commit(
         entry.committed_path = Some(target.clone());
         entry.committed_handle = Some(final_handle);
         entry.committed_at = std::time::Instant::now();
+        entry.committed_at_ms = now_epoch_ms();
         entry.committed_stat = committed_stat;
     }
     release_surplus_handles(&state, std::time::Instant::now());
+    persist_entries(&state, &app);
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -794,8 +929,10 @@ pub async fn save_file_commit_as(
         }
     };
     let suggested = name.clone();
+    let app_for_dialog = app.clone();
+    ensure_loaded(&state, &app);
     let picked = tokio::task::spawn_blocking(move || -> Result<Option<std::path::PathBuf>, String> {
-        let mut builder = tauri_plugin_dialog::DialogExt::dialog(&app)
+        let mut builder = tauri_plugin_dialog::DialogExt::dialog(&app_for_dialog)
             .file()
             .set_file_name(&suggested);
         if let Some(dl) = dirs::download_dir().or_else(dirs::home_dir) {
@@ -847,9 +984,11 @@ pub async fn save_file_commit_as(
         entry.committed_path = Some(target.clone());
         entry.committed_handle = Some(target_file);
         entry.committed_at = std::time::Instant::now();
+        entry.committed_at_ms = now_epoch_ms();
         entry.committed_stat = committed_stat;
     }
     release_surplus_handles(&state, std::time::Instant::now());
+    persist_entries(&state, &app);
     Ok(Some(target.to_string_lossy().to_string()))
 }
 
@@ -1286,16 +1425,26 @@ fn spawn_reveal(path: &std::path::Path) -> Result<(), String> {
 /// or a local web page).
 #[tauri::command]
 pub async fn save_file_open(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SaveFileState>,
     window: tauri::WebviewWindow,
     handle: String,
 ) -> Result<(), String> {
+    ensure_loaded(&state, &app);
     let profile_id = crate::require_window_profile(&window)?.id;
     // r3-f: the bounded-history reaper runs here too — a click on an old
     // entry whose handle has aged out falls through to the folder, and the
     // click itself is the natural moment to retire the surplus.
     release_surplus_handles(&state, std::time::Instant::now());
     let (path, committed_handle, committed_stat) = committed_path(&state, &handle, &profile_id)?;
+    let still_regular = std::fs::symlink_metadata(&path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false);
+    if !still_regular {
+        state.entries.lock().unwrap().remove(&handle);
+        persist_entries(&state, &app);
+        return Err("save_file_not_found: saved file no longer exists".to_string());
+    }
     if !fit_for_system_handler(&path, committed_handle.as_ref(), committed_stat) {
         // Not fit for the system handler: the folder is. Reveal it the same
         // way "open folder" does — the file was saved successfully either
@@ -1326,15 +1475,89 @@ pub async fn save_file_open(
 /// directory. Same semantics as installer_download_reveal.
 #[tauri::command]
 pub async fn save_file_reveal(
+    app: tauri::AppHandle,
     state: tauri::State<'_, SaveFileState>,
     window: tauri::WebviewWindow,
     handle: String,
 ) -> Result<String, String> {
+    ensure_loaded(&state, &app);
     let profile_id = crate::require_window_profile(&window)?.id;
     let path = committed_path(&state, &handle, &profile_id)?.0;
+    let still_regular = std::fs::symlink_metadata(&path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false);
+    if !still_regular {
+        state.entries.lock().unwrap().remove(&handle);
+        persist_entries(&state, &app);
+        return Err("save_file_not_found: saved file no longer exists".to_string());
+    }
     spawn_reveal(&path)?;
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or(path);
     Ok(dir.to_string_lossy().to_string())
+}
+
+fn check_saved_status(
+    state: &SaveFileState,
+    handle: &str,
+    profile_id: &str,
+) -> (SaveFileStatus, bool) {
+    release_surplus_handles(state, std::time::Instant::now());
+    let Ok((path, committed_handle, committed_stat)) = committed_path(state, handle, profile_id)
+    else {
+        return (
+            SaveFileStatus {
+                exists: false,
+                can_open: false,
+                can_reveal: false,
+                path: None,
+            },
+            false,
+        );
+    };
+    let still_regular = std::fs::symlink_metadata(&path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false);
+    if !still_regular {
+        state.entries.lock().unwrap().remove(handle);
+        return (
+            SaveFileStatus {
+                exists: false,
+                can_open: false,
+                can_reveal: false,
+                path: None,
+            },
+            true,
+        );
+    }
+    let can_open = fit_for_system_handler(&path, committed_handle.as_ref(), committed_stat);
+    (
+        SaveFileStatus {
+            exists: true,
+            can_open,
+            can_reveal: true,
+            path: Some(path.to_string_lossy().to_string()),
+        },
+        false,
+    )
+}
+
+/// #[tauri::command] — inspect whether a shell-issued save handle still exists
+/// on disk and what system actions are permitted (`can_open` vs `can_reveal`).
+/// Never accepts an arbitrary path from the page.
+#[tauri::command]
+pub async fn save_file_exists(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SaveFileState>,
+    window: tauri::WebviewWindow,
+    handle: String,
+) -> Result<SaveFileStatus, String> {
+    ensure_loaded(&state, &app);
+    let profile_id = crate::require_window_profile(&window)?.id;
+    let (status, pruned) = check_saved_status(&state, &handle, &profile_id);
+    if pruned {
+        persist_entries(&state, &app);
+    }
+    Ok(status)
 }
 
 fn committed_path(
@@ -1822,6 +2045,7 @@ mod tests {
                     committed_path: Some(path),
                     committed_handle: Some(file),
                     committed_at: now,
+                    committed_at_ms: i as u64,
                     committed_stat: stat,
                 },
             );
@@ -2137,5 +2361,60 @@ mod tests {
         let (jh, jb) = super::decode_json_byte_array_frame(&arr).unwrap();
         assert_eq!(jh, "sf-42");
         assert_eq!(jb, payload);
+    }
+
+    #[test]
+    fn persisted_handles_survive_restart_for_reveal_only_and_prune_when_deleted() {
+        use super::{Entry, SaveFileState};
+        use std::path::PathBuf;
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("save-file-history.json");
+        let file_path = dir.path().join("report.pdf");
+        std::fs::write(&file_path, b"%PDF-1.7\nhello").unwrap();
+
+        let state1 = SaveFileState::default();
+        let handle = super::next_save_handle();
+        state1.entries.lock().unwrap().insert(
+            handle.clone(),
+            Entry {
+                profile_id: "prof-a".to_string(),
+                owner_label: "main".to_string(),
+                staging_path: PathBuf::new(),
+                staging_file: None,
+                name: "report.pdf".to_string(),
+                mime: "application/pdf".to_string(),
+                committed_path: Some(file_path.clone()),
+                committed_handle: None,
+                committed_at: std::time::Instant::now(),
+                committed_at_ms: 1_700_000_000_000,
+                committed_stat: None,
+            },
+        );
+        super::persist_entries_to(&state1, &history);
+
+        // Simulate app restart with a fresh SaveFileState.
+        let state2 = SaveFileState::default();
+        super::load_persisted_into(&state2, &history);
+
+        // Same profile: file exists, reveal allowed, direct open stays OFF (W5-07).
+        let (st, pruned) = super::check_saved_status(&state2, &handle, "prof-a");
+        assert!(st.exists);
+        assert!(!st.can_open);
+        assert!(st.can_reveal);
+        assert_eq!(st.path.as_deref(), Some(file_path.to_str().unwrap()));
+        assert!(!pruned);
+
+        // Foreign profile cannot observe handle existence.
+        let (other, other_pruned) = super::check_saved_status(&state2, &handle, "prof-b");
+        assert!(!other.exists);
+        assert!(!other.can_reveal);
+        assert!(!other_pruned);
+
+        // Deleting the file causes check_saved_status to report missing and prune.
+        std::fs::remove_file(&file_path).unwrap();
+        let (gone, gone_pruned) = super::check_saved_status(&state2, &handle, "prof-a");
+        assert!(!gone.exists);
+        assert!(gone_pruned);
+        assert!(!state2.entries.lock().unwrap().contains_key(&handle));
     }
 }

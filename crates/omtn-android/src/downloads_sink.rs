@@ -405,6 +405,28 @@ pub fn local_download_path(name: &str) -> std::path::PathBuf {
     path.map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("Download").join(name))
 }
 
+/// Check whether a committed MediaStore Downloads row still exists on device.
+#[cfg(target_os = "android")]
+pub fn saved_exists(row_uri: &str) -> bool {
+    let Ok(cached) = ensure_init() else {
+        return false;
+    };
+    cached
+        .vm
+        .attach_current_thread(|env| -> Result<bool, DownloadsSinkError> {
+            let juri: JString = env.new_string(row_uri)?;
+            let val = call_static!(
+                env,
+                &cached.sink_class,
+                jni_str!("savedExists"),
+                jni_sig!("(Ljava/lang/String;)Z"),
+                JValue::Object(&JObject::from(juri))
+            )?;
+            Ok(val.z().unwrap_or(false))
+        })
+        .unwrap_or(false)
+}
+
 /// Jump to the system Downloads collection (the Android "reveal").
 #[cfg(target_os = "android")]
 pub fn open_downloads() -> Result<(), String> {
@@ -459,6 +481,11 @@ pub fn open_saved(_display_name: &str, _mime: &str) -> Result<(), String> {
 #[cfg(not(target_os = "android"))]
 pub fn open_downloads() -> Result<(), String> {
     Err("not supported on host".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn saved_exists(_row_uri: &str) -> bool {
+    false
 }
 
 #[cfg(test)]

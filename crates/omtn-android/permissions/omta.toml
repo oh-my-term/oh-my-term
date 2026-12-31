@@ -38,6 +38,7 @@ commands.allow = [
     "save_file_abort",
     "save_file_open",
     "save_file_reveal",
+    "save_file_exists",
     "billing_entitlement",
     "billing_purchase",
     "billing_restore",

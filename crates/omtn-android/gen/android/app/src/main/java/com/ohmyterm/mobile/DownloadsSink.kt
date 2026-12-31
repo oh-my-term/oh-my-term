@@ -164,6 +164,17 @@ object DownloadsSink {
         ctx.startActivity(intent)
     }
 
+    /** Files tab save bridge: check whether a committed MediaStore Downloads row still exists. */
+    @JvmStatic
+    fun savedExists(rowUri: String): Boolean {
+        val ctx = requireContext()
+        return try {
+            ctx.contentResolver.openAssetFileDescriptor(Uri.parse(rowUri), "r")?.use { true } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /** Files tab save bridge: jump to the system Downloads collection. */
     @JvmStatic
     fun openDownloads() {

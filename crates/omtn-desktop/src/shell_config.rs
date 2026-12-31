@@ -137,6 +137,8 @@ pub struct ShellInfo {
     /// `save_file_write` accepts Tauri v2 raw binary IPC payloads (zero Base64).
     /// Older shells omit this bit and omta falls back to legacy Base64 JSON.
     pub files_save_raw: bool,
+    /// `save_file_exists` checks persisted download handles across restarts.
+    pub files_save_exists: bool,
     /// omtn↔omtn peer transfer commands (`peer_*`, gitea #19). Desktop sets
     /// it; the omta page uses it to show the `peers` tab. Capability-bit
     /// pattern, no OMTN_CONTRACT bump.
@@ -478,6 +480,7 @@ pub fn desktop_shell_info_for(profile: Option<ShellProfileInfo>) -> ShellInfo {
         files_save: true,
         files_save_as: true,
         files_save_raw: true,
+        files_save_exists: true,
         peer_transfer: true,
         peer_local: true,
         ephemeral_shell: false,

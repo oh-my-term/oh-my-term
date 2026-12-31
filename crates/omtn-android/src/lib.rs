@@ -1030,6 +1030,8 @@ pub fn run() {
             crate::save_file::save_file_open,
             #[cfg(target_os = "android")]
             crate::save_file::save_file_reveal,
+            #[cfg(target_os = "android")]
+            crate::save_file::save_file_exists,
             // Billing Tauri commands disabled across all builds.
             omtn_p2p_host::p2p_start,
             omtn_p2p_host::p2p_signal_in,
