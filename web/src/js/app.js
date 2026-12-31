@@ -2965,7 +2965,9 @@
         // login spinner while verifying auth: enter the workspace immediately so the
         // last cached session or Agent view restores first, and verify auth async.
         const asyncMobileWorkspace = !profileLogin && this._shellInfo?.workspace_first === true
-            && (Boolean(this._jwtToken) || Boolean(this._workspaceProfiles?.length)
+            && (this._shellInfo?.mobile_shell === true
+                || Boolean(this._jwtToken)
+                || Boolean(this._workspaceProfiles?.length)
                 || Boolean(this._agentReadUiState?.()?.open));
         if (restoredSnapshot || asyncMobileWorkspace) {
             if (!restoredSnapshot) this._restoreSessionSnapshot?.();
@@ -5848,7 +5850,9 @@
         // all along.
         void this._maybeClaimPendingOAuthLink();
         this._restoreMainPane();
-        this._showStartupLoading();
+        if (!this._shellInfo?.workspace_first) {
+            this._showStartupLoading();
+        }
         document.getElementById('loginView').style.display = 'none';
         document.getElementById('terminalView').style.display = 'block';
         this._updateWorkspaceAccountMenu();
@@ -5961,10 +5965,11 @@
         this._pendingNormalSessionKey = null;
         this._pendingSplitRestoreKey = null;
         this._pendingWindowSession = null;
-        if (this.sessions?.some(s => s._cachedAt)
+        if (this._shellInfo?.workspace_first === true
+            || this.sessions?.some(s => s._cachedAt)
             || (!this.sessions?.length && this._restoreSessionSnapshot?.())
-            || this._workspacePrimaryOffline
-            || (this._shellInfo?.workspace_first && this._agentReadUiState?.()?.open)) {
+            || this._workspacePrimaryOffline) {
+            if (!this.sessions?.length) this._restoreSessionSnapshot?.();
             this.renderSessionList();
             this.renderDeviceList();
             this._hideStartupLoading();

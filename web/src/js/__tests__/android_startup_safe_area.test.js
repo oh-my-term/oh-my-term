@@ -105,6 +105,27 @@ describe('startup sign-in verification', () => {
         expect(app._workspacePrimaryOffline).toBe(true);
         expect(app._fetch).not.toHaveBeenCalled();
     });
+
+    it('showTerminal on workspace_first hides loadingView immediately even with empty cache and pending fetchSessions', async () => {
+        const { appDom } = await import('./helpers/app_dom.js');
+        const { app: domApp, document: doc, window: win } = appDom('https://server.example', { lang: 'zh' });
+        const loadingView = doc.getElementById('loadingView');
+        loadingView.style.display = 'flex';
+        domApp._shellInfo = { workspace_first: true, mobile_shell: true };
+        domApp._workspacePrimaryOffline = false;
+        domApp._workspacePrimaryUnavailable = true;
+        domApp.sessions = [];
+        domApp.devices = [];
+        domApp._restoreSessionSnapshot = vi.fn(() => false);
+        domApp.fetchSessions = vi.fn(() => new Promise(() => {}));
+        domApp.fetchDevices = vi.fn(() => new Promise(() => {}));
+        domApp.initTerminal = vi.fn();
+        domApp.setupMobileKeys = vi.fn();
+        win.matchMedia = vi.fn(() => ({ matches: false, addEventListener: vi.fn() }));
+        domApp.showTerminal();
+        expect(loadingView.style.display).toBe('none');
+        expect(doc.getElementById('terminalView').style.display).toBe('block');
+    });
 });
 
 describe('android startup safe-area and loading contract', () => {
