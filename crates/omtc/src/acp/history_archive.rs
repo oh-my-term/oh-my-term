@@ -86,6 +86,80 @@ impl AcpHistoryArchive {
         archive
     }
 
+    /// Open an existing archive read-only and index contiguous entries up to
+    /// `max_seq` without ever mutating or truncating the underlying file (safe
+    /// to call on a live parent session's archive).
+    pub(crate) fn open_read_only_up_to(path: PathBuf, max_seq: u64) -> Self {
+        let mut archive = Self {
+            path,
+            entries: Vec::new(),
+            total_bytes: 0,
+            max_events: MAX_ARCHIVE_EVENTS,
+            max_bytes: MAX_ARCHIVE_BYTES,
+            writer: None,
+            disabled: false,
+        };
+        if max_seq == 0 {
+            archive.disabled = true;
+            return archive;
+        }
+        let Ok(file) = File::open(&archive.path) else {
+            archive.disabled = true;
+            return archive;
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            line.clear();
+            let Ok(read_len) = reader.read_until(b'\n', &mut line) else {
+                break;
+            };
+            if read_len == 0 || !line.ends_with(b"\n") {
+                break;
+            }
+            let mut json_len = line.len() - 1;
+            if json_len > 0 && line[json_len - 1] == b'\r' {
+                json_len -= 1;
+            }
+            let Ok(header) = serde_json::from_slice::<SeqHeader>(&line[..json_len]) else {
+                break;
+            };
+            if header.seq == 0 {
+                break;
+            }
+            if header.seq > max_seq {
+                break;
+            }
+            if let Some(prev) = archive.entries.last()
+                && header.seq != prev.seq.saturating_add(1)
+            {
+                break;
+            }
+            let Ok(entry_len) = u32::try_from(json_len) else {
+                break;
+            };
+            archive.entries.push(ArchiveEntry {
+                seq: header.seq,
+                offset,
+                len: entry_len,
+            });
+            offset = offset.saturating_add(read_len as u64);
+            if header.seq == max_seq {
+                break;
+            }
+        }
+        archive.total_bytes = offset;
+        if archive.entries.is_empty() {
+            archive.disabled = true;
+        }
+        archive
+    }
+
+    pub(crate) fn path_exists(&self) -> bool {
+        !self.disabled && self.path.exists()
+    }
+
     fn load_existing(&mut self) {
         let Ok(file) = File::open(&self.path) else {
             return;
@@ -334,16 +408,16 @@ impl AcpHistoryArchive {
         max_bytes: usize,
         out: &mut Vec<Arc<AcpWireEvent>>,
         total_bytes: &mut usize,
-    ) {
+    ) -> bool {
         if self.disabled || self.entries.is_empty() || out.len() >= limit {
-            return;
+            return false;
         }
         let end = self.entries.partition_point(|e| e.seq < before);
         if end == 0 {
-            return;
+            return false;
         }
         let Ok(mut file) = File::open(&self.path) else {
-            return;
+            return false;
         };
         for &entry in self.entries[..end].iter().rev() {
             if entry.seq <= after || out.len() >= limit {
@@ -354,11 +428,12 @@ impl AcpHistoryArchive {
             };
             let (summary, len) = event.history_summary(raw_len);
             if !out.is_empty() && *total_bytes + len > max_bytes {
-                break;
+                return true;
             }
             out.push(summary);
             *total_bytes += len;
         }
+        false
     }
 
     pub(crate) fn extend_after_ascending(
@@ -402,6 +477,9 @@ impl AcpHistoryArchive {
         let mut buf = vec![0u8; entry.len as usize];
         file.read_exact(&mut buf).ok()?;
         let ev: AcpWireEvent = serde_json::from_slice(&buf).ok()?;
+        if ev.seq != entry.seq {
+            return None;
+        }
         Some((Arc::new(ev), buf.len()))
     }
 

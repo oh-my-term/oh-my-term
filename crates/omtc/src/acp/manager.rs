@@ -145,6 +145,12 @@ impl AcpManager {
         } else {
             Vec::new()
         };
+        let fork_ancestors = self
+            .store_dir
+            .as_deref()
+            .zip(rec.fork_parent.as_ref())
+            .map(|(dir, fp)| resolve_fork_ancestors(dir, fp))
+            .unwrap_or_default();
         let restored_history = rec
             .history
             .first()
@@ -158,11 +164,12 @@ impl AcpManager {
                         .windows(2)
                         .all(|pair| pair[0].seq.checked_add(1) == Some(pair[1].seq)))
                 .then(|| {
-                    let floor = history_archive
+                    let own_floor = history_archive
                         .as_ref()
                         .and_then(|archive| archive.floor())
                         .filter(|&seq| seq > 0 && seq <= first.seq)
                         .unwrap_or(first.seq);
+                    let floor = fork_ancestors_floor(own_floor, &fork_ancestors);
                     RestoredHistory {
                         epoch: rec.history_epoch.clone(),
                         first: floor,
@@ -376,6 +383,8 @@ impl AcpManager {
                 history,
                 history_bytes,
                 history_archive,
+                fork_parent: rec.fork_parent,
+                fork_ancestors,
                 ready_event: rec.ready_event,
                 latest_plan: rec.latest_plan,
                 latest_mode: rec.latest_mode,
@@ -850,6 +859,77 @@ impl AcpManager {
         Self::release_conflicting_sessions(candidates, exclude_sid, target_acp_sid).await
     }
 
+    fn resolve_fork_parent_for_new_session(
+        &self,
+        exclude_sid: &str,
+        agent_id: &str,
+        target_acp_sid: &str,
+        explicit_fork: bool,
+        new_provider_id: Option<&str>,
+    ) -> Option<(ForkParent, Vec<ForkAncestorSegment>)> {
+        let store_dir = self.store_dir.as_deref()?;
+        let candidates = self.sibling_sessions_for_agent(exclude_sid, agent_id);
+        let mut best_live: Option<(Arc<AcpSession>, ForkParent, bool)> = None;
+        for other in candidates {
+            let candidate = {
+                let st = other.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.deleted || st.acp_session_id.as_deref() != Some(target_acp_sid) {
+                    None
+                } else {
+                    let cross_provider_codex_fork = !explicit_fork
+                        && agent_id.eq_ignore_ascii_case("codex")
+                        && st.provider_id.as_deref() != new_provider_id;
+                    if !explicit_fork && !cross_provider_codex_fork {
+                        None
+                    } else {
+                        st.history_archive
+                            .as_ref()
+                            .and_then(|archive| archive.last_seq())
+                            .filter(|&seq| seq > 0)
+                            .map(|cutoff_seq| {
+                                let name = st
+                                    .synced_session_name
+                                    .as_deref()
+                                    .unwrap_or(&other.name)
+                                    .trim();
+                                (
+                                    ForkParent {
+                                        session_id: other.id.clone(),
+                                        cutoff_seq,
+                                        acp_session_id: Some(target_acp_sid.to_string()),
+                                        session_name: (!name.is_empty()).then(|| name.to_string()),
+                                    },
+                                    st.fork_parent.is_some(),
+                                )
+                            })
+                    }
+                }
+            };
+            if let Some((fp, has_gp)) = candidate
+                && best_live
+                    .as_ref()
+                    .is_none_or(|(_, cur, _)| fp.cutoff_seq > cur.cutoff_seq)
+            {
+                best_live = Some((other, fp, has_gp));
+            }
+        }
+        if let Some((parent_sess, fp, has_gp)) = best_live {
+            if has_gp {
+                // Ensure chained fork metadata on the parent is persisted so ancestor
+                // resolution can walk grandparent links cleanly.
+                let _ = parent_sess.persist_to_disk();
+            }
+            let ancestors = resolve_fork_ancestors(store_dir, &fp);
+            if !ancestors.is_empty() {
+                return Some((fp, ancestors));
+            }
+        }
+        if explicit_fork {
+            return find_fork_parent_on_disk(store_dir, exclude_sid, agent_id, target_acp_sid);
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_session(
         self: &Arc<Self>,
@@ -1143,6 +1223,23 @@ impl AcpManager {
             (Some(proxy), Some(tok)) => Some((proxy, tok)),
             _ => None,
         };
+        let initial_fork_link = resume_target.as_ref().and_then(|(target_sid, do_fork)| {
+            self.resolve_fork_parent_for_new_session(
+                &sid,
+                &descriptor.id,
+                target_sid,
+                *do_fork,
+                provider_id.as_deref(),
+            )
+        });
+        let (initial_next_seq, initial_fork_parent, initial_fork_ancestors) = match initial_fork_link {
+            Some((fp, ancestors)) => (fp.cutoff_seq.saturating_add(1).max(1), Some(fp), ancestors),
+            None => (1, None, Vec::new()),
+        };
+        let fork_boundary_notice = initial_fork_parent
+            .as_ref()
+            .map(|fp| fork_boundary_notice_event(Some(fp)));
+
         let cwd_string = crate::device_paths::display_directory(&resolved_cwd);
         let session = Arc::new(AcpSession {
             id: sid.clone(),
@@ -1175,13 +1272,15 @@ impl AcpManager {
             pending_rpc: Arc::new(StdMutex::new(HashMap::new())),
             state: Arc::new(StdMutex::new(SessionState {
                 cwd: cwd_string,
-                next_seq: 1,
+                next_seq: initial_next_seq,
                 history_epoch,
                 history_archive: self.store_dir.as_ref().map(|dir| {
                     crate::acp::history_archive::AcpHistoryArchive::create_fresh(
                         crate::acp::history_archive::persisted_history_archive_path(dir, &sid),
                     )
                 }),
+                fork_parent: initial_fork_parent,
+                fork_ancestors: initial_fork_ancestors,
                 selected_model_id: normalized_requested_model.clone().or(initial_default_model),
                 requested_model_id: normalized_requested_model,
                 provider_id: provider_id.clone(),
@@ -1228,6 +1327,10 @@ impl AcpManager {
             "yolo": session.permission_mode() == AcpPermissionMode::Yolo,
             "provider_id": provider_id,
         }));
+        if let Some(notice) = fork_boundary_notice {
+            session.emit_event(notice);
+            let _ = session.persist_to_disk();
+        }
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

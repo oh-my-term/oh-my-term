@@ -1207,6 +1207,7 @@ for line in sys.stdin:
             buffered_replay: true,
             claude_meta: None,
             emit_startup_steps: false,
+            skip_post_fork_replay: false,
         })
         .await
         .expect("cross-provider load should auto-fork on Codex");

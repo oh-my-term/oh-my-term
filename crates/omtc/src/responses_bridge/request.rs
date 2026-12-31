@@ -658,7 +658,15 @@ pub(crate) struct BridgeRequest {
     pub(super) tools: ToolPolicy,
 }
 
+#[cfg(test)]
 pub(crate) fn responses_req_to_anthropic(body: &[u8]) -> Result<BridgeRequest, String> {
+    responses_req_to_anthropic_with_max_output(body, |_| None)
+}
+
+pub(crate) fn responses_req_to_anthropic_with_max_output(
+    body: &[u8],
+    lookup_max_output: impl FnOnce(&str) -> Option<u64>,
+) -> Result<BridgeRequest, String> {
     let req: Value =
         serde_json::from_slice(body).map_err(|err| format!("invalid Responses JSON: {err}"))?;
     let model = nonempty(&req, "model")?;
@@ -667,15 +675,19 @@ pub(crate) fn responses_req_to_anthropic(body: &[u8]) -> Result<BridgeRequest, S
         Value::Bool(stream) => stream,
         _ => return Err("stream must be a boolean".into()),
     };
+    let configured_max_output = lookup_max_output(model).filter(|&n| n > 0);
     let max_tokens = match req
         .get("max_output_tokens")
         .or_else(|| req.get("max_tokens"))
     {
-        Some(value) if !value.is_null() => value
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or("max_output_tokens must be a positive integer")?,
-        _ => 8192,
+        Some(value) if !value.is_null() => {
+            let requested = value
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("max_output_tokens must be a positive integer")?;
+            configured_max_output.map_or(requested, |limit| requested.min(limit))
+        }
+        _ => configured_max_output.unwrap_or(8192),
     };
     for name in ["previous_response_id", "conversation"] {
         if !req[name].is_null() {

@@ -49,7 +49,7 @@ impl SessionState {
         let history = if resume_from.is_some() {
             Vec::new()
         } else if paged {
-            self.history_window(
+            self.history_window_own(
                 effective_after_seq,
                 self.next_seq,
                 effective_history_page_size,
@@ -304,7 +304,8 @@ impl SessionState {
                                 self.history_archive
                                     .as_ref()
                                     .and_then(|archive| archive.read_event(seq))
-                            });
+                            })
+                            .or_else(|| self.read_fork_ancestor_event(seq));
                         let Some((event, bytes)) = item.filter(|(e, _)| e.has_detail() || e.event["detail_expired"] == true) else {
                             continue;
                         };
@@ -480,7 +481,7 @@ impl SessionState {
         update
     }
 
-    pub(in crate::acp) fn history_floor(&self) -> u64 {
+    fn own_history_floor(&self) -> u64 {
         let ram = self
             .history
             .front()
@@ -499,7 +500,36 @@ impl SessionState {
         }
     }
 
-    pub(in crate::acp) fn history_window(&self, after: u64, before: u64, limit: usize) -> Vec<Arc<AcpWireEvent>> {
+    pub(in crate::acp) fn history_floor(&self) -> u64 {
+        fork_ancestors_floor(self.own_history_floor(), &self.fork_ancestors)
+    }
+
+    fn read_fork_ancestor_event(&self, seq: u64) -> Option<(Arc<AcpWireEvent>, usize)> {
+        if seq == 0 || self.fork_ancestors.is_empty() {
+            return None;
+        }
+        let own_floor = self.own_history_floor();
+        if own_floor <= 1 || seq >= own_floor {
+            return None;
+        }
+        let mut expected_tip = own_floor.saturating_sub(1);
+        for seg in &self.fork_ancestors {
+            if expected_tip != seg.cutoff_seq {
+                break;
+            }
+            let seg_floor = seg.floor()?;
+            if seq >= seg_floor && seq <= seg.cutoff_seq {
+                return seg.archive.read_event(seq);
+            }
+            expected_tip = seg_floor.saturating_sub(1);
+            if expected_tip == 0 {
+                break;
+            }
+        }
+        None
+    }
+
+    fn history_window_own(&self, after: u64, before: u64, limit: usize) -> Vec<Arc<AcpWireEvent>> {
         let max_count = limit.min(MAX_HISTORY_PAGE_EVENTS);
         let end = self
             .history
@@ -534,19 +564,136 @@ impl SessionState {
         page
     }
 
-    pub(in crate::acp) fn history_after(&self, cursor: u64, through: u64, limit: usize) -> Vec<Arc<AcpWireEvent>> {
+    pub(in crate::acp) fn history_window(&self, after: u64, before: u64, limit: usize) -> Vec<Arc<AcpWireEvent>> {
         let max_count = limit.min(MAX_HISTORY_PAGE_EVENTS);
+        let end = self
+            .history
+            .partition_point(|(event, _)| event.seq < before);
+        let ram_events = self
+            .history
+            .range(..end)
+            .rev()
+            .take_while(|(event, _)| event.seq > after);
         let mut page = Vec::new();
         let mut total = 0usize;
-        let mut budget_exhausted = false;
+        let mut budget_exhausted =
+            Self::extend_history_page(&mut page, &mut total, ram_events, max_count);
         let ram_first = self.history.front().map_or(u64::MAX, |(event, _)| event.seq);
-        if cursor.saturating_add(1) < ram_first
+        let mut next_before = page.last().map_or(before, |event| event.seq);
+        if !budget_exhausted
+            && page.len() < max_count
+            && next_before > after.saturating_add(1)
+            && next_before <= ram_first
+            && let Some(archive) = self.history_archive.as_ref()
+        {
+            budget_exhausted = archive.extend_window_descending(
+                after,
+                next_before,
+                max_count,
+                MAX_HISTORY_PAGE_BYTES,
+                &mut page,
+                &mut total,
+            );
+            next_before = page.last().map_or(next_before, |event| event.seq);
+        }
+        let own_floor = self.own_history_floor();
+        if !budget_exhausted
+            && page.len() < max_count
+            && next_before > after.saturating_add(1)
+            && own_floor > 1
+            && next_before <= own_floor
+            && !self.fork_ancestors.is_empty()
+        {
+            let mut expected_tip = own_floor.saturating_sub(1);
+            for seg in &self.fork_ancestors {
+                if expected_tip != seg.cutoff_seq {
+                    break;
+                }
+                let Some(seg_floor) = seg.floor() else {
+                    break;
+                };
+                if next_before > seg_floor {
+                    let seg_before = next_before.min(seg.cutoff_seq.saturating_add(1));
+                    let before_len = page.len();
+                    budget_exhausted = seg.archive.extend_window_descending(
+                        after,
+                        seg_before,
+                        max_count,
+                        MAX_HISTORY_PAGE_BYTES,
+                        &mut page,
+                        &mut total,
+                    );
+                    next_before = page.last().map_or(next_before, |event| event.seq);
+                    if budget_exhausted || page.len() >= max_count || next_before <= after.saturating_add(1) {
+                        break;
+                    }
+                    // If this segment failed to reach its floor (e.g. truncated/corrupted mid-read),
+                    // stop here so we never jump across a sequence gap into an older ancestor.
+                    if page.len() == before_len || next_before > seg_floor {
+                        break;
+                    }
+                }
+                expected_tip = seg_floor.saturating_sub(1);
+                if expected_tip == 0 {
+                    break;
+                }
+            }
+        }
+        page.reverse();
+        page
+    }
+
+    pub(in crate::acp) fn history_after(&self, cursor: u64, through: u64, limit: usize) -> Vec<Arc<AcpWireEvent>> {
+        let max_count = limit.min(MAX_HISTORY_PAGE_EVENTS);
+        let mut page: Vec<Arc<AcpWireEvent>> = Vec::new();
+        let mut total = 0usize;
+        let mut budget_exhausted = false;
+        let own_floor = self.own_history_floor();
+        if own_floor > 1 && cursor.saturating_add(1) < own_floor && !self.fork_ancestors.is_empty() {
+            let mut valid_chain = Vec::new();
+            let mut expected_tip = own_floor.saturating_sub(1);
+            for seg in &self.fork_ancestors {
+                if expected_tip != seg.cutoff_seq {
+                    break;
+                }
+                let Some(seg_floor) = seg.floor() else {
+                    break;
+                };
+                valid_chain.push((seg, seg_floor));
+                expected_tip = seg_floor.saturating_sub(1);
+                if expected_tip == 0 {
+                    break;
+                }
+            }
+            for (seg, seg_floor) in valid_chain.into_iter().rev() {
+                if budget_exhausted || page.len() >= max_count {
+                    break;
+                }
+                let next_cursor = page.last().map_or(cursor, |event| event.seq);
+                let seg_through = through.min(seg.cutoff_seq);
+                if seg_through > next_cursor && seg_through >= seg_floor {
+                    budget_exhausted = seg.archive.extend_after_ascending(
+                        next_cursor,
+                        seg_through,
+                        max_count,
+                        MAX_HISTORY_PAGE_BYTES,
+                        &mut page,
+                        &mut total,
+                    );
+                }
+            }
+        }
+        let ram_first = self.history.front().map_or(u64::MAX, |(event, _)| event.seq);
+        let after_ancestors_cursor = page.last().map_or(cursor, |event| event.seq);
+        if !budget_exhausted
+            && page.len() < max_count
+            && after_ancestors_cursor.saturating_add(1) < ram_first
             && let Some(archive) = self.history_archive.as_ref()
         {
             let archive_through = through.min(ram_first.saturating_sub(1));
-            if archive_through > cursor {
+            if archive_through > after_ancestors_cursor {
                 budget_exhausted = archive.extend_after_ascending(
-                    cursor,
+                    after_ancestors_cursor,
                     archive_through,
                     max_count,
                     MAX_HISTORY_PAGE_BYTES,

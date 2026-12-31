@@ -163,6 +163,7 @@ impl AcpSession {
             supports_load,
             supports_fork,
             prev_acp_sid_live,
+            has_own_history,
         ) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.deleted {
@@ -205,8 +206,21 @@ impl AcpSession {
                 st.supports_load_session,
                 st.supports_fork_session,
                 st.acp_session_id.clone(),
+                st.next_seq > 1,
             )
         };
+
+        let in_place_self_fork = do_fork
+            && has_own_history
+            && prev_acp_sid_live.as_deref() == Some(target_sid.as_str());
+        let external_fork_parent = if do_fork && !in_place_self_fork {
+            self.store_dir
+                .as_deref()
+                .and_then(|dir| find_fork_parent_on_disk(dir, &self.id, &self.agent_id, &target_sid))
+        } else {
+            None
+        };
+        let skip_post_fork_replay = in_place_self_fork || external_fork_parent.is_some();
 
         let target_cwd_raw = raw_cwd
             .as_deref()
@@ -254,6 +268,7 @@ impl AcpSession {
                     buffered_replay: true,
                     claude_meta: self.build_claude_session_meta_from_state(),
                     emit_startup_steps: false,
+                    skip_post_fork_replay,
                 })
                 .await
             {
@@ -275,8 +290,9 @@ impl AcpSession {
                     {
                         self.close_acp_session_best_effort(old_sid, child_gen).await;
                     }
-                    let preserve_history = replayed_events.is_empty()
-                        && prev_acp_sid_live.as_deref() == Some(target_sid.as_str());
+                    let preserve_history = in_place_self_fork
+                        || (replayed_events.is_empty()
+                            && prev_acp_sid_live.as_deref() == Some(target_sid.as_str()));
                     let synced_name = resolve_loaded_session_title(
                         &self.agent_id,
                         &meta,
@@ -292,6 +308,7 @@ impl AcpSession {
                         replayed_events,
                         do_fork,
                         preserve_history,
+                        external_fork_parent,
                         silent,
                         synced_name,
                     );
@@ -333,13 +350,15 @@ impl AcpSession {
                 RespawnOpenMode::ExternalSession {
                     session_id: target_sid.clone(),
                     fork: do_fork,
+                    skip_post_fork_replay,
                 },
             )
             .await
         {
             Ok((resolved_sid, meta, replayed_events, ready_override)) => {
-                let preserve_history = replayed_events.is_empty()
-                    && prev_acp_sid.as_deref() == Some(target_sid.as_str());
+                let preserve_history = in_place_self_fork
+                    || (replayed_events.is_empty()
+                        && prev_acp_sid.as_deref() == Some(target_sid.as_str()));
                 let synced_name = resolve_loaded_session_title(
                     &self.agent_id,
                     &meta,
@@ -355,6 +374,7 @@ impl AcpSession {
                     replayed_events,
                     do_fork,
                     preserve_history,
+                    external_fork_parent,
                     silent,
                     synced_name,
                 );
@@ -403,6 +423,7 @@ impl AcpSession {
         replayed_events: Vec<Value>,
         was_fork: bool,
         preserve_history: bool,
+        fork_parent: Option<(ForkParent, Vec<ForkAncestorSegment>)>,
         silent: bool,
         synced_name: Option<String>,
     ) {
@@ -422,6 +443,7 @@ impl AcpSession {
                 replayed_events,
                 was_fork,
                 preserve_history,
+                fork_parent,
                 silent,
                 new_epoch,
                 synced_name,
@@ -586,6 +608,7 @@ impl AcpSession {
                         replayed_events: Vec::new(),
                         was_fork: false,
                         preserve_history: false,
+                        fork_parent: None,
                         silent: true,
                         new_epoch,
                         synced_name: None,

@@ -907,13 +907,17 @@ async fn handle_proxy_conn(
                 }
             }
         } else {
-            let mut translated = match crate::responses_bridge::responses_req_to_anthropic(body) {
-                Ok(translated) => translated,
-                Err(err) => {
-                    return crate::responses_bridge::write_request_error(reader.get_mut(), &err)
-                        .await;
-                }
-            };
+            let mut translated =
+                match crate::responses_bridge::responses_req_to_anthropic_with_max_output(
+                    body,
+                    |model| provider.find_model(model).and_then(|m| m.max_output_tokens),
+                ) {
+                    Ok(translated) => translated,
+                    Err(err) => {
+                        return crate::responses_bridge::write_request_error(reader.get_mut(), &err)
+                            .await;
+                    }
+                };
             inspected.clear();
             drop(original);
             let msg_url = if base_versioned {

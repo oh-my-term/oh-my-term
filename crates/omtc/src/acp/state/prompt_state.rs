@@ -67,6 +67,7 @@ impl SessionState {
             mode_downgrade_blocked: self.mode_downgrade_blocked,
             pending_downgrade_mode: self.pending_downgrade_mode.map(|m| m.as_str().to_string()),
             previous_conversation: self.previous_conversation.clone().filter(|_| dispatching_prompt.is_none()),
+            fork_parent: self.fork_parent.clone(),
             unprompted_local: self.unprompted_local && dispatching_prompt.is_none(),
             acp_session_id: self.acp_session_id.clone(),
             supports_load_session: self.supports_load_session,

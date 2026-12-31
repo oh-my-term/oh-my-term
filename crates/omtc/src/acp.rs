@@ -505,6 +505,184 @@ struct PreviousConversation {
     cwd: String,
 }
 
+const MAX_FORK_CHAIN_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ForkParent {
+    session_id: String,
+    cutoff_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acp_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_name: Option<String>,
+}
+
+struct ForkAncestorSegment {
+    cutoff_seq: u64,
+    archive: crate::acp::history_archive::AcpHistoryArchive,
+}
+
+impl ForkAncestorSegment {
+    fn is_available(&self) -> bool {
+        self.archive.path_exists()
+            && self.archive.floor().is_some_and(|f| f > 0 && f <= self.cutoff_seq)
+            && self.archive.last_seq().is_some_and(|l| l >= self.cutoff_seq)
+    }
+
+    fn floor(&self) -> Option<u64> {
+        self.is_available().then(|| self.archive.floor()).flatten()
+    }
+}
+
+fn fork_ancestors_floor(own_floor: u64, ancestors: &[ForkAncestorSegment]) -> u64 {
+    let mut floor = own_floor;
+    if floor <= 1 || ancestors.is_empty() {
+        return floor;
+    }
+    for seg in ancestors {
+        if floor != seg.cutoff_seq.saturating_add(1) {
+            break;
+        }
+        let Some(seg_floor) = seg.floor() else {
+            break;
+        };
+        floor = seg_floor;
+        if floor <= 1 {
+            break;
+        }
+    }
+    floor
+}
+
+fn resolve_fork_ancestors(store_dir: &Path, root: &ForkParent) -> Vec<ForkAncestorSegment> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut next_parent = Some(root.clone());
+    while let Some(parent) = next_parent.take() {
+        if out.len() >= MAX_FORK_CHAIN_DEPTH
+            || parent.cutoff_seq == 0
+            || parent.session_id.trim().is_empty()
+            || !visited.insert(parent.session_id.clone())
+        {
+            break;
+        }
+        let archive = crate::acp::history_archive::AcpHistoryArchive::open_read_only_up_to(
+            crate::acp::history_archive::persisted_history_archive_path(
+                store_dir,
+                &parent.session_id,
+            ),
+            parent.cutoff_seq,
+        );
+        let seg = ForkAncestorSegment {
+            cutoff_seq: parent.cutoff_seq,
+            archive,
+        };
+        let Some(seg_floor) = seg.floor() else {
+            break;
+        };
+        out.push(seg);
+        if seg_floor <= 1 {
+            break;
+        }
+        let Ok(raw) = std::fs::read(persisted_session_path(store_dir, &parent.session_id)) else {
+            break;
+        };
+        let Ok(rec) = serde_json::from_slice::<PersistedAcpSession>(&raw) else {
+            break;
+        };
+        if let Some(gp) = rec.fork_parent
+            && seg_floor == gp.cutoff_seq.saturating_add(1)
+        {
+            next_parent = Some(gp);
+        }
+    }
+    out
+}
+
+fn find_fork_parent_on_disk(
+    store_dir: &Path,
+    exclude_sid: &str,
+    agent_id: &str,
+    target_acp_sid: &str,
+) -> Option<(ForkParent, Vec<ForkAncestorSegment>)> {
+    let entries = std::fs::read_dir(store_dir).ok()?;
+    let mut best: Option<ForkParent> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_slice::<PersistedAcpSession>(&raw) else {
+            continue;
+        };
+        if rec.id.is_empty()
+            || rec.id == exclude_sid
+            || !rec.agent_id.eq_ignore_ascii_case(agent_id)
+            || rec.acp_session_id.as_deref() != Some(target_acp_sid)
+        {
+            continue;
+        }
+        let archive = crate::acp::history_archive::AcpHistoryArchive::open_read_only_up_to(
+            crate::acp::history_archive::persisted_history_archive_path(store_dir, &rec.id),
+            u64::MAX,
+        );
+        let Some(cutoff_seq) = archive.last_seq().filter(|&s| s > 0) else {
+            continue;
+        };
+        if best.as_ref().is_some_and(|b| b.cutoff_seq >= cutoff_seq) {
+            continue;
+        }
+        let name = rec.name.trim();
+        best = Some(ForkParent {
+            session_id: rec.id,
+            cutoff_seq,
+            acp_session_id: Some(target_acp_sid.to_string()),
+            session_name: (!name.is_empty()).then(|| name.to_string()),
+        });
+    }
+    let parent = best?;
+    let ancestors = resolve_fork_ancestors(store_dir, &parent);
+    if ancestors.is_empty() {
+        return None;
+    }
+    Some((parent, ancestors))
+}
+
+fn fork_boundary_notice_event(parent: Option<&ForkParent>) -> Value {
+    match parent {
+        Some(fp) => {
+            let clean_name = fp
+                .session_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let text = match clean_name {
+                Some(name) => format!("Branched from \"{name}\"."),
+                None => "Branched from previous session.".to_string(),
+            };
+            let mut ev = json!({
+                "type": "system_notice",
+                "kind": "session_forked",
+                "parent_session_id": fp.session_id,
+                "cutoff_seq": fp.cutoff_seq,
+                "text": text,
+            });
+            if let Some(name) = clean_name {
+                ev["parent_name"] = json!(name);
+            }
+            ev
+        }
+        None => json!({
+            "type": "system_notice",
+            "kind": "session_forked",
+            "text": "Branched from previous session.",
+        }),
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct PersistedAcpSession {
     #[serde(default = "default_v1")]
@@ -530,6 +708,8 @@ struct PersistedAcpSession {
     acp_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_conversation: Option<PreviousConversation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_parent: Option<ForkParent>,
     #[serde(default, rename = "claude_unprompted")]
     unprompted_local: bool,
     #[serde(default)]
@@ -858,6 +1038,8 @@ struct SessionState {
     history: VecDeque<(Arc<AcpWireEvent>, usize)>,
     history_bytes: usize,
     history_archive: Option<crate::acp::history_archive::AcpHistoryArchive>,
+    fork_parent: Option<ForkParent>,
+    fork_ancestors: Vec<ForkAncestorSegment>,
     ready_event: Option<Value>,
     latest_plan: Option<Value>,
     latest_mode: Option<String>,
@@ -1026,6 +1208,7 @@ struct ExternalSessionOpenSpec<'a> {
     buffered_replay: bool,
     claude_meta: Option<Value>,
     emit_startup_steps: bool,
+    skip_post_fork_replay: bool,
 }
 
 fn merge_open_reply_meta(target: &mut Value, source: &Value) {
@@ -1053,6 +1236,7 @@ struct LoadedSessionCommit {
     replayed_events: Vec<Value>,
     was_fork: bool,
     preserve_history: bool,
+    fork_parent: Option<(ForkParent, Vec<ForkAncestorSegment>)>,
     silent: bool,
     new_epoch: String,
     synced_name: Option<String>,
@@ -2129,7 +2313,11 @@ fn generate_perm_epoch() -> Result<String, String> {
 }
 
 enum RespawnOpenMode {
-    ExternalSession { session_id: String, fork: bool },
+    ExternalSession {
+        session_id: String,
+        fork: bool,
+        skip_post_fork_replay: bool,
+    },
     Fresh,
     SwitchCwd { prev_session_id: Option<String> },
 }

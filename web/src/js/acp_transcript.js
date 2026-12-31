@@ -112,9 +112,15 @@ export class AcpTranscript {
 
             case 'system_notice': {
                 const renamed = ev.kind === 'session_renamed' && typeof ev.name === 'string' && ev.name.trim();
+                const forked = ev.kind === 'session_forked';
+                const forkParentName = forked && typeof ev.parent_name === 'string' ? ev.parent_name.trim() : '';
                 const text = renamed
                     ? this.translate('acp_session_renamed_notice', 'Session renamed to "{name}".', { name: ev.name.trim() })
-                    : String(ev.text || '').trim();
+                    : forked
+                        ? (forkParentName
+                            ? this.translate('acp_session_forked_from_notice', 'Branched from "{name}".', { name: forkParentName })
+                            : this.translate('acp_session_forked_notice', 'Branched from previous session.'))
+                        : String(ev.text || '').trim();
                 if (text) {
                     this.items.push({
                         kind: 'system',

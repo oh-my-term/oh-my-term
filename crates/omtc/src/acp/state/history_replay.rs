@@ -253,6 +253,7 @@ impl SessionState {
             replayed_events,
             was_fork,
             preserve_history,
+            fork_parent,
             silent,
             new_epoch,
             synced_name,
@@ -270,7 +271,15 @@ impl SessionState {
         if !preserve_history {
             self.history.clear();
             self.history_bytes = 0;
-            self.next_seq = 1;
+            if let Some((fp, ancestors)) = fork_parent {
+                self.next_seq = fp.cutoff_seq.saturating_add(1).max(1);
+                self.fork_parent = Some(fp);
+                self.fork_ancestors = ancestors;
+            } else {
+                self.next_seq = 1;
+                self.fork_parent = None;
+                self.fork_ancestors.clear();
+            }
             if let Some(archive) = self.history_archive.as_mut() {
                 archive.reset_with_events(&[]);
             }
@@ -377,18 +386,27 @@ impl SessionState {
             self.history.push_back((Arc::new(wire), bytes));
         }
         if !silent {
-            let notice = AcpWireEvent {
-                v: 1,
-                seq: self.next_seq,
-                ts: now,
-                event: json!({
+            let notice_event = if was_fork && (preserve_history || self.fork_parent.is_some()) {
+                fork_boundary_notice_event(if preserve_history {
+                    None
+                } else {
+                    self.fork_parent.as_ref()
+                })
+            } else {
+                json!({
                     "type": "system_notice",
                     "text": if was_fork {
                         format!("Forked historical session into {resolved_sid} ({target_cwd}).")
                     } else {
                         format!("Loaded historical session {resolved_sid} ({target_cwd}).")
                     },
-                }),
+                })
+            };
+            let notice = AcpWireEvent {
+                v: 1,
+                seq: self.next_seq,
+                ts: now,
+                event: notice_event,
             };
             self.next_seq += 1;
             let notice_encoded = notice.encode();

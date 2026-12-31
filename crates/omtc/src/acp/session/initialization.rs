@@ -339,7 +339,11 @@ impl AcpSession {
             raw_sid.unwrap_or_else(|| spec.target_sid.clone())
         };
 
-        if effective_fork && !has_replayed {
+        if effective_fork && spec.skip_post_fork_replay {
+            // Local OMT parent archive (or preserved in-place history) already
+            // covers pre-fork history without copying or truncating it.
+            replayed.clear();
+        } else if effective_fork && !has_replayed {
             // ACP session/fork creates the branch without replaying prior messages.
             // Follow up with session/load on the new branch (or read-only fallback)
             // so the user immediately sees the inherited conversation history.
@@ -597,7 +601,10 @@ impl AcpSession {
         );
 
         let current_cwd = self.current_cwd();
-        let cur_gen = self.state.lock().unwrap_or_else(|e| e.into_inner()).child_gen;
+        let (cur_gen, has_fork_parent) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.child_gen, st.fork_parent.is_some())
+        };
         let open_timeout = session_open_timeout(&self.agent_id, init_timeout, configured_init_timeout());
         let mut missing_history = false;
         let loaded = if let Some((target_sid, do_fork)) = resume_target {
@@ -626,6 +633,7 @@ impl AcpSession {
                     buffered_replay: true,
                     claude_meta: self.build_claude_session_meta_from_state(),
                     emit_startup_steps: true,
+                    skip_post_fork_replay: has_fork_parent,
                 })
                 .await;
             match result {

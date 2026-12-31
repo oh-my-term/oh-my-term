@@ -287,6 +287,7 @@ fn commit_loaded_session_resets_disk_archive_when_replacing_history() {
         replayed_events: vec![json!({ "type": "user_message", "text": "replayed-1" })],
         was_fork: false,
         preserve_history: false,
+        fork_parent: None,
         silent: false,
         new_epoch: "ep-2".into(),
         synced_name: None,
@@ -310,6 +311,7 @@ fn commit_loaded_session_resets_disk_archive_when_replacing_history() {
         replayed_events: vec![json!({ "type": "user_message", "text": "silent-replayed-1" })],
         was_fork: false,
         preserve_history: false,
+        fork_parent: None,
         silent: true,
         new_epoch: "ep-3".into(),
         synced_name: None,
@@ -325,6 +327,7 @@ fn commit_loaded_session_resets_disk_archive_when_replacing_history() {
         replayed_events: Vec::new(),
         was_fork: false,
         preserve_history: true,
+        fork_parent: None,
         silent: true,
         new_epoch: "ep-4".into(),
         synced_name: None,
@@ -787,4 +790,367 @@ async fn resubscribe_preserves_paged_history_and_summarizes_available_commands()
     assert_eq!(reply["event"]["type"], "history_page");
     assert_eq!(reply["event"]["request_id"], "after-resub");
     assert_eq!(reply["event"]["events"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn fork_parent_history_chain_pages_across_generations_serves_details_and_degrades_on_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let write_archive = |sid: &str, events: &[AcpWireEvent]| {
+        let mut archive = crate::acp::history_archive::AcpHistoryArchive::create_fresh(
+            crate::acp::history_archive::persisted_history_archive_path(dir.path(), sid),
+        );
+        for ev in events {
+            archive.append_encoded(ev.seq, &ev.encode());
+        }
+    };
+
+    // Grandparent G: seq 1..=5 (seq 3 has deferred tool detail).
+    let gp_events: Vec<AcpWireEvent> = vec![
+        AcpWireEvent::new(1, json!({"type": "user_message", "turn_id": "t-1", "text": "gp q1"})),
+        AcpWireEvent::new(2, json!({"type": "agent_message_chunk", "turn_id": "t-1", "text": "gp a1"})),
+        AcpWireEvent::new(
+            3,
+            json!({
+                "type": "tool_call",
+                "turn_id": "t-1",
+                "tool_call_id": "gp-tc-1",
+                "title": "Read file",
+                "status": "completed",
+                "raw_output": "secret-gp-tool-payload",
+            }),
+        ),
+        AcpWireEvent::new(4, json!({"type": "user_message", "turn_id": "t-2", "text": "gp q2"})),
+        AcpWireEvent::new(5, json!({"type": "agent_message_chunk", "turn_id": "t-2", "text": "gp a2"})),
+    ];
+    write_archive("sid-gp", &gp_events);
+    AcpSession::write_record_to_disk(
+        dir.path(),
+        "sid-gp",
+        &PersistedAcpSession {
+            v: 2,
+            id: "sid-gp".into(),
+            name: "Grandparent".into(),
+            agent_id: "codex".into(),
+            acp_session_id: Some("acp-gp".into()),
+            explicitly_killed: true,
+            history_epoch: "ep-gp".into(),
+            next_seq: 6,
+            history: gp_events.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Parent P forked from G at cutoff_seq=5: own seq 6..=8 (zero copy of G).
+    let p_events: Vec<AcpWireEvent> = vec![
+        AcpWireEvent::new(6, json!({"type": "system_notice", "kind": "session_forked", "parent_session_id": "sid-gp", "parent_name": "Grandparent", "cutoff_seq": 5, "text": "Branched from \"Grandparent\"."})),
+        AcpWireEvent::new(7, json!({"type": "user_message", "turn_id": "t-1", "text": "p q1"})),
+        AcpWireEvent::new(8, json!({"type": "agent_message_chunk", "turn_id": "t-1", "text": "p a1"})),
+    ];
+    write_archive("sid-p", &p_events);
+    AcpSession::write_record_to_disk(
+        dir.path(),
+        "sid-p",
+        &PersistedAcpSession {
+            v: 2,
+            id: "sid-p".into(),
+            name: "Parent".into(),
+            agent_id: "codex".into(),
+            acp_session_id: Some("acp-p".into()),
+            fork_parent: Some(ForkParent {
+                session_id: "sid-gp".into(),
+                cutoff_seq: 5,
+                acp_session_id: Some("acp-gp".into()),
+                session_name: Some("Grandparent".into()),
+            }),
+            explicitly_killed: true,
+            history_epoch: "ep-p".into(),
+            next_seq: 9,
+            history: p_events.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Child C forked from P at cutoff_seq=8: own seq 9..=11 (zero copy of P or G).
+    let c_events: Vec<AcpWireEvent> = vec![
+        AcpWireEvent::new(9, json!({"type": "system_notice", "kind": "session_forked", "parent_session_id": "sid-p", "parent_name": "Parent", "cutoff_seq": 8, "text": "Branched from \"Parent\"."})),
+        AcpWireEvent::new(10, json!({"type": "user_message", "turn_id": "t-1", "text": "c q1"})),
+        AcpWireEvent::new(11, json!({"type": "agent_message_chunk", "turn_id": "t-1", "text": "c a1"})),
+    ];
+    write_archive("sid-c", &c_events);
+    AcpSession::write_record_to_disk(
+        dir.path(),
+        "sid-c",
+        &PersistedAcpSession {
+            v: 2,
+            id: "sid-c".into(),
+            name: "Child".into(),
+            agent_id: "codex".into(),
+            acp_session_id: Some("acp-c".into()),
+            fork_parent: Some(ForkParent {
+                session_id: "sid-p".into(),
+                cutoff_seq: 8,
+                acp_session_id: Some("acp-p".into()),
+                session_name: Some("Parent".into()),
+            }),
+            explicitly_killed: true,
+            history_epoch: "ep-c".into(),
+            next_seq: 12,
+            history: c_events.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mgr = AcpManager::new_with_store_dir(dir.path().to_owned());
+    let child = mgr.get_session("sid-c").unwrap();
+    {
+        let st = child.state.lock().unwrap();
+        assert_eq!(st.history_floor(), 1);
+        assert_eq!(st.restored_history.as_ref().unwrap().first, 1);
+    }
+
+    // Initial paged snapshot replays only C's own events (9..=11) with history_floor=1.
+    let (tx, mut rx) = mpsc::channel(16);
+    child.subscribe_and_replay_with_epoch(tx.clone(), 0, None, 20, false, None);
+    let snap = recv_through(&mut rx, "snapshot_end").await;
+    assert_eq!(snap[0]["event"]["history_floor"], 1);
+    assert_eq!(snap[0]["event"]["first_seq"], 9);
+    assert_eq!(snap[0]["event"]["latest_seq"], 11);
+    let epoch = snap[0]["event"]["history_epoch"].as_str().unwrap().to_owned();
+    let own_seqs: Vec<u64> = snap
+        .iter()
+        .filter_map(|e| e["seq"].as_u64().filter(|&s| s > 0))
+        .collect();
+    assert_eq!(own_seqs, vec![9, 10, 11]);
+
+    // Page 1 across P + G boundary: before_seq=9, limit=5 -> contiguous 4..=8.
+    mgr.dispatch_input(
+        "sid-c".into(),
+        json!({"op": "history_page", "history_epoch": epoch, "before_seq": 9, "limit": 5, "request_id": "p1"}).to_string(),
+        tx.clone(),
+    );
+    let p1 = recv_event(&mut rx).await;
+    assert_eq!(p1["event"]["history_floor"], 1);
+    let p1_seqs: Vec<u64> = p1["event"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(p1_seqs, vec![4, 5, 6, 7, 8]);
+
+    // Page 2 from G: before_seq=4, limit=5 -> contiguous 1..=3.
+    mgr.dispatch_input(
+        "sid-c".into(),
+        json!({"op": "history_page", "history_epoch": epoch, "before_seq": 4, "limit": 5, "request_id": "p2"}).to_string(),
+        tx.clone(),
+    );
+    let p2 = recv_event(&mut rx).await;
+    let p2_seqs: Vec<u64> = p2["event"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(p2_seqs, vec![1, 2, 3]);
+
+    // Detail lookup for deferred tool_call at seq=3 in G succeeds seamlessly.
+    mgr.dispatch_input(
+        "sid-c".into(),
+        json!({"op": "history_detail", "history_epoch": epoch, "seqs": [3], "request_id": "d1"}).to_string(),
+        tx.clone(),
+    );
+    let d1 = recv_event(&mut rx).await;
+    assert_eq!(d1["event"]["type"], "history_detail");
+    assert_eq!(d1["event"]["events"][0]["seq"], 3);
+    assert_eq!(
+        d1["event"]["events"][0]["event"]["raw_output"],
+        "secret-gp-tool-payload"
+    );
+
+    // Deleting grandparent archive degrades floor cleanly to P's start (6) with no errors.
+    std::fs::remove_file(crate::acp::history_archive::persisted_history_archive_path(
+        dir.path(),
+        "sid-gp",
+    ))
+    .unwrap();
+    assert_eq!(child.state.lock().unwrap().history_floor(), 6);
+    mgr.dispatch_input(
+        "sid-c".into(),
+        json!({"op": "history_page", "history_epoch": epoch, "before_seq": 6, "limit": 5, "request_id": "p3"}).to_string(),
+        tx.clone(),
+    );
+    let p3 = recv_event(&mut rx).await;
+    assert_eq!(p3["event"]["history_floor"], 6);
+    assert!(p3["event"]["events"].as_array().unwrap().is_empty());
+    assert!(p3["event"].get("error").is_none());
+
+    // Deleting parent archive degrades floor cleanly to C's own start (9).
+    std::fs::remove_file(crate::acp::history_archive::persisted_history_archive_path(
+        dir.path(),
+        "sid-p",
+    ))
+    .unwrap();
+    assert_eq!(child.state.lock().unwrap().history_floor(), 9);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn create_session_fork_links_local_parent_without_copying_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("acp-sessions");
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    // Seed a local persisted OMT parent session with 4 historical events.
+    let parent_events = vec![
+        AcpWireEvent::new(1, json!({"type": "agent_status", "state": "starting"})),
+        AcpWireEvent::new(2, json!({"type": "user_message", "turn_id": "t-1", "text": "parent prompt"})),
+        AcpWireEvent::new(3, json!({"type": "agent_message_chunk", "turn_id": "t-1", "text": "parent answer"})),
+        AcpWireEvent::new(4, json!({"type": "agent_status", "state": "idle"})),
+    ];
+    let mut parent_archive = crate::acp::history_archive::AcpHistoryArchive::create_fresh(
+        crate::acp::history_archive::persisted_history_archive_path(&store_dir, "omt-parent"),
+    );
+    for ev in &parent_events {
+        parent_archive.append_encoded(ev.seq, &ev.encode());
+    }
+    AcpSession::write_record_to_disk(
+        &store_dir,
+        "omt-parent",
+        &PersistedAcpSession {
+            v: 2,
+            id: "omt-parent".into(),
+            name: "Main Thread".into(),
+            agent_id: "codex".into(),
+            agent_name: "Codex".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            acp_session_id: Some("acp-parent-1".into()),
+            explicitly_killed: true,
+            history_epoch: "ep-parent".into(),
+            next_seq: 5,
+            history: parent_events,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Minimal mock agent that handles initialize + session/fork.
+    let script_path = dir.path().join("mock-fork-agent.sh");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*|*'"method": "initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"Codex","version":"1.0"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/fork"'*|*'"method": "session/fork"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-fork-1"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mgr = Arc::new(AcpManager::new_with_store_dir(store_dir.clone()));
+    let desc = AcpAgentDescriptor {
+        id: "codex".into(),
+        name: "Codex".into(),
+        command: script_path.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env: HashMap::new(),
+        available: true,
+        install_hint: String::new(),
+        source: "builtin".into(),
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    let (child, created) = mgr
+        .create_session_with_descriptor_checked(
+            "omt-child".into(),
+            "Forked Thread".into(),
+            dir.path().to_string_lossy().into_owned(),
+            desc,
+            String::new(),
+            AcpPermissionMode::Ask,
+            None,
+            Some(("acp-parent-1".into(), true)),
+            HashMap::new(),
+            Some((tx.clone(), 20)),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(created);
+
+    // Wait for session_ready on the forked child.
+    let mut ready_seen = false;
+    let mut fork_notice_seen = false;
+    for _ in 0..32 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for forked child ready")
+            .expect("viewer channel closed");
+        let parsed = decode_event(&ev);
+        if parsed["event"]["type"] == "system_notice"
+            && parsed["event"]["kind"] == "session_forked"
+        {
+            fork_notice_seen = true;
+            assert_eq!(parsed["event"]["parent_session_id"], "omt-parent");
+            assert_eq!(parsed["event"]["parent_name"], "Main Thread");
+            assert_eq!(parsed["event"]["cutoff_seq"], 4);
+        }
+        if parsed["event"]["type"] == "session_ready" {
+            ready_seen = true;
+            break;
+        }
+    }
+    assert!(ready_seen, "child must emit session_ready");
+    assert!(fork_notice_seen, "child must emit session_forked boundary notice");
+
+    let (epoch, own_floor) = {
+        let st = child.state.lock().unwrap();
+        assert_eq!(st.history_floor(), 1);
+        assert_eq!(st.fork_parent.as_ref().unwrap().session_id, "omt-parent");
+        assert_eq!(st.fork_parent.as_ref().unwrap().cutoff_seq, 4);
+        let child_archive_floor = st.history_archive.as_ref().unwrap().floor().unwrap();
+        assert_eq!(child_archive_floor, 5, "child archive must start at cutoff+1 without copying parent");
+        (st.history_epoch.clone(), child_archive_floor)
+    };
+
+    // Paging upward from child's own floor transparently fetches parent's seq 1..=4.
+    mgr.dispatch_input(
+        "omt-child".into(),
+        json!({"op": "history_page", "history_epoch": epoch, "before_seq": own_floor, "limit": 10, "request_id": "fork-p1"}).to_string(),
+        tx.clone(),
+    );
+    let mut page_reply = None;
+    for _ in 0..16 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed = decode_event(&ev);
+        if parsed["event"]["type"] == "history_page" && parsed["event"]["request_id"] == "fork-p1" {
+            page_reply = Some(parsed);
+            break;
+        }
+    }
+    let page = page_reply.expect("history_page reply");
+    let seqs: Vec<u64> = page["event"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    assert_eq!(page["event"]["events"][1]["event"]["text"], "parent prompt");
+
+    child.kill().await;
 }

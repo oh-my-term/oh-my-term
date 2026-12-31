@@ -9,7 +9,9 @@ mod request;
 
 use reply::{Event, Reply, StreamState};
 
+#[cfg(test)]
 pub(crate) use request::responses_req_to_anthropic;
+pub(crate) use request::responses_req_to_anthropic_with_max_output;
 use request::BridgeRequest;
 
 const RESP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1605,5 +1607,54 @@ mod tests {
                 || (ev["type"] == "response.output_item.done"
                     && ev["item"]["type"] == "function_call")
         }));
+    }
+
+    #[test]
+    fn responses_req_uses_configured_model_max_output_and_clamps_explicit_limit() {
+        let omitted = json!({
+            "model": "deepseek-v4.1-flash",
+            "input": [{"role": "user", "content": "summarize"}],
+        });
+        let bridged = responses_req_to_anthropic_with_max_output(
+            omitted.to_string().as_bytes(),
+            |model| (model == "deepseek-v4.1-flash").then_some(131072),
+        )
+        .unwrap();
+        let messages: Value = serde_json::from_slice(&bridged.body).unwrap();
+        assert_eq!(messages["max_tokens"], 131072);
+
+        let fallback = responses_req_to_anthropic_with_max_output(
+            omitted.to_string().as_bytes(),
+            |_| None,
+        )
+        .unwrap();
+        let fallback_messages: Value = serde_json::from_slice(&fallback.body).unwrap();
+        assert_eq!(fallback_messages["max_tokens"], 8192);
+
+        let explicit_high = json!({
+            "model": "deepseek-v4.1-flash",
+            "max_output_tokens": 200000,
+            "input": [{"role": "user", "content": "summarize"}],
+        });
+        let clamped = responses_req_to_anthropic_with_max_output(
+            explicit_high.to_string().as_bytes(),
+            |_| Some(131072),
+        )
+        .unwrap();
+        let clamped_messages: Value = serde_json::from_slice(&clamped.body).unwrap();
+        assert_eq!(clamped_messages["max_tokens"], 131072);
+
+        let explicit_low = json!({
+            "model": "deepseek-v4.1-flash",
+            "max_output_tokens": 4096,
+            "input": [{"role": "user", "content": "summarize"}],
+        });
+        let kept = responses_req_to_anthropic_with_max_output(
+            explicit_low.to_string().as_bytes(),
+            |_| Some(131072),
+        )
+        .unwrap();
+        let kept_messages: Value = serde_json::from_slice(&kept.body).unwrap();
+        assert_eq!(kept_messages["max_tokens"], 4096);
     }
 }

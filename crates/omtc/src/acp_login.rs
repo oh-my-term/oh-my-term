@@ -949,8 +949,18 @@ impl AcpSession {
             if let Some((proxy, token)) = lease {
                 proxy.revoke_token(&token)
             }
+            let has_fork_parent = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fork_parent
+                .is_some();
             let mode = match resume.clone() {
-                Some((session_id, fork)) => RespawnOpenMode::ExternalSession { session_id, fork },
+                Some((session_id, fork)) => RespawnOpenMode::ExternalSession {
+                    session_id,
+                    fork,
+                    skip_post_fork_replay: has_fork_parent,
+                },
                 None => RespawnOpenMode::SwitchCwd {
                     prev_session_id: None,
                 },

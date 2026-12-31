@@ -158,17 +158,27 @@ pub(super) fn provider_context_window(
     }
 }
 
-fn prepare_codex_launcher() -> Result<(tempfile::TempDir, String), String> {
-    // codex-acp applies CODEX_CONFIG to threads after starting the app server.
-    // Pass these overrides to its executable so startup/probe threads share them.
-    const FLAGS: &str = concat!(
+fn prepare_codex_launcher(
+    context_window: Option<u64>,
+    auto_compact_limit: Option<u64>,
+) -> Result<(tempfile::TempDir, String), String> {
+    // codex-acp only forwards provider/hooks/projects from CODEX_CONFIG to
+    // `codex app-server -c ...` at startup. Pass runtime overrides directly to
+    // the codex executable so app-server threads honor them consistently.
+    let mut flags = String::from(concat!(
         "-c features.shell_snapshot=false ",
         "-c features.shell_snapshot_v2=false ",
         "-c \"shell_environment_policy.set.OPENAI_API_KEY=''\" ",
         "-c \"shell_environment_policy.set.CODEX_API_KEY=''\" ",
         "-c \"shell_environment_policy.set.ANTHROPIC_API_KEY=''\" ",
         "-c \"shell_environment_policy.set.ANTHROPIC_AUTH_TOKEN=''\"",
-    );
+    ));
+    if let Some(ctx) = context_window.filter(|&n| n > 0) {
+        flags.push_str(&format!(" -c model_context_window={ctx}"));
+    }
+    if let Some(limit) = auto_compact_limit.filter(|&n| n > 0) {
+        flags.push_str(&format!(" -c model_auto_compact_token_limit={limit}"));
+    }
     let temp = tempfile::Builder::new()
         .prefix("omt-codex-launch-")
         .tempdir()
@@ -177,14 +187,14 @@ fn prepare_codex_launcher() -> Result<(tempfile::TempDir, String), String> {
     let (name, script) = (
         "codex",
         format!(
-            "#!/bin/sh\nset -- {FLAGS} \"$@\"\nif [ -n \"$OMT_CODEX_JS_ENTRY\" ]; then\n  exec node \"$OMT_CODEX_JS_ENTRY\" \"$@\"\nfi\nexec \"$OMT_CODEX_EXECUTABLE\" \"$@\"\n"
+            "#!/bin/sh\nset -- {flags} \"$@\"\nif [ -n \"$OMT_CODEX_JS_ENTRY\" ]; then\n  exec node \"$OMT_CODEX_JS_ENTRY\" \"$@\"\nfi\nexec \"$OMT_CODEX_EXECUTABLE\" \"$@\"\n"
         ),
     );
     #[cfg(windows)]
     let (name, script) = (
         "codex.cmd",
         format!(
-            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif defined OMT_CODEX_JS_ENTRY goto js\r\n\"%OMT_CODEX_EXECUTABLE%\" {FLAGS} %*\r\nexit /b %errorlevel%\r\n:js\r\nnode \"%OMT_CODEX_JS_ENTRY%\" {FLAGS} %*\r\nexit /b %errorlevel%\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nif defined OMT_CODEX_JS_ENTRY goto js\r\n\"%OMT_CODEX_EXECUTABLE%\" {flags} %*\r\nexit /b %errorlevel%\r\n:js\r\nnode \"%OMT_CODEX_JS_ENTRY%\" {flags} %*\r\nexit /b %errorlevel%\r\n"
         ),
     );
     let path = temp.path().join(name);
@@ -749,9 +759,6 @@ pub(super) fn prepare_agent_launch(
             env.insert("OPENAI_API_KEY".into(), virtual_token.to_string());
             env.insert("CODEX_API_KEY".into(), virtual_token.to_string());
             env.insert("MODEL_PROVIDER".into(), "omt_proxy".into());
-            let (launcher, path) = prepare_codex_launcher()?;
-            env.insert("CODEX_PATH".into(), path);
-            temp_agent_dir = Some(launcher);
             cfg.insert("model_provider".into(), "omt_proxy".into());
             cfg.insert(
                 "model_providers".into(),
@@ -773,6 +780,13 @@ pub(super) fn prepare_agent_launch(
                     .and_then(Value::as_u64).unwrap_or(ctx).min(ctx);
                 cfg.insert("model_auto_compact_token_limit".into(), limit.into());
             }
+            let codex_ctx = cfg.get("model_context_window").and_then(Value::as_u64);
+            let codex_compact_limit = cfg
+                .get("model_auto_compact_token_limit")
+                .and_then(Value::as_u64);
+            let (launcher, path) = prepare_codex_launcher(codex_ctx, codex_compact_limit)?;
+            env.insert("CODEX_PATH".into(), path);
+            temp_agent_dir = Some(launcher);
             if let Some(effort) = eff_thinking {
                 cfg.insert("model_reasoning_effort".into(), effort.into());
             }
@@ -973,6 +987,15 @@ mod tests {
                         "codex" => {
                             let config = parse("CODEX_CONFIG");
                             assert_eq!(config["model_auto_compact_token_limit"], 409600);
+                            let launcher = std::fs::read_to_string(&env["CODEX_PATH"]).unwrap();
+                            assert!(
+                                launcher.contains("-c model_context_window=409600"),
+                                "codex launcher missing context window override: {launcher}"
+                            );
+                            assert!(
+                                launcher.contains("-c model_auto_compact_token_limit=409600"),
+                                "codex launcher missing auto compact limit override: {launcher}"
+                            );
                             config["model_context_window"].as_u64().unwrap()
                         }
                         "pi" => file(&std::path::Path::new(&env["PI_CODING_AGENT_DIR"]).join("models.json"))

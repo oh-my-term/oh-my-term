@@ -2162,6 +2162,8 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             sendCommand: (cmd) => { sent.push(cmd); return true; },
             t: (key, params) => {
                 if (key === 'acp_session_renamed_notice') return `会话已重命名为「${params?.name}」。`;
+                if (key === 'acp_session_forked_from_notice') return `已从「${params?.name}」分叉继续。`;
+                if (key === 'acp_session_forked_notice') return '已从原会话分叉继续。';
                 return key;
             },
         });
@@ -2214,6 +2216,23 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
             const notice = view.items.find(it => it.kind === 'system' && it.text.includes('feelime-issue4'));
             expect(notice).toBeTruthy();
             expect(notice.text).toBe('会话已重命名为「feelime-issue4」。');
+
+            // 4. session_forked system_notice renders localized boundary text.
+            view.handleRawOutput(JSON.stringify({
+                v: 1,
+                seq: 13,
+                event: {
+                    type: 'system_notice',
+                    kind: 'session_forked',
+                    parent_session_id: 'parent-1',
+                    parent_name: 'Main Thread',
+                    cutoff_seq: 42,
+                    text: 'Branched from "Main Thread".',
+                },
+            }) + '\n');
+            const forkNotice = view.items.find(it => it.kind === 'system' && it.text.includes('Main Thread'));
+            expect(forkNotice).toBeTruthy();
+            expect(forkNotice.text).toBe('已从「Main Thread」分叉继续。');
         } finally {
             view.destroy();
             host.remove();

@@ -1356,6 +1356,7 @@ for line in sys.stdin:
             mode_downgrade_blocked: false,
             pending_downgrade_mode: None,
             previous_conversation: None,
+            fork_parent: None,
             unprompted_local: false,
             acp_session_id: Some("claude-sid-1".into()),
             supports_load_session: true,

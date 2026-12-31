@@ -174,7 +174,11 @@ impl AcpSession {
         );
 
         let (active_sid, open_meta, replayed_events) = match mode {
-            RespawnOpenMode::ExternalSession { session_id, fork } => {
+            RespawnOpenMode::ExternalSession {
+                session_id,
+                fork,
+                skip_post_fork_replay,
+            } => {
                 if !fork && !supports_load {
                     if let Some((proxy, tok)) = new_lease.take() {
                         proxy.revoke_token(&tok);
@@ -196,6 +200,7 @@ impl AcpSession {
                         buffered_replay: true,
                         claude_meta,
                         emit_startup_steps: false,
+                        skip_post_fork_replay,
                     })
                     .await
                 {
