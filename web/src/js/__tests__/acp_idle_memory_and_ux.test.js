@@ -2356,9 +2356,31 @@ describe('ACP idle/memory policy, keep_alive pin, sent image thumbnail, and resu
         expect(fullPrompt).toContain('01a25ebf-f123-7143-b3cc-4c6ba001645e');
         expect(fullPrompt).toContain('/home/u/.codex/sessions/2026/12/31/rollout-01a25ebf-f123-7143-b3cc-4c6ba001645e.jsonl');
         expect(fullPrompt).toContain('/home/u/.omt/acp-sessions/omt-uuid-9999.history.jsonl');
+        expect(fullPrompt).not.toContain('额度');
+        expect(fullPrompt).not.toMatch(/quota/i);
         expect(app._handoffAgentSuffix('claude')).toBe('claude');
         expect(app._handoffAgentSuffix('codex')).toBe('codex');
         expect(app._handoffAgentSuffix('antigravity')).toBe('agy');
+
+        // Auto-resize initial prompt textarea grows up to 10 lines and enables scroll beyond 10 lines.
+        const ta = document.createElement('textarea');
+        ta.id = 'newAcpInitialPrompt';
+        ta.style.fontSize = '14px';
+        ta.style.lineHeight = '20px';
+        ta.style.paddingTop = '8px';
+        ta.style.paddingBottom = '8px';
+        ta.style.borderTopWidth = '1px';
+        ta.style.borderBottomWidth = '1px';
+        document.body.appendChild(ta);
+        ta.value = 'line1\nline2\nline3\nline4\nline5';
+        app._autoResizeNewSessionPrompt(ta);
+        expect(ta.style.height).toBe('118px');
+        expect(ta.style.overflowY).toBe('hidden');
+        ta.value = Array.from({ length: 16 }, (_, i) => `line ${i + 1}`).join('\n');
+        app._autoResizeNewSessionPrompt(ta);
+        expect(ta.style.height).toBe('218px');
+        expect(ta.style.overflowY).toBe('auto');
+        ta.remove();
     });
 
     it('opens an Agent submenu for ctx-handoff-agent, puts other agents first, tags current agent, and forwards selected targetAgentId', async () => {

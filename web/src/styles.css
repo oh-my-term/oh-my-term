@@ -11379,7 +11379,8 @@ body.omt-split-active .split-toolbar, .split-options {
     flex-direction: column;
     gap: 6px;
 }
-.catalog-sync-progress[data-sync-mode="offline"] {
+.catalog-sync-progress[data-sync-mode="offline"],
+.catalog-sync-progress[data-sync-mode="partial"] {
     margin-top: 5px;
     padding-top: 5px;
 }
@@ -11390,7 +11391,8 @@ body.omt-split-active .split-toolbar, .split-options {
     font-weight: 500;
     color: var(--omt-text);
 }
-.catalog-notice.is-offline-summary .catalog-sync-progress[data-sync-mode="offline"] {
+.catalog-notice.is-offline-summary .catalog-sync-progress[data-sync-mode="offline"],
+.catalog-notice.is-offline-summary .catalog-sync-progress[data-sync-mode="partial"] {
     margin-top: 3px;
     padding-top: 0;
     border-top: none;
@@ -11447,12 +11449,12 @@ body.omt-split-active .split-toolbar, .split-options {
     color: var(--omt-accent);
 }
 .catalog-sync-step.is-warn {
-    color: var(--omt-warning);
+    color: var(--omt-warm);
     font-weight: 600;
 }
 .catalog-sync-step.is-warn .catalog-sync-step-num {
-    border-color: var(--omt-warning);
-    color: var(--omt-warning);
+    border-color: var(--omt-warm);
+    color: var(--omt-warm);
 }
 .catalog-sync-track {
     position: relative;
@@ -11478,7 +11480,7 @@ body.omt-split-active .split-toolbar, .split-options {
     animation: catalog-sync-shimmer 1.25s linear infinite;
 }
 .catalog-sync-fill.is-warn {
-    background: var(--omt-warning);
+    background: var(--omt-warm);
     animation: none;
 }
 @keyframes catalog-sync-shimmer {
@@ -11517,7 +11519,7 @@ body.omt-split-active .split-toolbar, .split-options {
     width: 7px;
     height: 7px;
     margin: 2px;
-    background: var(--omt-warning);
+    background: var(--omt-warm);
 }
 .catalog-sync-text {
     flex: 1 1 auto;
@@ -11544,9 +11546,9 @@ body.omt-split-active .split-toolbar, .split-options {
     border-radius: 5px;
     font-size: 12px;
     line-height: 1.45;
-    color: var(--omt-warning);
-    background: color-mix(in srgb, var(--omt-warning) 10%, transparent);
-    border: 1px solid color-mix(in srgb, var(--omt-warning) 35%, transparent);
+    color: var(--omt-warm);
+    background: color-mix(in srgb, var(--omt-warm) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--omt-warm) 35%, transparent);
 }
 .download-complete-hint {
     margin-top: 8px;
@@ -15728,7 +15730,10 @@ body.theme-light #addClientModal .setup-target-tabs {
 .ns-acp-prompt-input {
     width: 100%;
     resize: vertical;
-    min-height: 52px;
+    min-height: 56px;
+    line-height: 1.45;
+    box-sizing: border-box;
+    overflow-y: hidden;
     font-family: var(--omt-ui-font);
 }
 .session-acp-chip {

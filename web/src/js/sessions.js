@@ -2981,11 +2981,8 @@
             if (this._isKnownOfflineDevice(devId)) knownOfflineIds.add(devId);
             else activePendingIds.add(devId);
         }
-        if (!activePendingIds.size && knownOfflineIds.size) {
-            const offlineList = [...knownOfflineIds];
-            const firstOfflineId = offlineList[0] || firstDevId;
-            const onlineSynced = Math.max(0, allDeviceIds.size - knownOfflineIds.size);
-            const names = offlineList.map(devId => {
+        const formatDeviceNames = (ids) => {
+            const names = ids.map(devId => {
                 const dev = this.devices?.find(row => row.id === devId);
                 const sess = this.sessions?.find(row => row.device_id === devId);
                 return dev?.name || dev?.device_name || sess?.device_name || devId;
@@ -2993,13 +2990,19 @@
             const isZh = String(this._i18n?.getLanguage?.() || this.lang || '').toLowerCase().startsWith('zh');
             const sep = isZh ? '、' : ', ';
             const shown = names.slice(0, 2).join(sep);
-            const namesText = names.length > 2
+            return names.length > 2
                 ? this._sessionT('catalog_sidebar_offline_more', {
                     names: shown,
                     more: names.length - 2,
                     total: names.length,
                 })
                 : shown;
+        };
+        if (!activePendingIds.size && knownOfflineIds.size) {
+            const offlineList = [...knownOfflineIds];
+            const firstOfflineId = offlineList[0] || firstDevId;
+            const onlineSynced = Math.max(0, allDeviceIds.size - knownOfflineIds.size);
+            const namesText = formatDeviceNames(offlineList);
             const reason = onlineSynced > 0
                 ? this._sessionT('catalog_sidebar_online_synced_offline', {
                     done: onlineSynced,
@@ -3045,7 +3048,56 @@
         }
         const syncableTotal = Math.max(activePendingIds.size, allDeviceIds.size - knownOfflineIds.size);
         const syncableDone = Math.max(0, syncableTotal - activePendingIds.size);
+        const pendingCount = activePendingIds.size;
+        // When most/some devices are ALREADY synced and only a few abnormal devices
+        // failed (waiting for retry), show a calm compact summary naming them so
+        // the user clearly knows the synced devices are live and ready to use.
+        if (syncableDone > 0 && bestInfo.step === 3 && bestInfo.state === 'error') {
+            const namesText = formatDeviceNames([...activePendingIds]);
+            const reason = knownOfflineIds.size > 0
+                ? this._sessionT('catalog_sidebar_partial_failed_offline', {
+                    done: syncableDone,
+                    total: syncableTotal,
+                    failed: pendingCount,
+                    offline: knownOfflineIds.size,
+                })
+                : this._sessionT('catalog_sidebar_partial_failed', {
+                    done: syncableDone,
+                    total: syncableTotal,
+                    failed: pendingCount,
+                });
+            return {
+                deviceId: bestDevId,
+                reason,
+                info: {
+                    step: 3,
+                    total: 3,
+                    state: 'error',
+                    mode: 'partial',
+                    percent: Math.min(95, Math.round((syncableDone / Math.max(1, syncableTotal)) * 100)),
+                    steps: [],
+                    canRetry: true,
+                    retryLabel: this._sessionT('catalog_sync_retry_now'),
+                    text: this._sessionT('catalog_sidebar_partial_failed_detail', { names: namesText }),
+                },
+            };
+        }
         let info = bestInfo;
+        let reason = this._cachedSessionReason(bestDevId) || this._sessionT('catalog_account_offline');
+        if (syncableDone > 0 && bestInfo.step === 3) {
+            reason = knownOfflineIds.size > 0
+                ? this._sessionT('catalog_sidebar_partial_syncing_offline', {
+                    done: syncableDone,
+                    total: syncableTotal,
+                    pending: pendingCount,
+                    offline: knownOfflineIds.size,
+                })
+                : this._sessionT('catalog_sidebar_partial_syncing', {
+                    done: syncableDone,
+                    total: syncableTotal,
+                    pending: pendingCount,
+                });
+        }
         if (knownOfflineIds.size > 0 || syncableTotal > 1) {
             const suffix = knownOfflineIds.size > 0
                 ? this._sessionT('catalog_sync_device_count_with_offline', {
@@ -3061,20 +3113,21 @@
             const baseText = (bestInfo.text || '').replace(/[。.]+\s*$/, '');
             info = {
                 ...bestInfo,
+                hideSnapshotTime: syncableDone > 0,
                 percent,
                 text: baseText ? `${baseText} · ${suffix}` : suffix,
             };
         }
         return {
             deviceId: bestDevId,
-            reason: this._cachedSessionReason(bestDevId) || this._sessionT('catalog_account_offline'),
+            reason,
             info,
         };
     }
 
     _catalogNoticeProgressHtml(info, deviceId = '') {
         if (!info) return '';
-        const isOffline = info.mode === 'offline';
+        const isCompact = info.mode === 'offline' || info.mode === 'partial';
         const stepsHtml = (info.steps || []).map(st => {
             const badge = st.status === 'done' ? '✓' : String(st.num);
             return `<span class="catalog-sync-step is-${this.escAttr(st.status)}">`
@@ -3087,8 +3140,8 @@
             + ((info.state === 'error' || info.state === 'auth_expired') ? ' is-warn' : '');
         const retryLabel = info.retryLabel || this._sessionT('catalog_sync_retry_now');
         return `<div class="catalog-sync-progress" data-sync-step="${this.escAttr(String(info.step))}" data-sync-state="${this.escAttr(info.state)}" data-sync-mode="${this.escAttr(info.mode || 'steps')}">`
-            + `<div class="catalog-sync-steps"${isOffline ? ' hidden' : ''}>${stepsHtml}</div>`
-            + `<div class="catalog-sync-track"${isOffline ? ' hidden' : ''}><div class="${fillCls}" style="width:${Math.max(0, Math.min(100, Number(info.percent) || 0))}%"></div></div>`
+            + `<div class="catalog-sync-steps"${isCompact ? ' hidden' : ''}>${stepsHtml}</div>`
+            + `<div class="catalog-sync-track"${isCompact ? ' hidden' : ''}><div class="${fillCls}" style="width:${Math.max(0, Math.min(100, Number(info.percent) || 0))}%"></div></div>`
             + `<div class="catalog-sync-detail">`
             + `<span class="catalog-sync-indicator is-${this.escAttr(info.state)}" aria-hidden="true"></span>`
             + `<span class="catalog-sync-text">${this.escHtml(info.text)}</span>`
@@ -3153,11 +3206,11 @@
             box.append(stepsRow, track, detailRow);
             notice.appendChild(box);
         }
-        const isOffline = info.mode === 'offline';
-        const isSidebarOffline = notice.dataset.sidebarSync === '1' && isOffline;
-        notice.classList.toggle('is-offline-summary', isSidebarOffline);
+        const isCompact = info.mode === 'offline' || info.mode === 'partial';
+        const isSidebarCompact = notice.dataset.sidebarSync === '1' && isCompact;
+        notice.classList.toggle('is-offline-summary', isSidebarCompact);
         const snapTime = notice.querySelector('.catalog-snapshot-time');
-        if (snapTime) snapTime.hidden = isSidebarOffline;
+        if (snapTime) snapTime.hidden = isSidebarCompact || Boolean(info.hideSnapshotTime);
         notice.dataset.deviceId = deviceId || '';
         box.dataset.syncStep = String(info.step);
         box.dataset.syncState = info.state;
@@ -3165,7 +3218,7 @@
 
         const stepsRow = box.querySelector('.catalog-sync-steps');
         if (stepsRow) {
-            stepsRow.hidden = isOffline;
+            stepsRow.hidden = isCompact;
             stepsRow.textContent = '';
             for (const st of (info.steps || [])) {
                 const chip = document.createElement('span');
@@ -3180,7 +3233,7 @@
             }
         }
         const track = box.querySelector('.catalog-sync-track');
-        if (track) track.hidden = isOffline;
+        if (track) track.hidden = isCompact;
         const fill = box.querySelector('.catalog-sync-fill');
         if (fill) {
             fill.style.width = `${info.percent}%`;
@@ -4113,10 +4166,11 @@
         if (cached.length) {
             const time = new Date(cached.reduce((oldest, row) => Math.min(oldest, row._cachedAt), Infinity)).toLocaleString();
             const agg = this._sidebarCachedSyncProgress(cached);
-            const offlineOnly = agg.info?.mode === 'offline';
-            banners += `<div class="catalog-notice${offlineOnly ? ' is-offline-summary' : ''}" role="status" data-sidebar-sync="1" data-device-id="${this.escAttr(agg.deviceId)}">`
+            const compactSummary = agg.info?.mode === 'offline' || agg.info?.mode === 'partial';
+            const hideSnapTime = compactSummary || Boolean(agg.info?.hideSnapshotTime);
+            banners += `<div class="catalog-notice${compactSummary ? ' is-offline-summary' : ''}" role="status" data-sidebar-sync="1" data-device-id="${this.escAttr(agg.deviceId)}">`
                 + '<strong>' + this.escHtml(agg.reason) + '</strong>'
-                + `<div class="catalog-snapshot-time"${offlineOnly ? ' hidden' : ''}>` + this.escHtml(this._sessionT('catalog_snapshot', { time })) + '</div>'
+                + `<div class="catalog-snapshot-time"${hideSnapTime ? ' hidden' : ''}>` + this.escHtml(this._sessionT('catalog_snapshot', { time })) + '</div>'
                 + this._catalogNoticeProgressHtml(agg.info, agg.deviceId)
                 + '</div>';
         } else if (!onlyAuth && this._workspacePrimaryOffline && !this._workspacePrimaryAuthExpired) {

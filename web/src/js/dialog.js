@@ -82,7 +82,7 @@
 
         if (isZh) {
             const lines = [
-                `你正在接手一个由 ${agentLabel} 进行到一半的任务（原 Agent 额度耗尽或切换工具），请先还原上下文再继续推进。`,
+                `你正在接手一个由 ${agentLabel} 进行到一半的任务，请先还原上下文再继续推进。`,
                 '',
                 '## 原会话信息',
                 `- 原 Agent：${agentLabel}`,
@@ -103,7 +103,7 @@
         }
 
         const lines = [
-            `You are taking over an in-progress task previously handled by ${agentLabel} (due to quota exhaustion or switching agents). Restore context accurately before continuing.`,
+            `You are taking over an in-progress task previously handled by ${agentLabel}. Restore context accurately before continuing.`,
             '',
             '## Previous Session',
             `- Previous Agent: ${agentLabel}`,
@@ -309,6 +309,7 @@
             this._renderNewSessionAcpProviders(preselectedDeviceId);
             document.getElementById('newAcpCwd').value = handoff.cwd || '';
             document.getElementById('newAcpInitialPrompt').value = handoff.prompt;
+            this._autoResizeNewSessionPrompt();
             if (handoff.forkSource?.session_id) {
                 this._selectNsAcpResumeItem?.(handoff.forkSource, { closePicker: true });
                 if (this._nsAcpResume) {
@@ -323,7 +324,10 @@
                 if (cwdEl) cwdEl.value = agentHandoff.cwd;
             }
             const promptEl = document.getElementById('newAcpInitialPrompt');
-            if (promptEl) promptEl.value = agentHandoff.prompt || '';
+            if (promptEl) {
+                promptEl.value = agentHandoff.prompt || '';
+                this._autoResizeNewSessionPrompt(promptEl);
+            }
             this._updateAutoAcpSessionName({ force: true });
             if (agentHandoff.infoPromise) {
                 this._setNewSessionHandoffStatus(true, this.t('session_handoff_loading_info'));
@@ -355,7 +359,10 @@
                         const cwdInput = document.getElementById('newAcpCwd');
                         if (cwdInput && !cwdInput.value && nextCwd) cwdInput.value = nextCwd;
                         const pEl = document.getElementById('newAcpInitialPrompt');
-                        if (pEl && !this._nsUserEditedPrompt) pEl.value = nextPrompt;
+                        if (pEl && !this._nsUserEditedPrompt) {
+                            pEl.value = nextPrompt;
+                            this._autoResizeNewSessionPrompt(pEl);
+                        }
                         if (!this._nsUserEditedName) this._updateAutoAcpSessionName({ force: true });
                     }
                     this._setNewSessionHandoffStatus(false);
@@ -380,6 +387,10 @@
         this._setNewSessionMobileStep(startOnParams ? 'params' : 'device');
         document.body.classList.add('omt-new-session-open');
         this._wireNewSessionDialog(modal);
+        this._autoResizeNewSessionPrompt();
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => this._autoResizeNewSessionPrompt());
+        }
         if (bgFetchClients) {
             void bgFetchClients.then(() => {
                 if (this._newSessionDialogGen !== generation || this._nsCreatingActive
@@ -418,8 +429,9 @@
         const groupInput = modal.querySelector('#newGroupName');
         groupInput?.addEventListener('input', editGroup);
         groupInput?.addEventListener('change', editGroup);
-        modal.querySelector('#newAcpInitialPrompt')?.addEventListener('input', () => {
+        modal.querySelector('#newAcpInitialPrompt')?.addEventListener('input', (ev) => {
             this._nsUserEditedPrompt = true;
+            this._autoResizeNewSessionPrompt(ev.currentTarget);
         });
         for (const input of modal.querySelectorAll('.ns-cwd-input-box > input')) {
             const menu = document.getElementById(input.getAttribute('aria-controls'));
@@ -776,6 +788,41 @@
             next.hidden = params || !this._newSessionUsesSteps();
             next.disabled = !this._selectedNewSessionDeviceId();
         }
+        if (params) {
+            this._autoResizeNewSessionPrompt();
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => this._autoResizeNewSessionPrompt());
+            }
+        }
+    }
+
+    _autoResizeNewSessionPrompt(el = null) {
+        const textarea = el || document.getElementById('newAcpInitialPrompt');
+        if (!textarea) return;
+        const maxLines = 10;
+        const minLines = 2;
+        const cs = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+            ? window.getComputedStyle(textarea)
+            : null;
+        const fontSize = parseFloat(cs?.fontSize) || 14;
+        const parsedLineHeight = parseFloat(cs?.lineHeight);
+        const lineHeight = Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
+            ? parsedLineHeight
+            : Math.round(fontSize * 1.45);
+        const padY = (parseFloat(cs?.paddingTop) || 8) + (parseFloat(cs?.paddingBottom) || 8);
+        const borderY = (parseFloat(cs?.borderTopWidth) || 1) + (parseFloat(cs?.borderBottomWidth) || 1);
+        const minHeight = Math.ceil(lineHeight * minLines + padY + borderY);
+        const maxHeight = Math.ceil(lineHeight * maxLines + padY + borderY);
+
+        textarea.style.height = 'auto';
+        const rawScroll = textarea.scrollHeight || 0;
+        const estimatedLines = Math.max(minLines, String(textarea.value || '').split('\n').length);
+        const naturalHeight = rawScroll > 0
+            ? rawScroll + borderY
+            : Math.ceil(lineHeight * estimatedLines + padY + borderY);
+        const nextHeight = Math.max(minHeight, Math.min(naturalHeight, maxHeight));
+        textarea.style.height = `${nextHeight}px`;
+        textarea.style.overflowY = naturalHeight > maxHeight ? 'auto' : 'hidden';
     }
 
     _nextNewSessionStep(keyboard) {
@@ -1706,6 +1753,7 @@
             this._renderNewSessionAcpAgents();
             const devId = this._selectedNewSessionDeviceId();
             this._renderNewSessionAcpPermMode(devId, { preserveExplicit: true });
+            this._autoResizeNewSessionPrompt();
         }
         this._updateAutoAcpSessionName();
     }

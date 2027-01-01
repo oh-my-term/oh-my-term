@@ -305,6 +305,31 @@ describe('startup sign-in verification', () => {
         expect(box?.querySelector('.catalog-sync-track')?.hidden).toBe(true);
         expect(box?.querySelector('.catalog-sync-text')?.textContent).toContain('archived-box 当前离线，其缓存会话只读');
         expect(box?.querySelector('.catalog-sync-retry')?.textContent).toBe('重新检测');
+
+        // When most devices are already synced (e.g. 16/17) and only 1 abnormal device failed:
+        domApp.devices = [
+            ...Array.from({ length: 16 }, (_, i) => ({ id: `ok-${i}`, name: `host-${i}`, connected: true })),
+            { id: 'bad-1', name: 'flaky-host', connected: true },
+        ];
+        domApp.sessions = [
+            { id: 'ok-0~s0', device_id: 'ok-0', name: 'live-session' },
+            { id: 'bad-1~s1', device_id: 'bad-1', name: 'cached-session', _cachedAt: now },
+        ];
+        domApp._deviceCatalogRequests = new Map();
+        domApp._deviceCatalogFailed = new Set(['bad-1']);
+        domApp.renderSessionList();
+
+        const partial = doc.querySelector('#sessionList .catalog-notice[data-sidebar-sync="1"]');
+        expect(partial.classList.contains('is-offline-summary')).toBe(true);
+        expect(partial.querySelector('strong')?.textContent).toBe('已同步 16/17 台设备 · 1 台暂未连上');
+        expect(partial.querySelector('strong')?.textContent).not.toContain('设备尚未同步');
+        expect(partial.querySelector('.catalog-snapshot-time')?.hidden).toBe(true);
+        const partialBox = partial.querySelector('.catalog-sync-progress');
+        expect(partialBox?.dataset.syncMode).toBe('partial');
+        expect(partialBox?.querySelector('.catalog-sync-steps')?.hidden).toBe(true);
+        expect(partialBox?.querySelector('.catalog-sync-track')?.hidden).toBe(true);
+        expect(partialBox?.querySelector('.catalog-sync-text')?.textContent).toContain('flaky-host 暂未连上');
+        expect(partialBox?.querySelector('.catalog-sync-text')?.textContent).toContain('其余设备正常使用');
     });
 });
 
