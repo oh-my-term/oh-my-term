@@ -9,6 +9,11 @@ mod linux;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(all(test, not(target_os = "macos")), allow(dead_code))]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{
+    LaunchAgentTakeover, PausedLaunchAgent, pause_user_launch_agent_for_restart,
+    try_start_via_user_launch_agent, try_takeover_via_user_launch_agent,
+};
 #[cfg(target_os = "windows")]
 mod windows;
 // Pure task-XML parsing for the windows migration; compiled under test on

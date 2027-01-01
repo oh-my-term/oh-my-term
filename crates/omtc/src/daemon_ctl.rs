@@ -59,6 +59,11 @@ pub(crate) fn start_daemon_background_with_exec(exe: &Path) {
 /// and a failure has to carry the list of what it ended. A bare `exit(1)`
 /// here threw that away.
 pub(crate) fn try_start_daemon_background_with_exec(exe: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if crate::autostart::try_start_via_user_launch_agent(exe) {
+        write_stdout_line("Terminal daemon start requested via macOS LaunchAgent");
+        return Ok(());
+    }
     match spawn_detached(&exe.to_string_lossy(), &["start"]) {
         Ok(pid) => {
             if cfg!(windows) {
@@ -580,6 +585,16 @@ pub(crate) fn restart_transport_step(
     Ok(tracked)
 }
 
+#[cfg(target_os = "macos")]
+fn restore_paused_launch_agent(guard: &mut Option<crate::autostart::PausedLaunchAgent>) {
+    if let Some(g) = guard.as_mut() {
+        g.restore();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restore_paused_launch_agent(_guard: &mut Option<()>) {}
+
 pub(crate) fn cmd_daemon_restart() {
     // Full restart with death-confirmation and post-spawn readiness check.
     // The old version was a silent no-op whenever the dying transport left
@@ -667,6 +682,12 @@ pub(crate) fn cmd_daemon_restart() {
     // ending the transport and pty-holder (e.g. when `omtc restart -y` is run
     // from inside an OMT terminal session).
     detach_from_holder_lifecycle();
+    #[cfg(target_os = "macos")]
+    let mut paused_launch_agent = original_exe_path()
+        .ok()
+        .and_then(|exe| crate::autostart::pause_user_launch_agent_for_restart(&exe));
+    #[cfg(not(target_os = "macos"))]
+    let mut paused_launch_agent: Option<()> = None;
     // The registration the FIRST look observed, so the sweep can tell "the
     // record the restart set out to sweep, unchanged" from "a worker that
     // registered meanwhile". It is bound to that look (pid AND instance,
@@ -690,6 +711,7 @@ pub(crate) fn cmd_daemon_restart() {
         Ok(found) => found,
         Err(reason) => {
             eprintln!("{reason}. Nothing further was ended, removed or started.");
+            restore_paused_launch_agent(&mut paused_launch_agent);
             std::process::exit(1);
         }
     };
@@ -708,6 +730,7 @@ pub(crate) fn cmd_daemon_restart() {
         crate::runtime::kill_confirmed_orphan_transports(&first_orphan_transports, &first_worker)
     {
         eprintln!("{reason}. Nothing further was removed or started.");
+        restore_paused_launch_agent(&mut paused_launch_agent);
         std::process::exit(1);
     }
 
@@ -722,6 +745,7 @@ pub(crate) fn cmd_daemon_restart() {
     //     r14 review, finding 2).
     if let Err(reason) = sweep_stale_slot_worker(first_worker.snapshot(), tracked_snapshot) {
         eprintln!("{reason}. Nothing further was removed or started.");
+        restore_paused_launch_agent(&mut paused_launch_agent);
         std::process::exit(1);
     }
 
@@ -753,6 +777,7 @@ pub(crate) fn cmd_daemon_restart() {
                     "the exit of holder (pid {pid}) could not be confirmed; \
                      its records were kept and restart stopped"
                 ));
+                restore_paused_launch_agent(&mut paused_launch_agent);
                 std::process::exit(1);
             }
             if let Err(reason) = settle_the_holder_record(pid) {
@@ -760,6 +785,7 @@ pub(crate) fn cmd_daemon_restart() {
                     "the holder record was not cleared: {reason}. Nothing further was \
                      removed or started; run `omtc status` and decide from there."
                 ));
+                restore_paused_launch_agent(&mut paused_launch_agent);
                 std::process::exit(1);
             }
             // After the wait, a holder may have registered, or an old-build
@@ -806,6 +832,7 @@ pub(crate) fn cmd_daemon_restart() {
             let seat = take_holder_seat_for_restart();
             if let Err(reason) = first_endpoint.remove_if_unchanged(&seat) {
                 write_stderr_line(reason);
+                restore_paused_launch_agent(&mut paused_launch_agent);
                 std::process::exit(1);
             }
             seat
@@ -825,10 +852,12 @@ pub(crate) fn cmd_daemon_restart() {
                     "the pty-holder records were not cleared: {reason}. Nothing further was \
                      removed or started; run `omtc status` and decide from there."
                 ));
+                restore_paused_launch_agent(&mut paused_launch_agent);
                 std::process::exit(1);
             }
             if let Err(reason) = first_endpoint.remove_if_unchanged(&seat) {
                 write_stderr_line(reason);
+                restore_paused_launch_agent(&mut paused_launch_agent);
                 std::process::exit(1);
             }
             seat
@@ -839,6 +868,7 @@ pub(crate) fn cmd_daemon_restart() {
                  holder the restart set out to end, so nothing further was ended, removed or \
                  started"
             ));
+            restore_paused_launch_agent(&mut paused_launch_agent);
             std::process::exit(1);
         }
         crate::runtime::HolderAfterWait::Replaced(pid) => {
@@ -846,6 +876,7 @@ pub(crate) fn cmd_daemon_restart() {
                 "the pty-holder the restart looked at is gone and pid {pid} is another holder \
                  now; nothing further was ended, removed or started"
             ));
+            restore_paused_launch_agent(&mut paused_launch_agent);
             std::process::exit(1);
         }
         crate::runtime::HolderAfterWait::Unknown(why) => {
@@ -853,6 +884,7 @@ pub(crate) fn cmd_daemon_restart() {
                 "pty-holder state unknown: {why}. Nothing further was ended or removed; \
                  `omtc restart` needs to know what it would end."
             ));
+            restore_paused_launch_agent(&mut paused_launch_agent);
             std::process::exit(1);
         }
     };
@@ -863,6 +895,7 @@ pub(crate) fn cmd_daemon_restart() {
     // dead pid in it still stops the tail (r21 review, finding 4).
     if let Err(reason) = crate::runtime::kill_confirmed_orphan_holders(&first_orphan_holders) {
         write_stderr_line(format_args!("{reason}. Nothing further was removed or started."));
+        restore_paused_launch_agent(&mut paused_launch_agent);
         std::process::exit(1);
     }
     drop(seat);
@@ -870,6 +903,7 @@ pub(crate) fn cmd_daemon_restart() {
     // 4. Spawn the fresh daemon and VERIFY it actually came up. A bare
     //    spawn-and-print gave restart a false success even when the new
     //    daemon exited immediately.
+    restore_paused_launch_agent(&mut paused_launch_agent);
     start_daemon_background();
     match wait_daemon_ready_or_report(READY_TIMEOUT) {
         Some(pid) => {

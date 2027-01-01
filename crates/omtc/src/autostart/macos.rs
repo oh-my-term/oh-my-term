@@ -95,21 +95,43 @@ fn install_system() -> Result<()> {
     result
 }
 
-/// One-shot migration for the 3.43.0 CLI rename: rewrite the old
-/// `terminal daemon` ProgramArguments inside existing plists to `start`.
-/// The user LaunchAgent is rewritten directly; the system LaunchDaemon needs
-/// sudo, so when found stale we print the one-line fix instead.
+/// One-shot migration for the 3.43.0 CLI rename and macOS LaunchAgent
+/// `AbandonProcessGroup`: rewrites the old `terminal daemon` ProgramArguments
+/// inside existing plists to `start`, and ensures `<key>AbandonProcessGroup</key><true/>`
+/// is set on the user LaunchAgent so `launchctl kickstart -k` / `bootout`
+/// never terminates `omtc-holder` and live sessions.
+/// The user LaunchAgent is rewritten directly (and reloaded immediately when
+/// idle / `active count = 0`); the system LaunchDaemon needs sudo, so when
+/// found stale we print the one-line fix instead.
 pub fn migrate_legacy_spelling() -> Result<bool> {
     let mut migrated = false;
     if let Ok(path) = user_plist_path()
         && let Ok(content) = std::fs::read_to_string(&path)
-        && content.contains("<string>terminal</string>")
     {
-        let new = content
-            .replace("<string>terminal</string>\n", "")
-            .replace("<string>daemon</string>", "<string>start</string>");
-        std::fs::write(&path, new).context("rewrite user LaunchAgent")?;
-        migrated = true;
+        let mut updated = content.clone();
+        if updated.contains("<string>terminal</string>") {
+            updated = updated
+                .replace("<string>terminal</string>\n", "")
+                .replace("<string>daemon</string>", "<string>start</string>");
+        }
+        if let Some(with_abandon) = ensure_abandon_process_group(&updated) {
+            updated = with_abandon;
+        }
+        if updated != content {
+            std::fs::write(&path, &updated).context("rewrite user LaunchAgent")?;
+            migrated = true;
+        }
+        // If the loaded job does not yet have `AbandonProcessGroup` in launchd
+        // AND is currently idle (`active count = 0`), safely reload the plist
+        // now so future upgrades stay inside LaunchAgent without risking any
+        // running process or pty-holder.
+        #[cfg(target_os = "macos")]
+        if let Some(agent) = inspect_user_launch_agent(&paths::omtc_path())
+            && !agent.info.abandon_process_group
+            && agent.info.active_count == 0
+        {
+            let _ = reload_user_launch_agent(&agent.domain, &agent.service, &agent.plist_path);
+        }
     }
     if let Ok(user) = user_name() {
         let path = system_plist_path(&user);
@@ -452,6 +474,7 @@ fn render_user_plist(
 <key>ProgramArguments</key>\n  <array>\n    <string>{omtc}</string>\n    <string>start</string>\n  </array>\n  \
 <key>RunAtLoad</key><true/>\n  \
 <key>KeepAlive</key>\n<true/>\n  \
+<key>AbandonProcessGroup</key><true/>\n  \
 <key>ThrottleInterval</key><integer>30</integer>\n  \
 <key>WorkingDirectory</key><string>{home}</string>\n  \
 <key>EnvironmentVariables</key>\n  <dict>\n    <key>HOME</key><string>{home}</string>\n    <key>USER</key><string>{user}</string>\n    <key>LOGNAME</key><string>{user}</string>\n    <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n  </dict>\n  \
@@ -486,6 +509,7 @@ fn render_system_plist(
 <key>ProgramArguments</key>\n  <array>\n    <string>{omtc}</string>\n    <string>start</string>\n  </array>\n  \
 <key>RunAtLoad</key><true/>\n  \
 <key>KeepAlive</key>\n<true/>\n  \
+<key>AbandonProcessGroup</key><true/>\n  \
 <key>ThrottleInterval</key><integer>30</integer>\n  \
 <key>WorkingDirectory</key><string>{home}</string>\n  \
 <key>EnvironmentVariables</key>\n  <dict>\n    <key>HOME</key><string>{home}</string>\n    <key>USER</key><string>{user}</string>\n    <key>LOGNAME</key><string>{user}</string>\n    <key>PATH</key><string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n  </dict>\n  \
@@ -498,6 +522,426 @@ fn render_system_plist(
         log = log,
         home = home,
     )
+}
+
+fn ensure_abandon_process_group(content: &str) -> Option<String> {
+    if content.contains("<key>AbandonProcessGroup</key>") {
+        return None;
+    }
+    let (head, tail) = content.rsplit_once("</dict>")?;
+    let sep = if head.ends_with('\n') { "" } else { "\n" };
+    Some(format!(
+        "{head}{sep}  <key>AbandonProcessGroup</key><true/>\n</dict>{tail}"
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct LaunchctlJobInfo {
+    program: Option<String>,
+    path: Option<String>,
+    active_count: u32,
+    pid: Option<u32>,
+    abandon_process_group: bool,
+}
+
+/// Parse top-level fields from `launchctl print gui/<uid>/com.ohmyterm.omtc`.
+/// Only single-tab indented lines belong to the job itself; nested coalition
+/// blocks use two tabs and have their own `active count = ...` lines.
+fn parse_launchctl_print(stdout: &str) -> LaunchctlJobInfo {
+    let mut info = LaunchctlJobInfo::default();
+    let mut saw_active_count = false;
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix('\t') else {
+            continue;
+        };
+        if rest.starts_with('\t') {
+            continue;
+        }
+        let trimmed = rest.trim();
+        if let Some(val) = trimmed.strip_prefix("program = ") {
+            info.program = Some(val.to_string());
+        } else if let Some(val) = trimmed.strip_prefix("path = ") {
+            info.path = Some(val.to_string());
+        } else if !saw_active_count && let Some(val) = trimmed.strip_prefix("active count = ") {
+            if let Ok(n) = val.parse::<u32>() {
+                info.active_count = n;
+                saw_active_count = true;
+            }
+        } else if let Some(val) = trimmed.strip_prefix("pid = ") {
+            if let Ok(n) = val.parse::<u32>() {
+                info.pid = Some(n);
+            }
+        } else if let Some(val) = trimmed.strip_prefix("properties = ") {
+            info.abandon_process_group = val
+                .split('|')
+                .any(|part| part.trim() == "abandon process group");
+        }
+    }
+    info
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Verify that a user LaunchAgent plist targets this exact `omtc` installation
+/// and is not being invoked under a custom/isolated `OMT_DIR` override.
+fn plist_matches_user_omtc(
+    plist_bytes: &[u8],
+    expected_exe: &Path,
+    expected_home: &Path,
+    expected_omt_dir: &Path,
+    env_omt_dir: Option<&Path>,
+) -> bool {
+    let Ok(plist) = plist::from_bytes::<plist::Value>(plist_bytes) else {
+        return false;
+    };
+    let Some(job) = plist.as_dictionary() else {
+        return false;
+    };
+    if job.get("Label").and_then(plist::Value::as_string) != Some(USER_LABEL) {
+        return false;
+    }
+    let Some(args) = job
+        .get("ProgramArguments")
+        .and_then(plist::Value::as_array)
+        .and_then(|arr| arr.iter().map(plist::Value::as_string).collect::<Option<Vec<_>>>())
+    else {
+        return false;
+    };
+    let [program, "start"] = args.as_slice() else {
+        return false;
+    };
+    let program_path = Path::new(program);
+    if !paths_match(program_path, expected_exe) {
+        return false;
+    }
+    if let Some(explicit_program) = job.get("Program").and_then(plist::Value::as_string)
+        && !paths_match(Path::new(explicit_program), program_path)
+    {
+        return false;
+    }
+    let env = job
+        .get("EnvironmentVariables")
+        .and_then(plist::Value::as_dictionary);
+    if let Some(plist_home) = env
+        .and_then(|e| e.get("HOME"))
+        .and_then(plist::Value::as_string)
+        && !paths_match(Path::new(plist_home), expected_home)
+    {
+        return false;
+    }
+    if let Some(plist_omt_dir) = env
+        .and_then(|e| e.get("OMT_DIR"))
+        .and_then(plist::Value::as_string)
+    {
+        if !paths_match(Path::new(plist_omt_dir), expected_omt_dir) {
+            return false;
+        }
+    } else if let Some(custom_dir) = env_omt_dir {
+        let default_dir = expected_home.join(".omt");
+        if !paths_match(custom_dir, &default_dir) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+struct VerifiedUserLaunchAgent {
+    domain: String,
+    service: String,
+    plist_path: PathBuf,
+    info: LaunchctlJobInfo,
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_user_launch_agent(exe: &Path) -> Option<VerifiedUserLaunchAgent> {
+    let expected_exe = paths::omtc_path();
+    if !paths_match(exe, &expected_exe) {
+        return None;
+    }
+    let home = home_dir().ok()?;
+    let plist_path = user_plist_path().ok()?;
+    let metadata = std::fs::symlink_metadata(&plist_path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let plist_bytes = std::fs::read(&plist_path).ok()?;
+    let env_omt_dir = std::env::var_os("OMT_DIR").map(PathBuf::from);
+    if !plist_matches_user_omtc(
+        &plist_bytes,
+        exe,
+        &home,
+        &paths::omt_dir(),
+        env_omt_dir.as_deref(),
+    ) {
+        return None;
+    }
+    let uid = user_uid().ok()?;
+    let domain = format!("gui/{uid}");
+    let service = format!("{domain}/{USER_LABEL}");
+    let output = Command::new("launchctl")
+        .env("LC_ALL", "C")
+        .args(["print", &service])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let info = parse_launchctl_print(&stdout);
+    let loaded_path = info.path.as_deref().map(Path::new)?;
+    let loaded_program = info.program.as_deref().map(Path::new)?;
+    if !paths_match(loaded_path, &plist_path) || !paths_match(loaded_program, exe) {
+        return None;
+    }
+    Some(VerifiedUserLaunchAgent {
+        domain,
+        service,
+        plist_path,
+        info,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_user_plist_abandon_process_group_on_disk(plist_path: &Path) {
+    if let Ok(content) = std::fs::read_to_string(plist_path)
+        && let Some(updated) = ensure_abandon_process_group(&content)
+    {
+        let _ = std::fs::write(plist_path, updated);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reload_user_launch_agent(domain: &str, service: &str, plist_path: &Path) -> bool {
+    run_best_effort_quiet(Command::new("launchctl").args(["bootout", service]));
+    let plist_arg = plist_path.to_string_lossy().into_owned();
+    for _ in 0..10 {
+        let ok = Command::new("launchctl")
+            .args(["bootstrap", domain, &plist_arg])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Guard that temporarily boots out the user LaunchAgent across a full
+/// `omtc restart` / `omtc upgrade --restart-holder` so `KeepAlive: true`
+/// cannot race the holder teardown, and re-bootstraps it (with
+/// `AbandonProcessGroup: true`) before the fresh transport starts or on any
+/// early return.
+#[cfg(target_os = "macos")]
+pub(crate) struct PausedLaunchAgent {
+    domain: String,
+    plist_path: PathBuf,
+    restored: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl PausedLaunchAgent {
+    pub(crate) fn restore(&mut self) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        let plist_arg = self.plist_path.to_string_lossy().into_owned();
+        for _ in 0..10 {
+            let ok = Command::new("launchctl")
+                .args(["bootstrap", &self.domain, &plist_arg])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PausedLaunchAgent {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pause_user_launch_agent_for_restart(exe: &Path) -> Option<PausedLaunchAgent> {
+    let agent = inspect_user_launch_agent(exe)?;
+    ensure_user_plist_abandon_process_group_on_disk(&agent.plist_path);
+    run_best_effort_quiet(Command::new("launchctl").args(["bootout", &agent.service]));
+    // Wait briefly for launchd to unregister the service so KeepAlive will not
+    // spawn a competing `omtc start` while the caller stops the holder.
+    for _ in 0..20 {
+        let still_loaded = Command::new("launchctl")
+            .env("LC_ALL", "C")
+            .args(["print", &agent.service])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !still_loaded {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Some(PausedLaunchAgent {
+        domain: agent.domain,
+        plist_path: agent.plist_path,
+        restored: false,
+    })
+}
+
+/// Prefer starting `omtc` through the loaded user LaunchAgent so the daemon
+/// (and any `omtc-holder` it spawns) runs in the user's Aqua GUI session
+/// instead of an isolated SSH security audit session.
+#[cfg(target_os = "macos")]
+pub(crate) fn try_start_via_user_launch_agent(exe: &Path) -> bool {
+    let Some(agent) = inspect_user_launch_agent(exe) else {
+        return false;
+    };
+    Command::new("launchctl")
+        .args(["kickstart", &agent.service])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) enum LaunchAgentTakeover {
+    Completed(u32),
+    Failed(String),
+    NotApplicable,
+}
+
+/// Restart only the transport under the user LaunchAgent (keeping `omtc-holder`
+/// and all sessions alive) so `omtc upgrade` / `omtc takeover` never detaches
+/// the daemon from LaunchAgent / Aqua GUI session.
+#[cfg(target_os = "macos")]
+pub(crate) fn try_takeover_via_user_launch_agent(
+    exe: &Path,
+    timeout: std::time::Duration,
+) -> LaunchAgentTakeover {
+    let Some(agent) = inspect_user_launch_agent(exe) else {
+        return LaunchAgentTakeover::NotApplicable;
+    };
+    // Never kickstart ourselves if invoked in-process from `omtc start` running
+    // as the LaunchAgent job itself.
+    if agent.info.pid == Some(std::process::id()) {
+        return LaunchAgentTakeover::NotApplicable;
+    }
+
+    ensure_user_plist_abandon_process_group_on_disk(&agent.plist_path);
+
+    let tracked_pid = crate::runtime::read_pid_file(&crate::runtime::pid_file_path());
+    let launchd_owns_transport = agent.info.active_count > 0
+        && agent.info.pid.is_some()
+        && (tracked_pid.is_none() || agent.info.pid == tracked_pid);
+
+    if !agent.info.abandon_process_group && agent.info.active_count > 0 {
+        // The running job was loaded before AbandonProcessGroup existed:
+        // kicking or booting it out now could kill pty-holder. Leave the
+        // updated plist on disk and fall back to classic takeover this once.
+        eprintln!(
+            "note: LaunchAgent plist updated with AbandonProcessGroup; \
+             falling back to direct takeover this time to keep pty-holder safe"
+        );
+        return LaunchAgentTakeover::NotApplicable;
+    }
+
+    let mut paused_for_reload = None;
+    let old_pid = if launchd_owns_transport {
+        agent.info.pid.or(tracked_pid)
+    } else {
+        // Pause LaunchAgent first when it is idle without AbandonProcessGroup
+        // (or to prevent its 30s KeepAlive timer from racing while we stop the
+        // detached transport). Because active_count == 0 (or we already verified
+        // abandon_process_group), bootout cannot touch pty-holder.
+        if !agent.info.abandon_process_group || agent.info.active_count == 0 {
+            paused_for_reload = pause_user_launch_agent_for_restart(exe);
+        }
+        // The running transport had escaped LaunchAgent: stop ONLY the old
+        // detached transport (leaving pty-holder and all sessions untouched),
+        // then let LaunchAgent spawn the replacement inside the Aqua GUI session.
+        match crate::daemon_ctl::look_and_end_tracked_transport(
+            crate::runtime::end_transport_pinned,
+        ) {
+            Ok(ended) => {
+                crate::runtime::remove_runtime_version_file();
+                ended.map(|s| s.pid)
+            }
+            Err(reason) => return LaunchAgentTakeover::Failed(reason),
+        }
+    };
+
+    if let Some(ref mut guard) = paused_for_reload {
+        guard.restore();
+    }
+
+    let kickstart_args: &[&str] = if launchd_owns_transport {
+        &["kickstart", "-k", &agent.service]
+    } else {
+        &["kickstart", &agent.service]
+    };
+    let status = Command::new("launchctl")
+        .args(kickstart_args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    match status {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return LaunchAgentTakeover::Failed(format!(
+                "launchctl {} failed ({}): {}",
+                kickstart_args.join(" "),
+                out.status,
+                err
+            ));
+        }
+        Err(e) => {
+            return LaunchAgentTakeover::Failed(format!(
+                "launchctl {} failed: {e}",
+                kickstart_args.join(" ")
+            ));
+        }
+    }
+
+    let expected_version = crate::current_client_version();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(pid) = crate::runtime::is_daemon_running()
+            && Some(pid) != old_pid
+            && crate::runtime::daemon_holder_runtime_ready()
+            && crate::runtime::daemon_runtime_version_matches(&expected_version)
+        {
+            return LaunchAgentTakeover::Completed(pid);
+        }
+        if std::time::Instant::now() >= deadline {
+            return LaunchAgentTakeover::Failed(format!(
+                "LaunchAgent restarted transport, but it did not become ready within {}s",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 fn clear_quarantine(path: &std::path::Path) {
@@ -682,5 +1126,124 @@ mod tests {
             dict.get("WorkingDirectory").and_then(|v| v.as_string()),
             Some("/Users/a&b")
         );
+    }
+
+    #[test]
+    fn plists_enable_abandon_process_group() {
+        let user_plist = render_user_plist(
+            Path::new("/Users/alice/.omt/omtc"),
+            Path::new("/Users/alice/.omt/autostart.log"),
+            Path::new("/Users/alice"),
+            "alice",
+        );
+        let sys_plist = render_system_plist(
+            Path::new("/Users/alice/.omt/omtc"),
+            Path::new("/Users/alice/.omt/autostart.log"),
+            Path::new("/Users/alice"),
+            "alice",
+            "com.ohmyterm.omtc.alice",
+        );
+        for raw in [&user_plist, &sys_plist] {
+            let doc: plist::Value = plist::from_bytes(raw.as_bytes()).expect("valid plist");
+            let dict = doc.as_dictionary().expect("root dict");
+            assert_eq!(
+                dict.get("AbandonProcessGroup").and_then(plist::Value::as_boolean),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_abandon_process_group_migrates_legacy_plist_idempotently() {
+        let legacy = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<plist version=\"1.0\">\n<dict>\n  \
+<key>Label</key><string>com.ohmyterm.omtc</string>\n  \
+<key>EnvironmentVariables</key>\n  <dict>\n    <key>HOME</key><string>/Users/alice</string>\n  </dict>\n\
+</dict>\n</plist>\n";
+        let migrated = ensure_abandon_process_group(legacy).expect("should add key");
+        let doc: plist::Value = plist::from_bytes(migrated.as_bytes()).expect("valid plist xml");
+        let dict = doc.as_dictionary().expect("root dict");
+        assert_eq!(
+            dict.get("AbandonProcessGroup").and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+        assert!(
+            ensure_abandon_process_group(&migrated).is_none(),
+            "second migration pass must be a no-op"
+        );
+    }
+
+    #[test]
+    fn parse_launchctl_print_reads_top_level_and_ignores_coalition_active_count() {
+        let sample = "\
+gui/501/com.ohmyterm.omtc = {\n\
+\tactive count = 0\n\
+\tpath = /Users/alice/Library/LaunchAgents/com.ohmyterm.omtc.plist\n\
+\tprogram = /Users/alice/.omt/omtc\n\
+\tresource coalition = {\n\
+\t\tactive count = 1\n\
+\t}\n\
+\tproperties = keepalive | runatload | inferred program\n\
+}\n";
+        let info = parse_launchctl_print(sample);
+        assert_eq!(info.active_count, 0);
+        assert_eq!(info.pid, None);
+        assert!(!info.abandon_process_group);
+        assert_eq!(info.program.as_deref(), Some("/Users/alice/.omt/omtc"));
+        assert_eq!(
+            info.path.as_deref(),
+            Some("/Users/alice/Library/LaunchAgents/com.ohmyterm.omtc.plist")
+        );
+
+        let running = "\
+gui/501/com.ohmyterm.omtc = {\n\
+\tactive count = 1\n\
+\tpath = /Users/alice/Library/LaunchAgents/com.ohmyterm.omtc.plist\n\
+\tprogram = /Users/alice/.omt/omtc\n\
+\tpid = 4242\n\
+\tproperties = keepalive | runatload | abandon process group | inferred program\n\
+}\n";
+        let info2 = parse_launchctl_print(running);
+        assert_eq!(info2.active_count, 1);
+        assert_eq!(info2.pid, Some(4242));
+        assert!(info2.abandon_process_group);
+    }
+
+    #[test]
+    fn plist_matches_user_omtc_rejects_custom_omt_dir_and_mismatched_exe() {
+        let plist = render_user_plist(
+            Path::new("/Users/alice/.omt/omtc"),
+            Path::new("/Users/alice/.omt/autostart.log"),
+            Path::new("/Users/alice"),
+            "alice",
+        );
+        assert!(plist_matches_user_omtc(
+            plist.as_bytes(),
+            Path::new("/Users/alice/.omt/omtc"),
+            Path::new("/Users/alice"),
+            Path::new("/Users/alice/.omt"),
+            None,
+        ));
+        assert!(plist_matches_user_omtc(
+            plist.as_bytes(),
+            Path::new("/Users/alice/.omt/omtc"),
+            Path::new("/Users/alice"),
+            Path::new("/Users/alice/.omt"),
+            Some(Path::new("/Users/alice/.omt")),
+        ));
+        assert!(!plist_matches_user_omtc(
+            plist.as_bytes(),
+            Path::new("/Users/alice/.omt/omtc"),
+            Path::new("/Users/alice"),
+            Path::new("/tmp/custom-omt"),
+            Some(Path::new("/tmp/custom-omt")),
+        ));
+        assert!(!plist_matches_user_omtc(
+            plist.as_bytes(),
+            Path::new("/tmp/other/omtc"),
+            Path::new("/Users/alice"),
+            Path::new("/Users/alice/.omt"),
+            None,
+        ));
     }
 }

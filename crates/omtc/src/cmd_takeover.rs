@@ -90,6 +90,29 @@ async fn run_takeover_supervisor(keep_holder: bool) {
         }
     };
 
+    #[cfg(target_os = "macos")]
+    if let Ok(exe) = original_exe_path() {
+        let timeout_secs: u64 = std::env::var("OMT_TAKEOVER_SUPERVISOR_TIMEOUT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(25);
+        match crate::autostart::try_takeover_via_user_launch_agent(
+            &exe,
+            std::time::Duration::from_secs(timeout_secs),
+        ) {
+            crate::autostart::LaunchAgentTakeover::Completed(pid) => {
+                eprintln!("LaunchAgent restarted transport (pid {pid})");
+                println!("takeover complete");
+                std::process::exit(0);
+            }
+            crate::autostart::LaunchAgentTakeover::Failed(reason) => {
+                eprintln!("takeover failed: {reason}");
+                std::process::exit(1);
+            }
+            crate::autostart::LaunchAgentTakeover::NotApplicable => {}
+        }
+    }
+
     let pipe = match crate::takeover_pipe::create_status_pipe() {
         Ok(p) => p,
         Err(e) => {

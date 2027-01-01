@@ -88,6 +88,12 @@ pub(super) fn restart_the_holder(
     // Protect `omtc upgrade --restart-holder` when run inside an OMT PTY session
     // owned by the holder we are about to stop.
     crate::daemon_ctl::detach_from_holder_lifecycle();
+    #[cfg(target_os = "macos")]
+    let mut paused_launch_agent = if promised.transport {
+        crate::autostart::pause_user_launch_agent_for_restart(exec_path)
+    } else {
+        None
+    };
     let mut ended: Vec<&'static str> = Vec::new();
     if let Some(target) = &daemon_target {
         let snapshot = daemon.as_ref().expect("a pin names a snapshot");
@@ -246,6 +252,10 @@ pub(super) fn restart_the_holder(
                      ended{}",
                     ended_note(&ended)
                 ));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(ref mut guard) = paused_launch_agent {
+                guard.restore();
             }
             if let Err(error) = try_start_daemon_background_with_exec(exec_path) {
                 crate::cli_util::write_stderr_line(format_args!(
