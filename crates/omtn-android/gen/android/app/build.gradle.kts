@@ -59,9 +59,9 @@ android {
             ?.takeIf { it.isNotBlank() }
             ?: tauriProperties.getProperty("tauri.android.versionName", "1.0")
         if (omtDevBuild) {
-            val devVersionRe = Regex("""^\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?$""")
+            val devVersionRe = Regex("""^\d+\.\d+\.\d+-0\.dev\.\d{8}\.g[0-9a-f]{7,}(\.dirty)?$""")
             require(devVersionRe.matches(resolvedVersionName)) {
-                "Android dev APK versionName must match X.Y.Z-dev.YYYYMMDD.<sha7>[.dirty] " +
+                "Android dev APK versionName must match X.Y.Z-0.dev.YYYYMMDD.g<sha7>[.dirty] " +
                     "(set OMT_ANDROID_VERSION_NAME), got '$resolvedVersionName'"
             }
         }

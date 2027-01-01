@@ -104,7 +104,7 @@ dist-mobile: assemble
 			DEV_BASE="$$(python3 -c 'import re,sys; v=sys.argv[1]; m=re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", v); assert m; maj,mn,pat,rest=int(m.group(1)),int(m.group(2)),int(m.group(3)),m.group(4); print(f"{maj}.{mn}.{pat if rest else pat+1}")' "$(PROJECT_VERSION)")"; \
 			EXPECT_ANDROID_VERSION="$$DEV_BASE-dev.$$DEV_DATE.$$DEV_GIT_SHA$$DEV_GIT_DIRTY"; \
 		fi; \
-		python3 -c 'import re,sys; v=sys.argv[1]; assert re.fullmatch(r"\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?", v), f"invalid dev version: {v!r}"' "$$EXPECT_ANDROID_VERSION"; \
+		python3 -c 'import re,sys; v=sys.argv[1]; assert re.fullmatch(r"\d+\.\d+\.\d+-0\.dev\.\d{8}\.g[0-9a-f]{7,}(\.dirty)?", v), f"invalid dev version: {v!r}"' "$$EXPECT_ANDROID_VERSION"; \
 		echo "dist-mobile: dev versionName=$$EXPECT_ANDROID_VERSION versionCode=$$DEV_VERSION_CODE"; \
 		set -- --config "{\"bundle\":{\"android\":{\"versionCode\":$$DEV_VERSION_CODE}}}"; \
 	fi; \

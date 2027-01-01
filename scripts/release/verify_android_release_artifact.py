@@ -34,7 +34,7 @@ from pathlib import Path
 
 PAGE_SIZE_16K = 16384
 ABI_64BIT = ("arm64-v8a", "x86_64")
-DEV_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?$")
+DEV_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+-0\.dev\.\d{8}\.g[0-9a-f]{7,}(\.dirty)?$")
 
 
 def run(argv: list[str]) -> subprocess.CompletedProcess[str]:

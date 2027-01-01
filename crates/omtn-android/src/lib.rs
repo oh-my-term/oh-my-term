@@ -5739,8 +5739,8 @@ class RustWebViewClient(webView: RustWebView, context: Context): WebViewClient()
     fn android_dev_gradle_enforces_date_and_commit_in_version_name() {
         let gradle = include_str!("../gen/android/app/build.gradle.kts");
         assert!(
-            gradle.contains(r#"^\d+\.\d+\.\d+-dev\.\d{8}\.[0-9a-f]{7,}(\.dirty)?$"#),
-            "build.gradle.kts must fail-close dev builds without X.Y.Z-dev.YYYYMMDD.<sha7>"
+            gradle.contains(r#"^\d+\.\d+\.\d+-0\.dev\.\d{8}\.g[0-9a-f]{7,}(\.dirty)?$"#),
+            "build.gradle.kts must fail-close dev builds without X.Y.Z-0.dev.YYYYMMDD.g<sha7>"
         );
         assert!(
             gradle.contains("require(devVersionRe.matches(resolvedVersionName))"),
