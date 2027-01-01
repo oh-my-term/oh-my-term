@@ -691,8 +691,6 @@ pub(crate) async fn test_provider_connection(
                 .unwrap_or_else(|| "claude-3-5-haiku-latest".to_string());
             client
                 .post(url)
-                .header("x-api-key", &api_key)
-                .header("anthropic-version", "2023-06-01")
                 .header("content-type", "application/json")
                 .json(&serde_json::json!({
                     "model": target_model,
@@ -705,7 +703,6 @@ pub(crate) async fn test_provider_connection(
                 let url = format!("{base}{v1}/chat/completions");
                 client
                     .post(url)
-                    .bearer_auth(&api_key)
                     .header("content-type", "application/json")
                     .json(&serde_json::json!({
                         "model": target_model,
@@ -714,7 +711,7 @@ pub(crate) async fn test_provider_connection(
                     }))
             } else {
                 let url = format!("{base}{v1}/models");
-                client.get(url).bearer_auth(&api_key)
+                client.get(url)
             }
         }
         LlmProtocol::OpenaiResponses => {
@@ -722,7 +719,6 @@ pub(crate) async fn test_provider_connection(
                 let url = format!("{base}{v1}/responses");
                 client
                     .post(url)
-                    .bearer_auth(&api_key)
                     .header("content-type", "application/json")
                     .json(&serde_json::json!({
                         "model": target_model,
@@ -731,7 +727,7 @@ pub(crate) async fn test_provider_connection(
                     }))
             } else {
                 let url = format!("{base}{v1}/models");
-                client.get(url).bearer_auth(&api_key)
+                client.get(url)
             }
         }
     };
@@ -739,6 +735,17 @@ pub(crate) async fn test_provider_connection(
         if !v.contains("{{session_id}}") {
             req = req.header(k.as_str(), v.as_str());
         }
+    }
+    if protocol == LlmProtocol::Anthropic {
+        if !custom_headers.contains_key("anthropic-version") {
+            req = req.header("anthropic-version", "2023-06-01");
+        }
+        if !custom_headers.contains_key("x-api-key") {
+            req = req.header("x-api-key", &api_key);
+        }
+    }
+    if !custom_headers.contains_key("authorization") {
+        req = req.bearer_auth(&api_key);
     }
 
     match req.send().await {

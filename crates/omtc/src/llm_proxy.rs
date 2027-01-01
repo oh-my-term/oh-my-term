@@ -2561,4 +2561,60 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&custom_body).unwrap();
         assert_eq!(parsed["model"], "gpt-5.4");
     }
+
+    #[tokio::test]
+    async fn test_provider_connection_sends_both_x_api_key_and_bearer_for_anthropic() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            assert!(
+                req_line.starts_with("POST /api/v1/messages "),
+                "unexpected request line: {req_line}"
+            );
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            let lower = headers.to_ascii_lowercase();
+            let has_bearer = lower.contains("authorization: bearer sk-bearer-only-test");
+            let has_x_api_key = lower.contains("x-api-key: sk-bearer-only-test");
+            let has_version = lower.contains("anthropic-version: 2023-06-01");
+            let (status, body) = if has_bearer && has_x_api_key && has_version {
+                ("200 OK", r#"{"id":"msg_ok","type":"message"}"#)
+            } else {
+                (
+                    "401 Unauthorized",
+                    r#"{"type":"error","error":{"type":"authentication_error","message":"missing bearer"}}"#,
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let result = test_provider_connection(
+            None,
+            "anthropic",
+            &format!("http://127.0.0.1:{port}/api"),
+            Some("sk-bearer-only-test"),
+            Some("deepseek-v4.1-flash-1017"),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(result.ok, "expected 200 OK, got: {:?}", result);
+        assert_eq!(result.status_code, Some(200));
+    }
 }
