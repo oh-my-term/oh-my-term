@@ -437,6 +437,23 @@ describe('New Session device picker', () => {
         expect(tablet).toMatch(/#newSessionModal \.ns-connections\s*\{[^}]*border-right:\s*none/);
     });
 
+    it('places mobile selected device chip and back button inside the New Session header row and prevents vertical mirror input stretching', () => {
+        const header = document.querySelector('#newSessionModal .ns-modal-header');
+        expect(header).toBeTruthy();
+        const heading = header.querySelector('#newSessionRegularHeading');
+        const stepBar = header.querySelector('.ns-mobile-step-bar');
+        expect(heading).toBeTruthy();
+        expect(stepBar).toBeTruthy();
+        expect(document.querySelector('.new-session-parameters .ns-mobile-step-bar')).toBeNull();
+        const chip = stepBar.querySelector('#newSessionSelectedDeviceChip');
+        const backBtn = stepBar.querySelector('.ns-mobile-back-btn');
+        expect(chip).toBeTruthy();
+        expect(backBtn).toBeTruthy();
+        expect(chip.compareDocumentPosition(backBtn) & window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(styles).toMatch(/\.acp-install-mirror-input\s*\{[^}]*flex:\s*0\s+0\s+auto;/s);
+        expect(styles).toMatch(/\.acp-install-mirror-row\s*>\s*\.acp-install-mirror-input\s*\{[^}]*flex:\s*1\s+1\s+220px;/s);
+    });
+
     it('shows a themed sort menu beside search with all three choices', () => {
         const controls = document.querySelector('.new-session-device-controls');
         expect(document.querySelector('#newSessionModal label[data-i18n="new_session_devices"]')).toBeNull();

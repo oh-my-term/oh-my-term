@@ -1051,10 +1051,16 @@
 <!-- New Session Dialog -->
 <div id="newSessionModal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="newSessionRegularHeading" style="display:none" data-act="close-new-session-dialog">
     <div class="modal-content new-session-modal-content">
-        <h3 id="newSessionRegularHeading" class="new-session-regular-heading" data-i18n="new_session">New session</h3>
-        <div class="new-session-split-heading">
-            <h3 id="newSessionSplitHeading" data-i18n="split_create_session_title">Create a session in Split View</h3>
-            <p id="newSessionSplitPlacement" hidden></p>
+        <div class="ns-modal-header">
+            <h3 id="newSessionRegularHeading" class="new-session-regular-heading" data-i18n="new_session">New session</h3>
+            <div class="new-session-split-heading">
+                <h3 id="newSessionSplitHeading" data-i18n="split_create_session_title">Create a session in Split View</h3>
+                <p id="newSessionSplitPlacement" hidden></p>
+            </div>
+            <div class="ns-mobile-step-bar">
+                <span id="newSessionSelectedDeviceChip" class="ns-selected-device-chip"></span>
+                <button type="button" class="ns-mobile-back-btn" data-act="new-session-step-back">← <span data-i18n="new_session_change_device">Change device</span></button>
+            </div>
         </div>
         <div class="ns-layout">
             <!-- Left: connection list -->
@@ -1082,10 +1088,6 @@
                 <input type="hidden" id="newDeviceId">
                 <input type="hidden" id="newSessionKind" value="acp">
                 <input type="hidden" id="newAcpAgentId" value="">
-                <div class="ns-mobile-step-bar">
-                    <button type="button" class="ns-mobile-back-btn" data-act="new-session-step-back">← <span data-i18n="new_session_change_device">Change device</span></button>
-                    <span id="newSessionSelectedDeviceChip" class="ns-selected-device-chip"></span>
-                </div>
                 <div class="ns-kind-tabs" role="tablist" aria-label="Session type">
                     <button type="button" class="ns-kind-tab active" role="tab" aria-selected="true" data-session-kind="acp" data-act="select-new-session-kind" data-arg-kind="acp" data-i18n="new_session_kind_acp">Agent</button>
                     <button type="button" class="ns-kind-tab" role="tab" aria-selected="false" data-session-kind="terminal" data-act="select-new-session-kind" data-arg-kind="terminal" data-i18n="new_session_kind_terminal">Terminal</button>
