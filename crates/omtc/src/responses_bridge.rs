@@ -1793,4 +1793,99 @@ mod tests {
         bad["input"][0]["role"] = json!("user");
         assert!(responses_req_to_anthropic(bad.to_string().as_bytes()).is_err());
     }
+
+    #[tokio::test]
+    async fn thinking_blocks_emit_summary_text_without_reasoning_content_array() {
+        let request = json!({
+            "model": "deepseek-v4.1-flash",
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}
+            ]
+        });
+        let translated = responses_req_to_anthropic(request.to_string().as_bytes()).unwrap();
+        let body = [
+            message_start(),
+            event(
+                "content_block_start",
+                json!({"index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+            ),
+            event(
+                "content_block_delta",
+                json!({"index": 0, "delta": {"type": "thinking_delta", "thinking": "Inspecting "}}),
+            ),
+            event(
+                "content_block_delta",
+                json!({"index": 0, "delta": {"type": "thinking_delta", "thinking": "logs"}}),
+            ),
+            event(
+                "content_block_delta",
+                json!({"index": 0, "delta": {"type": "signature_delta", "signature": "sig_1"}}),
+            ),
+            event("content_block_stop", json!({"index": 0})),
+            event(
+                "content_block_start",
+                json!({"index": 1, "content_block": {"type": "text", "text": ""}}),
+            ),
+            event(
+                "content_block_delta",
+                json!({"index": 1, "delta": {"type": "text_delta", "text": "Done."}}),
+            ),
+            event("content_block_stop", json!({"index": 1})),
+            stop("end_turn"),
+        ]
+        .concat();
+
+        let (head, raw) = exchange_with(&translated, &[body.as_bytes()], None).await;
+        assert_eq!(head.as_u16(), 200);
+        let sse_events = events(&raw);
+        let names: Vec<&str> = sse_events
+            .iter()
+            .filter_map(|ev| ev["type"].as_str())
+            .collect();
+        assert!(names.contains(&"response.reasoning_summary_part.added"));
+        assert!(names.contains(&"response.reasoning_summary_text.delta"));
+        assert!(names.contains(&"response.reasoning_summary_text.done"));
+        assert!(names.contains(&"response.reasoning_summary_part.done"));
+        assert!(!names.contains(&"response.reasoning_text.delta"));
+        assert!(!names.contains(&"response.reasoning_text.done"));
+
+        let completed = sse_events.last().expect("completed event");
+        assert_eq!(completed["type"], "response.completed");
+        let reasoning = &completed["response"]["output"][0];
+        assert_eq!(reasoning["type"], "reasoning");
+        assert!(
+            reasoning.get("content").is_none(),
+            "reasoning item must omit content array so OpenAI /responses/compact accepts it: {reasoning}"
+        );
+        assert_eq!(
+            reasoning["summary"],
+            json!([{"type": "summary_text", "text": "Inspecting logs"}])
+        );
+
+        // Non-streaming JSON response must follow the same contract.
+        let mut non_stream_req = request;
+        non_stream_req["stream"] = json!(false);
+        let ns_translated =
+            responses_req_to_anthropic(non_stream_req.to_string().as_bytes()).unwrap();
+        let ns_body = json!({
+            "id": "msg_ns_think",
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "Plan first"},
+                {"type": "text", "text": "Ready."}
+            ]
+        })
+        .to_string();
+        let (ns_head, ns_raw) = exchange_with(&ns_translated, &[ns_body.as_bytes()], None).await;
+        assert_eq!(ns_head.as_u16(), 200);
+        let ns_json: Value = serde_json::from_slice(&ns_raw).unwrap();
+        let ns_reasoning = &ns_json["output"][0];
+        assert_eq!(ns_reasoning["type"], "reasoning");
+        assert!(ns_reasoning.get("content").is_none());
+        assert_eq!(
+            ns_reasoning["summary"],
+            json!([{"type": "summary_text", "text": "Plan first"}])
+        );
+    }
 }

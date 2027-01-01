@@ -449,6 +449,9 @@ impl AcpSession {
             let codex_cross_provider = self.agent_id.eq_ignore_ascii_case("codex")
                 && provider_override.is_some()
                 && prev_provider_is_proxy != current_provider_id.is_some();
+            if self.agent_id.eq_ignore_ascii_case("codex") && current_provider_id.is_none() {
+                crate::acp_history_replay::sanitize_codex_rollout_reasoning_content(old_sid);
+            }
             self.emit_startup_step(
                 "opening_session",
                 if codex_cross_provider && supports_fork {

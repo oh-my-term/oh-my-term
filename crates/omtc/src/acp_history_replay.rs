@@ -1280,6 +1280,179 @@ fn find_codex_session_file(session_id: &str) -> Option<PathBuf> {
     find_codex_session_file_in(&sessions_dir, trimmed, 0)
 }
 
+/// Legacy `omtc` `responses_bridge` versions wrote upstream thinking blocks
+/// into Codex rollouts as `reasoning.content: [{"type":"reasoning_text",...}]`.
+/// OpenAI's `/responses` and `/responses/compact` endpoints reject any
+/// `reasoning.content` array with length > 0 (`array_above_max_length`).
+///
+/// Before opening/forking a Codex thread back onto the default OpenAI provider,
+/// walk its `history_base` chain and rewrite those legacy lines in-place using
+/// exact byte-length-preserving padding so `history_base.end_byte_offset` and
+/// SQLite `rollout_byte_offset` pointers remain bit-for-bit valid.
+pub(crate) fn sanitize_codex_rollout_reasoning_content(session_id: &str) -> usize {
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = Some(session_id.to_string());
+    let mut total_sanitized = 0usize;
+    for _ in 0..16 {
+        let Some(tid) = cur.take() else {
+            break;
+        };
+        if !visited.insert(tid.clone()) {
+            break;
+        }
+        let Some(path) = find_codex_session_file(&tid) else {
+            break;
+        };
+        let (count, parent_tid) = sanitize_codex_jsonl_reasoning_content_file(&path);
+        total_sanitized += count;
+        cur = parent_tid;
+    }
+    if total_sanitized > 0 {
+        tracing::info!(
+            acp_session_id = %session_id,
+            sanitized_items = total_sanitized,
+            "sanitized legacy reasoning.content items in Codex rollout before OpenAI resume"
+        );
+    }
+    total_sanitized
+}
+
+fn sanitize_codex_jsonl_reasoning_content_file(path: &Path) -> (usize, Option<String>) {
+    let Ok(raw) = std::fs::read(path) else {
+        return (0, None);
+    };
+    let mut parent_tid: Option<String> = None;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut sanitized = 0usize;
+    let mut pos = 0usize;
+    let mut line_idx = 0usize;
+
+    while pos < raw.len() {
+        let line_start = pos;
+        while pos < raw.len() && raw[pos] != b'\n' {
+            pos += 1;
+        }
+        let has_lf = pos < raw.len() && raw[pos] == b'\n';
+        let line_end = if has_lf { pos + 1 } else { pos };
+        pos = line_end;
+
+        let full_line = &raw[line_start..line_end];
+        let (json_part, eol) = if full_line.ends_with(b"\r\n") {
+            (&full_line[..full_line.len() - 2], &b"\r\n"[..])
+        } else if full_line.ends_with(b"\n") {
+            (&full_line[..full_line.len() - 1], &b"\n"[..])
+        } else {
+            (full_line, &b""[..])
+        };
+
+        if line_idx == 0
+            && let Ok(meta) = serde_json::from_slice::<Value>(json_part)
+            && meta.get("type").and_then(Value::as_str) == Some("session_meta")
+        {
+            parent_tid = meta
+                .pointer("/payload/history_base/thread_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+        }
+        line_idx += 1;
+
+        if json_part
+            .windows(b"reasoning_text".len())
+            .any(|w| w == b"reasoning_text")
+            && let Some(rewritten) = rewrite_legacy_codex_reasoning_line(json_part)
+        {
+            out.extend_from_slice(&rewritten);
+            out.extend_from_slice(eol);
+            sanitized += 1;
+        } else {
+            out.extend_from_slice(full_line);
+        }
+    }
+
+    if sanitized > 0 && out.len() == raw.len() {
+        if let Some(dir) = path.parent() {
+            let tmp_name = format!(
+                ".{}.omt-sanitize-{}.tmp",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("rollout"),
+                std::process::id()
+            );
+            let tmp_path = dir.join(tmp_name);
+            let write_ok = std::fs::write(&tmp_path, &out).is_ok()
+                && std::fs::rename(&tmp_path, path).is_ok();
+            if !write_ok {
+                let _ = std::fs::remove_file(&tmp_path);
+                return (0, parent_tid);
+            }
+        }
+    } else if sanitized > 0 {
+        return (0, parent_tid);
+    }
+
+    (sanitized, parent_tid)
+}
+
+fn rewrite_legacy_codex_reasoning_line(json_part: &[u8]) -> Option<Vec<u8>> {
+    let mut obj: Value = serde_json::from_slice(json_part).ok()?;
+    if obj.get("type").and_then(Value::as_str) != Some("response_item") {
+        return None;
+    }
+    let payload = obj.get_mut("payload")?.as_object_mut()?;
+    if payload.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    let content = payload.get("content")?.as_array()?;
+    if content.is_empty() {
+        return None;
+    }
+    let mut summary_items = Vec::new();
+    for part in content {
+        if let Some(text) = part
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            summary_items.push(json!({"type": "summary_text", "text": text}));
+        }
+    }
+    payload.remove("content");
+    let orig_summary = payload.get("summary").cloned();
+    let summary_empty = orig_summary
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if summary_empty && !summary_items.is_empty() {
+        payload.insert("summary".into(), Value::Array(summary_items));
+    }
+
+    let mut serialized = serde_json::to_vec(&obj).ok()?;
+    if serialized.len() > json_part.len() {
+        // Fallback: drop `content` while keeping original `summary` so the
+        // rewritten line is guaranteed to fit within the original byte span.
+        if let Some(payload) = obj.get_mut("payload").and_then(Value::as_object_mut) {
+            match orig_summary {
+                Some(s) => {
+                    payload.insert("summary".into(), s);
+                }
+                None => {
+                    payload.insert("summary".into(), json!([]));
+                }
+            }
+        }
+        serialized = serde_json::to_vec(&obj).ok()?;
+        if serialized.len() > json_part.len() {
+            return None;
+        }
+    }
+    // Pad trailing ASCII spaces before newline so every line's byte offset in
+    // the JSONL file stays bit-for-bit identical.
+    serialized.resize(json_part.len(), b' ');
+    Some(serialized)
+}
+
 fn find_codex_session_file_in(dir: &Path, session_id: &str, depth: usize) -> Option<PathBuf> {
     if depth > 4 {
         return None;
@@ -1844,5 +2017,96 @@ mod tests {
             take_replay_event_wire_ts(&mut replayed[1]),
             parse_rfc3339_ms("2026-12-13T12:06:23.525Z")
         );
+    }
+
+    #[test]
+    fn sanitize_codex_rollout_rewrites_legacy_reasoning_content_preserving_byte_offsets() {
+        let dir = TempDir::new().unwrap();
+        let parent_path = dir
+            .path()
+            .join("rollout-2026-12-31T08-43-35-parent-sid-1.jsonl");
+        let child_path = dir
+            .path()
+            .join("rollout-2027-01-01T04-57-30-child-sid-2.jsonl");
+
+        let meta_line = json!({
+            "timestamp": "2026-12-31T08:43:35.000Z",
+            "ordinal": 1,
+            "type": "session_meta",
+            "payload": {"id": "parent-sid-1", "model_provider": "omt_proxy"}
+        })
+        .to_string();
+        let reasoning_line = json!({
+            "timestamp": "2026-12-31T08:43:36.000Z",
+            "ordinal": 2,
+            "type": "response_item",
+            "payload": {
+                "type": "reasoning",
+                "id": "rs_resp_msg_1_0",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "Checking layout and logs"}]
+            }
+        })
+        .to_string();
+        let msg_line = json!({
+            "timestamp": "2026-12-31T08:43:37.000Z",
+            "ordinal": 3,
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "All good."}]
+            }
+        })
+        .to_string();
+
+        let parent_raw = format!("{meta_line}\n{reasoning_line}\n{msg_line}\n");
+        let orig_len = parent_raw.len();
+        let orig_msg_offset = parent_raw.find(&msg_line).unwrap();
+        std::fs::write(&parent_path, &parent_raw).unwrap();
+
+        let child_meta = json!({
+            "timestamp": "2027-01-01T04:57:30.000Z",
+            "ordinal": 4,
+            "type": "session_meta",
+            "payload": {
+                "id": "child-sid-2",
+                "model_provider": "openai",
+                "history_base": {
+                    "thread_id": "parent-sid-1",
+                    "end_ordinal_exclusive": 4,
+                    "end_byte_offset": orig_len
+                }
+            }
+        })
+        .to_string();
+        std::fs::write(&child_path, format!("{child_meta}\n")).unwrap();
+
+        let (child_count, parent_tid) = sanitize_codex_jsonl_reasoning_content_file(&child_path);
+        assert_eq!(child_count, 0);
+        assert_eq!(parent_tid.as_deref(), Some("parent-sid-1"));
+
+        let (parent_count, grand_parent) = sanitize_codex_jsonl_reasoning_content_file(&parent_path);
+        assert_eq!(parent_count, 1);
+        assert_eq!(grand_parent, None);
+
+        let updated = std::fs::read_to_string(&parent_path).unwrap();
+        assert_eq!(updated.len(), orig_len, "file byte length must not drift");
+        assert_eq!(
+            updated.find(&msg_line).unwrap(),
+            orig_msg_offset,
+            "subsequent line byte offsets must stay bit-for-bit identical"
+        );
+        let parsed_reasoning: Value =
+            serde_json::from_str(updated.lines().nth(1).unwrap()).unwrap();
+        assert!(parsed_reasoning["payload"].get("content").is_none());
+        assert_eq!(
+            parsed_reasoning["payload"]["summary"],
+            json!([{"type": "summary_text", "text": "Checking layout and logs"}])
+        );
+
+        // Second pass is a no-op.
+        let (second_count, _) = sanitize_codex_jsonl_reasoning_content_file(&parent_path);
+        assert_eq!(second_count, 0);
     }
 }

@@ -248,6 +248,17 @@ impl AcpSession {
             "session/load"
         };
 
+        if self.agent_id.eq_ignore_ascii_case("codex")
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .provider_id
+                .is_none()
+        {
+            crate::acp_history_replay::sanitize_codex_rollout_reasoning_content(&spec.target_sid);
+        }
+
         let (mut res, mut replayed, mut has_replayed) = self
             .run_replay_rpc(
                 rpc_method,

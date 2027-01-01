@@ -236,6 +236,10 @@ impl Block {
         json!({"type": "output_text", "text": value, "annotations": [], "logprobs": []})
     }
 
+    fn summary_part(&self, value: &str) -> Value {
+        json!({"type": "summary_text", "text": value})
+    }
+
     fn item(&self, status: &str) -> Value {
         let in_progress = status == "in_progress";
         let mut item = match &self.kind {
@@ -248,12 +252,16 @@ impl Block {
                 json!({"type": "message", "role": "assistant", "content": content})
             }
             BlockKind::Thinking => {
-                let content = if in_progress {
+                // OpenAI Responses API (/responses and /responses/compact) enforces
+                // maxItems: 0 on `reasoning.content`; emitting `reasoning_text` breaks
+                // OpenAI compaction if a Codex thread switches back to the default
+                // provider. Emit standard `summary_text` under `summary` instead.
+                let summary = if in_progress || self.value.is_empty() {
                     vec![]
                 } else {
-                    vec![json!({"type": "reasoning_text", "text": self.value})]
+                    vec![self.summary_part(&self.value)]
                 };
-                json!({"type": "reasoning", "summary": [], "content": content})
+                json!({"type": "reasoning", "summary": summary})
             }
             BlockKind::Call { call_id, name, .. } => {
                 let (kind, field) = match name.input {
@@ -285,7 +293,16 @@ impl Block {
         json!({"output_index": self.index, "item_id": self.id, "content_index": 0})
     }
 
+    fn summary_fields(&self) -> Value {
+        json!({"output_index": self.index, "item_id": self.id, "summary_index": 0})
+    }
+
     fn delta(&self, text: &str) -> (&'static str, Value) {
+        if matches!(self.kind, BlockKind::Thinking) {
+            let mut fields = self.summary_fields();
+            fields["delta"] = json!(text);
+            return ("response.reasoning_summary_text.delta", fields);
+        }
         let mut fields = self.content_fields();
         fields["delta"] = json!(text);
         let event = match self.kind {
@@ -293,7 +310,7 @@ impl Block {
                 fields["logprobs"] = json!([]);
                 "response.output_text.delta"
             }
-            BlockKind::Thinking => "response.reasoning_text.delta",
+            BlockKind::Thinking => unreachable!(),
             BlockKind::Call { ref name, .. } => {
                 fields.as_object_mut().unwrap().remove("content_index");
                 match name.input {
@@ -388,6 +405,10 @@ impl Reply<'_> {
             let mut fields = block.content_fields();
             fields["part"] = block.text_part("");
             events.push(("response.content_part.added", fields));
+        } else if matches!(block.kind, BlockKind::Thinking) {
+            let mut fields = block.summary_fields();
+            fields["part"] = block.summary_part("");
+            events.push(("response.reasoning_summary_part.added", fields));
         }
         if !self.format.uses_schema() && !block.value.is_empty() {
             events.push(block.delta(&block.value));
@@ -461,8 +482,12 @@ impl Reply<'_> {
                 target.push(("response.content_part.done", fields));
             }
             BlockKind::Thinking => {
+                let mut fields = block.summary_fields();
                 fields["text"] = json!(block.value);
-                target.push(("response.reasoning_text.done", fields));
+                target.push(("response.reasoning_summary_text.done", fields));
+                let mut part_fields = block.summary_fields();
+                part_fields["part"] = block.summary_part(&block.value);
+                target.push(("response.reasoning_summary_part.done", part_fields));
             }
             BlockKind::Call { name, .. } => {
                 if status == "completed" {
