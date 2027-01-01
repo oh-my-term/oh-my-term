@@ -251,6 +251,41 @@ fn manifest_is_installable(
     manifest_version: &str,
     manifest_built_at: i64,
 ) -> Result<bool> {
+    manifest_is_installable_for_target(state, manifest_version, manifest_built_at, false)
+}
+
+/// Like [`manifest_is_installable`], but when `explicit_target` is true and the
+/// requested signed manifest is a pre-release (`X.Y.Z-<pre>`), allows switching
+/// across pre-releases on the same or newer `(major, minor, patch)` line as long
+/// as it remains strictly above any seen stable release floor. Stable targets
+/// and automatic updates always follow the strict monotonic rule.
+fn manifest_is_installable_for_target(
+    state: &State,
+    manifest_version: &str,
+    manifest_built_at: i64,
+    explicit_target: bool,
+) -> Result<bool> {
+    if explicit_target && is_prerelease_version(manifest_version) {
+        if manifest_version == state.current_version {
+            return Ok(false);
+        }
+        let target_ver = omt_common::metainfo::release_version(manifest_version).ok_or_else(|| {
+            WebUpdaterError::ManifestParse(format!("bad manifest version: {manifest_version}"))
+        })?;
+        let floor_ver = omt_common::metainfo::release_version(&state.highest_seen_version)
+            .ok_or_else(|| {
+                WebUpdaterError::ManifestParse(format!(
+                    "bad floor version: {}",
+                    state.highest_seen_version
+                ))
+            })?;
+        if floor_ver.pre.is_empty() {
+            return Ok(target_ver > floor_ver);
+        }
+        let target_core = (target_ver.major, target_ver.minor, target_ver.patch);
+        let floor_core = (floor_ver.major, floor_ver.minor, floor_ver.patch);
+        return Ok(target_core >= floor_core);
+    }
     match assert_newer(&state.current_version, manifest_version) {
         Ok(()) => {}
         Err(WebUpdaterError::Downgrade { .. }) => return Ok(false),
@@ -329,7 +364,7 @@ pub fn install_update_target<H: HttpSource>(
             )));
         }
         if want != state.current_version && state.failed_version.as_deref() != Some(want)
-            && !manifest_is_installable(state, want, manifest.built_at)? {
+            && !manifest_is_installable_for_target(state, want, manifest.built_at, true)? {
             return Err(WebUpdaterError::State(format!("omta {want} is below the allowed update floor")));
         }
     } else if manifest.version.contains('-') {
@@ -352,7 +387,7 @@ pub fn install_update_target<H: HttpSource>(
             pending_pubkey_rotation: state.pending_next_pubkey.is_some(),
         });
     }
-    if !manifest_is_installable(state, &manifest.version, manifest.built_at)? {
+    if !manifest_is_installable_for_target(state, &manifest.version, manifest.built_at, target.is_some())? {
         return Ok(InstallOutcome::UpToDate);
     }
     // Prefer Brotli companion bundle when advertised in the signed manifest
@@ -1016,6 +1051,55 @@ mod seed_tests {
         assert!(!manifest_is_installable(&state, "3.54.11", 99).unwrap());
         assert!(!manifest_is_installable(&state, "3.54.10", 101).unwrap());
         assert!(!manifest_is_installable(&state, "3.54.3", 101).unwrap());
+    }
+
+    #[test]
+    fn canonical_semver_order_places_0_dev_below_beta_rc_and_stable() {
+        let ladder = [
+            "5.14.1",
+            "5.14.2-0.dev.20270101.g0123456",
+            "5.14.2-0.dev.20270102.ge117d42",
+            "5.14.2-alpha.1",
+            "5.14.2-beta.1",
+            "5.14.2-beta.2",
+            "5.14.2-rc.1",
+            "5.14.2",
+        ];
+        for pair in ladder.windows(2) {
+            assert!(
+                assert_newer(pair[0], pair[1]).is_ok(),
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_prerelease_target_can_switch_within_line_without_breaking_stable_floor() {
+        // Legacy dev APK booted on 5.14.2-dev.20270101.e117d42 can explicitly install 5.14.2-beta.1,
+        // while downgrading to an older line (5.14.1 or 5.14.1-beta.9) stays blocked.
+        let dev_state = State::new("5.14.2-dev.20270101.e117d42", 100);
+        assert!(
+            manifest_is_installable_for_target(&dev_state, "5.14.2-beta.1", 101, true).unwrap()
+        );
+        assert!(
+            !manifest_is_installable_for_target(&dev_state, "5.14.1-beta.9", 101, true).unwrap()
+        );
+        assert!(!manifest_is_installable_for_target(&dev_state, "5.14.1", 101, true).unwrap());
+        assert!(manifest_is_installable_for_target(&dev_state, "5.14.2", 101, true).unwrap());
+
+        // Stable floor 5.14.1 with current 5.14.2-beta.2 allows switching back to 5.14.2-beta.1,
+        // while still blocking 5.14.1-beta.9 and 5.14.1.
+        let mut beta_state = State::new("5.14.2-beta.2", 200);
+        beta_state.highest_seen_version = "5.14.1".into();
+        assert!(
+            manifest_is_installable_for_target(&beta_state, "5.14.2-beta.1", 150, true).unwrap()
+        );
+        assert!(
+            !manifest_is_installable_for_target(&beta_state, "5.14.1-beta.9", 250, true).unwrap()
+        );
+        assert!(!manifest_is_installable_for_target(&beta_state, "5.14.1", 250, true).unwrap());
     }
 
     #[test]

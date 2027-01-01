@@ -13098,37 +13098,49 @@ export class AcpSessionView {
         });
     }
 
-    _renderTruncatableTextBlock(text, tag, className, item, partKey) {
+    _renderTruncatableTextBlock(text, tag, className, item, partKey, opts = null) {
         const full = String(text ?? '');
+        const maxChars = (opts && Number.isFinite(opts.maxChars)) ? opts.maxChars : ACP_TOOL_PREVIEW_MAX_CHARS;
+        const maxLines = (opts && Number.isFinite(opts.maxLines)) ? opts.maxLines : ACP_TOOL_PREVIEW_MAX_LINES;
         const expandedParts = item._expandedParts || (item._expandedParts = Object.create(null));
         const lines = full.split('\n');
-        const tooLong = full.length > ACP_TOOL_PREVIEW_MAX_CHARS || lines.length > ACP_TOOL_PREVIEW_MAX_LINES;
-        if (!tooLong || expandedParts[partKey]) {
+        const tooLong = full.length > maxChars || lines.length > maxLines;
+        if (!tooLong) {
             const el = this._node(tag, className);
             el.textContent = full;
             return el;
         }
-        let preview = lines.slice(0, ACP_TOOL_PREVIEW_MAX_LINES).join('\n');
-        if (preview.length > ACP_TOOL_PREVIEW_MAX_CHARS) {
-            preview = preview.slice(0, ACP_TOOL_PREVIEW_MAX_CHARS);
+        let preview = lines.slice(0, maxLines).join('\n');
+        if (preview.length > maxChars) {
+            preview = preview.slice(0, maxChars);
         }
         const wrap = this._node('div', 'acp-tool-pre-wrap');
         const el = this._node(tag, className);
-        el.textContent = preview + '\n…';
-        const showBtn = this._node(
-            'button',
-            'acp-tool-expand-more-btn',
-            this._tr('acp_tool_show_full', 'Show full content ({lines} lines · {size})', {
-                lines: lines.length,
-                size: formatCompactFileSize(full.length),
-            }),
-        );
-        showBtn.addEventListener('click', () => {
-            expandedParts[partKey] = true;
-            el.textContent = full;
-            showBtn.remove();
+        const expandLabel = this._tr('acp_tool_show_full', 'Show full content ({lines} lines · {size})', {
+            lines: lines.length,
+            size: formatCompactFileSize(full.length),
         });
-        wrap.append(el, showBtn);
+        const collapseLabel = this._tr('acp_tool_collapse', 'Collapse');
+        let toggleBtn = null;
+        const syncState = () => {
+            const expanded = Boolean(expandedParts[partKey]);
+            el.textContent = expanded ? full : (preview + '\n…');
+            el.classList.toggle('is-expanded', expanded);
+            if (toggleBtn) toggleBtn.remove();
+            toggleBtn = this._node(
+                'button',
+                expanded ? 'acp-tool-collapse-btn' : 'acp-tool-expand-more-btn',
+                expanded ? collapseLabel : expandLabel,
+            );
+            toggleBtn.type = 'button';
+            toggleBtn.addEventListener('click', () => {
+                expandedParts[partKey] = !expandedParts[partKey];
+                syncState();
+            });
+            wrap.appendChild(toggleBtn);
+        };
+        wrap.appendChild(el);
+        syncState();
         return wrap;
     }
 
@@ -13413,8 +13425,11 @@ export class AcpSessionView {
         }
         const badge = this._node('span', 'acp-perm-badge');
         badge.textContent = badgeText;
-        const title = this._node('span', 'acp-perm-title');
-        title.textContent = this._cleanPermTitle(item.title, false);
+        const cleanTitle = this._cleanPermTitle(item.title, false);
+        const titleLines = cleanTitle.split('\n');
+        const titleIsLong = titleLines.length > 3 || cleanTitle.length > 220;
+        const title = this._node('span', titleIsLong ? 'acp-perm-title is-clamped' : 'acp-perm-title');
+        title.textContent = titleIsLong ? this._cleanPermTitle(item.title, true) : cleanTitle;
         head.append(badge, title);
         if (item.resolved) {
             const caret = this._node('span', 'acp-tool-caret');
@@ -13433,20 +13448,26 @@ export class AcpSessionView {
             card.appendChild(locs);
         }
 
-        if (item.rawInput !== null && item.rawInput !== undefined) {
-            const pre = this._node('pre', 'acp-tool-pre');
-            pre.textContent = typeof item.rawInput === 'string'
+        const rawInputText = (item.rawInput !== null && item.rawInput !== undefined)
+            ? (typeof item.rawInput === 'string'
                 ? item.rawInput
-                : JSON.stringify(item.rawInput, null, 2);
-            card.appendChild(pre);
+                : JSON.stringify(item.rawInput, null, 2))
+            : null;
+        const permPreviewOpts = { maxLines: 8, maxChars: 512 };
+        if (titleIsLong && (!rawInputText || !rawInputText.includes(cleanTitle.slice(0, 80)))) {
+            card.appendChild(this._renderTruncatableTextBlock(cleanTitle, 'pre', 'acp-tool-pre acp-perm-pre', item, 'perm-title', permPreviewOpts));
         }
 
-        for (const c of item.content || []) {
+        if (rawInputText !== null) {
+            card.appendChild(this._renderTruncatableTextBlock(rawInputText, 'pre', 'acp-tool-pre acp-perm-pre', item, 'perm-input', permPreviewOpts));
+        }
+
+        for (let idx = 0; idx < (item.content || []).length; idx++) {
+            const c = item.content[idx];
             if (c.type === 'diff') {
                 card.appendChild(this._renderDiffBlock(c));
             } else if (c.type === 'text' && c.text) {
-                const pre = this._node('pre', 'acp-tool-pre', c.text);
-                card.appendChild(pre);
+                card.appendChild(this._renderTruncatableTextBlock(c.text, 'pre', 'acp-tool-pre acp-perm-pre', item, `perm-content-${idx}`, permPreviewOpts));
             }
         }
 
@@ -13488,8 +13509,11 @@ export class AcpSessionView {
         this.permTray.hidden = false;
         const first = this.pendingPerms.values().next().value;
         this.permTray.textContent = '';
+        const cleanTitle = this._cleanPermTitle(first.title, true);
+        const displayTitle = cleanTitle.length > 240 ? `${cleanTitle.slice(0, 240)}…` : cleanTitle;
         const text = this._node('span', 'acp-perm-tray-text');
-        text.textContent = this._tr('acp_perm_tray_label', 'Approval needed: {title}', { title: first.title });
+        text.textContent = this._tr('acp_perm_tray_label', 'Approval needed: {title}', { title: displayTitle });
+        if (cleanTitle) text.title = cleanTitle;
         const jumpBtn = this._node('button', 'acp-perm-tray-btn', this._tr('acp_perm_review', 'Review'));
         jumpBtn.addEventListener('click', () => {
             const card = this.stream.querySelector(`.acp-perm-card[data-request-id="${CSS.escape ? CSS.escape(first.requestId) : first.requestId}"]`);

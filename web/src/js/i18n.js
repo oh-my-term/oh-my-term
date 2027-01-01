@@ -2308,6 +2308,7 @@ export const OMT_I18N_DICTIONARIES = {
         acp_fold_next: { en: 'Next page', zh: '下一页' },
         acp_fold_page: { en: 'Choose page', zh: '选择页码' },
         acp_tool_show_full: { en: 'Show full content ({lines} lines · {size})', zh: '展开全部内容（共 {lines} 行 · {size}）' },
+        acp_tool_collapse: { en: 'Collapse', zh: '收起' },
         acp_diff_show_full: { en: 'Show full diff ({remaining} more lines)', zh: '展开完整 Diff（剩余 {remaining} 行）' },
         acp_send: { en: 'Send', zh: '发送' },
         acp_sending: { en: 'Sending…', zh: '发送中' },

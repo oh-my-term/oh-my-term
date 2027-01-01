@@ -1090,6 +1090,43 @@ describe('AcpSessionView interactive lifecycle', () => {
         expect(host.querySelector('.acp-assistant-body').textContent).not.toContain('DUPLICATE');
     });
 
+    it('clamps long approval tray banners and folds long permission command blocks with expand/collapse', () => {
+        const longCmd = Array.from({ length: 45 }, (_, i) => `line_${i + 1} = "python3 -c 'print(${i + 1})'"`).join('\n');
+        emit(1, {
+            type: 'permission_request',
+            request_id: 'perm-long',
+            title: longCmd,
+            kind: 'execute',
+            raw_input: { command: longCmd },
+            options: [
+                { option_id: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                { option_id: 'reject_once', name: 'Reject', kind: 'reject_once' },
+            ],
+        });
+
+        const tray = host.querySelector('.acp-perm-tray');
+        expect(tray.hidden).toBe(false);
+        const trayText = tray.querySelector('.acp-perm-tray-text').textContent;
+        expect(trayText).not.toContain('\n');
+        expect(trayText.length).toBeLessThanOrEqual(270);
+
+        const permCard = host.querySelector('.acp-perm-card.pending');
+        expect(permCard.querySelector('.acp-perm-title').classList.contains('is-clamped')).toBe(true);
+        const expandBtns = permCard.querySelectorAll('.acp-tool-expand-more-btn');
+        expect(expandBtns.length).toBeGreaterThanOrEqual(1);
+        const pre = permCard.querySelector('.acp-perm-pre');
+        expect(pre.textContent).toContain('…');
+
+        // Expand then collapse back cleanly
+        expandBtns[0].click();
+        expect(permCard.querySelector('.acp-perm-pre').classList.contains('is-expanded')).toBe(true);
+        const collapseBtn = permCard.querySelector('.acp-tool-collapse-btn');
+        expect(collapseBtn).not.toBeNull();
+        collapseBtn.click();
+        expect(permCard.querySelector('.acp-perm-pre').classList.contains('is-expanded')).toBe(false);
+        expect(permCard.querySelector('.acp-tool-expand-more-btn')).not.toBeNull();
+    });
+
     it('supports slash-command autocomplete and Stop button cancellation', () => {
         emit(1, {
             type: 'available_commands',

@@ -723,6 +723,20 @@ describe('version popup copy affordances', () => {
         expect(app._compareVersions('5.11.1', '5.11.1-beta.2')).toBeGreaterThan(0);
         expect(app._compareVersions('5.11.1-beta.2', '5.11.1-beta.1')).toBeGreaterThan(0);
         expect(app._compareVersions('5.11.1-beta.10', '5.11.1-beta.2')).toBeGreaterThan(0);
+        // Canonical release ladder: prev stable < 0.dev < alpha < beta < rc < stable
+        const ladder = [
+            '5.14.1',
+            '5.14.2-0.dev.20270101.g0123456',
+            '5.14.2-0.dev.20270102.ge117d42',
+            '5.14.2-alpha.1',
+            '5.14.2-beta.1',
+            '5.14.2-beta.2',
+            '5.14.2-rc.1',
+            '5.14.2',
+        ];
+        for (let i = 0; i < ladder.length - 1; i++) {
+            expect(app._compareVersions(ladder[i + 1], ladder[i])).toBeGreaterThan(0);
+        }
     });
 
     it('developer mode omtn target picker fetches a verified versioned build and updates the card', async () => {
